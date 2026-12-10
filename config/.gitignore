@@ -1,2 +1,4 @@
 qjet.toml
 *.tmp
+qjet.toml.old
+profiles/

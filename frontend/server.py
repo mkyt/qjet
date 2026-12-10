@@ -1651,10 +1651,11 @@ class Handler(BaseHTTPRequestHandler):
                 if device else None}
 
     def keep_plan(self):
-        """What keeping the stats page's changes writes into the settings file: (profile, [(key, value)], notes). The
-        start settings changed since the engine's profile was loaded go into that profile ([profiles.NAME], extending
-        the shipped one of that name), the profile is chosen in the file, and a changed idle unload is a global
-        setting. Without a profile the changes go into a new profile `custom` of the model's shipped one."""
+        """What keeping the stats page's changes writes into the settings files: (profile, [(key, value)], notes). The
+        start settings changed since the engine's profile was loaded go into that profile if it is one of the user's,
+        else into a copy of it (("copy", the profile copied) first: a shipped profile is not changed; without a
+        profile, a copy of the model's shipped one), the profile is chosen in the file, and a changed idle unload is
+        a global setting."""
         srv, eng = self.srv, self.srv.engine
         launch, resolved = srv.launch, srv.resolved
         try:
@@ -1663,10 +1664,9 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, f"the settings file: {e}") from None
         profile, writes, notes = resolved.profile, [], []
         changes = {CONFIG_KEYS[k]: launch.settings[k] for k in launch.KEYS if launch.settings[k] != launch.at_start[k]}
-        if changes and not profile:
-            profile = "custom"
-            if "custom" not in cfg.users:
-                writes.append(("extends", "qwen4-35b" if resolved.family == config.QWEN4 else "qwen3.8-27b"))
+        if changes and cfg.own_name(profile) != profile:
+            writes.append(("copy", profile or config.base_profile(resolved.values["model.weights"])))
+            profile = cfg.own_name(profile)
         writes += sorted(changes.items())
         if profile and profile != cfg.user.get("profile"):
             writes.append(("profile", profile))
@@ -1693,7 +1693,10 @@ class Handler(BaseHTTPRequestHandler):
             path = config.user_path()
             try:
                 for key, value in writes:
-                    config.set_value(path, key, value, profile)
+                    if key == "copy":
+                        config.copy_profile(path, value, profile)
+                    else:
+                        config.set_value(path, key, value, profile)
                 srv.resolved = config.Config(environ=srv.environ.own).resolve(profile)
             except (config.ConfigError, OSError) as e:
                 raise ApiError(400, f"{path}: {e}") from None

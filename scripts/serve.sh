@@ -5,7 +5,7 @@
 #   scripts/serve.sh up --idle   # the same with ENGINE_AUTOSTART=0: no VRAM until the engine is started at /ui
 #   scripts/serve.sh up --build  # with the image built from this checkout (after a code change)
 #   scripts/serve.sh up --profile NAME  # with that profile (QJET_PROFILE) instead of the one config/qjet.toml chooses
-#   scripts/serve.sh update      # pull the published image (ghcr.io), then up
+#   scripts/serve.sh update      # pull the published image (ghcr.io), rewrite settings of older versions, then up
 #   scripts/serve.sh down        # docker compose down
 #   scripts/serve.sh status      # the container's state and /health
 #   scripts/serve.sh keepalive   # block while the container exists: keeps the WSL distro from shutting down when idle
@@ -56,6 +56,10 @@ case "${1:-}" in
     ;;
   update)
     docker compose pull serve
+    # The settings of older versions in the files of this one (frontend/migrate_config.py of the new image)
+    if [ -f config/qjet.toml ]; then
+      docker compose run --rm --no-deps -T --entrypoint python serve frontend/migrate_config.py
+    fi
     exec "$0" up "${@:2}"
     ;;
   down)

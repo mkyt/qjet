@@ -2,9 +2,17 @@
 # host RAM (outputs as with everything in VRAM); 3 GiB of experts in RAM leave more of the KV on the card. Takes about
 # 16 GiB of pinned host RAM besides the server's own: a PC with 32 GB or more.
 description = "Qwen4-35B-A3B with a 1,048,576-token context (KV and some experts in host RAM)"
-extends = "qwen4-35b"
+
+[model]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL"
+spec = "dflash2"
+vision = "host"
 
 [engine]
+kv_dtype = "fp8"
 max_tokens = 1048576
+max_seqs = 4
+idx_dtype = "fp8"
+ple_io = "ssd"
 kv_ram_gib = 12
 experts_ram_gib = 3

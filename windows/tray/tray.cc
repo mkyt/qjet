@@ -1,7 +1,7 @@
 // Tray app of the Windows package: starts the server (scripts/download_weights.py, then frontend/server.py, as
 // start.cmd does) in a job object, so that it never outlives the app, shows its state from /health and its output in a
-// log window, and edits qjet.toml in a settings window (through frontend/config.py, which also makes it from the
-// settings.ini of an older package). Decisions stay with the server: this app starts it, stops it, reports and keeps
+// log window, and edits qjet.toml in a settings window (through frontend/config.py; a change to a shipped profile goes
+// into a copy in profiles\, which becomes the chosen one). Decisions stay with the server: this app starts it, stops it, reports and keeps
 // the file. docs/configuration.md.
 #ifndef UNICODE
 #define UNICODE
@@ -64,7 +64,7 @@ struct Shared {  // written by the worker threads, read by the window's thread (
 
 struct App {
     std::wstring root, python, server, download, plan, config;  // the package's files
-    std::wstring log_dir, log_path, old_log, toml, legacy;  // the package keeps what it writes in its own folder
+    std::wstring log_dir, log_path, old_log, toml;  // the package keeps what it writes in its own folder
     std::wstring host = L"127.0.0.1";
     int port = 8000;
 
@@ -1397,10 +1397,10 @@ std::string python_output(const std::wstring& script, const std::wstring& args, 
 
 // ------------------------------------------------------------ qjet.toml (frontend/config.py)
 
-// The settings by variable, of a profile ("": the chosen one), as `config.py vars` answers them; it first makes
-// qjet.toml from the settings.ini of an older package when there is none.
+// The settings by variable, of a profile ("": the chosen one), as `config.py vars` answers them. (update.cmd rewrites
+// the settings of older versions: app\frontend\migrate_config.py.)
 std::string config_vars(const std::wstring& profile, bool chosen) {
-    std::wstring args = L" --json vars --legacy \"" + app.legacy + L"\"";
+    std::wstring args = L" --json vars";
     if (!chosen) args += L" --profile \"" + profile + L"\"";
     return python_output(app.config, args, L"");
 }
@@ -1426,7 +1426,6 @@ bool server_settings(std::wstring* host, int* port, std::vector<std::string>* no
     std::wstring h = env_text(vars["HOST"]["value"]);
     *host = h.empty() ? L"0.0.0.0" : h;
     *port = _wtoi(env_text(vars["PORT"]["value"]).c_str());
-    if (answer["adopted"].flag) notes->push_back(narrow(app.toml) + " made from settings.ini (which is no longer read)");
     for (const auto& [name, v] : vars.fields)
         if (v["source"].text == "environment") notes->push_back(name + "=" + v["value"].text + " from the environment (over qjet.toml)");
     for (const auto& note : answer["notes"].items) notes->push_back(note.text);
@@ -1714,8 +1713,16 @@ void apply_settings() {
         return;
     }
     tray_log("qjet.toml: " + request);
+    // (a change to a shipped profile went into a copy of the user's, now the chosen one: the engine switches to it)
+    std::wstring target = value_of(profile);
+    for (const auto& w : written["written"].items)
+        if (w.text.rfind("copy of ", 0) == 0 && written["profile"].type == Json::string) {
+            target = widen(written["profile"].text);
+            switching = true;
+            tray_log("qjet.toml: the changes went into profiles\\" + written["profile"].text + ".toml, " + w.text);
+        }
 
-    std::string engine_body = switching ? "{\"action\":\"restart\",\"profile\":" + json_quote(value_of(profile)) + "}"
+    std::string engine_body = switching ? "{\"action\":\"restart\",\"profile\":" + json_quote(target) + "}"
                                         : "{\"action\":\"restart\",\"settings\":" + settings_json() + "}";
     std::string idle = narrow(value_of(*row_of(L"ENGINE_IDLE_UNLOAD_S")));
     for (auto& row : settings.rows) {
@@ -2210,7 +2217,6 @@ bool find_package() {
     app.old_log = app.log_dir + L"\\server.1.log";
     app.config = app.root + L"\\app\\frontend\\config.py";
     app.toml = app.root + L"\\qjet.toml";
-    app.legacy = app.root + L"\\settings.ini";
     return exists(app.python) && exists(app.server) && exists(app.download);
 }
 

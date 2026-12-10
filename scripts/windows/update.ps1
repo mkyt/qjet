@@ -1,6 +1,7 @@
 <#
 Updates the Windows package (app\scripts\update.ps1; update.cmd runs a copy of it) to the latest release of
-mkyt/qjet, or to the one -Tag names (an older one too). qjet.toml (settings.ini before), the weights and the log stay.
+mkyt/qjet, or to the one -Tag names (an older one too). qjet.toml and profiles\ (settings.ini before), the weights and
+the log stay; the new package's app\frontend\migrate_config.py then rewrites settings of older versions.
 
 Installed packages run their own copy of this script to install later releases, so it assumes as little as it can
 about them. This copy finds the release, downloads its zip (curl.exe; an interrupted download resumes), checks it
@@ -9,7 +10,7 @@ tray's Quit does, and the server). The new package then installs itself: its own
 with -InstallFrom (the unpacked package), -Root and -StartTray; it knows its layout and its tray app. Only when the new
 package cannot (no update.ps1, or it stops before changing anything) does this copy install it: every entry at the
 top of the new package replaces the entry of that name here (folders whole, files overwritten), except the user's
-data (qjet.toml, settings.ini, huggingface\, logs\, update\), and everything goes back if a step fails.
+data (qjet.toml, profiles\, settings.ini, huggingface\, logs\, update\), and everything goes back if a step fails.
 
 What later releases keep, for the installed copies of this script:
 - The latest release of the repository (not a draft or pre-release) is the one to install; try-out versions are
@@ -40,7 +41,7 @@ $ErrorActionPreference = "Stop"
 # (Run from a copy: PowerShell keeps the script open, and app\ could not be moved aside with it in there.)
 $root = (Resolve-Path $(if ($Root) { $Root } else { Join-Path $PSScriptRoot "..\.." })).Path
 $work = Join-Path $root "update"
-$userData = "qjet.toml", "settings.ini", "huggingface", "logs", "update"  # (never replaced)
+$userData = "qjet.toml", "profiles", "settings.ini", "huggingface", "logs", "update"  # (never replaced)
 # Entries of earlier versions that the package no longer has, moved aside with the replaced ones: the tray app of the
 # versions before v0.10.0 (named qwen3-27b-5090)
 $retired = @("qwen3-27b-tray.exe")
@@ -93,6 +94,15 @@ function Install-Package($pkg, [bool]$startTray) {
     Write-Host "Nothing changed. If a file of the package is in use (an editor, a terminal in its folder, a virus scan),"
     Write-Host "close it and run update.cmd again."
     throw $err
+  }
+  # The settings of older versions in the files of this one ([profiles.NAME] of qjet.toml, a settings.ini); a failure
+  # leaves them as they were, and the server says what to run
+  $python = Join-Path $root "python\python.exe"
+  $migrate = Join-Path $root "app\frontend\migrate_config.py"
+  if ((Test-Path $python) -and (Test-Path $migrate)) {
+    & $python $migrate --config (Join-Path $root "qjet.toml") --legacy (Join-Path $root "settings.ini")
+    if ($LASTEXITCODE) { Write-Host "The settings were not rewritten (above); the package is updated. Fix qjet.toml, then run:"
+                         Write-Host "  python\python.exe app\frontend\migrate_config.py --config qjet.toml --legacy settings.ini" }
   }
   if ($startTray) {
     $tray = Join-Path $root "qjet-tray.exe"

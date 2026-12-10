@@ -46,14 +46,3 @@ def test_qjet_toml_and_the_environment_win_over_the_package(tmp_path):
     assert r["server.hf_home"] == "D:/hf" or os.path.isabs(r["server.hf_home"])
     r = resolve(tmp_path, 'profile = "qwen4-35b"\n')
     assert r.profile == "qwen4-35b" and r.sources["profile"] == "global"
-
-
-def test_an_older_package_settings_ini_becomes_qjet_toml(tmp_path):
-    ini = tmp_path / "settings.ini"
-    ini.write_text("; comment\n[env]\nPORT=8003\nMAX_SEQS=2\nHF_HOME=D:\\weights\n", encoding="utf-16")
-    path = tmp_path / "qjet.toml"
-    assert config.adopt_legacy(path, ini) and not config.adopt_legacy(path, ini)  # (once: qjet.toml stays)
-    r = config.Config(environ={}, path=path, package=PACKAGE).resolve()
-    assert r["server.port"] == 8003 and r["engine.max_seqs"] == 2 and r.profile == "custom"
-    assert r["server.hf_home"] == "D:\\weights" or r["server.hf_home"].endswith("D:\\weights")
-    assert not config.adopt_legacy(tmp_path / "other.toml", tmp_path / "missing.ini")

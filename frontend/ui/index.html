@@ -813,7 +813,8 @@ function drawLaunch() {
   const kp = L.keepPlan;
   if (kp?.error) sum.append(el("div", { class: "bad" }, `The settings file: ${kp.error}`));
   else if (kp?.writes?.length) {
-    const line = ([k, v]) => (k === "profile" || k.startsWith("server.") ? k : `[profiles.${kp.profile}] ${k}`) + " = " + (v == null ? "(removed)" : JSON.stringify(v));
+    const line = ([k, v]) => k === "copy" ? `a profile of yours, ${kp.profile}, copied from ${v}` :
+      (k === "profile" || k.startsWith("server.") ? k : `profiles/${kp.profile}.toml: ${k}`) + " = " + (v == null ? "(removed)" : JSON.stringify(v));
     const btn = el("button", { class: "plain", type: "button" }, "Keep in the settings file");
     btn.disabled = state.busy;
     btn.addEventListener("click", keepSettings);

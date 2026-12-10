@@ -9,32 +9,39 @@ are in the first table of [How settings work](#how-settings-work), and `HOST`). 
 
 The settings can live in one TOML file, the same for Docker and the Windows package: **global settings** (the server
 and the machine) and **profiles**, each a model with its memory, scheduling and the defaults of a request's options.
-QJet ships a profile for each model it serves; yours can extend one and change what you need.
+QJet ships a profile for each model it serves; yours are files of the same form next to the settings file, and a
+profile is shared as its file ([Sharing a profile](#sharing-a-profile)).
 
 | Profile (`frontend/profiles/`) | What it serves |
 | --- | --- |
 | `qwen3.8-27b` | Qwen3.8-27B NVFP4 (`gdnfp4`), DSpine, 262K context, 8 requests at once (the built-in defaults) |
 | `qwen3.8-27b-gguf` | Qwen3.8-27B from unsloth's GGUF `UD-Q4_K_XL` ([GGUF files](#gguf-files)) |
 | `qwen4-35b` | Qwen4-35B-A3B from unsloth's GGUF `UD-Q4_K_XL`, DFlash 2, 262K context, 4 requests at once ([Qwen4-35B-A3B](#qwen4-35b-a3b)) |
-| `qwen4-35b-1m` | `qwen4-35b` with the 1,048,576-token context: 12 GiB of the KV and 3 GiB of experts in pinned host RAM |
+| `qwen4-35b-1m` | Qwen4-35B-A3B as `qwen4-35b`, with the 1,048,576-token context: 12 GiB of the KV and 3 GiB of experts in pinned host RAM |
 
 - **The file**: `QJET_CONFIG`, by default `config/qjet.toml` (Docker mounts `config/` at `/config`; the Windows
-  package: `qjet.toml` next to the program). Start from `config/qjet.example.toml`. An update does not touch it. A
-  relative `hf_home` is from the folder of the file.
+  package: `qjet.toml` next to the program), with the global settings and the profile to use. Start from
+  `config/qjet.example.toml`. An update does not touch it. A relative `hf_home` is from the folder of the file.
+- **Your profiles**: one file each, `profiles/NAME.toml` next to that file (`config/profiles/`; the Windows package:
+  `profiles\` next to the program), of the same form as the shipped ones in `frontend/profiles/`: `description` at the
+  top, then the tables `[model]`, `[engine]`, `[scheduler]`, `[request_defaults]` and `[env]`. A profile has all its
+  settings in its file: what it does not set is the built-in default, never another profile's (so a profile means the
+  same on every machine and after updates). The name of the file is the profile's, and it cannot be a shipped one's:
+  to change a shipped profile, copy it (`config.py copy qwen4-35b mine`). An update does not touch `profiles/`.
 - **The profile** the engine starts with: `profile = "NAME"` at the top of the file, or `QJET_PROFILE`. Without one,
   the server runs on the built-in defaults and the variables, as before profiles existed (the Windows package chooses
-  `qwen3.8-27b`, the same settings). A profile's name with a dot is quoted in a table's name:
-  `[profiles."qwen3.8-27b".engine]`.
+  `qwen3.8-27b`, the same settings).
 - **Order**, the later winning: the built-in default (some depend on the model: the next tables; the Windows package
-  adds its own, [below](#windows-package)) → the global settings → the profile and the ones it `extends` → a variable
+  adds its own, [below](#windows-package)) → the global settings → the profile → a variable
   of the environment that is set and not empty (`.env` with Docker) → the stats page and the admin API, until a restart → for
   `[request_defaults]`, the request's own value. A table such as `chat_template_kwargs` merges key by key; when a
   request sets its reasoning (`reasoning_effort`, Anthropic `thinking`, `chat_template_kwargs.enable_thinking`),
   the profile's reasoning settings do not apply to it.
 - `GET /admin/config` lists the profiles and each setting in effect with where it came from;
   `python frontend/config.py show` does the same without a server, `list` lists the profiles, `env` prints the
-  variables a profile sets, `set KEY VALUE [--profile NAME]` writes one into the file (keeping its comments), and
-  `migrate .env` (or `settings.ini`) writes a `qjet.toml` from variables.
+  variables a profile sets, `set KEY VALUE [--profile NAME]` writes one into the file or a profile of yours (keeping their comments),
+  `copy NAME NEW` makes a profile of yours from another, and `export` and `import` share one
+  ([below](#sharing-a-profile)).
 - Unknown keys and bad values stop the server with the key named. A profile's `[env]` table passes other variables
   (such as the [development switches](#development-switches)) to the server and the engine; variables of the
   environment win over it, including those `compose.yaml` sets with a value.
@@ -44,33 +51,66 @@ QJet ships a profile for each model it serves; yours can extend one and change w
   of the file that a variable of the environment overrides.
 
 ```toml
+# config/qjet.toml
 profile = "agents"
 
 [server]
 idle_unload_s = 1800
+```
 
-[profiles.agents]
-extends = "qwen4-35b"
+```toml
+# config/profiles/agents.toml (python3 frontend/config.py copy qwen4-35b agents, then changed)
+description = "Qwen4-35B-A3B, 8 requests at once, no reasoning by default"
 
-[profiles.agents.engine]
+[model]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL"
+spec = "dflash2"
+vision = "host"
+
+[engine]
+kv_dtype = "fp8"
+max_tokens = 262144
 max_seqs = 8
+idx_dtype = "fp8"
+ple_io = "ssd"
 
-[profiles.agents.request_defaults]
+[request_defaults]
 temperature = 0.7
 chat_template_kwargs = { enable_thinking = false }
 ```
 
-**Moving from variables.** Settings in `.env` (or a Windows package's `settings.ini`) keep working: a variable wins
-over the file. To move them into the file, where a profile switch can change them:
+### Sharing a profile
+
+A profile is its file, so sharing one is sending the file. `python3 frontend/config.py export NAME > NAME.toml` writes
+any profile's file (a shipped one too), and on the other machine `python3 frontend/config.py import NAME.toml` checks
+it (keys, types, ranges, the name) and copies it into `profiles/` under its name (`--name` another; `--replace` one of
+yours of that name). It then prints what to look at before using a profile from someone else: the weights it
+downloads at the start, its context and requests at once, and the pinned host RAM it takes. A profile with an `[env]`
+table, variables passed to the engine that nothing checks, is imported only with `--allow-env`, after you have read
+them. Choose it with `python3 frontend/config.py set profile NAME`, the stats page or the tray app. (Windows package:
+`python\python.exe app\frontend\config.py ...` in its folder, or copy the file into `profiles\`; Docker: the same
+commands in the checkout, or `docker compose run --rm serve python frontend/config.py --config /config/qjet.toml ...`.)
+
+A file copied into `profiles/` by hand is a profile too; the server checks it when it starts or switches to it.
+
+**Moving from variables.** Settings in `.env` keep working: a variable wins over the file. To move them into the
+file, where a profile switch can change them (only while there is no `config/qjet.toml`):
 
 ```bash
-python3 frontend/config.py migrate .env > config/qjet.toml   # [server], and a profile `custom` that extends the
-                                                             # shipped profile of WEIGHTS' model, chosen by the file
-python3 frontend/config.py show                              # each setting and where it comes from
+python3 frontend/migrate_config.py --legacy .env   # config/qjet.toml with [server], and config/profiles/custom.toml:
+                                                   # the shipped profile of WEIGHTS' model with your values, chosen
+python3 frontend/config.py show                    # each setting and where it comes from
 ```
 
 Then delete from `.env` the lines that moved, except `HOST`, `PORT` and `SERVE_TAG` (compose reads them), and
-restart the server (`docker compose up -d serve`). The Windows package does this by itself at its first start.
+restart the server (`docker compose up -d serve`).
+
+**Settings of older versions.** The profiles of v0.11.0 were tables `[profiles.NAME]` in `qjet.toml`, which could
+`extends` another. The updates (`scripts/serve.sh update`, the Windows package's `update.cmd`) rewrite them with
+`frontend/migrate_config.py`: each becomes `profiles/NAME.toml` with all its settings (what it took from another
+written out), a table of a shipped profile's name becomes the profile `NAME-custom` (chosen if that one was), and the
+old file stays as `qjet.toml.old`. Without the update scripts (`git pull` and `docker compose pull`), the server stops
+with the command to run: `docker compose run --rm serve python frontend/migrate_config.py`.
 
 ## Global settings
 
@@ -96,7 +136,7 @@ The top level and `[server]` of the file: the server and the machine, the same w
 
 ## Profile settings
 
-The tables of a profile (`[profiles.NAME.model]` and so on in the file; `[model]` and so on in a shipped one). Each setting but `[request_defaults]` also has a variable, which wins over every profile. **Models** says which model a setting is for: a setting of the other model's is ignored (the server's log and `config.py show` say so), and a default that differs by model is given for each.
+The tables of a profile's file (`[model]` and so on; the top level has `description`). Each setting but `[request_defaults]` also has a variable, which wins over every profile. **Models** says which model a setting is for: a setting of the other model's is ignored (the server's log and `config.py show` say so), and a default that differs by model is given for each.
 
 ### `[model]`: the model
 
@@ -170,7 +210,7 @@ server. A change on the stats page or through the admin API applies to the runni
 
 | | Docker (`serve`, `serve.sh`, `serve.cmd`) | Windows package: `start.cmd` | Windows package: tray app |
 | --- | --- | --- | --- |
-| The file | `config/qjet.toml`, and `.env` next to `compose.yaml` (its variables win) | `qjet.toml` next to the program | the same `qjet.toml` |
+| The file | `config/qjet.toml` and `config/profiles/`, and `.env` next to `compose.yaml` (its variables win) | `qjet.toml` and `profiles\` next to the program | the same files |
 | Changing the file | An editor, `frontend/config.py set` | An editor | **Settings** in the tray menu ([below](#settings-window)), or an editor |
 | Order | The defaults, `qjet.toml`, then the shell's variables and `.env` | The defaults, the package's (`app\package.toml`), `qjet.toml`, then the environment | the same as `start.cmd` |
 | Address and port | `HOST`, `PORT` in `.env`: the address published on the host | `server.host`, `server.port` | the same as `start.cmd` |
@@ -486,7 +526,7 @@ CUDA context (about 1.2 GiB on WSL2, measured at each start).
 
 The settings stay for later starts and restarts (also after a crash) until the service restarts, which starts from
 the settings file and the variables again. To keep them, **Keep in the settings file** writes the changes into the
-profile in the file (`[profiles.NAME]`, extending the shipped profile of that name; without a profile, a new profile
+profile if it is one of yours (else into a copy of it, `profiles/NAME-custom.toml`; without a profile, a copy
 `custom` of the model's shipped one), chooses that profile in the file, and keeps a changed unload when idle
 (`idle_unload_s`); the page lists the lines first, and says when a variable of the environment would win over one.
 The same from a script: `GET /admin/engine` has `profile`, `profiles`, `file` and `keep` (what keeping would write),
@@ -670,6 +710,7 @@ you can write to, not Program Files. The exception is the start at logon, a valu
 | Path in the folder | What |
 | --- | --- |
 | `qjet.toml` | Your settings (below); the package does not ship one, so an update does not touch it |
+| `profiles\` | Your profiles, one file each ([Settings files and profiles](#settings-files-and-profiles)); an update does not touch it |
 | `huggingface\` | The weights, 23 GB (`server.hf_home`; Qwen4-35B-A3B 37.9 GB) |
 | `logs\` | The tray app's `server.log`, and one older file, `server.1.log`: a new one at each start of the server and beyond 16 MiB |
 | `python\`, `app\` (with `q27.dll`, `qwen4.dll` and `package.toml`), `qjet-tray.exe`, `start.cmd`, `qjet.example.toml`, `LICENSE` | The package; an update replaces them |
@@ -682,16 +723,18 @@ program: copy `qjet.example.toml` to `qjet.toml`, or use the tray app's settings
 not write the file: what you change there lasts until the server restarts, and the page writes it into the file with
 **Keep in the settings file**. The tray app's settings window writes it when you click **Apply**, only what you chose
 or typed there (also a value equal to the default, which then stays when a later version changes the default): the
-server's settings under `[server]`, the others into the chosen profile (a shipped one gets a table of yours that
-`extends` it). Comments and other lines stay.
+server's settings under `[server]`, the others into the chosen profile if it is one of yours (a shipped one is copied
+to `profiles\NAME-custom.toml` first, which becomes the chosen profile). Comments and other lines stay.
 
 Under `qjet.toml` are the package's defaults, `app\package.toml`: the profile `qwen3.8-27b`, `server.host`
 `127.0.0.1`, `server.hf_home` `huggingface`, and for the tray app (`QJET_LAUNCHER=tray`, which it sets)
 `engine_autostart = false` and `idle_unload_s = 1800`.
 
-A `settings.ini` of an older package becomes `qjet.toml` at the first start of this one (`frontend/config.py migrate`):
-its variables go to `[server]` and to a profile `custom` that extends the shipped profile of its model. `settings.ini`
-is then no longer read.
+`update.cmd` rewrites the settings of older packages (`app\frontend\migrate_config.py`): a `settings.ini` (before
+v0.11.0) becomes `qjet.toml`, its variables going to `[server]` and to a profile `custom` (the shipped profile of its
+model with its values), and the `[profiles.NAME]` tables of v0.11.0 become files in `profiles\` ([Settings files and
+profiles](#settings-files-and-profiles)). `settings.ini` is not read. After an update by hand, run
+`python\python.exe app\frontend\migrate_config.py --config qjet.toml --legacy settings.ini` in the folder.
 
 `server.hf_home` is the exception to the order: a `HF_HOME` of the environment is not used, so that a variable of the
 whole PC does not move the weights out of the folder. To share an existing cache, write it in `qjet.toml` in full, for
@@ -786,7 +829,7 @@ From v0.10.0 the package is named QJet: the zip is `qjet-<version>-windows-x64.z
 and the tray app `qjet-tray.exe` (before, `qwen3-27b-5090-...` and `qwen3-27b-tray.exe`). `update.cmd` of v0.3.1 and
 later updates to it like to any release; the folder keeps its name, the old `qwen3-27b-tray.exe` is moved away with the
 replaced files, and the tray app moves a ticked **Start at logon** to its new name at its first start. By hand, unzip
-the new folder over the old one's contents (the folder in the zip has the new name), or move `settings.ini` (or `qjet.toml`),
+the new folder over the old one's contents (the folder in the zip has the new name), or move `settings.ini` (or `qjet.toml` and `profiles\`),
 `huggingface\` and `logs\` into the new folder, so the weights are not downloaded again; then delete `qwen3-27b-tray.exe`
 and start `qjet-tray.exe`.
 

@@ -1,5 +1,6 @@
-"""start.cmd of the Windows package: qjet.toml next to it (made from the settings.ini of an older package if there is
-none), then the weight download and the server in this console. The tray app starts them the same way."""
+r"""start.cmd of the Windows package: qjet.toml and profiles\ next to it, then the weight download and the server in
+this console. The tray app starts them the same way. (update.cmd rewrites the settings of older versions:
+app\frontend\migrate_config.py.)"""
 
 import os
 import pathlib
@@ -36,8 +37,9 @@ def settings_notes(resolved):
 def main():
     env, notes = server_env(os.environ, str(ROOT))
     try:
-        if config.adopt_legacy(env["QJET_CONFIG"], ROOT / "settings.ini"):
-            notes.append(f"{env['QJET_CONFIG']} made from settings.ini (which is no longer read)")
+        if (ROOT / "settings.ini").is_file() and not os.path.exists(env["QJET_CONFIG"]):
+            notes.append("settings.ini is not read: python\\python.exe app\\frontend\\migrate_config.py --config "
+                         "qjet.toml --legacy settings.ini makes qjet.toml from it (update.cmd does that)")
         resolved = config.Config(environ=env).resolve()
     except config.ConfigError as e:
         print(f"settings: {e}")

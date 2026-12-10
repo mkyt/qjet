@@ -402,7 +402,8 @@ Or run `start.cmd`, which keeps the server in a console window and loads the eng
 the weights (23 GB for the default, into the folder; an interrupted download resumes), then the server listens on
 http://127.0.0.1:8000 and the browser opens its stats page. For another model, choose its profile (`profile =
 "qwen4-35b"` in `qjet.toml`, copied from `qjet.example.toml`, or **Settings** in the tray menu) before the start; its
-weights are downloaded then. The `settings.ini` of an older package becomes `qjet.toml` at the first start.
+weights are downloaded then. `update.cmd` rewrites the settings of an older package (`settings.ini`, or the profile
+tables of v0.11.0) into the files of the new one.
 
 The package is portable: its settings (`qjet.toml`), weights and log stay in its folder, so
 it needs one you can write to. Versions before the tray app downloaded the weights to
@@ -484,17 +485,15 @@ Settings are in `qjet.toml` (`config/qjet.toml`; the Windows package: next to th
 and the Windows package: global settings (address, port, weights folder, ...) and
 [profiles](docs/configuration.md#settings-files-and-profiles), each a model with its weights, context, memory and the
 defaults of a request's options. QJet ships one per model: `qwen3.8-27b` (the default settings), `qwen3.8-27b-gguf`,
-`qwen4-35b` and `qwen4-35b-1m`; yours can extend one. The stats page switches the engine to another profile, also of
-another model, with an engine restart.
+`qwen4-35b` and `qwen4-35b-1m`. Yours are files of the same form in `config/profiles/`, with all their settings, so a
+profile is shared by sending its file (`config.py export` / `import`,
+[Sharing a profile](docs/configuration.md#sharing-a-profile)). The stats page switches the engine to another profile,
+also of another model, with an engine restart.
 
-```toml
-profile = "qwen4-35b"          # config/qjet.toml (from config/qjet.example.toml)
-
-[profiles.qwen4-35b]
-extends = "qwen4-35b"          # the shipped one, of which this changes only what it sets
-
-[profiles.qwen4-35b.engine]
-max_seqs = 2
+```bash
+python3 frontend/config.py copy qwen4-35b mine          # config/profiles/mine.toml, to change
+python3 frontend/config.py set engine.max_seqs 2 --profile mine
+python3 frontend/config.py set profile mine             # config/qjet.toml (from config/qjet.example.toml)
 ```
 
 Each setting also has a variable, which wins over the file (`.env` or the shell with Docker).
