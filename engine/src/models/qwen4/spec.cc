@@ -1,6 +1,7 @@
 // Speculative decoding steps of Qwen4 (Qwen4Model::spec_begin / spec_step): draft, verify and commit in one call per
 // step, one host sync per step, the next step launched before the call returns.
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cmath>
 #include <cstdlib>
@@ -143,13 +144,28 @@ int32_t Qwen4Model::spec_begin(const int32_t* ids, int n, const Sampling& smp, i
   Q27_CHECK(n >= 1, "spec_begin: an empty prompt");
   drop_pending();
   spec_k_ = 0, spec_dd_ = -1, last_block_ = 0;
+  if (getenv("QWEN4_ADAPT_LOG")) {
+    fprintf(stderr, "[adapt] D:");
+    for (int d = 0; d < 8; d++) fprintf(stderr, " %d", adapt_hist_[d]);
+    fprintf(stderr, " L:");
+    for (int d = 0; d < 8; d++) fprintf(stderr, " %d", adapt_lh_[d]);
+    fprintf(stderr, " off %.2f S %.2f %.2f %.2f %.2f %.2f %.2f %.2f\n", adapt_off_, ad_.S[0], ad_.S[1], ad_.S[2],
+            ad_.S[3], ad_.S[4], ad_.S[5], ad_.S[6]);
+  }
+  std::fill(std::begin(adapt_hist_), std::end(adapt_hist_), 0);
+  std::fill(std::begin(adapt_lh_), std::end(adapt_lh_), 0);
+  ad_ = Adapt{}, adapt_last_sync_ = 0.0;  // (a new request: the prior depth estimate)
   mtp_keep_ = spec_kind_ == kMtp;
   smp_set(smp);
   const int32_t first = sample_next(ids, n);
   spec_last_ = first;
   spec_left_ = max_new > 0 ? max_new - 1 : INT_MAX;
   if (!smp_.ignore_eos && is_eos(first)) spec_left_ = 0;
-  if (spec_left_ > 0 && first != smp_.until && pos_ < max_tokens_ && !smp_.masked) launch_ahead();
+  if (spec_left_ > 0 && first != smp_.until && pos_ < max_tokens_ && !smp_.masked) {
+    launch_ahead();
+    if (spec_k_)
+      adapt_last_sync_ = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  }
   return first;
 }
 
@@ -165,23 +181,101 @@ int32_t Qwen4Model::forward_sample(const int32_t* ids, int n, const Sampling& sm
 // and throws KvFull then, the tokens returned now kept).
 void Qwen4Model::launch_ahead() {
   try {
+    const int64_t g0 = graph_new_;
     spec_launch();
+    adapt_fresh_ = graph_new_ != g0;
   } catch (const KvFull&) {
     spec_k_ = 0, spec_dd_ = -1;
   }
 }
 
-void Qwen4Model::spec_draft_launch() {
+void Qwen4Model::spec_draft_launch(bool adapt) {
   int kind = spec_kind_, D = std::min(spec_dmax_, max_tokens_ - pos_ - 1);
   if (kind == kMtp && mtp_rows_ == 0) kind = kNoDraft;  // (after a plain decode step or a switch: nothing to chain on)
   if (kind == kDFlash && pos_ + DF::kBlock > max_tokens_) kind = kNoDraft;
   if (D < 1) kind = kNoDraft;
+  spec_probe_ = false;
+  if (adapt && adapt_on_ && kind == kDFlash && !smp_.masked) {
+    const int a = adapt_depth();
+    if (a == 0 && ++ad_.zero % kAdaptProbe != 0) kind = kNoDraft;  // (a probe: drafted, none verified)
+    if (a) ad_.zero = 0;
+    D = std::min(D, a);
+    spec_probe_ = kind == kDFlash;
+    spec_dpos_ = pos_;
+  }
   if (kind == kNoDraft) D = 0;
   if (kind == kMtp) D = mtp_draft_launch(spec_last_, D);
   if (kind == kDFlash) dflash_draft_launch(spec_last_);
   const int32_t* drafts = kind == kMtp ? mtp_out_d_ : kind == kDFlash ? df_out_ : nullptr;
-  if (D) Q27_CUDA(cudaMemcpyAsync(io_drafts(), drafts, size_t(D) * 4, cudaMemcpyDeviceToHost, s_));
+  const int nc = spec_probe_ ? DF::kDraft : D;  // (the estimate compares all the drafts with the output)
+  if (nc) Q27_CUDA(cudaMemcpyAsync(io_drafts(), drafts, size_t(nc) * 4, cudaMemcpyDeviceToHost, s_));
   spec_src_ = kind, spec_dd_ = D;
+}
+
+// The prior step times (ms, RTX 5090, 400 W, a short context): D = 0 a plain step, else the draft and a verify
+// of D + 1 rows. Only their shape matters (the measured steps replace them).
+static constexpr float kAdaptPriorT[8] = {3.47f, 4.42f, 4.78f, 5.08f, 5.43f, 5.81f, 6.25f, 6.42f};
+static constexpr float kAdaptPriorS[7] = {0.6f, 0.45f, 0.35f, 0.3f, 0.25f, 0.2f, 0.15f};
+static constexpr float kAdaptAlpha = 0.1f;  // the moving average of [L > j] (per drafted step)
+
+int Qwen4Model::adapt_depth() {
+  if (!ad_.init) {
+    std::copy(std::begin(kAdaptPriorS), std::end(kAdaptPriorS), ad_.S);
+    ad_.init = true;
+  }
+  auto T = [&](int D) { return kAdaptPriorT[D] + adapt_off_; };
+  const int dmax = std::min(spec_dmax_, int(DF::kDraft));
+  float acc = 1.f, best = 1.f / T(0);
+  int bd = 0;
+  for (int D = 1; D <= dmax; D++) {
+    acc += ad_.S[D - 1];
+    if (acc / T(D) > best) best = acc / T(D), bd = D;
+  }
+  adapt_hist_[bd]++;
+  return bd;
+}
+
+// The step just read (anchor at pos_, not yet committed; out[0..m) at pos_ + 1 ..): its drafts kept, the kept
+// drafts compared with the tokens, the finished ones into S; the step's time (now - the previous step's sync,
+// when it was launched ahead and not a probe) into T(D).
+void Qwen4Model::adapt_record(const int32_t* out, int m, double now, int D) {
+  if (spec_probe_) {
+    AdaptRec r;
+    std::copy(io_drafts(), io_drafts() + DF::kDraft, r.d);
+    r.next = pos_ + 1, r.k = 0;
+    if (ad_.recs.size() >= 8) ad_.recs.erase(ad_.recs.begin());
+    ad_.recs.push_back(r);
+  }
+  for (size_t i = 0; i < ad_.recs.size();) {
+    AdaptRec& r = ad_.recs[i];
+    bool done = false;
+    for (int j = 0; j < m && !done; j++) {
+      const int p = pos_ + 1 + j;
+      if (p < r.next) continue;
+      if (p > r.next) {  // (a gap: tokens from elsewhere, dropped unused)
+        r.k = -1, done = true;
+        break;
+      }
+      if (out[j] == r.d[r.k] && ++r.k < DF::kDraft) {
+        r.next++;
+      } else {
+        done = true;
+      }
+    }
+    if (done) {
+      if (r.k >= 0) adapt_lh_[r.k]++;
+      if (r.k >= 0)
+        for (int j = 0; j < DF::kDraft; j++) ad_.S[j] += kAdaptAlpha * ((r.k > j ? 1.f : 0.f) - ad_.S[j]);
+      ad_.recs.erase(ad_.recs.begin() + i);
+    } else {
+      i++;
+    }
+  }
+  const bool probe = spec_probe_ && D == 0;
+  if (adapt_last_sync_ > 0.0 && !adapt_fresh_ && !probe && D >= 0 && D <= DF::kDraft) {
+    const float dt = float((now - adapt_last_sync_) * 1e3), x = dt - kAdaptPriorT[D];
+    if (x > -2.f && x < 3.f * kAdaptPriorT[D]) adapt_off_ += 0.05f * (x - adapt_off_);  // (not a pause of the caller's)
+  }
 }
 
 void Qwen4Model::spec_verify_launch() {
@@ -257,6 +351,10 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
       break;
     }
   }
+  const bool adapt = adapt_on_ && spec_kind_ == kDFlash && !smp_.masked;
+  const double now = adapt ? std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count()
+                           : 0.0;
+  if (adapt) adapt_record(out, m, now, D);
   commit(m);
   sample_read(m);
   last_block_ = D + 1;
@@ -264,7 +362,11 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
   if (spec_left_ != INT_MAX) spec_left_ -= m;
   if (eos) spec_left_ = 0;
   ex_adapt(0);
-  if (ahead && !until && spec_left_ > 0 && pos_ < max_tokens_ && !smp_.masked) launch_ahead();
+  adapt_last_sync_ = 0.0;
+  if (ahead && !until && spec_left_ > 0 && pos_ < max_tokens_ && !smp_.masked) {
+    launch_ahead();
+    if (adapt && spec_k_) adapt_last_sync_ = now;
+  }
   return m;
 }
 

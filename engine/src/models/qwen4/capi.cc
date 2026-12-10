@@ -267,6 +267,11 @@ int q27_kv_lend(void*, int64_t, int* id) {
 int q27_kv_unlend(void*, int) { return 0; }
 int64_t q27_kv_lent(void*) { return 0; }
 
+// Re-reads the experiment switches and drops the captured graphs.
+int q27_configure(void* m) {
+  return guard([&] { static_cast<Qwen4Model*>(m)->configure(); });
+}
+
 // The drafters loaded: bit 0 the MTP, bit 1 DFlash 2.
 int q27_has_draft(void* m) {
   auto* model = static_cast<Qwen4Model*>(m);

@@ -392,11 +392,15 @@ int gg_splits(int N, int K);
 // [E * N][K] -> y [A][N] = down . hq[a]. K split over up to 8 warps of a CTA; I and N multiples of 256, K <= 4096.
 // tg / tu / tw (device tables [E], or null): expert e's tiled matrix at tg[e] instead of wg + e * its bytes, in VRAM
 // or mapped host memory (the same arithmetic either way).
+// early (A <= 64; a gate / up and the down right after it, both early): down reads eids and copies its first weights
+// before its wait, while gate / up runs, so eids must be written before gate / up's predecessor (by a kernel that
+// completes before gate / up's wait returns); gate / up triggers after its wait. Plain decode 3.48 -> 3.39 ms.
 void gg_moe_gate_up(GgType type, int A, int topk, int I, int K, const int8_t* a, const float2* ds,
                     const int32_t* eids, const uint8_t* wg, const uint8_t* wu, int8_t* hq, float2* hds,
-                    cudaStream_t s, const uint8_t* const* tg = nullptr, const uint8_t* const* tu = nullptr);
+                    cudaStream_t s, const uint8_t* const* tg = nullptr, const uint8_t* const* tu = nullptr,
+                    bool early = false);
 void gg_moe_down(GgType type, int A, int N, int K, const int8_t* a, const float2* ds, const int32_t* eids,
-                 const uint8_t* w, float* y, cudaStream_t s, const uint8_t* const* tw = nullptr);
+                 const uint8_t* w, float* y, cudaStream_t s, const uint8_t* const* tw = nullptr, bool early = false);
 int gg_moe_vec_tiles(int A, int experts);
 int gg_moe_vec_tile_rows();
 void gg_moe_grouped_vec_gate_up(GgType type, int A, int experts, int I, int K, const int8_t* a, const float2* ds,

@@ -130,6 +130,8 @@ void Qwen4Model::seq_exchange(SeqHost& h) {
   std::swap(bias_eos_before_, h.bias_eos_before);
   std::swap(last_block_, h.last_block);
   std::swap(lp_last_, h.lp_last);
+  std::swap(ad_, h.ad);
+  adapt_last_sync_ = 0.0;
 }
 
 // Before the running sequence moves: no verify block or drafted step in flight (a step launched ahead is dropped:

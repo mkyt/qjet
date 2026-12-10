@@ -118,6 +118,8 @@ class Qwen4Model {
   int spec_step(int32_t* out, bool ahead = true);
   int spec_block() const { return spec_dmax_ + 1; }   // rows of a step's verify block with the drafter set
   int last_step_block() const { return last_block_; }  // rows of the block of the step spec_step returned last
+  // Re-reads the switches read at run time (QWEN4_SPEC_ADAPT; q27_configure).
+  void configure();
   // Runs ids and samples the token after the last one (smp as spec_begin's; until and ignore_eos unused), without
   // speculative steps; one token runs as a decode step (a CUDA graph).
   int32_t forward_sample(const int32_t* ids, int n, const Sampling& smp);
@@ -474,11 +476,13 @@ class Qwen4Model {
   void dflash_draft_launch(int32_t anchor);   // drafts in df_out_
   void spec_default_drafter();  // DFlash 2 D 7 / MTP D 3 / none, or QWEN4_SPEC
   void spec_launch() {  // a step's draft and verify for spec_last_
-    spec_draft_launch();
+    spec_draft_launch(true);
     spec_verify_launch();
   }
   void launch_ahead();        // spec_launch, not launched when the KV pool is out of pages
-  void spec_draft_launch();   // the draft: its drafter and D in spec_src_ / spec_dd_, the drafts copied to io_drafts()
+  // The draft: its drafter and D in spec_src_ / spec_dd_, the drafts copied to io_drafts(); adapt: a single
+  // sequence's step (spec_launch), its depth from adapt_depth (QWEN4_SPEC_ADAPT).
+  void spec_draft_launch(bool adapt = false);
   void spec_verify_launch();  // the verify (and the sampler) of the drafted step
   void smp_set(const Sampling& smp);  // the spec_* sampling settings
   bool smp_dev() const {  // the step's tokens come from the device's sampler (else the host compares top-1)
@@ -532,6 +536,38 @@ class Qwen4Model {
   int spec_k_ = 0;               // the launched step's verify rows (0: none in flight), its drafter
   int spec_src_ = 0, spec_dd_ = -1;  // the drafted step's drafter and D (-1: not drafted)
   int32_t spec_last_ = -1;       // the last token returned (the next step's first verify token)
+  // QWEN4_SPEC_ADAPT (a single sequence's DFlash 2 steps): the verify depth of each step from the sequence's
+  // drafts so far. Each drafted step's 7 drafts are kept until the output shows how many of them led it (L, the
+  // drafts' counterfactual accept length: the sampling is keyed by position, so the output does not depend on the
+  // depth); S[j] is a moving average of [L > j]. A step takes the D (0..spec_dmax_) of the most tokens per expected
+  // time, (1 + S[0] + .. + S[D - 1]) / T(D); D = 0 drafts nothing but every kAdaptProbe-th such step (a probe).
+  struct AdaptRec {
+    int32_t d[kSpecMax];
+    int next = 0, k = 0;  // the position of the token compared next with d[k]
+  };
+  struct Adapt {
+    float S[kSpecMax] = {};
+    int zero = 0;  // D = 0 steps in a row
+    bool init = false;
+    std::vector<AdaptRec> recs;
+  };
+  Adapt ad_;
+  bool adapt_on_ = [] {
+    const char* e = getenv("QWEN4_SPEC_ADAPT");
+    return !(e && *e && atoi(e) == 0);
+  }();
+  static constexpr int kAdaptProbe = 4;
+  bool spec_probe_ = false;  // the drafted step's drafts are all kept (io_drafts) for the depth estimate
+  int spec_dpos_ = 0;        // the drafted step's anchor position
+  // T(D) of a step (ms): the prior table plus the moving average of (measured - prior) over the steps of any D (the
+  // host's time between the steps, a longer context; the table's shape is kept)
+  float adapt_off_ = 0.f;
+  int adapt_hist_[8] = {}, adapt_lh_[8] = {};  // (QWEN4_ADAPT_LOG: the depths chosen, the L seen)
+  double adapt_last_sync_ = 0.0;  // (seconds; 0: the step before was not launched ahead)
+  int64_t graph_new_ = 0;          // graph_run's eager first runs and captures (a step with one is not timed)
+  bool adapt_fresh_ = false;        // the step launched ahead ran or captured a graph the first time
+  int adapt_depth();                         // the next step's D (the policy above)
+  void adapt_record(const int32_t* out, int m, double now, int D);  // a step's result into ad_ and T(D)
   int spec_left_ = 0;            // tokens the steps may still output (max_new; INT32_MAX: no limit)
   float spec_temp_ = 0.f, spec_topp_ = 1.f, spec_minp_ = 0.f;  // the sampling of the spec steps
   int spec_topk_ = 64;
@@ -688,6 +724,7 @@ class Qwen4Model {
     float spec_temp = 0.f, spec_topp = 1.f, spec_minp = 0.f;
     uint64_t spec_seed = 0;
     Logprobs lp_last{};
+    Adapt ad;
   };
   enum AreaKind { kFree, kParked };
   struct Area {

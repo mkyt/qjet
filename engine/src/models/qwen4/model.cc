@@ -1902,6 +1902,11 @@ void Qwen4Model::reset() {
 // ---------------------------------------------------------------- forward
 
 // The side stream s2_ starts after the work queued on s_ so far (fork) / s_ waits for s2_'s work (join).
+void Qwen4Model::configure() {
+  const char* a = getenv("QWEN4_SPEC_ADAPT");
+  adapt_on_ = !(a && *a && atoi(a) == 0);  // (host-side: the graphs stay)
+}
+
 void Qwen4Model::fork() {
   Q27_CUDA(cudaEventRecord(ev_fork_, s_));
   Q27_CUDA(cudaStreamWaitEvent(s2_, ev_fork_, 0));
@@ -2167,8 +2172,10 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
       moe_out(eslot_, T);
       return;
     }
-    gg_moe_gate_up(L.gate_e.type, A, E, I, kD, xq_, xds_, eids_, L.gate_e.w, L.up_e.w, ehq_, ehds_, s_, tg, tu);
-    gg_moe_down(L.down_e.type, A, kD, I, ehq_, ehds_, eids_, L.down_e.w, ey_, s_, td);
+    // (early: down's first weights copied while gate / up runs; eids routed before gate / up's predecessor)
+    const bool early = A <= 64;
+    gg_moe_gate_up(L.gate_e.type, A, E, I, kD, xq_, xds_, eids_, L.gate_e.w, L.up_e.w, ehq_, ehds_, s_, tg, tu, early);
+    gg_moe_down(L.down_e.type, A, kD, I, ehq_, ehds_, eids_, L.down_e.w, ey_, s_, td, early);
     join();
     moe_out(nullptr, T);
     return;
@@ -2380,9 +2387,11 @@ void Qwen4Model::graph_run(std::map<int64_t, cudaGraphExec_t>& m, int64_t key, c
   auto it = m.find(key);
   if (it == m.end()) {
     m[key] = nullptr;  // eager the first time (lazy initialisations outside the capture), captured the next
+    graph_new_++;
     return body();
   }
   if (!it->second) {
+    graph_new_++;
     cudaGraph_t g = nullptr;
     Q27_CUDA(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
     body();

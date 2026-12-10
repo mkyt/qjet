@@ -1233,6 +1233,7 @@ struct GgMoeParams {
   float* y;                     // down: [A][rows]
   const int4* tiles;            // grouped vec: [max_tiles] {expert, m0, m1, 0}
   const int32_t* map;           // grouped vec gate / up: [A] token index per grouped row
+  int early;                    // gate / up: trigger after the wait; down: eids and the first weights before the wait
 };
 
 template <GgType kT>
@@ -1526,8 +1527,11 @@ __global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_gate_up_kernel(GgMoePar
   __shared__ float red[kMoeWarps][2][32];
   __shared__ MoeAct act;
   extern __shared__ __align__(16) uint8_t smem[];
-  pdl_trigger();
+  // (early: the trigger after the wait, so that down, launched at the trigger, finds eids final: written by a kernel
+  // that completed before this wait returned)
+  if (!p.early) pdl_trigger();
   pdl_wait();
+  if (p.early) pdl_trigger();
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, nw = blockDim.x / 32, chunks = p.K / kChunk;
   const int ks = min(moe_ks(chunks), nw), a = blockIdx.y, k = blockIdx.x * (nw / ks) + warp / ks, kw = warp % ks;
   const bool live = 32 * k < p.rows;
@@ -1569,16 +1573,19 @@ __global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_down_kernel(GgMoeParams
   __shared__ MoeAct act;
   extern __shared__ __align__(16) uint8_t smem[];
   pdl_trigger();
-  pdl_wait();
+  // (early: the expert read and its first chunk's copies issued before the wait, while gate / up runs; eids is
+  // final since gate / up, an early one, triggers after its wait)
+  if (!p.early) pdl_wait();
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, nw = blockDim.x / 32, chunks = p.K / kChunk;
   const int ks = min(moe_ks(chunks), nw), a = blockIdx.y, k = blockIdx.x * (nw / ks) + warp / ks, kw = warp % ks;
   const bool live = 32 * k < p.rows;
-  const int e = p.eids[a];
+  const int e = p.early ? __ldcg(p.eids + a) : p.eids[a];
   float acc[1] = {0.f};
   const int64_t off = int64_t(2 * k) * chunks * 16 * U;
   const uint8_t* const base[1] = {p.t0 ? p.t0[e] + off : p.w0 + int64_t(e) * p.ebytes + off};
   uint8_t* slot = smem + warp * 32 * U;
   moe_row_dots_one<kT, 1>(base, chunks, uint32_t(__cvta_generic_to_shared(slot)), slot, act.x, act.ds, kw, ks, live, [&] {
+    if (p.early) pdl_wait();
     moe_stage_one(act, p.a + int64_t(a) * p.K, p.ds + int64_t(a) * (p.K / kQ8Block), p.K);
   }, acc);
   red[warp][lane] = acc[0];
@@ -1861,10 +1868,12 @@ void gemm_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* ds
 
 void gg_moe_gate_up(GgType type, int A, int topk, int I, int K, const int8_t* a, const float2* ds,
                     const int32_t* eids, const uint8_t* wg, const uint8_t* wu, int8_t* hq, float2* hds,
-                    cudaStream_t s, const uint8_t* const* tg, const uint8_t* const* tu) {
+                    cudaStream_t s, const uint8_t* const* tg, const uint8_t* const* tu, bool early) {
   if (A == 0) return;
   Q27_CHECK(I % 256 == 0 && K % kChunk == 0 && K <= kMoeMaxK, "gg_moe_gate_up: I a multiple of 256, K of 256");
+  Q27_CHECK(!early || A <= kMoeOwnMax, "gg_moe_gate_up: early");
   GgMoeParams p{};
+  p.early = early;
   p.A = A, p.K = K, p.rows = I, p.topk = topk, p.a = a, p.ds = ds, p.eids = eids, p.w0 = wg, p.w1 = wu;
   p.t0 = tg, p.t1 = tu;
   p.ebytes = gg_tiled_bytes(type, I, K), p.hq = hq, p.hds = hds;
@@ -1883,10 +1892,12 @@ void gg_moe_gate_up(GgType type, int A, int topk, int I, int K, const int8_t* a,
 }
 
 void gg_moe_down(GgType type, int A, int N, int K, const int8_t* a, const float2* ds, const int32_t* eids,
-                 const uint8_t* w, float* y, cudaStream_t s, const uint8_t* const* tw) {
+                 const uint8_t* w, float* y, cudaStream_t s, const uint8_t* const* tw, bool early) {
   if (A == 0) return;
   Q27_CHECK(N % 256 == 0 && K % kChunk == 0 && K <= kMoeMaxK, "gg_moe_down: N a multiple of 256, K of 256");
+  Q27_CHECK(!early || A <= kMoeOwnMax, "gg_moe_down: early");
   GgMoeParams p{};
+  p.early = early;
   p.A = A, p.K = K, p.rows = N, p.topk = 1, p.a = a, p.ds = ds, p.eids = eids, p.w0 = w, p.t0 = tw;
   p.ebytes = gg_tiled_bytes(type, N, K), p.y = y;
   switch (type) {
