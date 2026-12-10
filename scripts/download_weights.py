@@ -23,7 +23,8 @@ Either way the tokenizer, the chat template and the end-of-turn tokens come from
 
 huggingface_hub under WSL with a 9p mount of a Windows drive leaves links (LX symlinks) that Windows programs cannot
 read. --fix-links, on Windows, replaces the links of the model's repositories with hard links to the same
-blobs, which both systems read as plain files: nothing is copied or downloaded. It prints {"fixed": n, "failed": [paths]}.
+blobs (following a blob that links on to another file in $HF_HOME/hub, such as a store shared by the repositories),
+which both systems read as plain files: nothing is copied or downloaded. It prints {"fixed": n, "failed": [paths]}.
 
 The files go to $HF_HOME/hub/models--<org>--<name>/snapshots/<commit>/ (HF_HOME defaults to ~/.cache/huggingface),
 where paths.py looks for them. Files already there with the right size are kept; a download resumes from its
@@ -254,29 +255,51 @@ def lx_target(path):
     return buffer.raw[12:8 + length].decode("utf-8")  # (header 8 bytes, version 4 bytes, the path in UTF-8)
 
 
-def link_to_blob(path, target, base):
-    """Replaces the link `path` with a hard link to its target, a file in the repository's directory `base`."""
+def read_link(path):
+    """The target of the link `path` (an LX symlink on Windows, or a symlink), or None for a file."""
+    if os.name == "nt" and getattr(os.lstat(path), "st_reparse_tag", 0) == IO_REPARSE_TAG_LX_SYMLINK:
+        return lx_target(path)
+    if os.path.islink(path):
+        target = os.readlink(path)
+        return target[4:] if target.startswith("\\\\?\\") else target  # (Windows' extended-length prefix)
+    return None
+
+
+def link_to_blob(path, target, hub):
+    """Replaces the link `path` with a hard link to the file its target leads to, following links on the way (a
+    repository's blob may itself link to a store shared by the repositories), as long as that file is in `hub`."""
     blob = pathlib.Path(os.path.normpath(path.parent / target))
-    if base not in blob.parents or not blob.is_file():
-        raise OSError(f"{path}: the target {target} is not a file of the repository")
+    for _ in range(8):
+        if hub not in blob.parents or not os.path.lexists(blob):
+            break
+        then = read_link(blob)
+        if then is None:
+            break
+        blob = pathlib.Path(os.path.normpath(blob.parent / then))
+    else:
+        raise OSError(f"{path}: more than 8 links to {target}")
+    if hub not in blob.parents or not blob.is_file() or read_link(blob) is not None:
+        raise OSError(f"{path}: the target {target} leads to {blob}, not a file in {hub}")
     temporary = path.with_name(path.name + ".link-tmp")
     os.link(blob, temporary)
     os.replace(temporary, path)
 
 
 def fix_links():
-    """The LX symlinks of the model's repositories, as hard links to their blobs."""
+    """The links of the model's repositories that Windows cannot follow, as hard links to the files they lead to."""
     if os.name != "nt":
         sys.exit("--fix-links is for Windows, which tells the links it cannot read from those it can")
     fixed, failed = 0, []
-    for base in sorted(paths.HF_HUB.glob("models--*--*")):
+    hub = pathlib.Path(os.path.normpath(paths.HF_HUB))
+    for base in sorted(hub.glob("models--*--*")):
         if not any(w in base.name.lower() for w in paths.MODEL_WORDS):
             continue
         for path in base.glob("snapshots/*/**/*"):
-            if getattr(os.lstat(path), "st_reparse_tag", 0) != IO_REPARSE_TAG_LX_SYMLINK:
-                continue
             try:
-                link_to_blob(path, lx_target(path), base)
+                target = read_link(path)
+                if target is None or path.exists():  # (a file, or a link Windows follows)
+                    continue
+                link_to_blob(path, target, hub)
                 fixed += 1
             except OSError as e:
                 failed.append(f"{path}: {e}")

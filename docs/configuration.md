@@ -752,7 +752,8 @@ path if the folder moved.
 - To share one cache with WSL, set `HF_HOME` to it on the Windows drive. `huggingface_hub` or `hf download` under WSL with
   a 9p mount of the drive leaves links (LX symlinks) that Windows programs cannot read; the window names those
   checkpoints, and **Fix the links** replaces the links of this model's checkpoints with hard links to the same files
-  (`python\python.exe app\scripts\download_weights.py --fix-links`, with `HF_HOME` set). Both systems then read them as
+  (`python\python.exe app\scripts\download_weights.py --fix-links`, with `HF_HOME` set), following a file that links on
+  to another one under `HF_HOME\hub`, such as a store the repositories share. Both systems then read them as
   plain files, and nothing is copied or downloaded. It needs the links' files on an NTFS volume. A virtiofs mount
   (`virtiofs=true` in `.wslconfig`) and `scripts/download_weights.py` leave nothing to fix.
 - All of them can be changed with the server stopped or failed, to repair a wrong port or folder.
