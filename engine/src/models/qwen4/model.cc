@@ -163,6 +163,9 @@ Qwen4Model::~Qwen4Model() {
   for (ExPend& p : ex_pend_)
     for (cudaEvent_t e : {p.ev, p.free_ev})
       if (e) cudaEventDestroy(e);
+  if (ex_cnt_ev_) cudaEventDestroy(ex_cnt_ev_);
+  for (auto* t : {ex_tabup_h_, ex_ptabup_h_})
+    if (t) cudaFreeHost(t);
   for (cudaEvent_t e : {ev_copied_[0], ev_copied_[1], ev_used_[0], ev_used_[1]})
     if (e) cudaEventDestroy(e);
   if (kvh_moved_) log("qwen4: %lld checkpoints moved to host RAM, %lld brought back", (long long)kvh_moved_, (long long)kvh_back_);
@@ -639,6 +642,9 @@ void Qwen4Model::plan_experts(const SafeTensors& f) {
         Q27_CUDA(cudaEventCreateWithFlags(&ex_pend_[size_t(i)].free_ev, cudaEventDisableTiming));
       }
       Q27_CUDA(cudaStreamCreateWithFlags(&sx_, cudaStreamNonBlocking));
+      Q27_CUDA(cudaEventCreateWithFlags(&ex_cnt_ev_, cudaEventDisableTiming));
+      for (auto* t : {&ex_tabup_h_, &ex_ptabup_h_})
+        Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(t), size_t(L) * 3 * E * sizeof(void*), cudaHostAllocDefault));
       log("qwen4: experts swapped beside the steps (%.0f MiB of spare slots)", tot / 1048576.0);
     }
   }
@@ -805,12 +811,28 @@ void Qwen4Model::ex_stage_issue(int k) {
 }
 
 void Qwen4Model::ex_table_upload(int i) {
-  constexpr int E = M::kExperts;
-  static thread_local std::vector<const uint8_t*> t;  // (pageable: copied before the call returns)
-  t.assign(ex_tab_h_ + size_t(i) * 3 * E, ex_tab_h_ + size_t(i + 1) * 3 * E);
-  Q27_CUDA(cudaMemcpyAsync(const_cast<const uint8_t**>(layers_[i].etab), t.data(), t.size() * sizeof(void*),
-                           cudaMemcpyHostToDevice, s_));
-  if (ex_stage_on_ && ex_k_[i] >= 0) ex_ptab_upload(i);
+  constexpr size_t n = size_t(3) * M::kExperts;
+  const uint8_t** t = ex_tabup_h_ + size_t(i) * n;
+  std::copy(ex_tab_h_ + size_t(i) * n, ex_tab_h_ + size_t(i + 1) * n, t);
+  Q27_CUDA(cudaMemcpyAsync(const_cast<const uint8_t**>(layers_[i].etab), t, n * sizeof(void*), cudaMemcpyHostToDevice,
+                           s_));
+  if (ex_stage_on_ && ex_k_[i] >= 0) {  // (as ex_ptab_upload: the experts in RAM at their staging buffer offsets)
+    const uint8_t** pt = ex_ptabup_h_ + size_t(i) * n;
+    uint8_t* buf = ex_sbuf_[ex_k_[i] % 2];
+    for (size_t k = 0; k < n; k++)
+      pt[k] = t[k] >= ex_hbase_[i] && t[k] < ex_hbase_[i] + ex_hlen_[i] ? buf + (t[k] - ex_hbase_[i]) : t[k];
+    Q27_CUDA(
+        cudaMemcpyAsync(const_cast<const uint8_t**>(ex_ptab_[i]), pt, n * sizeof(void*), cudaMemcpyHostToDevice, s_));
+  }
+}
+
+void Qwen4Model::ex_count_issue() {
+  constexpr size_t n = size_t(M::kLayers) * M::kExperts;
+  if (!ex_adapt_ || !ex_nram_ || ex_cnt_pending_) return;
+  Q27_CUDA(cudaMemcpyAsync(ex_cnt_h_, ex_cnt_, n * 4, cudaMemcpyDeviceToHost, s_));
+  Q27_CUDA(cudaMemsetAsync(ex_cnt_, 0, n * 4, s_));
+  Q27_CUDA(cudaEventRecord(ex_cnt_ev_, s_));
+  ex_cnt_pending_ = true;
 }
 
 void Qwen4Model::ex_async_progress() {
@@ -856,9 +878,14 @@ void Qwen4Model::ex_adapt(int mode) {
   if (!ex_adapt_ || !ex_nram_) return;
   if (ex_async_) ex_async_progress();
   if (++ex_tick_ % ex_every_[mode]) return;
-  Q27_CUDA(cudaMemcpyAsync(ex_cnt_h_, ex_cnt_, size_t(L) * E * 4, cudaMemcpyDeviceToHost, s_));
-  Q27_CUDA(cudaMemsetAsync(ex_cnt_, 0, size_t(L) * E * 4, s_));
-  Q27_CUDA(cudaStreamSynchronize(s_));  // (and every earlier copy of a round: the mirror may change)
+  if (ex_cnt_pending_) {  // (copied by ex_count_issue; the swaps beside the steps keep no pinned copy in flight)
+    Q27_CUDA(cudaEventSynchronize(ex_cnt_ev_));
+    ex_cnt_pending_ = false;
+  } else {
+    Q27_CUDA(cudaMemcpyAsync(ex_cnt_h_, ex_cnt_, size_t(L) * E * 4, cudaMemcpyDeviceToHost, s_));
+    Q27_CUDA(cudaMemsetAsync(ex_cnt_, 0, size_t(L) * E * 4, s_));
+    Q27_CUDA(cudaStreamSynchronize(s_));  // (and every earlier copy of a round: the mirror may change)
+  }
   if (ex_home_) return ex_home_adapt(mode);
   struct Swap {
     float gain;
@@ -2221,10 +2248,11 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
   } else {
     qw4::linear_bf16w(x_, kD, L.router, T, kRouter, kD, rlog_, lin_ws_[0], lin_ws_bytes_, s_, lanes_on_);
   }
+  // (the adaptive placement's counts in the routing kernel; graphs_drop when ex_nram_ turns 0 or not)
+  const bool count = ex_cnt_ && ex_nram_ && layer >= 0 && L.etab && T <= moe_vec_max_;
   qw4::moe_route(rlog_, kRouter, T, eids_, ew_, s_,
-                 !ex_perm_d_.empty() && layer >= 0 && layer < M::kLayers ? ex_perm_d_[size_t(layer)] : nullptr);
-  if (ex_cnt_ && ex_nram_ && layer >= 0 && L.etab && T <= moe_vec_max_)  // (graphs_drop when ex_nram_ turns 0 or not)
-    qw4::moe_count(eids_, T * E, ex_cnt_ + size_t(layer) * M::kExperts, nullptr, s_);
+                 !ex_perm_d_.empty() && layer >= 0 && layer < M::kLayers ? ex_perm_d_[size_t(layer)] : nullptr,
+                 count ? ex_cnt_ + size_t(layer) * M::kExperts : nullptr);
   if (rstat_ && layer >= 0) {
     const int pre = T > moe_vec_max_ ? 1 : 0;
     qw4::moe_count(eids_, T * E, rstat_ + (size_t(pre) * M::kLayers + layer) * M::kExperts,

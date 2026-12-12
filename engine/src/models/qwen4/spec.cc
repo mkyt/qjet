@@ -380,14 +380,23 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
   spec_last_ = out[m - 1];
   if (spec_left_ != INT_MAX) spec_left_ -= m;
   if (eos) spec_left_ = 0;
-  ex_adapt(0);
-  if (adapt && adapt_pd_ >= 0 && ex_step_nram_ >= 0) adapt_cost(adapt_px_, adapt_pd_, ex_step_nram_);
-  adapt_pd_ = -1;
+  const bool deferred = ex_deferred();  // (ex_adapt after the next step's launch, beside it)
+  if (deferred)
+    ex_count_issue();
+  else
+    ex_adapt(0);
+  const bool pd = adapt && adapt_pd_ >= 0;
+  if (!deferred && pd && ex_step_nram_ >= 0) adapt_cost(adapt_px_, adapt_pd_, ex_step_nram_);
   adapt_last_sync_ = 0.0;
   if (ahead && !until && spec_left_ > 0 && pos_ < max_tokens_ && !smp_.masked) {
     launch_ahead();
     if (adapt && spec_k_) adapt_last_sync_ = now;
   }
+  if (deferred) {
+    ex_adapt(0);
+    if (pd && ex_step_nram_ >= 0) adapt_cost(adapt_px_, adapt_pd_, ex_step_nram_);
+  }
+  adapt_pd_ = -1;
   return m;
 }
 

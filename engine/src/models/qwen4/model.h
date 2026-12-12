@@ -275,6 +275,16 @@ class Qwen4Model {
   bool ex_async_ = false;
   cudaStream_t sx_ = nullptr;
   std::vector<ExPend> ex_pend_;  // [kLayers]
+  // A single sequence's speculative steps with the swaps beside them (and counts read every step): the step's counts
+  // are copied as it ends (ex_count_issue, before the next step is launched) and ex_adapt runs after the launch,
+  // beside the step on the GPU (its table updates then follow that step on s_).
+  // (pinned, a row per layer: a layer's next upload comes after an event that follows its last one, so no sync)
+  const uint8_t** ex_tabup_h_ = nullptr;
+  const uint8_t** ex_ptabup_h_ = nullptr;
+  bool ex_cnt_pending_ = false;
+  cudaEvent_t ex_cnt_ev_ = nullptr;
+  bool ex_deferred() const { return ex_async_ && ex_every_[0] == 1; }
+  void ex_count_issue();
   void ex_async_progress();      // the swaps whose copy is done: their next phase
   void ex_async_finish();        // every swap in flight completed (synchronizes)
   void ex_table_upload(int i);   // layer i's table (and its staging table) from ex_tab_h_ on s_ (pageable)

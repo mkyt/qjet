@@ -1696,7 +1696,8 @@ __global__ void qsa_attn_combine_kernel(const float* part, int splits, const flo
 // ---------------------------------------------------------------- MoE
 
 // Warp per token: lane l holds experts l + 32 j. Softmax, then 8 rounds of a warp argmax (ties: the lower index).
-__global__ void moe_route_kernel(const float* logits, int ld, int T, int32_t* ids, float* w, const int32_t* perm) {
+__global__ void moe_route_kernel(const float* logits, int ld, int T, int32_t* ids, float* w, const int32_t* perm,
+                                 uint32_t* counts) {
   constexpr int J = M::kExperts / 32;
   __shared__ int sp[M::kExperts];  // (perm, read before the wait: it does not change within a step)
   if (perm)
@@ -1740,8 +1741,9 @@ __global__ void moe_route_kernel(const float* logits, int ld, int T, int32_t* id
     float s = 0.f;
     for (int k = 0; k < M::kExpertsUsed; k++) s += top[k];
     for (int k = 0; k < M::kExpertsUsed; k++) {
-      ids[t * M::kExpertsUsed + k] = perm ? sp[topi[k]] : topi[k];
-      w[t * M::kExpertsUsed + k] = top[k] / s;
+      const int id = perm ? sp[topi[k]] : topi[k];
+      ids[t * M::kExpertsUsed + k] = id, w[t * M::kExpertsUsed + k] = top[k] / s;
+      if (counts) atomicAdd(&counts[id], 1u);
     }
   }
 }
@@ -2305,9 +2307,10 @@ void moe_count(const int32_t* eids, int A, uint32_t* counts, unsigned long long*
   Q27_CUDA(cudaGetLastError());
 }
 
-void moe_route(const float* logits, int ld, int T, int32_t* ids, float* w, cudaStream_t s, const int32_t* perm) {
+void moe_route(const float* logits, int ld, int T, int32_t* ids, float* w, cudaStream_t s, const int32_t* perm,
+               uint32_t* counts) {
   if (T == 0) return;
-  launch_pdl(moe_route_kernel, dim3(blocks(T, 4)), dim3(128), 0, s, logits, ld, T, ids, w, perm);
+  launch_pdl(moe_route_kernel, dim3(blocks(T, 4)), dim3(128), 0, s, logits, ld, T, ids, w, perm, counts);
   Q27_CUDA(cudaGetLastError());
 }
 
