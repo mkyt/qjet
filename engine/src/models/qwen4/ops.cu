@@ -1863,6 +1863,7 @@ constexpr int kTop1Blocks = 120;
 __global__ void __launch_bounds__(256) top1_part_kernel(const float* x, int V, float4* part) {
   pdl_trigger();
   pdl_wait();
+  x += int64_t(blockIdx.y) * V, part += blockIdx.y * kTop1Blocks;  // (row blockIdx.y)
   const int per = (V + kTop1Blocks - 1) / kTop1Blocks, i0 = blockIdx.x * per, i1 = min(V, i0 + per);
   float m = -INFINITY;
   int mi = INT_MAX;
@@ -1888,9 +1889,10 @@ __global__ void __launch_bounds__(256) top1_part_kernel(const float* x, int V, f
   if (threadIdx.x == 0) part[blockIdx.x] = make_float4(m, __int_as_float(mi), e, 0.f);
 }
 
-__global__ void top1_final_kernel(const float4* part, int32_t* id, float* logp) {
+__global__ void top1_final_kernel(const float4* part, int32_t* id, float* logp, int id_stride) {
   pdl_trigger();
   pdl_wait();
+  part += blockIdx.x * kTop1Blocks, id += blockIdx.x * id_stride, logp += blockIdx.x * id_stride;  // (row blockIdx.x)
   __shared__ float4 p[kTop1Blocks];
   for (int i = threadIdx.x; i < kTop1Blocks; i += blockDim.x) p[i] = part[i];
   __syncthreads();
@@ -2346,12 +2348,19 @@ void add_pos(int* pos, int T, cudaStream_t s) {
 }
 
 void top1_logsoftmax(const float* logits, int V, int32_t* id, float* logp, float* ws, cudaStream_t s) {
+  top1_logsoftmax_rows(logits, 1, V, id, logp, 1, ws, s);
+}
+
+void top1_logsoftmax_rows(const float* logits, int rows, int V, int32_t* id, float* logp, int stride, float* ws,
+                          cudaStream_t s) {
   float4* part = reinterpret_cast<float4*>(ws);
-  launch_pdl(top1_part_kernel, dim3(kTop1Blocks), dim3(256), 0, s, logits, V, part);
+  launch_pdl(top1_part_kernel, dim3(kTop1Blocks, rows), dim3(256), 0, s, logits, V, part);
   Q27_CUDA(cudaGetLastError());
-  launch_pdl(top1_final_kernel, dim3(1), dim3(128), 0, s, part, id, logp);
+  launch_pdl(top1_final_kernel, dim3(rows), dim3(128), 0, s, part, id, logp, stride);
   Q27_CUDA(cudaGetLastError());
 }
+
+size_t top1_logsoftmax_ws_bytes(int rows) { return size_t(rows) * kTop1Blocks * sizeof(float4); }
 
 // ---------------------------------------------------------------- DFlash 2 drafter
 

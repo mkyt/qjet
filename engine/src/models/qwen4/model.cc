@@ -1638,7 +1638,8 @@ void Qwen4Model::alloc_buffers() {
   idxk_ = dalloc_t<float>(size_t(C) * M::kIdxDim);
   idxq_ = dalloc_t<float>(size_t(C) * M::kIdxHeads * M::kIdxDim);
   idxqn_ = dalloc_t<float>(size_t(C) * M::kIdxHeads * M::kIdxDim);
-  attn_ws_ = static_cast<float*>(dalloc(qw4::qsa_attention_ws_bytes(C, nlanes_ > 1 ? vrows_ : int(kSpecMax))));
+  attn_ws_ = static_cast<float*>(dalloc(std::max(qw4::qsa_attention_ws_bytes(C, nlanes_ > 1 ? vrows_ : int(kSpecMax)),
+                                                 qw4::top1_logsoftmax_ws_bytes(kSpecMax))));
   lin_ws_bytes_ = size_t(C) * 8 * 288 * 4;  // (the router's 8 K splits)
   lin_ws_[0] = static_cast<float*>(dalloc(lin_ws_bytes_));
   lin_ws_[1] = static_cast<float*>(dalloc(lin_ws_bytes_));
@@ -2557,8 +2558,8 @@ void Qwen4Model::verify_body(int k, int topk, int src, int sk) {
   if (sk == kNoTop) return;  // (the sampler's kernels follow: sample_launch)
   if (sk > 0)
     topk_rows(logits_, k, M::kVocab, sk, top_l_, top_i_, s_);
-  else if (k == 1 && topk == 1)
-    qw4::top1_logsoftmax(logits_, M::kVocab, top_i_, top_l_, attn_ws_, s_);
+  else if (topk == 1)  // (each row as a greedy decode step's top-1: logsoftmax_topk's one CTA per row took ~116 us)
+    qw4::top1_logsoftmax_rows(logits_, k, M::kVocab, top_i_, top_l_, 1, attn_ws_, s_);
   else
     logsoftmax_topk(logits_, k, M::kVocab, topk, top_i_, top_l_, s_);
 }

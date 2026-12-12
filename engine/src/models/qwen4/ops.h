@@ -30,6 +30,11 @@ void to_bf16(const float* x, int64_t ldx, int T, int K, bf16* out, cudaStream_t 
 
 // Greedy: the top-1 id of logits [V] and its log-prob (logsoftmax_topk's for k = 1). ws: 2048 floats.
 void top1_logsoftmax(const float* logits, int V, int32_t* id, float* logp, float* ws, cudaStream_t s);
+// The same for each of rows rows of logits [rows][V] (row r: id[r * stride], logp[r * stride]; each row's arithmetic is
+// top1_logsoftmax's). ws: top1_logsoftmax_ws_bytes(rows).
+void top1_logsoftmax_rows(const float* logits, int rows, int V, int32_t* id, float* logp, int stride, float* ws,
+                          cudaStream_t s);
+size_t top1_logsoftmax_ws_bytes(int rows);
 // ids[i] = table[ids[i]] for i < n (a draft vocabulary's row -> its token id).
 void map_ids(int32_t* ids, int n, const int32_t* table, cudaStream_t s);
 // *pos += T (the device copy of the position).
