@@ -140,8 +140,17 @@ DETAILS = {
         "(64 rows or fewer); prefill as by default. On the golden prompts against the BF16 original (`golden "
         "compare` with the original first, `gdnfp4`, NVFP4 KV), KL 0.0570 -> 0.0321 with `1` (top-1 87.9 -> 90.9%); "
         "on 128 decoded positions per prompt 0.0558 -> 0.0326 (`1`) / 0.0360 (`2`). Same KV capacity (about 30 MB "
-        "more activations). Speculative and plain greedy decoding stay identical. Read at startup of the engine: the "
+        "more activations). Speculative (chains) and plain greedy decoding stay identical. Read at startup of the engine: the "
         "stats page's [Start settings](#start-settings) (`act_a4x2`) change it with a restart of the engine"),
+    "engine.deterministic": (
+        "Bit-identical output. By default a request decoding alone verifies a best-first tree of 16 rows (DSpine with "
+        "FP8 / NVFP4 KV, `Q27_SPEC_TREE`), whose attention sums its keys in another order than plain decoding, while "
+        "steps shared with other requests verify chains. So the default guarantees the output distribution of plain "
+        "decoding, and the same output for the same settings, seed and concurrency (e.g. a request running alone); "
+        "greedy output can differ from plain decoding's, and a request's output can depend on the other requests "
+        "running at once. `true`: chains only, every step bit-identical to plain decoding, alone or batched, with or "
+        "without a draft, so the same prompt, settings and seed give the same tokens whatever else runs (DSpine about "
+        "8% slower: [Q27_SPEC_TREE](#other-variables))"),
     "engine.image_max_pixels": (
         "Images are resized to at most this many pixels (2048x2048 = 4,096 tokens, 370 ms in the vision tower)"),
     "engine.image_tokens": (

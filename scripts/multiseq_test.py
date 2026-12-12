@@ -36,6 +36,10 @@ def main():
     os.environ.setdefault("STATE_HOST_CACHE", "2")
     os.environ.setdefault("MAX_SEQS", "4")
     os.environ.setdefault("KV_POOL_TOKENS", "24576")  # (part 2 fills it; part 1 fits)
+    # Best-first verify trees (the default with DSpine unless Q27_DETERMINISTIC=1) sum their attention in another order
+    # than decode on tensor cores; on CUDA cores the rows are the decode rows bit for bit.
+    if os.environ.get("Q27_DETERMINISTIC", "0") in ("", "0") and os.environ.get("Q27_SPEC_TREE") != "0":
+        os.environ.setdefault("QJET_ATTN_TC", "0")
 
     from q27lib import Engine, KvFull
     from qwen27b.weights import TARGET, draft_snapshot, engine_target, snapshot

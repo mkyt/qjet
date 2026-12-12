@@ -152,6 +152,8 @@ def cmd_spec(args, tok, proc):
 
     os.environ.setdefault("VISION", "bf16")
     os.environ["QJET_SKINNY_EXACT"] = "1"  # (verify-sized GEMMs with the decode summation order, as bench_spec.py)
+    if os.environ.get("Q27_DETERMINISTIC", "0") in ("", "0") and os.environ.get("Q27_SPEC_TREE") != "0":
+        os.environ.setdefault("QJET_ATTN_TC", "0")  # (best-first trees: the decode rows bit for bit on CUDA cores)
     eng = Engine(engine_target(args.weights), max_tokens=8192, kv_dtype=args.kv_dtype, draft=draft_snapshot(args.draft))
     ok = True
     for name in args.cases:

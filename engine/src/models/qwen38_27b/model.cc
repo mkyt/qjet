@@ -455,6 +455,14 @@ void Model::configure() {
   spec_paths_ = std::clamp(env_int("Q27_SPEC_PATHS", 1), 1, kTreePaths);
   // (trees: blocks of up to 8 rows; their walks' random numbers and rows are laid out for that)
   if (draft_ && draft_->block() > ddims::kBlock) spec_paths_ = 1;
+  // Best-first verify tree (P3-40): the rows of a single sequence's step (anchor and nodes; 0 / 1: chains). Default:
+  // 16 with DSpine and FP8 / NVFP4 KV (its attention on the FP8 MMAs; BF16 KV would run it on CUDA cores). A tree's
+  // rows sum their attention in another order than decode, so Q27_DETERMINISTIC=1 keeps chains (and one walk): then
+  // every step is bit-identical to plain decoding, alone or batched.
+  const bool tree_tc = opt_.kv_type != KvType::BF16;
+  tree_rows_ = env_int("Q27_SPEC_TREE", draft_ && draft_->dspine() && tree_tc ? 16 : 0);
+  tree_rows_ = tree_rows_ >= 2 ? std::min(tree_rows_, kBestFirstMax) : 0;
+  if (env_int("Q27_DETERMINISTIC", 0) != 0) tree_rows_ = 0, spec_paths_ = 1;
   if (draft_ && draft_->dspine()) lookup_.on = 0;  // (the selector's lookup chains are DFlash2's 7 rows)
   // Adaptive verify width: on by default when the draft's block is longer than 8 (DSpine). A sequence verifies
   // Q27_SPEC_ADAPT_LOW rows while the moving average of its tokens per step is below Q27_SPEC_ADAPT_DOWN, the full block
@@ -1727,6 +1735,7 @@ int32_t Model::spec_begin(const int32_t* ids, int n, const SpecSampling& smp, ui
   if (spec_smp_.paths <= 0) spec_smp_.paths = spec_paths_;
   if (draft_->block() > ddims::kBlock) spec_smp_.paths = 1;  // (see configure)
   if (spec_smp_.masked) spec_smp_.paths = 1;  // (the host masks a chain's rows)
+  spec_smp_.tree = spec_smp_.masked ? 0 : tree_rows_;  // (a tree takes the draft's full block: no adaptive width)
   // The full block first; the average starts between the thresholds.
   spec_smp_.block = spec_smp_.block_next = spec_smp_.block_due = draft_->block();
   spec_smp_.accept_ema = 0.5f * (adapt_up_ + adapt_down_);
@@ -1751,12 +1760,12 @@ void Model::spec_body(const SpecSampling& sampling, int part) {
     if (!skip("draft"))  // (Q27_SKIP=draft: timing only, the step verifies the previous step's tokens)
       draft_->propose(block_ids_, pos_dev_, w_.embed, lm.w, lm.sf, lm.in_scale, lm.alpha.alpha[0], smp, rng_, ids_ver_,
                     aq_, asf_, logits_, skinny_ws_, kSkinnyWsBytes, lk, s_, rows);
-    if (rows > spec_rows(smp))  // (a cut step's test: the verify's rows of the draft)
+    if (!smp.tree && rows > spec_rows(smp))  // (a cut step's test: the verify's rows of the draft)
       lane_cut(LaneRows::one(rows), LaneRows::one(spec_rows(smp)), ids_ver_, tree_, s_);
     if (part == 1) return;
   }
   const int W = spec_rows(smp);
-  verify_paths_ = smp.paths;
+  verify_paths_ = smp.tree > 0 ? kTreePaths : smp.paths;  // (> 1: the verify runs a tree)
   verify_ = true;
   cap_ = cap_buf_;
   chunk(ids_ver_, W, false);
@@ -1793,7 +1802,7 @@ void Model::spec_body(const SpecSampling& sampling, int part) {
     spec_logprobs(LaneRows::one(W), logits_, kVocab, raw ? lpv_ : tv_, raw ? lpi_ : ti_, raw ? kMaxTopLogprobs : ld, ln, tree_,
                   cpath_, ncommit_, ids_ver_, lp_dev_, par_, s_);
   }
-  if (smp.paths > 1) kv_commit<M27>(kv_layers_dev_, kAttnLayers, opt_.kv_type, page_table_, pos_dev_, ncommit_, cpath_, s_);
+  if (smp.paths > 1 || smp.tree > 0) kv_commit<M27>(kv_layers_dev_, kAttnLayers, opt_.kv_type, page_table_, pos_dev_, ncommit_, cpath_, s_);
   mark("draft context");
   if (!skip("dctx"))
     draft_->append_ctx(cap_buf_, spec_block_of(smp), pos_dev_, 0, ncommit_, skinny_ws_, kSkinnyWsBytes, nullptr, 0, s_, cpath_);
@@ -1900,7 +1909,8 @@ int Model::spec_step(int32_t* out, bool allow_ahead) {
     }
   }
   stat_steps_++, stat_lookup_ += so.src, stat_tokens_ += n;
-  last_block_ = spec_block_of(smp);  // (a width change waits for the step in flight: smp's is the returned step's)
+  // (a width change waits for the step in flight: smp's is the returned step's; a tree: its verify rows)
+  last_block_ = smp.tree > 0 ? smp.tree : spec_block_of(smp);
   spec_adapt(spec_smp_, n);
   set_sbuf(sbuf_host_ ^ 1);  // (the device flipped it in spec_advance)
   for (int i = 0; i < n; i++) out[i] = so.tok[i];
@@ -1919,7 +1929,7 @@ int Model::spec_step(int32_t* out, bool allow_ahead) {
 
 // The adaptive verify width: the moving average of the tokens per step picks the next block (with hysteresis).
 void Model::spec_adapt(SpecSampling& smp, int n) const {
-  if (!adapt_on_ || smp.masked || smp.pinned) return;
+  if (!adapt_on_ || smp.masked || smp.pinned || smp.tree > 0) return;
   smp.block_due = smp.block_next;
   smp.accept_ema += adapt_alpha_ * (float(n) - smp.accept_ema);
   const int full = draft_->block();
@@ -2001,7 +2011,7 @@ void Model::spec_set_masked(int area) {
   SpecSampling& smp = area < 0 ? spec_smp_ : parked_.at(area).smp;
   Q27_CHECK(area < 0 || parked_[area].used, "spec_set_masked: no such sequence");
   if (area < 0) spec_flush();
-  smp.masked = true, smp.paths = 1;
+  smp.masked = true, smp.paths = 1, smp.tree = 0;
   smp.block = smp.block_next = smp.block_due = draft_->block();  // (a masked chain keeps the full block: the host masks its rows)
   smp.stop[2] = -1;  // (the reasoning has ended)
 }
@@ -2375,7 +2385,7 @@ void Model::batch_enter(const int32_t* lanes, int n) {
       pages = &st.pages;
     }
     if (!pages->empty()) upload_pages(pt, pages->data(), pages->size());
-    smp.paths = 1;
+    smp.paths = 1, smp.tree = 0;
     if (!smp.ignore_eos) std::copy(stop_, stop_ + 2, smp.stop);
     smp.pen.counts = smp.penalized() ? pen_counts(a) : nullptr;
     smp.bias = smp.biased ? bias_list(a) : nullptr;

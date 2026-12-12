@@ -6,6 +6,8 @@
 2. images with text at once: two image requests and two text requests sent together give the text each gives alone
    (each alone twice first, so that all of them resume from the same prefix-cache checkpoints).
    (Skipped with --no-images, e.g. a server started with VISION=off.)
+Both compare tokens of a request alone and in a batch: start the server with engine.deterministic on
+(Q27_DETERMINISTIC=1), since by default a request alone verifies best-first trees and batched steps chains.
 
     python3 scripts/concurrency_api_test.py [--base-url http://127.0.0.1:8000]   # (standard library only)
 """

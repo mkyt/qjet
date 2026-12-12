@@ -59,6 +59,12 @@ def main():
     args = ap.parse_args()
     os.environ.setdefault("QJET_SKINNY_EXACT", "1")
     os.environ.setdefault("MAX_SEQS", "4")  # (parking areas and batched steps)
+    # Tree verification (Q27_SPEC_PATHS > 1; best-first trees of unmasked steps, the default with DSpine unless
+    # Q27_DETERMINISTIC=1) sums its attention in another order than decode, which W4A4 carries to visibly different
+    # distributions. Both on CUDA cores here.
+    determ = os.environ.get("Q27_DETERMINISTIC", "0") not in ("", "0")
+    if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1 or (not determ and os.environ.get("Q27_SPEC_TREE") != "0"):
+        os.environ.setdefault("QJET_ATTN_TC", "0")
 
     import llguidance
     from transformers import AutoTokenizer
@@ -257,6 +263,9 @@ def main():
                     ms[i].consume_token(t)
         batched += 1
     for i, ((ids, sp), a) in enumerate(zip(seqs, alone)):
+        if os.environ.get("QJET_ATTN_TC") == "0":  # (batched steps run their attention on tensor cores all the same)
+            print(f"skip batch lane {i}: QJET_ATTN_TC=0, the lanes would be compared with rows of another kernel")
+            continue
         b = [t for t in outs[i] if t not in eos][:n]
         a = [t for t in a if t not in eos][:n]
         k = min(len(a), len(b))

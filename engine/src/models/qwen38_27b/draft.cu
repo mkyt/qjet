@@ -708,6 +708,44 @@ __global__ void __launch_bounds__(kHeadDim) ctx_write_kernel(const float* kv, co
   ring_v[idx] = __float2bfloat16(row[kKvHeads * kHeadDim + h * kHeadDim + d]);
 }
 
+// The GDN schedule of a tree (SpecTree::ord / op; one thread): depth first, the children of a node in increasing
+// subtree size (ties: lower index), so the largest comes last and continues from its parent's state without a saved
+// copy. A node with several children saves its state; each later child but the last restores it, the last drops it.
+// Saved states are held only inside smaller children's subtrees (at most half the parent's), so trees of up to
+// kBestFirstMax nodes, and tries of up to kTreePaths walks, hold at most kTreeSnaps at once.
+__device__ void tree_schedule(SpecTree* tr) {
+  const int n = tr->n;
+  int8_t par[kTreeMax], size[kTreeMax], opb[kTreeMax], stk[kTreeMax];
+  for (int i = 0; i < n; i++) size[i] = 1, opb[i] = 0, par[i] = i ? tr->path[i][tr->depth[i] - 1] : -1;
+  for (int i = n - 1; i > 0; i--) size[par[i]] += size[i];
+  for (int i = 0; i < n; i++) tr->anc[i] = (i ? tr->anc[par[i]] : 0u) | 1u << i;  // (parents come first)
+  int8_t push[kTreeMax];
+  for (int p = 0; p < n; p++) {
+    int8_t ch[kTreeMax];
+    int m = 0;
+    for (int i = p + 1; i < n; i++)
+      if (par[i] == p) {
+        int j = m++;
+        for (; j > 0 && size[ch[j - 1]] > size[i]; j--) ch[j] = ch[j - 1];  // (stable: ties keep the lower index first)
+        ch[j] = int8_t(i);
+      }
+    push[p] = m >= 2;
+    for (int k = 1; k < m; k++) opb[ch[k]] = k == m - 1 ? kOpPop : kOpPeek;
+    // the order of the visit: stk holds the children of p in reverse (popped smallest first), see below
+    for (int k = 0; k < m; k++) tr->draws[p][k] = ch[k];  // (children in schedule order; the accept step scans them all)
+    tr->ndraws[p] = int8_t(m);
+  }
+  int sp = 0, q = 0;
+  stk[sp++] = 0;
+  while (sp > 0) {
+    const int v = stk[--sp];
+    tr->ord[q] = int8_t(v);
+    tr->op[q] = int8_t(opb[v] | (push[v] ? kOpPush : 0));
+    q++;
+    for (int k = tr->ndraws[v] - 1; k >= 0; k--) stk[sp++] = tr->draws[v][k];
+  }
+}
+
 // Selector: CTA e computes the lattice row block score[e][p][c] (p over the previous position's
 // candidates, or the anchor for e = 0); the last CTA to finish walks the path (warp 0).
 // kBatch (P6-10): lane blockIdx.y with its candidates (the rows after its first, lanes.lr), anchor, sampling,
@@ -854,7 +892,66 @@ __global__ void __launch_bounds__(256) select_kernel(const float* cand_v, const 
     for (int j = 0; j < e; j++) c += ptok[j] == t;
     return (c ? smp.pen.presence + smp.pen.frequency * float(c) : 0.f) - bias;
   };
-  if (smp.temperature > 0.f || K == 1) {
+  const bool best_first = smp.tree > 0;
+  if (best_first) {
+    // Best-first tree (P3-40): nodes are added by path probability, the product of the drafter's distributions
+    // softmax(score) (temperature 1, penalties and bias as the walks take them) along the path, until the tree has
+    // smp.tree rows. Any tree is lossless: the accept step follows the target's own draws (spec.h). s_cl[v][c]: the
+    // log probability of node v's child candidate c (-inf: added, or past the last draft position).
+    __shared__ float s_cl[kTreeMax][kSelK];
+    const int rows = min(smp.tree, min(nrows, kBestFirstMax));
+    auto expand = [&](int v) {  // (warp) s_cl[v] from the node's path
+      const int e = tr->depth[v];
+      float lp = -INFINITY;
+      if (e < nd) {
+        int32_t ptok[kMaxDraft];
+        for (int j = 0; j < e; j++) ptok[j] = tr->tok[tr->path[v][j + 1]];
+        const float x = row(e, e == 0 ? 0 : tr->cidx[v]) - penalty(e, ptok);
+        float mx = x;
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        const float ex = lane < kSelK ? expf(x - mx) : 0.f;
+        float sum = ex;
+        for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+        lp = (x - mx) - logf(sum);
+      }
+      return lp;
+    };
+    __shared__ float s_lp[kTreeMax];  // log probability of each node's path
+    if (lane == 0) s_lp[0] = 0.f;
+    __syncwarp();
+    {
+      const float lp = expand(0);
+      if (lane < kSelK) s_cl[0][lane] = lp;
+    }
+    __syncwarp();
+    for (int n = 1; n < rows; n++) {
+      // The best (node, candidate) pair: lane c scans the nodes for candidate c (ties: the lower node, then the
+      // lower candidate).
+      float bv = -INFINITY;
+      int bn = -1;
+      if (lane < kSelK)
+        for (int v = 0; v < n; v++) {
+          const float x = s_cl[v][lane];
+          if (x > -INFINITY && s_lp[v] + x > bv) bv = s_lp[v] + x, bn = v;
+        }
+      float best = bv;
+      for (int o = 16; o > 0; o >>= 1) best = fmaxf(best, __shfl_xor_sync(0xffffffffu, best, o));
+      if (!(best > -INFINITY)) break;
+      // lowest node among the lanes holding the best, then the lowest candidate
+      int key = lane < kSelK && bv == best ? bn * kSelK + lane : 1 << 30;
+      for (int o = 16; o > 0; o >>= 1) key = min(key, __shfl_xor_sync(0xffffffffu, key, o));
+      const int v = key / kSelK, c = key % kSelK;
+      if (lane == 0) {
+        const int nn = node_of(v, c, tr->depth[v], 0.f);
+        s_lp[nn] = best;
+        s_cl[v][c] = -INFINITY;
+      }
+      __syncwarp();
+      const float lp = expand(n);
+      if (lane < kSelK) s_cl[n][lane] = lp;
+      __syncwarp();
+    }
+  } else if (smp.temperature > 0.f || K == 1) {
     for (int k = 0; k < K; k++) {
       int node = 0, prev = 0;
       int32_t ptok[kMaxDraft];
@@ -965,12 +1062,24 @@ __global__ void __launch_bounds__(256) select_kernel(const float* cand_v, const 
   if (lane == 0) {
     const int n = n_nodes;
     tr->n = n;
-    tr->npaths = K;
-    for (int p = 0; p < K; p++)  // owner: the first path through the node
-      for (int i = 0; i <= tr->depth[tr->leaf[p]]; i++) {
-        const int nd = tr->path[tr->leaf[p]][i];
-        if (tr->owner[nd] < 0) tr->owner[nd] = int8_t(p);
+    if (best_first) {
+      int leaves = 0, deep = 0;  // (npaths, leaf[0]: the leaves and the deepest node, for debugging and cut steps)
+      for (int i = 0; i < n; i++) {
+        bool leaf = true;
+        for (int j = i + 1; j < n; j++) leaf = leaf && !(tr->depth[j] == tr->depth[i] + 1 && tr->path[j][tr->depth[i]] == i);
+        leaves += leaf;
+        if (tr->depth[i] > tr->depth[deep]) deep = i;
       }
+      tr->npaths = leaves, tr->leaf[0] = int8_t(deep);
+    } else {
+      tr->npaths = K;
+      for (int p = 0; p < K; p++)  // owner: the first path through the node
+        for (int i = 0; i <= tr->depth[tr->leaf[p]]; i++) {
+          const int nd = tr->path[tr->leaf[p]][i];
+          if (tr->owner[nd] < 0) tr->owner[nd] = int8_t(p);
+        }
+    }
+    if (best_first || K > 1) tree_schedule(tr);
     for (int t = n; t < kTreeMax; t++) {  // padding rows: depth-0 copies of the anchor
       tr->tok[t] = tr->tok[0];
       tr->depth[t] = 0;

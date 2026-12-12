@@ -31,6 +31,10 @@ def main():
     args = ap.parse_args()
     os.environ.setdefault("STATE_HOST_CACHE", "1")
     os.environ.setdefault("CHECKPOINT_INTERVAL", "1024")
+    # Best-first verify trees (the default with DSpine unless Q27_DETERMINISTIC=1) sum their attention in another order
+    # than decode on tensor cores; on CUDA cores the rows are the decode rows bit for bit.
+    if os.environ.get("Q27_DETERMINISTIC", "0") in ("", "0") and os.environ.get("Q27_SPEC_TREE") != "0":
+        os.environ.setdefault("QJET_ATTN_TC", "0")
 
     from q27lib import Engine
     from qwen27b.weights import draft_snapshot, engine_target, snapshot

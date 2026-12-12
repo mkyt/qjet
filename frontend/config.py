@@ -219,6 +219,9 @@ SCHEMA = [
     S("engine.act_a4x2", "Q27_ACT_A4X2", "choice", "off", "engine", "Qwen3.8-27B NVFP4, the quality mode: two-term "
       "NVFP4 activations in every NVFP4 layer (all) or in decode / verify only (decode)",
       choices=("off", "decode", "all"), family="qwen3_5"),
+    S("engine.deterministic", "Q27_DETERMINISTIC", "bool", False, "engine", "Qwen3.8-27B with a draft: every "
+      "speculative step computed as plain decoding (chains, no best-first tree): the output then does not depend on "
+      "other requests running at once, the draft or speculative decoding (DSpine about 8% slower)", family="qwen3_5"),
     S("engine.image_max_pixels", "IMAGE_MAX_PIXELS", "int", 4194304, "engine", "Images are resized to at most this many "
       "pixels", lo=3136),
     S("engine.image_tokens", "IMAGE_TOKENS", "int", None, "engine", "Rows of the image table in pinned host memory",

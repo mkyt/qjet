@@ -82,7 +82,10 @@ the position, and attention, the growing part, costs QJet 0.91 µs per 1K tokens
 
 - **Speculative decoding** with the [DSpine](https://huggingface.co/tencent/Qwen3.8-27B-DSpine-b16) block drafter (blocks of up to
   16 tokens, the verify width adapting to the acceptance; [DFlash2](https://huggingface.co/incoai/Qwen3.8-27B-DFlash2) with
-  `SPEC=dflash2`), batched across concurrent requests; each request's tokens are bit-identical to running it alone.
+  `SPEC=dflash2`), batched across concurrent requests. A request decoding alone verifies a best-first tree of 16
+  draft tokens (about 8% faster than the adaptive chain); the output distribution is always plain decoding's, and
+  [`deterministic`](docs/configuration.md#engine-memory-and-the-engine) makes every request's tokens bit-identical to
+  plain decoding, alone or batched.
   DSpine is faster for one request on structured text (JSON 1.53x, code 1.12x; prose 0.92x). In a batch each DSpine
   request verifies 4 to 16 rows of its own, chosen from its recent acceptance; on long reasoning DFlash2 is still 3–6%
   faster with four requests at once and level with eight, so a server that mostly runs many such requests may prefer
@@ -452,7 +455,7 @@ effort, and each reply's speed. Conversations stay in the browser. For more, use
   turn markers. `/v1/completions` takes them as tokens.
 
 Sampling: `temperature`, `top_k`, `top_p`, `min_p`, `presence_penalty` and `frequency_penalty` (OpenAI's, -2 to 2;
-the model card suggests `presence_penalty` 1.5 for non-thinking use), and `seed` (the same seed gives the same tokens with or without speculative decoding and in any batch). The penalties apply to the 64 most
+the model card suggests `presence_penalty` 1.5 for non-thinking use), and `seed` (the same seed gives the same tokens for the same settings and concurrency; with `deterministic`, also with or without speculative decoding and in any batch). The penalties apply to the 64 most
 likely tokens of each step. Chat completions and completions also take OpenAI's `logit_bias` (token id to -100..100, up
 to 300 entries; added to the logits before everything else) and vLLM's `min_tokens` (no end of sequence before that
 many tokens) and `ignore_eos` (generate to `max_tokens`; the end-of-sequence tokens count but their text is left out).

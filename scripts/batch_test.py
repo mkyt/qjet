@@ -405,6 +405,8 @@ def main():
         args.max_tokens = 2048
     if args.profile:
         os.environ["Q27_PROFILE"] = "1"
+    if args.part != "bench":  # (batched steps verify chains; a sequence alone would verify a best-first tree)
+        os.environ.setdefault("Q27_DETERMINISTIC", "1")
 
     from transformers import AutoTokenizer
 

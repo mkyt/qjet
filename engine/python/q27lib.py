@@ -450,7 +450,8 @@ class Engine:
 
     @property
     def last_step_block(self):
-        """Rows of the block of the step the last spec_step returned (the adaptive width: 8 or spec_block)."""
+        """Rows of the block of the step the last spec_step returned (the adaptive width: 8 or spec_block; a best-first
+        tree, Q27_SPEC_TREE: its verify rows)."""
         return lib().q27_last_step_block(self.h)
 
     def spec_begin(self, ids, temperature=0.0, top_k=20, top_p=1.0, seed=0, uniform=0.5, max_new=0, min_p=0.0,

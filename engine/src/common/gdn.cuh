@@ -1143,9 +1143,8 @@ struct RecIn {  // a token's inputs: k / q rows [2048] (16 key heads), v rows [6
 
 // Decode (kVerify false): T = 1, the state advanced in place. Verify of a chain (kTree false): the
 // CTAs run the rows 0..T-1 in order. Verify of a tree (kTree true): the CTAs stage every node and run
-// the tree's root-to-leaf paths one after the other; a path continues from the state after its branch
-// node (saved in registers when an earlier path computed that node), so every node is computed once,
-// with exactly the steps of decoding its path alone. (One CTA per path, launched as a second grid row,
+// them in the tree's depth-first schedule (SpecTree::ord / op); a branch continues from the state after its
+// parent (saved in registers), so every node is computed once, with exactly the steps of decoding its path alone. (One CTA per path, launched as a second grid row,
 // was placed after the next GEMM and cost +14 us per layer for 2 paths.) Before the PDL wait (inputs
 // of the previous step only), every CTA replays the previous verify's committed rows onto the
 // committed state in registers and writes it to the other state buffer (other CTAs may still be
@@ -1263,42 +1262,32 @@ __global__ void __launch_bounds__(kRecWarps * 32) gdn_rec_kernel(RecIn in, int T
   stage(in, n, s_rows);
   GDN_PROBE(2);
   if constexpr (kTree) {
-    // Path k > 0 starts at its first own node (depth beg) from the state after its parent node par,
-    // which an earlier path computed: that path saves S into snap[k - 1] right after computing par.
+    // The nodes in the tree's schedule (SpecTree::ord / op): depth first, a node's state saved for its later
+    // children (at most kTreeSnaps at once, in registers: the slots are picked by unrolled compares).
     const SpecTree* tree = sp.tree + ln;
-    const int np = min(tree->npaths, kTreePaths);
-    int par[kTreePaths], beg[kTreePaths];
+    float snap[kTreeSnaps][kRecRows<M>];
+    int top = 0;
+    for (int q = 0; q < n; q++) {
+      const int t = tree->ord[q], op = tree->op[q];
+      if (op & (kOpPeek | kOpPop)) {
 #pragma unroll
-    for (int k = 0; k < kTreePaths; k++) {
-      par[k] = -1, beg[k] = 0;
-      if (k > 0 && k < np) {
-        const int leaf = tree->leaf[k], dl = tree->depth[leaf];
-        int b = dl + 1;  // (a duplicate path owns no node: nothing to run)
-        for (int d = dl; d >= 1; d--)
-          if (tree->owner[tree->path[leaf][d]] == k) b = d;
-        beg[k] = b, par[k] = b <= dl ? tree->path[leaf][b - 1] : -1;
-      }
-    }
-    float snap[kTreePaths - 1][kRecRows<M>];
+        for (int k = 0; k < kTreeSnaps; k++)
+          if (k == top - 1) {
 #pragma unroll
-    for (int k = 0; k < kTreePaths; k++) {
-      if (k >= np) break;
-      if (k > 0) {
-        if (par[k] < 0) continue;
-#pragma unroll
-        for (int i = 0; i < kRecRows<M>; i++) S[i] = snap[k - 1][i];
-      }
-      const int leaf = tree->leaf[k], dl = tree->depth[leaf];
-      for (int d = beg[k]; d <= dl; d++) {
-        const int t = tree->path[leaf][d];
-        const float o = gdn_step<M>(S, sk[t], sq[t], sv[t][lcol], s_decay[t], s_beta[t]);
-        if (j == 4) so[t][lcol] = o;
-#pragma unroll
-        for (int kk = 1; kk < kTreePaths; kk++)
-          if (kk > k && par[kk] == t) {
-#pragma unroll
-            for (int i = 0; i < kRecRows<M>; i++) snap[kk - 1][i] = S[i];
+            for (int i = 0; i < kRecRows<M>; i++) S[i] = snap[k][i];
           }
+        if (op & kOpPop) top--;
+      }
+      const float o = gdn_step<M>(S, sk[t], sq[t], sv[t][lcol], s_decay[t], s_beta[t]);
+      if (j == 4) so[t][lcol] = o;
+      if (op & kOpPush) {
+#pragma unroll
+        for (int k = 0; k < kTreeSnaps; k++)
+          if (k == top) {
+#pragma unroll
+            for (int i = 0; i < kRecRows<M>; i++) snap[k][i] = S[i];
+          }
+        top++;
       }
     }
   } else {

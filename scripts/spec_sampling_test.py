@@ -8,7 +8,7 @@ raw top-20 logprobs with the temperature, top-k, min-p and top-p applied) by a c
 (categories with small counts merged): a biased sampler shows up as a tiny p-value.
 
 --min-p, --presence and --frequency test those settings too (the penalties count the earlier output, also on the draft
-path within a step). Q27_SPEC_PATHS > 1: draft trees.
+path within a step). Q27_SPEC_PATHS > 1, Q27_SPEC_TREE: draft trees.
 
     docker compose --profile dev run --rm dev python scripts/spec_sampling_test.py --n 500
     docker compose --profile dev run --rm dev python scripts/spec_sampling_test.py --n 500 --min-p 0.05 --presence 1.5 --frequency 0.5
@@ -74,10 +74,11 @@ def main():
     ap.add_argument("--gen", type=int, default=24, help="tokens per run")
     args = ap.parse_args()
     assert args.top_k <= 20, "the host reference needs the row's top-20 logprobs"
-    # Tree verification (Q27_SPEC_PATHS > 1) runs its attention on CUDA cores, decode and chains on tensor cores: another
-    # summation order, so a few logits differ in the last bits and now and then a draw too (greedy alike). Both on CUDA
-    # cores here, where the rows are the decode rows bit for bit.
-    if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1:
+    # Tree verification (Q27_SPEC_PATHS > 1; best-first trees, the default with DSpine unless Q27_DETERMINISTIC=1) sums
+    # its attention in another order than decode, so a few logits differ in the last bits and now and then a draw too
+    # (greedy alike). Both on CUDA cores here, where the rows are the decode rows bit for bit.
+    determ = os.environ.get("Q27_DETERMINISTIC", "0") not in ("", "0")
+    if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1 or (not determ and os.environ.get("Q27_SPEC_TREE") != "0"):
         os.environ.setdefault("QJET_ATTN_TC", "0")
 
     import numpy as np

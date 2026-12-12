@@ -1539,7 +1539,8 @@ template <class M, class KV, bool kBatch = false, bool kWide = false>
 __global__ void __launch_bounds__((kWide ? kT8WideWarps : kT8Grp) * 32 + kT8Prod<kWide>, 1) attention_tc8_kernel(const float* q, const int32_t* pos_dev, int T,
                                                                           const KPlane<KV>* kc, const VPlane<KV>* vc,
                                                                           const int32_t* page_table, int splits,
-                                                                          DecPartial part, SeqLanes lanes) {
+                                                                          DecPartial part, SeqLanes lanes,
+                                                                          const SpecTree* tree) {
   static_assert(kKvFp8<KV> || kKvFp4<KV> || kKvMix<KV>, "FP8, NVFP4 or K FP8 + V NVFP4 KV");
   pdl_trigger();
   if constexpr (kBatch) {
@@ -1683,7 +1684,11 @@ __global__ void __launch_bounds__((kWide ? kT8WideWarps : kT8Grp) * 32 + kT8Prod
     const int kta = row_kt(ra), ktb = row_kt(rb);
     // (a batched lane with fewer rows than the launch's: its tiles past them compute nothing)
     const int ktile = tile * kT8Rows < nrows ? row_kt(min(tile * kT8Rows + kT8Rows - 1, nrows - 1)) : 0;
-    const int kmin = row_kt(tile * kT8Rows);  // chunks below it need no mask
+    // A tree verify (one sequence): row t sees the committed keys and its path's rows (SpecTree::anc; the path's nodes
+    // have lower indices, so the chain's bound still holds); chunks from pos0 on are masked by the path.
+    const uint32_t anca = tree && ra < nrows ? tree->anc[ra / kGqa<M>] : ~0u;
+    const uint32_t ancb = tree && rb < nrows ? tree->anc[rb / kGqa<M>] : ~0u;
+    const int kmin = tree ? pos0 : row_kt(tile * kT8Rows);  // chunks below it need no mask
     uint32_t qa[M::kHeadDim / 32][4];
     float sq[2];
     {
@@ -1756,7 +1761,8 @@ __global__ void __launch_bounds__((kWide ? kT8WideWarps : kT8Grp) * 32 + kT8Prod
           for (int e = 0; e < 4; e++) {
             sc[n][e] *= sq[e / 2];
             const int key = c * kTcChunk + (kGrp ? gw : n) * 8 + c2 + (e & 1);
-            if (diag && key >= (e < 2 ? kta : ktb)) sc[n][e] = -INFINITY;
+            if (diag && (key >= (e < 2 ? kta : ktb) || (key >= pos0 && !((e < 2 ? anca : ancb) >> (key - pos0) & 1u))))
+              sc[n][e] = -INFINITY;
             mx[e / 2] = fmaxf(mx[e / 2], sc[n][e]);
           }
 #pragma unroll
@@ -2156,7 +2162,8 @@ void attention_decode(const float* q, const float* qg, int ldq, int T, const int
   const bool tc_on = !qjet_env("QJET_ATTN_TC") || atoi(qjet_env("QJET_ATTN_TC")) != 0;
   // (FP8 MMAs with FP8 / NVFP4 KV, tc_f8: chains of up to 16 rows)
   // (BF16 KV, or FP8 KV with QJET_ATTN_TC_F8=0: 9..16 rows, DSpine's verify, in two launches of attention_tc_kernel)
-  const bool tc = tc_on && !tree && T <= kT8MaxT;
+  // (trees: on the FP8 MMAs with their path masks, SpecTree::anc; BF16 KV trees on CUDA cores)
+  const bool tc = tc_on && T <= kT8MaxT && (!tree || tc_f8<M>(kv_type));
   const int tc_splits = qjet_env("QJET_ATTN_TC_SPLITS") ? atoi(qjet_env("QJET_ATTN_TC_SPLITS"))
                                                      : std::max(1, g_attn_sms / M::kKvHeads);
   const int splits = std::min(kDecodeMaxSplits,
@@ -2183,27 +2190,27 @@ void attention_decode(const float* q, const float* qg, int ldq, int T, const int
       if (kv_type == KvType::FP8_NVFP4 && tc8_warps<M>(T) > kT8Grp)
         launch_pdl(attention_tc8_kernel<M, MixKv, false, true>, grid, block8, kT8Smem<M, MixKv>, s, q, pos_dev, T,
                    static_cast<const uint8_t*>(kv.k), static_cast<const Fp4Kv*>(kv.v), page_table, splits, part,
-                   SeqLanes{});
+                   SeqLanes{}, tree);
       else if (kv_type == KvType::FP8_NVFP4)
         launch_pdl(attention_tc8_kernel<M, MixKv>, grid, block8, kT8Smem<M, MixKv>, s, q, pos_dev, T,
                    static_cast<const uint8_t*>(kv.k), static_cast<const Fp4Kv*>(kv.v), page_table, splits, part,
-                   SeqLanes{});
+                   SeqLanes{}, tree);
       else if (kv_type == KvType::NVFP4 && tc8_warps<M>(T) > kT8Grp)
         launch_pdl(attention_tc8_kernel<M, Fp4Kv, false, true>, grid, block8, kT8Smem<M, Fp4Kv>, s, q, pos_dev, T,
                    static_cast<const Fp4Kv*>(kv.k), static_cast<const Fp4Kv*>(kv.v), page_table, splits, part,
-                   SeqLanes{});
+                   SeqLanes{}, tree);
       else if (kv_type == KvType::FP8 && tc8_warps<M>(T) > kT8Grp)
         launch_pdl(attention_tc8_kernel<M, uint8_t, false, true>, grid, block8, kT8Smem<M, uint8_t>, s, q, pos_dev, T,
                    static_cast<const uint8_t*>(kv.k), static_cast<const uint8_t*>(kv.v), page_table, splits, part,
-                   SeqLanes{});
+                   SeqLanes{}, tree);
       else if (kv_type == KvType::NVFP4)
         launch_pdl(attention_tc8_kernel<M, Fp4Kv>, grid, block8, kT8Smem<M, Fp4Kv>, s, q, pos_dev, T,
                    static_cast<const Fp4Kv*>(kv.k), static_cast<const Fp4Kv*>(kv.v), page_table, splits, part,
-                   SeqLanes{});
+                   SeqLanes{}, tree);
       else
         launch_pdl(attention_tc8_kernel<M, uint8_t>, grid, block8, kT8Smem<M, uint8_t>, s, q, pos_dev, T,
                    static_cast<const uint8_t*>(kv.k), static_cast<const uint8_t*>(kv.v), page_table, splits, part,
-                   SeqLanes{});
+                   SeqLanes{}, tree);
     } else {
     // Rows t0 .. t0 + n - 1 (at most 8: the launch bounds); more rows take two launches.
     for (int t0 = 0; t0 < T; t0 += kTcMaxT) {
@@ -2246,7 +2253,8 @@ void attention_decode(const float* q, const float* qg, int ldq, int T, const int
                prefetch, part, tree);
   Q27_CUDA(cudaGetLastError());
   launch_pdl(attention_combine_kernel<M, false>, dim3(unsigned(rows)), dim3(M::kHeadDim), 0, s, qg, ldq, pos_dev, splits,
-             min_keys, tc ? kTcChunk : 0, part, out, q8, in_scale, tree, SeqLanes{});
+             min_keys, tc ? kTcChunk : 0, part, out, q8, in_scale, tc ? nullptr : tree, SeqLanes{});  // (tc: a row's keys
+  // end below pos0 + t + 1 for chains and trees alike)
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -2318,27 +2326,27 @@ void attention_decode_lanes(const float* q, const float* qg, int ldq, const SeqL
     if (wide && kv_type == KvType::FP8_NVFP4)
       launch_pdl(attention_tc8_kernel<M, MixKv, true, true>, grid, block8, kT8Smem<M, MixKv>, s, q, lanes.pos, T,
                  static_cast<const uint8_t*>(kv.k), static_cast<const Fp4Kv*>(kv.v), lanes.page_table[0], splits, part,
-                 lanes);
+                 lanes, static_cast<const SpecTree*>(nullptr));
     else if (kv_type == KvType::FP8_NVFP4)
       launch_pdl(attention_tc8_kernel<M, MixKv, true>, grid, block8, kT8Smem<M, MixKv>, s, q, lanes.pos, T,
                  static_cast<const uint8_t*>(kv.k), static_cast<const Fp4Kv*>(kv.v), lanes.page_table[0], splits, part,
-                 lanes);
+                 lanes, static_cast<const SpecTree*>(nullptr));
     else if (wide && kv_type == KvType::NVFP4)
       launch_pdl(attention_tc8_kernel<M, Fp4Kv, true, true>, grid, block8, kT8Smem<M, Fp4Kv>, s, q, lanes.pos, T,
                  static_cast<const Fp4Kv*>(kv.k), static_cast<const Fp4Kv*>(kv.v), lanes.page_table[0], splits, part,
-                 lanes);
+                 lanes, static_cast<const SpecTree*>(nullptr));
     else if (wide)
       launch_pdl(attention_tc8_kernel<M, uint8_t, true, true>, grid, block8, kT8Smem<M, uint8_t>, s, q, lanes.pos, T,
                  static_cast<const uint8_t*>(kv.k), static_cast<const uint8_t*>(kv.v), lanes.page_table[0], splits,
-                 part, lanes);
+                 part, lanes, static_cast<const SpecTree*>(nullptr));
     else if (kv_type == KvType::NVFP4)
       launch_pdl(attention_tc8_kernel<M, Fp4Kv, true>, grid, block8, kT8Smem<M, Fp4Kv>, s, q, lanes.pos, T,
                  static_cast<const Fp4Kv*>(kv.k), static_cast<const Fp4Kv*>(kv.v), lanes.page_table[0], splits, part,
-                 lanes);
+                 lanes, static_cast<const SpecTree*>(nullptr));
     else
       launch_pdl(attention_tc8_kernel<M, uint8_t, true>, grid, block8, kT8Smem<M, uint8_t>, s, q, lanes.pos, T,
                  static_cast<const uint8_t*>(kv.k), static_cast<const uint8_t*>(kv.v), lanes.page_table[0], splits,
-                 part, lanes);
+                 part, lanes, static_cast<const SpecTree*>(nullptr));
   } else {
     for (int z = 0; z < lanes.n; z++)
       Q27_CHECK(lanes.lr.rows(z) == T && T <= kTcMaxT, "attention_decode_lanes: lanes of different rows need FP8 MMAs");

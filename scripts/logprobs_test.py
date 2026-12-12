@@ -59,9 +59,11 @@ def main():
     ap.add_argument("--weights", default="nvidia", help="weight profile: nvidia | gdnfp4 | quasar | a model directory")
     args = ap.parse_args()
     os.environ.setdefault("QJET_SKINNY_EXACT", "1")
-    # Tree verification (Q27_SPEC_PATHS > 1) runs its attention on CUDA cores, decode and chains on tensor cores: a
-    # different summation order, which W4A4 carries to visibly different distributions. Both on CUDA cores here.
-    if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1:
+    # Tree verification (Q27_SPEC_PATHS > 1; best-first trees, the default with DSpine unless Q27_DETERMINISTIC=1) sums
+    # its attention in another order than decode, which W4A4 carries to visibly different distributions. Both on CUDA
+    # cores here.
+    determ = os.environ.get("Q27_DETERMINISTIC", "0") not in ("", "0")
+    if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1 or (not determ and os.environ.get("Q27_SPEC_TREE") != "0"):
         os.environ.setdefault("QJET_ATTN_TC", "0")
     os.environ.setdefault("MAX_SEQS", "2")  # (a parking area)
 

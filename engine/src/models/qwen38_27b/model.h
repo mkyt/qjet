@@ -123,7 +123,7 @@ class Model {
   void spec_set_draft_rows(int rows) { spec_draft_rows_ = rows; }
   bool has_draft() const { return draft_ != nullptr; }
   int spec_block() const { return draft_ ? draft_->block() : 0; }
-  int last_step_block() const { return last_block_; }  // rows of the block the last spec_step returned (adaptive width)
+  int last_step_block() const { return last_block_; }  // verify rows of the last spec_step (adaptive width, tree rows)
   // Rows of lane z's block in the last spec_step_lanes / spec_draft_lanes.
   int last_lane_block(int z) const { return z >= 0 && z < blr_.n ? blr_.rows(z) : 0; }
   int last_lane_draft(int z) const { return z >= 0 && z < bdlr_.n ? bdlr_.rows(z) : 0; }  // (its draft rows)
@@ -243,7 +243,9 @@ class Model {
   void spec_flush();  // replays the last verify's commits into the GDN / conv states
   void set_sbuf(int b);  // host side of the GDN state buffer switch
   int spec_block_of(const SpecSampling& smp) const { return smp.block > 0 ? smp.block : draft_->block(); }
-  int spec_rows(const SpecSampling& smp) const { return 1 + (spec_block_of(smp) - 1) * std::max(1, smp.paths); }
+  int spec_rows(const SpecSampling& smp) const {
+    return smp.tree > 0 ? smp.tree : 1 + (spec_block_of(smp) - 1) * std::max(1, smp.paths);
+  }
   GdnSpec gdn_spec(int gdn_layer) const;
   bool fused(int T) const;
   bf16* cap_for(int layer) const;
@@ -594,6 +596,7 @@ class Model {
   Lookup lookup_{};           // Q27_LOOKUP (default off), Q27_LOOKUP_MIN, Q27_LOOKUP_AGREE
   int64_t stat_steps_ = 0, stat_lookup_ = 0, stat_tokens_ = 0;
   int spec_paths_ = 1;        // Q27_SPEC_PATHS: draft walks merged into the verify tree (1: chain)
+  int tree_rows_ = 0;         // Q27_SPEC_TREE: rows of a best-first verify tree (0: off), SpecSampling::tree
   // Adaptive verify width (Q27_SPEC_ADAPT*): a single sequence's block between adapt_low_ and the draft's block.
   bool adapt_on_ = false;
   int last_block_ = 0;

@@ -186,6 +186,22 @@ gate without an explicit decision, recorded below with its numbers.
   accept 4 to 23% more tokens per step but the step grows from 14.1 to 15.7 (2 paths) and about 20 ms (4 paths):
   with sampling, 2 paths were +4% on code, +6% on prose and -4% on JSON, about break-even. Kept as
   `Q27_SPEC_PATHS`.
+- **Best-first verify trees (`Q27_SPEC_TREE`): the default with DSpine.** The trie above copies whole low-probability walks. A best-first tree
+  adds one node at a time, the drafted continuation of highest path probability over the draft's 16 x 16 candidate
+  tables, so 16 rows hold the likely branches near the root and the argmax chain deeper. Offline, on recorded steps
+  (the target's tokens do not depend on the draft, so any tree can be scored on them), 16 tree rows accepted 1.15
+  times DFlash2's 8-row chain and 1.25 to 1.28 times DSpine's 8-row chain. Two pieces make it cheap: the GDN
+  recurrence runs the nodes depth first with the largest child last, so at most 3 states are kept in registers for
+  16 nodes; and the attention runs on the tensor-core (FP8 MMA) kernel with a bit mask of each row's path, instead of
+  the CUDA-core tree kernel, whose cost grows with the context (at 1K tokens, 1.27 against 0.41 ms per verify). The
+  tree's step is then 1 to 2% longer than a 16-row chain. Measured with DSpine (gdnfp4, NVFP4 KV, 400 W): +8.6% /
+  +8.1% tokens/s (greedy / temperature 1) against the adaptive chain over six prompts, +7.6% / +12% at a 16K context;
+  12 rows lose on structured output (too shallow). A tree's rows are not bit-identical to decode rows (the keys of
+  its path sit at other positions in the attention's chunks), so speculative greedy output no longer equals plain
+  greedy output token for token; the distribution is unchanged (the accept step takes the target's own draws). The
+  default takes the speed: other engines do not promise bit-identical output across drafts, batches or speculative
+  decoding either, and the same settings, seed and concurrency still give the same tokens. The `deterministic`
+  setting (`Q27_DETERMINISTIC=1`) keeps chains for those who need every request bit-identical to plain decoding.
 - **Lookup drafting: not the default.** On a prompt that rewrites a file, DFlash2 alone already accepted 7.91 of 8
   (it sees the context through the target's hidden states); on JSON, lookup followed repeated keys and lowered
   acceptance from 6.24 to about 6.0. Kept as `Q27_LOOKUP`.
@@ -209,7 +225,8 @@ gate without an explicit decision, recorded below with its numbers.
   at position i is argmax over the row's candidates of p / E, with E ~ Exp(1) from a hash of (seed, i, token id) (the
   exponential race, equivalent to the Gumbel-max trick), and a draft token is accepted when it equals that draw. The
   draws no longer depend on the drafts, so a seed gives the same tokens with any drafter, depth, batch and
-  preemption, and still exactly the target's distribution. The server derives the 63-bit key from the request's
+  preemption, and still exactly the target's distribution. (Since the best-first trees, this holds with chains, the
+  `deterministic` setting: a tree's rows round differently from decode rows, see "Best-first verify trees".) The server derives the 63-bit key from the request's
   `seed` (a random one without).
 - **Cost: within the noise.** Rejection sampling accepts a sampled draft token x with probability
   min(1, p(x) / q(x)), the most any rule can; a fixed target draw accepts an independently drawn draft only with

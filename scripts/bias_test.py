@@ -54,9 +54,11 @@ def main():
     ap.add_argument("--weights", default="nvidia", help="weight profile: nvidia | gdnfp4 | quasar | a model directory")
     args = ap.parse_args()
     os.environ.setdefault("QJET_SKINNY_EXACT", "1")
-    # Tree verification (Q27_SPEC_PATHS > 1) runs its attention on CUDA cores, decode and chains on tensor cores: a
-    # different summation order, which W4A4 carries to visibly different distributions. Both on CUDA cores here.
-    if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1:
+    # Tree verification (Q27_SPEC_PATHS > 1; best-first trees, the default with DSpine unless Q27_DETERMINISTIC=1) sums
+    # its attention in another order than decode, which W4A4 carries to visibly different distributions. Both on CUDA
+    # cores here.
+    determ = os.environ.get("Q27_DETERMINISTIC", "0") not in ("", "0")
+    if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1 or (not determ and os.environ.get("Q27_SPEC_TREE") != "0"):
         os.environ.setdefault("QJET_ATTN_TC", "0")
     os.environ.setdefault("MAX_SEQS", "4")  # (parking areas, batched steps)
 
@@ -203,41 +205,46 @@ def main():
            f"logprobs: banned token {first} not among the top 20; with -5 its logprob {lp0:.3f} -> "
            f"{lp5 if lp5 is None else round(lp5, 3)} (expected {want:.3f}; next token {t5})")
 
-    # batch: biased and unbiased lanes = alone
-    # (the last lane: min_tokens 40 with EOS favoured: its EOS at token 40, as alone)
-    seqs = [(chat(PROMPTS["list"]), biases["list"][1], 0), (chat("Write a haiku about rain."), {}, 0),
-            (chat(PROMPTS["ja"]), biases["ja"][1], 0), (chat("Say hello."), up, 40)]
-    n = 96
-    alone = [spec(i, b, n, eos_before=len(i) + m if m else 0)[0] for i, b, m in seqs]
-    eng.reset()
-    outs, where = [], []
-    for i, (ids, b, m) in enumerate(seqs):
-        if i:
-            where[-1] = eng.seq_park()
-        eng.bias_set(b, len(ids) + m if m else 0)
-        eng.prefix_begin(ids, spec=True)
-        outs.append([eng.spec_begin(ids, 0.0, 1, 1.0, seed=1, uniform=0.5, biased=bool(b))])
-        where.append(None)
-    rng = random.Random(5)
-    batched = 0
-    while any(len(o) < n for o in outs):
-        live = [i for i in range(len(seqs)) if len(outs[i]) < n and not any(t in eos for t in outs[i])]
-        if len(live) < 2:
-            break
-        lanes = rng.sample(live, rng.randint(2, len(live)))
-        for i, toks in zip(lanes, eng.spec_step_lanes([where[i] for i in lanes])):
-            outs[i] += toks
-        batched += 1
-    for i, ((ids, b, m), a) in enumerate(zip(seqs, alone)):
-        k = min(len(a), len(outs[i]), n)
-        if m:
-            k = min(len(a), len(outs[i]))
-            report(k == m + 1 and a[:k] == outs[i][:k] and a[m] in eos, f"batch lane {i} (min_tokens {m}): "
-                   f"{len(outs[i])} tokens, the end at {[j for j, t in enumerate(outs[i]) if t in eos][:1]}, as alone "
-                   f"{a[:k] == outs[i][:k]} ({batched} batched steps)")
-            continue
-        report(k > 0 and a[:k] == outs[i][:k], f"batch lane {i} ({'biased' if b else 'free'}): {k} tokens "
-               + ("the same" if a[:k] == outs[i][:k] else "differ") + f" ({batched} batched steps)")
+    # batch: biased and unbiased lanes = alone. Batched steps always run their attention on tensor cores: with
+    # QJET_ATTN_TC=0 (set above for trees) the lanes would be compared with rows of another kernel.
+    if os.environ.get("QJET_ATTN_TC") == "0":
+        print("skip batch lanes: QJET_ATTN_TC=0 (batched steps run their attention on tensor cores)", flush=True)
+    else:
+        # (the last lane: min_tokens 40 with EOS favoured: its EOS at token 40, as alone)
+        seqs = [(chat(PROMPTS["list"]), biases["list"][1], 0), (chat("Write a haiku about rain."), {}, 0),
+                (chat(PROMPTS["ja"]), biases["ja"][1], 0), (chat("Say hello."), up, 40)]
+        n = 96
+        alone = [spec(i, b, n, eos_before=len(i) + m if m else 0)[0] for i, b, m in seqs]
+        eng.reset()
+        outs, where = [], []
+        for i, (ids, b, m) in enumerate(seqs):
+            if i:
+                where[-1] = eng.seq_park()
+            eng.bias_set(b, len(ids) + m if m else 0)
+            eng.prefix_begin(ids, spec=True)
+            outs.append([eng.spec_begin(ids, 0.0, 1, 1.0, seed=1, uniform=0.5, biased=bool(b))])
+            where.append(None)
+        rng = random.Random(5)
+        batched = 0
+        while any(len(o) < n for o in outs):
+            live = [i for i in range(len(seqs)) if len(outs[i]) < n and not any(t in eos for t in outs[i])]
+            if len(live) < 2:
+                break
+            lanes = rng.sample(live, rng.randint(2, len(live)))
+            for i, toks in zip(lanes, eng.spec_step_lanes([where[i] for i in lanes])):
+                outs[i] += toks
+            batched += 1
+        for i, ((ids, b, m), a) in enumerate(zip(seqs, alone)):
+            k = min(len(a), len(outs[i]), n)
+            if m:
+                k = min(len(a), len(outs[i]))
+                report(k == m + 1 and a[:k] == outs[i][:k] and a[m] in eos, f"batch lane {i} (min_tokens {m}): "
+                       f"{len(outs[i])} tokens, the end at {[j for j, t in enumerate(outs[i]) if t in eos][:1]}, "
+                       f"as alone "
+                       f"{a[:k] == outs[i][:k]} ({batched} batched steps)")
+                continue
+            report(k > 0 and a[:k] == outs[i][:k], f"batch lane {i} ({'biased' if b else 'free'}): {k} tokens "
+                   + ("the same" if a[:k] == outs[i][:k] else "differ") + f" ({batched} batched steps)")
     eng.close()
     sys.exit(0 if ok else 1)
 

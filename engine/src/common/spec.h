@@ -15,12 +15,18 @@ constexpr int kSpecBlock = 16;  // the longest draft block: the anchor and up to
 constexpr int kSpecSelK = 16;  // selector candidates per position
 constexpr int kTreeMax = 32;   // verify rows: nodes of the draft tree (node 0 is the anchor)
 constexpr int kTreePaths = 4;  // root-to-leaf paths (draft walks)
+constexpr int kTreeSnaps = 3;  // GDN states a tree verify keeps for later branches (SpecTree::op)
+constexpr int kBestFirstMax = 16;  // rows of a best-first tree (Q27_SPEC_TREE): its schedule needs <= kTreeSnaps
 static_assert(kSpecBlock == kLogprobTokens, "Logprobs holds one step's tokens");
 
 // The draft tree of a step (written by the selector, read by the verify, accept and commit kernels).
-// K walks through the selector's lattice are merged into a trie: node i has token tok[i] at depth
-// depth[i] (the anchor: 0), and path[i][0..depth[i]] are the nodes from the root to it. The verify
-// computes every node as if its path were decoded alone. A chain is the tree of one walk.
+// K walks through the selector's lattice merged into a trie, or a best-first tree (SpecSampling::tree): node i has
+// token tok[i] at depth depth[i] (the anchor: 0), and path[i][0..depth[i]] are the nodes from the root to it; a parent
+// has a lower index than its children. The verify computes every node as if its path were decoded alone. A chain is
+// the tree of one walk.
+// The GDN recurrence of a tree verify runs the nodes in the order ord[0..n) (depth first, the largest subtree of a
+// node last) with op[q]: kOpPeek / kOpPop: before node ord[q], the state is the last saved one (kept / dropped);
+// kOpPush: after it, its state is saved. At most kTreeSnaps states are saved at once (tree_schedule).
 struct SpecTree {
   int32_t n;                              // nodes (rows used of the kTreeMax verify rows)
   int32_t npaths;                         // walks (root-to-leaf paths; duplicates merged)
@@ -30,10 +36,14 @@ struct SpecTree {
   int8_t owner[kTreeMax];                 // the path that writes the node's GDN result (-1: none)
   int8_t leaf[kTreePaths];                // last node of each path
   int8_t cidx[kTreeMax];                  // index of tok[i] among the candidates at its depth (root: 0)
-  int8_t ndraws[kTreeMax];                // draws made from the node (one per walk through it)
-  int8_t draws[kTreeMax][kTreePaths];     // their child nodes, in draw order (duplicates repeat)
+  int8_t ndraws[kTreeMax];                // draws made from the node (one per walk through it; best-first: children)
+  int8_t draws[kTreeMax][kSpecSelK];      // their child nodes, in draw order (duplicates repeat)
+  int8_t ord[kTreeMax];                   // GDN schedule (see above)
+  int8_t op[kTreeMax];
+  uint32_t anc[kTreeMax];                 // bit j: node j is on node i's path (itself included); tensor-core attention
   float q[kTreeMax][kSpecSelK];           // the distribution the node's draws came from
 };
+constexpr int8_t kOpPeek = 1, kOpPop = 2, kOpPush = 4;
 
 // Sampling of the request (the same distribution as the non-speculative sampler).
 struct SpecSampling {
@@ -41,6 +51,9 @@ struct SpecSampling {
   int top_k = 20;
   float top_p = 1.f;
   int paths = 1;            // draft walks merged into the tree (1: a chain)
+  // Best-first tree (Q27_SPEC_TREE): the verify rows (anchor and nodes) of a tree grown from the draft's lattice by
+  // path probability (0: off; then paths decides). Single sequences only (batched lanes and masked steps: chains).
+  int tree = 0;
   // stop[0..1]: end-of-sequence ids: an accepted one ends the step as its last token (not fed). stop[2]: a token that
   // also ends the step as its last one (the next step's anchor; -1: none): the end of the reasoning while the host
   // waits for it (a forced tool call or a grammar follows it, see Model::spec_begin).
@@ -74,7 +87,7 @@ struct SpecSampling {
   uint8_t lane_seen = 0;
   bool penalized() const { return pen.presence != 0.f || pen.frequency != 0.f; }
   bool same(const SpecSampling& o) const {  // (the settings a captured step depends on)
-    return temperature == o.temperature && top_k == o.top_k && top_p == o.top_p && paths == o.paths &&
+    return temperature == o.temperature && top_k == o.top_k && top_p == o.top_p && paths == o.paths && tree == o.tree &&
            min_p == o.min_p && pen.presence == o.pen.presence && pen.frequency == o.pen.frequency &&
            logprobs == o.logprobs && masked == o.masked && stop[2] == o.stop[2] && biased == o.biased &&
            ignore_eos == o.ignore_eos && block == o.block;

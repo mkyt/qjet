@@ -272,9 +272,12 @@ from an anchor and verifies all 8 rows in one forward of the target.
   (`bench/draft-vocab/vocab-128k.txt`), counted from the model's own outputs in Japanese, English and code
   (`tools/draft_vocab.py`). A token outside it can never be proposed, which only lowers acceptance; the output
   distribution is unchanged.
-- **Chain, not tree.** Trees of 2 or 4 paths accept 4 to 23% more tokens per step but make the step that much
-  longer; lookup drafting (copying from the prompt) adds nothing to an 8-row chain. Both exist behind switches
-  (`Q27_SPEC_PATHS`, `Q27_LOOKUP`); see [decisions.md](decisions.md#speculative-decoding).
+- **Best-first trees for a request alone (DSpine), chains in batches.** Tries of 2 or 4 paths accept 4 to 23% more
+  tokens per step but make the step that much longer (`Q27_SPEC_PATHS`). A best-first tree (`Q27_SPEC_TREE`, 16 rows by
+  default with DSpine and FP8 / NVFP4 KV) grows its rows from the draft's candidate tables by path probability and
+  runs its attention on tensor cores with a per-row path mask: about 8% faster than the adaptive chain. The
+  `deterministic` setting keeps chains (bit-identical to plain decoding). Lookup drafting (copying from the prompt) adds
+  nothing to an 8-row chain (`Q27_LOOKUP`); see [decisions.md](decisions.md#speculative-decoding).
 - **GDN without state copies.** Verifying 8 rows of a recurrent layer usually needs the state after each row
   (8 state copies per request, 0.9 GiB with DFlash2 in other engines). Here the verify step reads the committed
   state and writes nothing. It saves the small per-token inputs of the recurrence (k, v, beta, g; a few KB per
@@ -286,8 +289,11 @@ from an anchor and verifies all 8 rows in one forward of the target.
   draw from the row's distribution. A draft token is accepted when it equals the target's own draw at its position,
   so the output has the target's distribution exactly (chi-square tests in `scripts/spec_sampling_test.py`) and, for
   a seed, is the same tokens as plain decoding, whatever the drafter, the draft depth, the batch or a preemption
-  ([decisions.md](decisions.md#sampling)). With greedy decoding, speculative and plain decoding give identical tokens
+  ([decisions.md](decisions.md#sampling)), as long as every row is computed as a decode row: chains (with the
+  `deterministic` setting, or `Q27_SPEC_TREE=0`). With greedy decoding, chains and plain decoding give identical tokens
   (`scripts/bench_spec.py --check-greedy`), with the default settings since v0.6.2 (the skinny GEMMs' split above).
+  The default best-first tree of a request decoding alone sums its attention in another order (its path's keys are
+  not contiguous), so its tokens can differ from plain decoding's after a while; the distribution is the same.
 - **Penalties on the device.** Presence and frequency penalties count each sequence's output tokens in a
   vocabulary-sized array on the device (1 MiB per sequence), updated by the accept step itself, so pipelined
   steps need no host round trip. A verify row also counts the draft tokens on its own path, so every row sees the
@@ -569,9 +575,11 @@ and computes plainly.
 
   One caveat: the skinny GEMM splits K differently for one row than for several (it is faster), so a decode row
   and a verify row of the same token can differ in the last bit. Tests that compare across row counts set
-  `QJET_SKINNY_EXACT=1`; the verify rows of a step and the rows of a batch always use the same split. Likewise tree
-  verification (`Q27_SPEC_PATHS` > 1) runs its attention on CUDA cores while decode and chains use tensor cores, so
-  the tests set `QJET_ATTN_TC=0` for trees; with it, greedy trees match plain decoding and the chi-square tests pass.
+  `QJET_SKINNY_EXACT=1`; the verify rows of a step and the rows of a batch always use the same split. Likewise a
+  tree verify (`Q27_SPEC_PATHS` > 1, `Q27_SPEC_TREE`) sums each row's attention in another order than decode (its
+  path's keys are not contiguous), so the tests set `QJET_ATTN_TC=0` for trees: then a tree's rows and decode both
+  run on CUDA cores, greedy trees match plain decoding and the chi-square tests pass (batched steps, always on tensor
+  cores, are then not compared).
 - **Speculative sampling** (`scripts/spec_sampling_test.py`): for each of many seeds, speculative and plain decoding
   must give the same tokens, and the first token's frequencies over the seeds must match draws from the row's own
   probabilities (chi-square test).
