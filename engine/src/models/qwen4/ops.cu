@@ -2211,7 +2211,7 @@ void qsa_select_t(const float* q, const void* pooled, const Rows& R, int L, int3
   if (T == 0) return;
   const int64_t stride = L / M::kGroup + 1;  // floats per row (the groups of the longest row, and one)
   const int rows = int(std::max<int64_t>(1, std::min<int64_t>(T, int64_t(kSelWsBytes) / (stride * 4))));
-  if (R.kmax() <= kAttnSplitMax && T <= rows) {  // few tokens: the scores by many CTAs, then the selections
+  if ((R.kmax() <= kAttnSplitMax || R.steps) && T <= rows) {  // few tokens: the scores by many CTAs, then the selections
     launch_pdl(qsa_score_kernel<PF>, dim3(unsigned((L / M::kGroup + 63) / 64), unsigned(T)), dim3(256), 0, s, q,
                pooled, R, ws, stride);
     launch_pdl(qsa_select_kernel<PF>, dim3(T), dim3(kSelThreads), 0, s, q, pooled, 0, R, sel, nsel, ws, stride, true);
@@ -2241,7 +2241,7 @@ void qsa_attention(const float* q, const float* qg, int ldg, const uint8_t* kc, 
                    cudaStream_t s) {
   const int T = R.rows();
   if (T == 0) return;
-  const int splits = R.kmax() <= kAttnSplitMax ? kAttnSplits : 1;  // (as each lane alone)
+  const int splits = R.kmax() <= kAttnSplitMax || R.steps ? kAttnSplits : 1;  // (as each lane alone)
   if (splits > 1) {
     kv_dispatch(kv, [&](auto KF, auto VF) {
       auto kernel = sel ? qsa_attn_split_kernel<KF, VF, false> : qsa_attn_split_kernel<KF, VF, true>;
@@ -3195,7 +3195,7 @@ __global__ void spec_chain_accept_lanes_kernel(const float* tv, const int32_t* t
 void spec_chain_accept(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts, int D,
                        float temperature, float top_p, float min_p, uint64_t seed, int64_t pos0, int32_t* out,
                        cudaStream_t s) {
-  Q27_CHECK(K >= 1 && K <= 64 && ld >= K && D >= 0 && D < 16, "spec_chain_accept: K 1..64, D 0..15");
+  Q27_CHECK(K >= 1 && K <= 64 && ld >= K && D >= 0 && D < 32, "spec_chain_accept: K 1..64, D 0..31");
   spec_chain_accept_kernel<<<1, 32, 0, s>>>(tv, ti, K, ld, drafts, D, temperature, top_p, min_p, seed, pos0, out);
   Q27_CUDA(cudaGetLastError());
 }

@@ -62,7 +62,9 @@ class Qwen4Model {
   // k) replays the n tokens into the other copy first. The KV, the indexer's keys and the pooled groups past the
   // committed position are rewritten by the next forward (a pooled group is recomputed whenever it becomes
   // complete). One CUDA graph per (k, topk, copy) and per (n, copy).
-  static constexpr int kSpecMax = 16;
+  // (32: a DFlash 2 step's 1 + 7 rows and a lookup extension's continuation, QWEN4_SPEC_EXTEND. A verify of more
+  // than 16 rows still computes every row as a decode step would: gemv linears, gg_moe_* experts, split attention)
+  static constexpr int kSpecMax = 32;
   void verify(const int32_t* ids, int k, int topk, int32_t* out_ids, float* out_logp);
   void commit(int n);
   int pending() const { return pending_; }
@@ -608,7 +610,7 @@ class Qwen4Model {
   bool adapt_fresh_ = false;        // the step launched ahead ran or captured a graph the first time
   int adapt_depth();                         // the next step's D (the policy above)
   void adapt_record(const int32_t* out, int m, double now, int D);  // a step's result into ad_ and T(D)
-  // QWEN4_SPEC_EXTEND (PM-37, the 27B engine's P3-41): a single sequence's drafted step that copies its context gets up
+  // QWEN4_SPEC_EXTEND (the 27B engine's P3-41): a single sequence's drafted step that copies its context gets up
   // to ext_max_ more verify rows after its drafts (kSpecMax rows in all): the prompt-lookup continuation of the latest
   // earlier occurrence (3..kExtMatchMax tokens) of the tokens ending at the anchor, past the drafts' positions. It is
   // still a chain, so the accept stays position-keyed on the target's draws (lossless). Host-side: an n-gram index
@@ -617,18 +619,24 @@ class Qwen4Model {
   static constexpr int kExtStartMatch = 8, kExtMinMatch = 3, kExtMatchMax = 16, kExtTabBits = 21;
   int ext_max_ = [] {
     const char* e = getenv("QWEN4_SPEC_EXTEND");
-    return e && *e ? std::max(0, atoi(e)) : 8;
+    return e && *e ? std::max(0, atoi(e)) : 24;
   }();
   int spec_ext_ = 0;                  // the launched step's continuation rows (after its spec_dd_ drafts)
   int verify_ext_ = 0;                // (verify_body: rows of h_io_[1 + k - 1 - ext ..] copied after the drafts)
   int32_t ext_tok_[kSpecMax] = {};    // their tokens
   bool ext_reach_ = false;            // the last step accepted all its rows
   int ext_prev_ = 0, ext_wait_ = 0, ext_fails_ = 0;  // the last step's rows; the back-off
+  // the next extended step's rows at most: kExtFirst, doubled after a step that accepted all of them, else kExtFirst
+  // again (wider rows cost more on the MoE: partial hits on 24 rows lost about 1.5% on JSON, where 8 rows gained)
+  static constexpr int kExtFirst = 8;
+  int ext_win_ = kExtFirst;
   std::vector<int32_t> ext_tab_[2];   // [2^kExtTabBits]: the 3- and 8-token keys' latest end in hist_ (-1: none)
   size_t ext_indexed_ = 0;            // hist_[0..ext_indexed_) indexed
   int ext_plan(int D);                // the next step's rows (ext_tok_) for D drafts
   void ext_result(int D, int E, int m);
-  void ext_reset() { ext_reach_ = false, ext_prev_ = ext_wait_ = ext_fails_ = 0, ext_indexed_ = 0; }
+  void ext_reset() {
+    ext_reach_ = false, ext_prev_ = ext_wait_ = ext_fails_ = 0, ext_indexed_ = 0, ext_win_ = kExtFirst;
+  }
   int spec_left_ = 0;            // tokens the steps may still output (max_new; INT32_MAX: no limit)
   float spec_temp_ = 0.f, spec_topp_ = 1.f, spec_minp_ = 0.f;  // the sampling of the spec steps
   int spec_topk_ = 64;
@@ -886,8 +894,10 @@ class Qwen4Model {
   size_t lin_ws_bytes_ = 0;
   // MoE
   static constexpr int kMoeVecMax = 16;
-  int moe_vec_max_ = kMoeVecMax;  // (a batched verify: kMaxBatchRows, every token as a decode step would)  // tokens up to which the routed experts run as gg_moe_* (= kSpecMax: a verify
-                                        // block computes every token as a decode step would)
+  // tokens up to which the routed experts run as gg_moe_* (every token as a decode step would): a verify block's rows,
+  // a batched verify's kMaxBatchRows
+  int moe_vec_max_ = kMoeVecMax;
+  bool rowwise() const { return lanes_on_ || spec_; }  // (a verify: every row as a decode step's arithmetic)
   float *rlog_ = nullptr, *ew_ = nullptr, *shg_ = nullptr, *sh_ = nullptr,
         *eg_ = nullptr, *eu_ = nullptr, *ey_ = nullptr;
   int32_t *eids_ = nullptr, *emap_ = nullptr, *eslot_ = nullptr;

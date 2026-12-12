@@ -148,6 +148,7 @@ struct Rows {
   const int* pos[kMaxLanes] = {};
   const int* pt[kMaxLanes] = {};
   Mrope mr[kMaxLanes] = {};
+  bool steps = false;  // every row as a decode step's (a verify): the few-token kernels whatever kmax()
   static Rows one(int T, const int* pos, const int* pt = nullptr, Mrope mr = {});
   int rows() const { return n ? r0[n - 1] + k[n - 1] : 0; }
   int kmax() const {

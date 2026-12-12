@@ -19,7 +19,7 @@ void Qwen4Model::spec_set_drafter(int kind, int D) {
   Q27_CHECK(kind >= kNoDraft && kind <= kDFlash, "spec_set_drafter: kind 0 (none), 1 (MTP) or 2 (DFlash 2)");
   if (kind == kMtp) {
     Q27_CHECK(mtp_, "spec_set_drafter: no MTP block loaded");
-    Q27_CHECK(D >= 1 && D < kSpecMax, "spec_set_drafter: MTP D 1..15");
+    Q27_CHECK(D >= 1 && D < kSpecMax, "spec_set_drafter: MTP D 1..kSpecMax - 1");
   } else if (kind == kDFlash) {
     Q27_CHECK(dflash_, "spec_set_drafter: no DFlash 2 drafter loaded");
     Q27_CHECK(D >= 1 && D <= DF::kDraft, "spec_set_drafter: DFlash 2 D 1..7");
@@ -155,7 +155,7 @@ int32_t Qwen4Model::spec_begin(const int32_t* ids, int n, const Sampling& smp, i
   std::fill(std::begin(adapt_hist_), std::end(adapt_hist_), 0);
   std::fill(std::begin(adapt_lh_), std::end(adapt_lh_), 0);
   ad_ = Adapt{}, adapt_last_sync_ = 0.0;  // (a new request: the prior depth estimate)
-  ext_reach_ = false, ext_prev_ = ext_wait_ = ext_fails_ = 0;
+  ext_reach_ = false, ext_prev_ = ext_wait_ = ext_fails_ = 0, ext_win_ = kExtFirst;
   mtp_keep_ = spec_kind_ == kMtp;
   smp_set(smp);
   const int32_t first = sample_next(ids, n);
@@ -226,7 +226,7 @@ int Qwen4Model::ext_plan(int D) {
     return 0;
   }
   if (!ext_reach_) return 0;
-  const int E = std::min({ext_max_, kSpecMax - 1 - D, max_tokens_ - pos_ - 1 - D});
+  const int E = std::min({ext_max_, ext_win_, kSpecMax - 1 - D, max_tokens_ - pos_ - 1 - D});
   if (E <= 0) return 0;
   constexpr int kKeys[2] = {kExtMinMatch, kExtStartMatch};
   constexpr uint32_t kMask = (1u << kExtTabBits) - 1;
@@ -274,6 +274,7 @@ void Qwen4Model::ext_result(int D, int E, int m) {
     }
   }
   ext_reach_ = m == D + E + 1;
+  if (E > 0) ext_win_ = ext_reach_ ? std::min(2 * ext_win_, int(kSpecMax)) : kExtFirst;  // (the next window)
   ext_prev_ = E;
 }
 

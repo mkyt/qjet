@@ -1354,7 +1354,7 @@ bool Qwen4Model::kv_ram_more() {
 
 void Qwen4Model::kvs_prepare(int T) {
   stage_on_ = false, kvs_pref_ = nullptr;
-  if (!kvs_cap_ || T <= kSpecMax || lanes_on_) return;
+  if (!kvs_cap_ || T <= kMoeVecMax || spec_ || lanes_on_) return;  // (few rows, a verify: no staging)
   kvs_host_.clear();
   for (size_t i = 0; i < pt_.size(); i++) {
     pt_stage_h_[i] = pt_[i];
@@ -1638,7 +1638,7 @@ void Qwen4Model::alloc_buffers() {
   idxk_ = dalloc_t<float>(size_t(C) * M::kIdxDim);
   idxq_ = dalloc_t<float>(size_t(C) * M::kIdxHeads * M::kIdxDim);
   idxqn_ = dalloc_t<float>(size_t(C) * M::kIdxHeads * M::kIdxDim);
-  attn_ws_ = static_cast<float*>(dalloc(qw4::qsa_attention_ws_bytes(C, nlanes_ > 1 ? vrows_ : 0)));
+  attn_ws_ = static_cast<float*>(dalloc(qw4::qsa_attention_ws_bytes(C, nlanes_ > 1 ? vrows_ : int(kSpecMax))));
   lin_ws_bytes_ = size_t(C) * 8 * 288 * 4;  // (the router's 8 K splits)
   lin_ws_[0] = static_cast<float*>(dalloc(lin_ws_bytes_));
   lin_ws_[1] = static_cast<float*>(dalloc(lin_ws_bytes_));
@@ -2017,7 +2017,7 @@ void Qwen4Model::configure() {
   const char* a = getenv("QWEN4_SPEC_ADAPT");
   adapt_on_ = !(a && *a && atoi(a) == 0);  // (host-side: the graphs stay)
   const char* e = getenv("QWEN4_SPEC_EXTEND");
-  ext_max_ = e && *e ? std::max(0, atoi(e)) : 8;
+  ext_max_ = e && *e ? std::max(0, atoi(e)) : 24;
 }
 
 void Qwen4Model::fork() {
@@ -2110,13 +2110,13 @@ void Qwen4Model::ple(const Layer& L, int T) {
     join();  // (ple_fetch)
   }
   // (a batched verify: gemv, every row as a single step's)
-  if (T > kTcRows && !lanes_on_) {  // (prefill: x as BF16 on tensor cores)
+  if (T > kTcRows && !rowwise()) {  // (prefill: x as BF16 on tensor cores)
     qw4::to_bf16(pemb_, kD, T, kD, xbf_, s_);
     gemm_bf16(T, kHD, kD, xbf_, L.ple_key, 1.f, nullptr, 0.f, pkey_, s_);
     gemm_bf16(T, kD, kD, xbf_, L.ple_value, 1.f, nullptr, 0.f, pval_, s_);
   } else {
-    qw4::linear_bf16w(pemb_, kD, L.ple_key, T, kHD, kD, pkey_, lin_ws_[0], lin_ws_bytes_, s_, lanes_on_);
-    qw4::linear_bf16w(pemb_, kD, L.ple_value, T, kD, kD, pval_, lin_ws_[0], lin_ws_bytes_, s_, lanes_on_);
+    qw4::linear_bf16w(pemb_, kD, L.ple_key, T, kHD, kD, pkey_, lin_ws_[0], lin_ws_bytes_, s_, rowwise());
+    qw4::linear_bf16w(pemb_, kD, L.ple_value, T, kD, kD, pval_, lin_ws_[0], lin_ws_bytes_, s_, rowwise());
   }
   float* keyn = xn_;
   float* query = conv_;
@@ -2197,12 +2197,13 @@ void Qwen4Model::qsa(const Layer& L, State& S, const int* pos, int T) {
     });
   else
     R = qw4::Rows::one(T, pos, pt_d_, vision_ ? mrope() : qw4::Mrope{});
+  R.steps = spec_;  // (a verify of more than 16 rows: still split attention, as decode steps)
   // The indexer and the selection on the side stream, beside the q / k / v GEMM.
   const bool select_all = lanes_on_ && lanes_select_all_;
   fork();
-  qw4::linear_bf16w(x_, kD, L.idx_k, T, M::kIdxDim, kD, idxk_, lin_ws_[1], lin_ws_bytes_, s2_, lanes_on_);
+  qw4::linear_bf16w(x_, kD, L.idx_k, T, M::kIdxDim, kD, idxk_, lin_ws_[1], lin_ws_bytes_, s2_, rowwise());
   if (!select_all)
-    qw4::linear_bf16w(x_, kD, L.idx_q, T, IQ, kD, idxq_, lin_ws_[1], lin_ws_bytes_, s2_, lanes_on_);
+    qw4::linear_bf16w(x_, kD, L.idx_q, T, IQ, kD, idxq_, lin_ws_[1], lin_ws_bytes_, s2_, rowwise());
   // Keep the index keys for later steps, including steps past the selection budget.
   qw4::idx_store(idxk_, R, S.idx_raw, L.idx_k_norm, M::kEps, S.idx_pooled, idx_type_, s2_);
   if (!select_all) {
@@ -2244,12 +2245,12 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
     }
   }
   // router | shared gate (a batched verify: gemv, every row as a single step's)
-  if (T > kTcRows && !lanes_on_) {  // (prefill: x as BF16 on tensor cores)
+  if (T > kTcRows && !rowwise()) {  // (prefill: x as BF16 on tensor cores)
     qw4::to_bf16(x_, kD, T, kD, xbf_, s_);
     gemm_bf16(T, kRouterPad, kD, xbf_, L.router, 1.f, nullptr, 0.f, rtmp_, s_);
     Q27_CUDA(cudaMemcpy2DAsync(rlog_, kRouter * 4, rtmp_, kRouterPad * 4, kRouter * 4, T, cudaMemcpyDeviceToDevice, s_));
   } else {
-    qw4::linear_bf16w(x_, kD, L.router, T, kRouter, kD, rlog_, lin_ws_[0], lin_ws_bytes_, s_, lanes_on_);
+    qw4::linear_bf16w(x_, kD, L.router, T, kRouter, kD, rlog_, lin_ws_[0], lin_ws_bytes_, s_, rowwise());
   }
   // (the adaptive placement's counts in the routing kernel; graphs_drop when ex_nram_ turns 0 or not)
   const bool count = ex_cnt_ && ex_nram_ && layer >= 0 && L.etab && T <= moe_vec_max_;
@@ -2546,7 +2547,10 @@ void Qwen4Model::verify_body(int k, int topk, int src, int sk) {
       Q27_CUDA(cudaMemcpyAsync(ids_d_ + 1 + nd, h_io_ + 1 + nd, size_t(verify_ext_) * 4, cudaMemcpyHostToDevice, s_));
   }
   spec_ = true;
+  const int mv = moe_vec_max_;
+  moe_vec_max_ = std::max(mv, k);  // (more than kMoeVecMax rows: still gg_moe_*)
   run(k);  // (leaves x_ in xq_ as q8_1)
+  moe_vec_max_ = mv;
   spec_ = false;
   if (mtp_) Q27_CUDA(cudaMemcpyAsync(mtp_hv_, h_, size_t(k) * kHD * 4, cudaMemcpyDeviceToDevice, s_));
   mm(lm_head_, k, logits_);
@@ -2575,7 +2579,7 @@ void Qwen4Model::verify_launch(const int32_t* ids, int k, int topk, int src, int
   }
   Q27_CHECK(ext >= 0 && ext < k && (ext == 0 || src != 0), "verify: ext rows after the drafts (src 1 / 2)");
   verify_ext_ = ext;
-  graph_run(vgraphs_, ((((int64_t(ext) * 17 + sk) * 17 + k) * 65 + topk) * 3 + src) * 2 + par_,
+  graph_run(vgraphs_, ((((int64_t(ext) * (kSpecMax + 1) + sk) * (kSpecMax + 1) + k) * 65 + topk) * 3 + src) * 2 + par_,
             [&] { verify_body(k, topk, src, sk); });
   verify_ext_ = 0;
   pend_src_ = src;
