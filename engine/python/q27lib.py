@@ -494,9 +494,10 @@ class Engine:
         return [[t for t in out[16 * z:16 * z + 16] if t >= 0] for z in range(n)]
 
     def spec_step(self, ahead=True):
-        """One draft + verify step; returns the new tokens (1..spec_block). ahead=False: the next step is not launched
-        before returning (the caller switches to another sequence next)."""
-        out = (ctypes.c_int32 * 16)()
+        """One draft + verify step; returns the new tokens (1..spec_block, see below). ahead=False: the next step is not launched
+        before returning (the caller switches to another sequence next). A step with the lookup extension
+        (Q27_SPEC_EXTEND) returns up to 32."""
+        out = (ctypes.c_int32 * 32)()
         n = lib().q27_spec_step2(self.h, out, int(ahead)) if not ahead else lib().q27_spec_step(self.h, out)
         if n < 0:
             self._check(n, "q27_spec_step")

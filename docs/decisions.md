@@ -205,6 +205,16 @@ gate without an explicit decision, recorded below with its numbers.
 - **Lookup drafting: not the default.** On a prompt that rewrites a file, DFlash2 alone already accepted 7.91 of 8
   (it sees the context through the target's hidden states); on JSON, lookup followed repeated keys and lowered
   acceptance from 6.24 to about 6.0. Kept as `Q27_LOOKUP`.
+- **P3-41: lookup extension after the draft, not instead of it (default).** When the output copies the context, the draft is
+  accepted to its end (DSpine 15.7 of 16 tokens per step on a file rewrite), so the step's length is the limit. The
+  continuation of the latest earlier occurrence of the tokens that end the draft's deepest path is appended below it,
+  up to 16 rows (`Q27_SPEC_EXTEND`), and the step accepts up to 32 tokens; nothing competes with the draft, so the
+  JSON problem above does not arise. It runs only while it pays: it starts on a match of 8 tokens once a step reached
+  the end of the draft, and backs off after an extended step that took too few tokens; other steps keep their rows
+  (a chain stays a chain unless this or the previous step was extended). Rows past 16 run the tree attention in two
+  tensor-core launches. Measured (gdnfp4, NVFP4 KV, 400 W): a file rewrite x1.40 (DSpine) / x2.23 (DFlash2), x1.36 /
+  x2.1 after 17K tokens of context; the other prompts within 1%. Like the tree, an extended step is not bit-identical
+  to plain decoding, so `deterministic` turns it off.
 - **No MTP head.** In SGLang on the same GPU, MTP beat DFlash2 only on Japanese prose (+17%).
 - **The draft's sampling temperature stays 1.0.** Drawing the draft's walk at 0.7, 0.4 or argmax did not raise
   acceptance beyond noise (argmax lowered it).

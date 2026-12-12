@@ -144,13 +144,15 @@ DETAILS = {
         "stats page's [Start settings](#start-settings) (`act_a4x2`) change it with a restart of the engine"),
     "engine.deterministic": (
         "Bit-identical output. By default a request decoding alone verifies a best-first tree of 16 rows (DSpine with "
-        "FP8 / NVFP4 KV, `Q27_SPEC_TREE`), whose attention sums its keys in another order than plain decoding, while "
+        "FP8 / NVFP4 KV, `Q27_SPEC_TREE`), and while it copies the context, steps extended by a lookup continuation "
+        "(`Q27_SPEC_EXTEND`); their attention sums its keys in another order than plain decoding, while "
         "steps shared with other requests verify chains. So the default guarantees the output distribution of plain "
         "decoding, and the same output for the same settings, seed and concurrency (e.g. a request running alone); "
         "greedy output can differ from plain decoding's, and a request's output can depend on the other requests "
         "running at once. `true`: chains only, every step bit-identical to plain decoding, alone or batched, with or "
         "without a draft, so the same prompt, settings and seed give the same tokens whatever else runs (DSpine about "
-        "8% slower: [Q27_SPEC_TREE](#other-variables))"),
+        "8% slower: [Q27_SPEC_TREE](#other-variables); a file rewrite 1.4 to 2.2 times slower: "
+        "[Q27_SPEC_EXTEND](#other-variables))"),
     "engine.image_max_pixels": (
         "Images are resized to at most this many pixels (2048x2048 = 4,096 tokens, 370 ms in the vision tower)"),
     "engine.image_tokens": (

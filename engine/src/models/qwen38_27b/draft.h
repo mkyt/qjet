@@ -283,6 +283,10 @@ void draft_ctx_write(const float* kv, int rows, const bf16* k_norm, const int32_
                      const int32_t* n_dev, bf16* ring_k, bf16* ring_v, cudaStream_t s, int window = ddims::kWindow);
 // Lattice scores and the walk (one kernel): writes the drafted tokens to ids_out[1..7] and the choice.
 // lattice: [7][16][16] scratch, counter: one int, zero between calls.
+// Lookup extension (P3-41): appends the prompt-lookup continuation of the draft's deepest path (at most `rows` nodes)
+// below its deepest node and makes the tree's GDN schedule (SpecSampling::extend). best: a zeroed match word.
+void spec_extend(SpecTree* tree, int32_t* ids_out, const int32_t* hist, const int32_t* pos, uint32_t* best, int rows,
+                 cudaStream_t s);
 void draft_select(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb,
                   const bf16* succ_cb, const int32_t* anchor, SpecSampling smp, const uint64_t* rng,
                   int32_t* ids_out, DraftChoice choice, float* lattice, int32_t* counter, const Lookup& lk,

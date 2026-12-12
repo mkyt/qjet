@@ -923,7 +923,7 @@ __global__ void __launch_bounds__(kPrepThreads) gdn_prep_kernel(const float* qkv
   }
   const int blk = blockIdx.x, tid = threadIdx.x, lane = tid % 32, warp = tid / 32;
   __shared__ float red[kPrepGroup][kPrepThreads / 32];
-  __shared__ int8_t s_depth[kVerifyMaxT], s_path[kVerifyMaxT][kSpecBlock];
+  __shared__ int8_t s_depth[kVerifyMaxT], s_path[kVerifyMaxT][kSpecDepth];
   int cur = 0, prev = 0, nc = 0;
   if constexpr (kVerify) {
     cur = sp.par[ln], prev = cur ^ 1, nc = sp.ncommit[ln];

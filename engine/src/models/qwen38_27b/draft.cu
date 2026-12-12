@@ -699,7 +699,7 @@ __global__ void __launch_bounds__(kHeadDim) ctx_write_kernel(const float* kv, co
     ring_k = const_cast<bf16*>(lane_sel(lanes.ring_k, z)), ring_v = const_cast<bf16*>(lane_sel(lanes.ring_v, z));
   }
   pdl_wait();
-  if (n_dev && rl >= *n_dev) return;
+  if (n_dev && pos_add + rl >= *n_dev) return;  // (pos_add: a later part of the committed rows)
   const int pos = *pos_dev + pos_add + rl;
   const float* row = kv + int64_t(r) * 2 * kKvHeads * kHeadDim;
   const float x = head_norm_rope(row[h * kHeadDim + d], k_norm, pos, xs, red);
@@ -1087,6 +1087,7 @@ __global__ void __launch_bounds__(256) select_kernel(const float* cand_v, const 
       tr->cidx[t] = 0;
     }
     for (int t = 1; t < nrows; t++) ids_out[t] = tr->tok[t];
+    tr->ext_at = -1, tr->ext_n = 0, tr->ext_len = 0;  // (spec_extend's pass sets them)
     *choice.src = 0;
     if (lk.on) *lk.best = 0;  // (lookup chains are not merged into the tree yet)
   }
@@ -1367,6 +1368,83 @@ __global__ void round_bf16_kernel(const float* x, int64_t n, bf16* out) {
   const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) out[i] = __float2bfloat16(x[i]);
 }
+
+// Lookup extension (P3-41, SpecSampling::extend). The sequence S: the committed tokens hist[0..L) (L = *pos, the
+// anchor's index), then the tokens of the draft's deepest path (anchor, then nodes down to leaf[0]). ext_match_kernel:
+// every j < |S| - 1 with S[j] equal to S's last token: the match length m of the tokens ending at j and at S's end (up
+// to kLookupMax); the maximum of (m << 20) | j with m >= kExtMinMatch goes to *best (longest, then latest).
+// ext_apply_kernel appends S[j + 1 ..] (at most `rows` tokens) below leaf[0] as a chain and reschedules the tree.
+constexpr int kExtMinMatch = 3;
+
+__device__ __forceinline__ int ext_tok(const int32_t* hist, int L, const SpecTree* tr, int leaf, int i) {
+  return i < L ? hist[i] : tr->tok[tr->path[leaf][i - L]];
+}
+
+__global__ void __launch_bounds__(256) ext_match_kernel(const SpecTree* tr, const int32_t* hist, const int32_t* pos,
+                                                        uint32_t* best) {
+  pdl_trigger();
+  pdl_wait();  // (this step's tree and the previous step's history)
+  __shared__ int key[kLookupMax];
+  const int tid = threadIdx.x, lane = tid % 32;
+  const int L = *pos, leaf = tr->leaf[0], e = L + tr->depth[leaf];  // S's last index
+  if (tid < kLookupMax) key[tid] = e - tid >= 0 ? ext_tok(hist, L, tr, leaf, e - tid) : -1;
+  __syncthreads();
+  uint32_t mine = 0;
+  for (int j = blockIdx.x * blockDim.x + tid; j < e; j += gridDim.x * blockDim.x) {
+    if (ext_tok(hist, L, tr, leaf, j) != key[0]) continue;
+    int m = 1;
+    while (m < kLookupMax && j - m >= 0 && ext_tok(hist, L, tr, leaf, j - m) == key[m]) m++;
+    if (m >= kExtMinMatch) mine = max(mine, (uint32_t(m) << 20) | uint32_t(j));
+  }
+  for (int o = 16; o > 0; o >>= 1) mine = max(mine, __shfl_xor_sync(0xffffffffu, mine, o));
+  if (lane == 0 && mine) atomicMax(best, mine);
+}
+
+// One thread. The verify runs every extended sequence's step as a tree, so the schedule is made here also when
+// nothing is appended (a chain's selector makes none). A continuation whose schedule would hold more than kTreeSnaps
+// saved states is dropped.
+__global__ void ext_apply_kernel(SpecTree* tr, int32_t* ids_out, const int32_t* hist, const int32_t* pos,
+                                 uint32_t* best, int rows) {
+  pdl_trigger();
+  pdl_wait();
+  if (threadIdx.x != 0) return;
+  const uint32_t b = *best;
+  *best = 0;  // (for the next step)
+  const int L = *pos, leaf = tr->leaf[0], D = tr->depth[leaf], e = L + D, n0 = tr->n;
+  const int j = int(b & 0xFFFFFu);
+  const int avail = b ? e - j : 0;  // S[j + 1 .. e]
+  int add = min(min(avail, rows), min(kTreeMax - n0, kSpecDepth - 1 - D));
+  if (add < 0) add = 0;
+  for (int i = 0; i < add; i++) {
+    const int c = n0 + i, parent = i ? c - 1 : leaf;
+    tr->tok[c] = ext_tok(hist, L, tr, leaf, j + 1 + i);
+    tr->depth[c] = int8_t(D + 1 + i);
+    tr->cidx[c] = 0;
+    tr->owner[c] = -1;
+    for (int k = 0; k <= D + i; k++) tr->path[c][k] = tr->path[parent][k];
+    tr->path[c][D + 1 + i] = int8_t(c);
+    ids_out[c] = tr->tok[c];
+  }
+  tr->n = n0 + add;
+  tree_schedule(tr);
+  if (add > 0) {
+    int top = 0, peak = 0;
+    for (int q = 0; q < tr->n; q++) {
+      if (tr->op[q] & kOpPop) top--;
+      if (tr->op[q] & kOpPush) peak = max(peak, ++top);
+    }
+    if (peak > kTreeSnaps) {
+      for (int i = 0; i < add; i++) {  // back to padding rows (see select_kernel)
+        const int c = n0 + i;
+        tr->tok[c] = tr->tok[0], tr->depth[c] = 0, tr->path[c][0] = int8_t(c), ids_out[c] = tr->tok[0];
+      }
+      add = 0;
+      tr->n = n0;
+      tree_schedule(tr);
+    }
+  }
+  tr->ext_at = int8_t(leaf), tr->ext_n = int8_t(add), tr->ext_len = int8_t(avail > 0 ? b >> 20 : 0);
+}
 }  // namespace
 
 void draft_norm(const float* x, const bf16* w, int T, float* out, ActOut ao, bf16* hb, cudaStream_t s) {
@@ -1458,6 +1536,13 @@ void draft_ctx_write(const float* kv, int rows, const bf16* k_norm, const int32_
   if (rows == 0) return;
   launch_pdl(ctx_write_kernel<false>, dim3(rows, kKvHeads), dim3(kHeadDim), 0, s, kv, k_norm, pos, pos_add, n_dev,
              ring_k, ring_v, DraftLanes{}, window);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void spec_extend(SpecTree* tree, int32_t* ids_out, const int32_t* hist, const int32_t* pos, uint32_t* best, int rows,
+                 cudaStream_t s) {
+  launch_pdl(ext_match_kernel, dim3(64), dim3(256), 0, s, static_cast<const SpecTree*>(tree), hist, pos, best);
+  launch_pdl(ext_apply_kernel, dim3(1), dim3(32), 0, s, tree, ids_out, hist, pos, best, rows);
   Q27_CUDA(cudaGetLastError());
 }
 

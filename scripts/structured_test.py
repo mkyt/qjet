@@ -63,7 +63,7 @@ def main():
     # Q27_DETERMINISTIC=1) sums its attention in another order than decode, which W4A4 carries to visibly different
     # distributions. Both on CUDA cores here.
     determ = os.environ.get("Q27_DETERMINISTIC", "0") not in ("", "0")
-    if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1 or (not determ and os.environ.get("Q27_SPEC_TREE") != "0"):
+    if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1 or (not determ and (os.environ.get("Q27_SPEC_TREE") != "0" or os.environ.get("Q27_SPEC_EXTEND") != "0")):
         os.environ.setdefault("QJET_ATTN_TC", "0")
 
     import llguidance

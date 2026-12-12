@@ -154,7 +154,8 @@ class Scheduler:
                              kv_dtype=cfg["kv_dtype"], draft=cfg.get("draft"))
         self.spec = cfg.get("draft") is not None and self.engine.has_draft
         # Draft tokens are reported for chains (the block's rows but the first; DSpine's single steps: 7 or 15 by the
-        # adaptive width, batched steps 7) and best-first trees (Q27_SPEC_TREE: their nodes). Several paths verify a
+        # adaptive width, batched steps 7) and best-first trees (Q27_SPEC_TREE: their nodes; with the lookup extension,
+        # Q27_SPEC_EXTEND, its rows too). Several paths verify a
         # trie: not reported.
         self.draft_block = 7 if int(os.environ.get("Q27_SPEC_PATHS") or 1) <= 1 else 0
         self.engine_seqs = max(1, min(cfg["max_seqs"], self.engine.park_slots + 1))

@@ -292,13 +292,13 @@ __device__ __forceinline__ void spec_accept_body(int32_t* ids, int32_t* block_id
                                                  const int32_t* budget) {
   if (par) out += *par;  // the step's slot (the host may read the previous step's while this one runs)
   const SpecTree* tr = ch.tree;
-  int acc[kSpecBlock], a = 0, n = 0, bonus = 0;
+  int acc[kSpecDepth], a = 0, n = 0, bonus = 0;
   acc[0] = 0;
   // An accepted end-of-sequence token ends the step like a bonus token: the sequence then holds exactly
   // the tokens before it (a prefix cache checkpoint at the end of the generation matches the next turn).
   // So does reaching the token budget (the caller's max_tokens): the sequence never holds tokens past it.
   auto stop = [&](int t) { return t == smp.stop[0] || t == smp.stop[1] || t == smp.stop[2]; };
-  const int limit = budget ? max(1, *budget) : kSpecBlock;  // tokens this step may output
+  const int limit = budget ? max(1, *budget) : kSpecDepth;  // tokens this step may output
   const bool sampled = smp.temperature > 0.f;
   const int L = *pos;  // (the anchor's sequence index)
   float p[kMaxK];
@@ -322,6 +322,13 @@ __device__ __forceinline__ void spec_accept_body(int32_t* ids, int32_t* block_id
   for (int i = 1; i <= a; i++) out->tok[i - 1] = tr->tok[acc[i]];
   out->tok[a] = bonus;
   out->src = *ch.src;
+  out->ext = 0;
+  if (tr->ext_at >= 0) {
+    bool reached = tr->ext_at == 0;
+    int took = 0;  // continuation nodes accepted (they are the last ext_n nodes)
+    for (int i = 1; i <= a; i++) reached = reached || acc[i] == tr->ext_at, took += acc[i] >= tr->n - tr->ext_n;
+    out->ext = (tr->ext_len > 0 ? 1 : 0) | (reached ? 2 : 0) | (tr->ext_len >= kExtStartMatch ? 4 : 0) | took << 3;
+  }
   if (smp.pen.counts)
     for (int i = 0; i <= a; i++) atomicAdd(smp.pen.counts + out->tok[i], 1u);
   for (int i = 0; i <= a; i++) {
@@ -445,7 +452,7 @@ __global__ void __launch_bounds__(32) penalize_rows_kernel(float* tv, int32_t* t
   if (!pen.counts) return;
   __shared__ float sv[kMaxK];
   __shared__ int si[kMaxK];
-  __shared__ int32_t path[kSpecBlock];
+  __shared__ int32_t path[kSpecDepth];
   for (int i = lane; i < kMaxK; i += 32) sv[i] = v[i], si[i] = id[i];
   const int d = tr.depth[r];
   if (lane < d) path[lane] = tr.tok[tr.path[r][lane + 1]];
@@ -628,7 +635,7 @@ void spec_logprobs(const LaneRows& lr, const float* logits, int V, const float* 
 }
 
 void count_out(uint32_t* counts, const SpecOut* so, int delta, cudaStream_t s) {
-  launch_pdl(count_out_kernel, dim3(1), dim3(kSpecBlock), 0, s, counts, so, delta);
+  launch_pdl(count_out_kernel, dim3(1), dim3(kSpecDepth), 0, s, counts, so, delta);
   Q27_CUDA(cudaGetLastError());
 }
 

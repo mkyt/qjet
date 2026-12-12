@@ -276,8 +276,10 @@ from an anchor and verifies all 8 rows in one forward of the target.
   tokens per step but make the step that much longer (`Q27_SPEC_PATHS`). A best-first tree (`Q27_SPEC_TREE`, 16 rows by
   default with DSpine and FP8 / NVFP4 KV) grows its rows from the draft's candidate tables by path probability and
   runs its attention on tensor cores with a per-row path mask: about 8% faster than the adaptive chain. The
-  `deterministic` setting keeps chains (bit-identical to plain decoding). Lookup drafting (copying from the prompt) adds
-  nothing to an 8-row chain (`Q27_LOOKUP`); see [decisions.md](decisions.md#speculative-decoding).
+  `deterministic` setting keeps chains (bit-identical to plain decoding). Lookup drafting in place of the draft adds
+  nothing to an 8-row chain (`Q27_LOOKUP`), but a lookup continuation appended after the draft's deepest path
+  (`Q27_SPEC_EXTEND`, up to 16 more rows while copying pays) lets a step accept up to 32 tokens when the output copies
+  the context: x1.4 (DSpine) / x2.2 (DFlash2) on a file rewrite; see [decisions.md](decisions.md#speculative-decoding).
 - **GDN without state copies.** Verifying 8 rows of a recurrent layer usually needs the state after each row
   (8 state copies per request, 0.9 GiB with DFlash2 in other engines). Here the verify step reads the committed
   state and writes nothing. It saves the small per-token inputs of the recurrence (k, v, beta, g; a few KB per

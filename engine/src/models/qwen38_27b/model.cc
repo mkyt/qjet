@@ -100,7 +100,7 @@ Model::Model(const Options& opt) : opt_(opt) {
   }
 
   // Sequence state (a verify block writes up to 8 positions past the committed length).
-  max_pages_ = int(ceil_div(opt.max_tokens + kSpecBlock, kPageTokens));
+  max_pages_ = int(ceil_div(opt.max_tokens + kSpecDepth, kPageTokens));
   kv_page_bytes_ = kv_slice_page_bytes<M27>(opt.kv_type);
   kv_slices_ = kAttnLayers * kv_slices_per_layer(opt.kv_type);
   // Pages per KV block: a block's slice spans 2 MiB at least (Q27_KV_BLOCK: another size, for A/B).
@@ -130,7 +130,7 @@ Model::Model(const Options& opt) : opt_(opt) {
     o_rng = state_.add("spec rng", 16);
     o_idv = state_.add("spec verify ids", kTreeMax * 4);
     o_tree = state_.add("spec tree", sizeof(SpecTree));
-    o_cpath = state_.add("spec commit path", kSpecBlock * 4);
+    o_cpath = state_.add("spec commit path", kSpecDepth * 4);
     o_sbuf = state_.add("gdn state buffer", 4);
     o_kvl = state_.add("kv layer table", kAttnLayers * sizeof(KvLayer));
     o_blk = state_.add("spec block ids", kSpecBlock * 4);
@@ -235,11 +235,11 @@ Model::Model(const Options& opt) : opt_(opt) {
   // MAX_TOKENS_FIT: a context the budget does not fit (e.g. 262,144 with MAX_SEQS=8) is lowered. The state
   // sized by max_pages_ above stays as planned (a few hundred KiB more than needed).
   if (opt.fit_max_tokens && opt.kv_pool_tokens <= 0 && left_pages < max_pages_) {
-    const int fit = (left_pages * kPageTokens - kSpecBlock) / 1024 * 1024;
+    const int fit = (left_pages * kPageTokens - kSpecDepth) / 1024 * 1024;
     if (fit < opt.prefill_chunk) fail("not enough VRAM: the VRAM budget leaves no room for the KV pool (MAX_TOKENS_FIT)");
     log("max_tokens %d does not fit the VRAM budget: lowered to %d (MAX_TOKENS_FIT)", opt.max_tokens, fit);
     opt_.max_tokens = fit;
-    max_pages_ = int(ceil_div(fit + kSpecBlock, kPageTokens));
+    max_pages_ = int(ceil_div(fit + kSpecDepth, kPageTokens));
   }
   int pool_pages = max_pages_;
   if (opt.kv_pool_tokens > 0)
@@ -364,7 +364,7 @@ Model::Model(const Options& opt) : opt_(opt) {
     sbuf_ = state_.at<int32_t>(o_sbuf);
     kv_layers_dev_ = state_.at<KvLayer>(o_kvl);
     draft_->choice.tree = tree_;
-    Q27_CUDA(cudaMemset(cpath_, 0, kSpecBlock * 4));
+    Q27_CUDA(cudaMemset(cpath_, 0, kSpecDepth * 4));
     lk_best_ = state_.at<uint32_t>(o_lk);
     Q27_CUDA(cudaMemset(lk_best_, 0, 4));
     tv_ = act_.at<float>(o_tv), ti_ = act_.at<int32_t>(o_ti);
@@ -464,6 +464,11 @@ void Model::configure() {
   tree_rows_ = tree_rows_ >= 2 ? std::min(tree_rows_, kBestFirstMax) : 0;
   if (env_int("Q27_DETERMINISTIC", 0) != 0) tree_rows_ = 0, spec_paths_ = 1;
   if (draft_ && draft_->dspine()) lookup_.on = 0;  // (the selector's lookup chains are DFlash2's 7 rows)
+  // Lookup extension (P3-41): up to Q27_SPEC_EXTEND rows (default 16) of the prompt-lookup continuation of the draft's
+  // deepest path appended below it while copying pays (a file rewritten: x1.4 DSpine, x2.2 DFlash2; else +-0). Its
+  // steps verify as trees: FP8 / NVFP4 KV, not with Q27_DETERMINISTIC or Q27_LOOKUP.
+  ext_rows_ = std::clamp(env_int("Q27_SPEC_EXTEND", 16), 0, kTreeMax - 2);
+  if (!tree_tc || env_int("Q27_DETERMINISTIC", 0) != 0 || lookup_.on) ext_rows_ = 0;
   // Adaptive verify width: on by default when the draft's block is longer than 8 (DSpine). A sequence verifies
   // Q27_SPEC_ADAPT_LOW rows while the moving average of its tokens per step is below Q27_SPEC_ADAPT_DOWN, the full block
   // again once it reaches Q27_SPEC_ADAPT_UP (16 rows cost about 1.1 ms more per step than 8).
@@ -1736,6 +1741,10 @@ int32_t Model::spec_begin(const int32_t* ids, int n, const SpecSampling& smp, ui
   if (draft_->block() > ddims::kBlock) spec_smp_.paths = 1;  // (see configure)
   if (spec_smp_.masked) spec_smp_.paths = 1;  // (the host masks a chain's rows)
   spec_smp_.tree = spec_smp_.masked ? 0 : tree_rows_;  // (a tree takes the draft's full block: no adaptive width)
+  // (logprobs hold kLogprobTokens tokens a step; masks a chain's rows)
+  spec_smp_.extend = spec_smp_.masked || spec_smp_.logprobs >= 0 ? 0 : ext_rows_;
+  spec_smp_.ext = spec_smp_.ext_next = spec_smp_.ext_due = spec_smp_.ext_prev = 0;
+  spec_smp_.ext_wait = spec_smp_.ext_fails = 0;
   // The full block first; the average starts between the thresholds.
   spec_smp_.block = spec_smp_.block_next = spec_smp_.block_due = draft_->block();
   spec_smp_.accept_ema = 0.5f * (adapt_up_ + adapt_down_);
@@ -1760,12 +1769,14 @@ void Model::spec_body(const SpecSampling& sampling, int part) {
     if (!skip("draft"))  // (Q27_SKIP=draft: timing only, the step verifies the previous step's tokens)
       draft_->propose(block_ids_, pos_dev_, w_.embed, lm.w, lm.sf, lm.in_scale, lm.alpha.alpha[0], smp, rng_, ids_ver_,
                     aq_, asf_, logits_, skinny_ws_, kSkinnyWsBytes, lk, s_, rows);
-    if (!smp.tree && rows > spec_rows(smp))  // (a cut step's test: the verify's rows of the draft)
-      lane_cut(LaneRows::one(rows), LaneRows::one(spec_rows(smp)), ids_ver_, tree_, s_);
+    if (!smp.tree && rows > spec_base_rows(smp))  // (a cut step's test: the verify's rows of the draft)
+      lane_cut(LaneRows::one(rows), LaneRows::one(spec_base_rows(smp)), ids_ver_, tree_, s_);
+    mark("extend");
+    if (smp.extend > 0) spec_extend(tree_, ids_ver_, hist_, pos_dev_, lk_best_, smp.ext, s_);
     if (part == 1) return;
   }
   const int W = spec_rows(smp);
-  verify_paths_ = smp.tree > 0 ? kTreePaths : smp.paths;  // (> 1: the verify runs a tree)
+  verify_paths_ = smp.tree > 0 || ext_tree(smp) ? kTreePaths : smp.paths;  // (> 1: the verify runs a tree)
   verify_ = true;
   cap_ = cap_buf_;
   chunk(ids_ver_, W, false);
@@ -1802,10 +1813,15 @@ void Model::spec_body(const SpecSampling& sampling, int part) {
     spec_logprobs(LaneRows::one(W), logits_, kVocab, raw ? lpv_ : tv_, raw ? lpi_ : ti_, raw ? kMaxTopLogprobs : ld, ln, tree_,
                   cpath_, ncommit_, ids_ver_, lp_dev_, par_, s_);
   }
-  if (smp.paths > 1 || smp.tree > 0) kv_commit<M27>(kv_layers_dev_, kAttnLayers, opt_.kv_type, page_table_, pos_dev_, ncommit_, cpath_, s_);
+  if (smp.paths > 1 || smp.tree > 0 || ext_tree(smp)) kv_commit<M27>(kv_layers_dev_, kAttnLayers, opt_.kv_type, page_table_, pos_dev_, ncommit_, cpath_, s_);
   mark("draft context");
-  if (!skip("dctx"))
-    draft_->append_ctx(cap_buf_, spec_block_of(smp), pos_dev_, 0, ncommit_, skinny_ws_, kSkinnyWsBytes, nullptr, 0, s_, cpath_);
+  if (!skip("dctx")) {
+    // (an extended step commits up to spec_rows tokens: the rows past the draft's block in parts of at most a block)
+    const int blk = spec_block_of(smp), all = smp.extend > 0 ? std::max(blk, spec_rows(smp)) : blk;
+    for (int r0 = 0; r0 < all; r0 += blk)
+      draft_->append_ctx(cap_buf_, std::min(blk, all - r0), pos_dev_, r0, ncommit_, skinny_ws_, kSkinnyWsBytes, nullptr,
+                         0, s_, cpath_ + r0);
+  }
   spec_advance(pos_dev_, ncommit_, par_, sbuf_, rng_, s_, budget_);
 }
 
@@ -1814,11 +1830,12 @@ int Model::spec_step(int32_t* out, bool allow_ahead) {
   batch_exit();
   // A step not launched ahead takes the width decided after the step before the last (block_due): a step launched
   // ahead could only use that one, and the widths must not depend on it (SpecSampling).
-  if (!spec_inflight_) spec_smp_.block = spec_smp_.block_due;
+  if (!spec_inflight_)
+    spec_smp_.block = spec_smp_.block_due, spec_smp_.ext_prev = spec_smp_.ext, spec_smp_.ext = spec_smp_.ext_due;
   const SpecSampling smp = spec_smp_;
   Q27_CHECK(pos_ + spec_rows(smp) <= max_pages_ * kPageTokens, "sequence longer than max_tokens");
   // Pages for this step's rows and for the one launched ahead (the position advances by <= 8).
-  ensure_pages(pos_ + kSpecBlock + spec_rows(smp));
+  ensure_pages(pos_ + kSpecDepth + spec_rows(smp));
   auto same = [](const SpecSampling& a, const SpecSampling& b) { return a.same(b); };
   static const char* trace = getenv("Q27_TRACE");  // debug timeline (build with -DQ27_TRACE)
   if (trace) trace_step_begin(s_);
@@ -1857,7 +1874,7 @@ int Model::spec_step(int32_t* out, bool allow_ahead) {
       Q27_CUDA(cudaGraphInstantiate(&spec_graph_, graph, 0));
       Q27_CUDA(cudaGraphDestroy(graph));
       spec_key_ = smp;
-      if (sgraphs_.size() >= size_t(kGraphCache)) {
+      if (sgraphs_.size() >= size_t(kSpecGraphCache)) {
         auto lru = std::min_element(sgraphs_.begin(), sgraphs_.end(), [](auto& a, auto& b) { return a.used < b.used; });
         for (auto x : {lru->exec, lru->exec2})  // (a masked step's entry holds two)
           if (x) Q27_CUDA(cudaGraphExecDestroy(x));
@@ -1870,9 +1887,9 @@ int Model::spec_step(int32_t* out, bool allow_ahead) {
   }
   static const bool dbg_accept = getenv("Q27_DBG_ACCEPT") != nullptr;
   const bool ahead = allow_ahead && !smp.masked && spec_pipeline_ && graphs_ && spec_graph_ && spec_warm_ &&
-                     same(smp, spec_key_) && !trace && smp.block_next == smp.block &&
+                     same(smp, spec_key_) && !trace && smp.block_next == smp.block && smp.ext_next == smp.ext && smp.ext_prev == smp.ext &&
                      !prof_.on && !dbg_accept &&
-                     pos_ + kSpecBlock + spec_rows(smp) <= max_pages_ * kPageTokens;  // (worst-case position)
+                     pos_ + kSpecDepth + spec_rows(smp) <= max_pages_ * kPageTokens;  // (worst-case position)
   if (ahead) {
     Q27_CUDA(cudaEventRecord(spec_ev_[slot], s_));
     Q27_CUDA(cudaGraphLaunch(spec_graph_, s_));
@@ -1890,11 +1907,11 @@ int Model::spec_step(int32_t* out, bool allow_ahead) {
   spec_pending_ = true;
   const SpecOut& so = spec_out_[slot];
   const int n = so.n;
-  Q27_CHECK(n >= 1 && n <= kSpecBlock, "spec_step: bad token count");
+  Q27_CHECK(n >= 1 && n <= kSpecDepth, "spec_step: bad token count");
   // Debug (Q27_DBG_ACCEPT=1, greedy): the step's tree, the target's argmax per row and the accepted path.
   if (dbg_accept && spec_smp_.temperature <= 0.f) {
     SpecTree tr;
-    int32_t ti[kTreeMax], cp[kSpecBlock];
+    int32_t ti[kTreeMax], cp[kSpecDepth];
     Q27_CUDA(cudaMemcpy(&tr, tree_, sizeof tr, cudaMemcpyDeviceToHost));
     Q27_CUDA(cudaMemcpy(ti, ti_, sizeof ti, cudaMemcpyDeviceToHost));
     Q27_CUDA(cudaMemcpy(cp, cpath_, sizeof cp, cudaMemcpyDeviceToHost));
@@ -1910,8 +1927,9 @@ int Model::spec_step(int32_t* out, bool allow_ahead) {
   }
   stat_steps_++, stat_lookup_ += so.src, stat_tokens_ += n;
   // (a width change waits for the step in flight: smp's is the returned step's; a tree: its verify rows)
-  last_block_ = smp.tree > 0 ? smp.tree : spec_block_of(smp);
+  last_block_ = smp.tree > 0 ? smp.tree + (smp.extend > 0 ? smp.ext : 0) : spec_rows(smp);
   spec_adapt(spec_smp_, n);
+  spec_extend_adapt(spec_smp_, so, smp.extend > 0 ? smp.ext : 0);
   set_sbuf(sbuf_host_ ^ 1);  // (the device flipped it in spec_advance)
   for (int i = 0; i < n; i++) out[i] = so.tok[i];
   last_lp_[0].n = 0;
@@ -1937,6 +1955,32 @@ void Model::spec_adapt(SpecSampling& smp, int n) const {
     smp.block_next = adapt_low_;
   else if (smp.block_next != full && smp.accept_ema >= adapt_up_)
     smp.block_next = full;
+}
+
+// The lookup extension's rule (P3-41): the continuation is appended while the steps reach the draft's deepest node and
+// the lookup matches there (SpecOut::ext); decided like the adaptive width (SpecSampling).
+// It starts on a long match (kExtStartMatch tokens) and goes on while the lookup matches. An extended step that took
+// fewer continuation tokens than about its rows' cost (2, or a quarter of the step's other tokens) pauses it for 2,
+// 4, .. 64 steps.
+void Model::spec_extend_adapt(SpecSampling& smp, const SpecOut& so, int ext_rows) const {
+  if (smp.extend <= 0) return;
+  smp.ext_due = smp.ext_next;
+  const int took = so.ext >> 3;
+  if (ext_rows > 0 && (so.ext & 2)) {
+    if (took >= std::max(2, (so.n - took) / 4)) {
+      smp.ext_fails = 0;
+    } else {
+      smp.ext_fails = std::min(smp.ext_fails + 1, 6);
+      smp.ext_wait = 1 << smp.ext_fails;
+    }
+  }
+  if (smp.ext_wait > 0) {
+    smp.ext_wait--;
+    smp.ext_next = 0;
+    return;
+  }
+  const bool on = (so.ext & 2) && (ext_rows > 0 ? (so.ext & 1) : (so.ext & 4));
+  smp.ext_next = on ? std::min(smp.extend, kTreeMax - spec_base_rows(smp)) : 0;
 }
 
 cudaGraphExec_t Model::capture(const std::function<void()>& body, cudaGraphExec_t update) {
@@ -1976,7 +2020,7 @@ void Model::spec_part(const SpecSampling& smp, int part) {
   for (auto& g : sgraphs_)
     if (g.smp.same(smp)) e = &g;
   if (!e) {
-    if (sgraphs_.size() >= size_t(kGraphCache)) {
+    if (sgraphs_.size() >= size_t(kSpecGraphCache)) {
       auto lru = std::min_element(sgraphs_.begin(), sgraphs_.end(), [](auto& a, auto& b) { return a.used < b.used; });
       if (lru->exec == spec_graph_) spec_graph_ = nullptr;
       for (auto x : {lru->exec, lru->exec2})
@@ -1998,7 +2042,7 @@ void Model::spec_draft(int32_t* chain) {
   const SpecSampling smp = spec_smp_;
   Q27_CHECK(!spec_inflight_, "spec_draft: a step in flight");
   Q27_CHECK(pos_ + spec_rows(smp) <= max_pages_ * kPageTokens, "sequence longer than max_tokens");
-  ensure_pages(pos_ + kSpecBlock + spec_rows(smp));  // (KvFull before anything ran)
+  ensure_pages(pos_ + kSpecDepth + spec_rows(smp));  // (KvFull before anything ran)
   spec_part(smp, 1);
   Q27_CUDA(cudaMemcpyAsync(draft_host_, ids_ver_, kSpecBlock * 4, cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaStreamSynchronize(s_));

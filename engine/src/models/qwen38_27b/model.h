@@ -243,9 +243,14 @@ class Model {
   void spec_flush();  // replays the last verify's commits into the GDN / conv states
   void set_sbuf(int b);  // host side of the GDN state buffer switch
   int spec_block_of(const SpecSampling& smp) const { return smp.block > 0 ? smp.block : draft_->block(); }
-  int spec_rows(const SpecSampling& smp) const {
+  int spec_base_rows(const SpecSampling& smp) const {  // (the draft's rows)
     return smp.tree > 0 ? smp.tree : 1 + (spec_block_of(smp) - 1) * std::max(1, smp.paths);
   }
+  int spec_rows(const SpecSampling& smp) const {  // (and the lookup extension's)
+    return std::min(kTreeMax, spec_base_rows(smp) + (smp.extend > 0 ? smp.ext : 0));
+  }
+  void spec_extend_adapt(SpecSampling& smp, const SpecOut& so, int ext_rows) const;
+  static bool ext_tree(const SpecSampling& smp) { return smp.extend > 0 && (smp.ext > 0 || smp.ext_prev > 0); }
   GdnSpec gdn_spec(int gdn_layer) const;
   bool fused(int T) const;
   bf16* cap_for(int layer) const;
@@ -540,6 +545,8 @@ class Model {
   // Captured graphs by sampling settings (sequences with different settings take turns, Phase 6); the
   // least recently used one is destroyed beyond kGraphCache. graph_exec_ / spec_graph_ point into them.
   static constexpr int kGraphCache = 4;
+  // (speculative steps: also per lookup extension state, SpecSampling::ext / ext_prev: up to 4 per sampling)
+  static constexpr int kSpecGraphCache = 8;
   // Batched steps: an entry per lanes, sampling and total rows (the launches depend on the total; the lanes' split of
   // it only changes arguments and grids, so a step of other rows updates the entry's graph in place).
   static constexpr int kBatchGraphCache = 48;  // (cut steps: an entry per shape of the draft and of the verify)
@@ -597,6 +604,7 @@ class Model {
   int64_t stat_steps_ = 0, stat_lookup_ = 0, stat_tokens_ = 0;
   int spec_paths_ = 1;        // Q27_SPEC_PATHS: draft walks merged into the verify tree (1: chain)
   int tree_rows_ = 0;         // Q27_SPEC_TREE: rows of a best-first verify tree (0: off), SpecSampling::tree
+  int ext_rows_ = 0;          // Q27_SPEC_EXTEND: rows of the lookup extension (0: off), SpecSampling::extend
   // Adaptive verify width (Q27_SPEC_ADAPT*): a single sequence's block between adapt_low_ and the draft's block.
   bool adapt_on_ = false;
   int last_block_ = 0;

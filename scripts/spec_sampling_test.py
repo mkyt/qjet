@@ -78,7 +78,7 @@ def main():
     # its attention in another order than decode, so a few logits differ in the last bits and now and then a draw too
     # (greedy alike). Both on CUDA cores here, where the rows are the decode rows bit for bit.
     determ = os.environ.get("Q27_DETERMINISTIC", "0") not in ("", "0")
-    if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1 or (not determ and os.environ.get("Q27_SPEC_TREE") != "0"):
+    if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1 or (not determ and (os.environ.get("Q27_SPEC_TREE") != "0" or os.environ.get("Q27_SPEC_EXTEND") != "0")):
         os.environ.setdefault("QJET_ATTN_TC", "0")
 
     import numpy as np

@@ -16,6 +16,8 @@ constexpr int kSpecSelK = 16;  // selector candidates per position
 constexpr int kTreeMax = 32;   // verify rows: nodes of the draft tree (node 0 is the anchor)
 constexpr int kTreePaths = 4;  // root-to-leaf paths (draft walks)
 constexpr int kTreeSnaps = 3;  // GDN states a tree verify keeps for later branches (SpecTree::op)
+constexpr int kSpecDepth = kTreeMax;  // the longest accepted path of a step (anchor included): a draft's deepest path
+                                      // and the lookup extension after it (Q27_SPEC_EXTEND); a step outputs <= this
 constexpr int kBestFirstMax = 16;  // rows of a best-first tree (Q27_SPEC_TREE): its schedule needs <= kTreeSnaps
 static_assert(kSpecBlock == kLogprobTokens, "Logprobs holds one step's tokens");
 
@@ -32,7 +34,7 @@ struct SpecTree {
   int32_t npaths;                         // walks (root-to-leaf paths; duplicates merged)
   int32_t tok[kTreeMax];
   int8_t depth[kTreeMax];
-  int8_t path[kTreeMax][kSpecBlock];      // nodes from the root: path[i][depth[i]] == i
+  int8_t path[kTreeMax][kSpecDepth];      // nodes from the root: path[i][depth[i]] == i
   int8_t owner[kTreeMax];                 // the path that writes the node's GDN result (-1: none)
   int8_t leaf[kTreePaths];                // last node of each path
   int8_t cidx[kTreeMax];                  // index of tok[i] among the candidates at its depth (root: 0)
@@ -42,6 +44,12 @@ struct SpecTree {
   int8_t op[kTreeMax];
   uint32_t anc[kTreeMax];                 // bit j: node j is on node i's path (itself included); tensor-core attention
   float q[kTreeMax][kSpecSelK];           // the distribution the node's draws came from
+  // Lookup extension (SpecSampling::extend): the node the looked-up continuation hangs from (the draft's deepest node,
+  // leaf[0]; -1: no extension pass ran), the continuation's nodes added below it (0..), and the lookup's match length
+  // (0: none, else 3..kLookupMax tokens).
+  int8_t ext_at;
+  int8_t ext_n;
+  int8_t ext_len;
 };
 constexpr int8_t kOpPeek = 1, kOpPop = 2, kOpPush = 4;
 
@@ -54,6 +62,15 @@ struct SpecSampling {
   // Best-first tree (Q27_SPEC_TREE): the verify rows (anchor and nodes) of a tree grown from the draft's lattice by
   // path probability (0: off; then paths decides). Single sequences only (batched lanes and masked steps: chains).
   int tree = 0;
+  // Lookup extension (P3-41, Q27_SPEC_EXTEND): extend > 0 enables it for the sequence, ext is this step's rows of the
+  // prompt-lookup continuation appended below the draft's deepest node (0: only the lookup runs, for the rule). Like
+  // the adaptive width, ext_next is decided after the last step and ext_due after the one before it (a step takes
+  // ext_due): the continuation is appended while the steps reach the draft's deepest node and the lookup matches
+  // there. Single unmasked sequences without logprobs. The verify runs as a tree while ext or ext_prev (the step
+  // before's) is set: the latter's commit may hold more than a chain's kSpecBlock rows.
+  int extend = 0, ext = 0, ext_next = 0, ext_due = 0, ext_prev = 0;
+  // (the rule's state, host only: steps to wait after an extended step that took too few tokens, and those in a row)
+  int ext_wait = 0, ext_fails = 0;
   // stop[0..1]: end-of-sequence ids: an accepted one ends the step as its last token (not fed). stop[2]: a token that
   // also ends the step as its last one (the next step's anchor; -1: none): the end of the reasoning while the host
   // waits for it (a forced tool call or a grammar follows it, see Model::spec_begin).
@@ -88,6 +105,7 @@ struct SpecSampling {
   bool penalized() const { return pen.presence != 0.f || pen.frequency != 0.f; }
   bool same(const SpecSampling& o) const {  // (the settings a captured step depends on)
     return temperature == o.temperature && top_k == o.top_k && top_p == o.top_p && paths == o.paths && tree == o.tree &&
+           extend == o.extend && ext == o.ext && ext_prev == o.ext_prev &&
            min_p == o.min_p && pen.presence == o.pen.presence && pen.frequency == o.pen.frequency &&
            logprobs == o.logprobs && masked == o.masked && stop[2] == o.stop[2] && biased == o.biased &&
            ignore_eos == o.ignore_eos && block == o.block;
@@ -118,13 +136,16 @@ struct Lookup {
   int on = 0;
 };
 constexpr int kLookupMax = 16;  // longest match measured
+constexpr int kExtStartMatch = 8;  // lookup extension: the match that turns it on (SpecSampling::extend)
 
 // Result of one step in mapped pinned memory: the tokens the host has not seen yet (accepted drafts,
 // then the bonus token).
 struct SpecOut {
   int32_t n;
-  int32_t tok[kSpecBlock];
+  int32_t tok[kSpecDepth];
   int32_t src;  // DraftChoice::src of the step
+  int32_t ext;  // lookup extension (SpecTree::ext_at >= 0): bit 0 the lookup matched, bit 1 the walk reached ext_at,
+                // bit 2 the match is long (kExtStartMatch tokens), bits 3..: continuation tokens accepted
 };
 
 // Position-keyed sampling (docs/decisions.md "Sampling"): the token at sequence index pos of a request with seed s is

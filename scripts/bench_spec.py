@@ -127,7 +127,7 @@ def main():
         # sums its attention in another order than decode, which W4A4 carries to visibly different distributions. Both
         # on CUDA cores here.
         determ = os.environ.get("Q27_DETERMINISTIC", "0") not in ("", "0")
-        if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1 or (not determ and os.environ.get("Q27_SPEC_TREE") != "0"):
+        if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1 or (not determ and (os.environ.get("Q27_SPEC_TREE") != "0" or os.environ.get("Q27_SPEC_EXTEND") != "0")):
             os.environ.setdefault("QJET_ATTN_TC", "0")
     # The tokenizer of the selected weights (a gdnfp4-only install has no NVIDIA snapshot); a directory without one
     # (e.g. from scripts/quantize_proj.py) falls back to the NVIDIA checkpoint's.
