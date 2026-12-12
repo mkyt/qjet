@@ -906,6 +906,67 @@ __global__ void __launch_bounds__(256) gdn_prep_kernel(const float* qkv, int ld,
   gdn_prep_body(qkv, ld, state, state_out, raw, w, ba, ldb, a, dt, T, q, k, v, g, beta);
 }
 
+// gdn_prep with a block per (head, token) (blockIdx.y = t): the token's 3 past inputs from the earlier rows of qkv or
+// the state, the same expressions in the same order as gdn_prep_body's loop (outputs identical); the block of the last
+// token writes the new state. state_out must not alias state (other blocks still read it).
+__global__ void __launch_bounds__(256) gdn_prep_rows_kernel(const float* qkv, int ld, const float* state,
+                                                            float* state_out, float* raw, const float* w,
+                                                            const float* ba, int ldb, const float* a, const float* dt,
+                                                            int T, float* q, float* k, float* v, float* g,
+                                                            float* beta) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int Q = M::kKHeads * M::kKDim, H = M::kConvK - 1;
+  const int y = blockIdx.x, t = blockIdx.y, j = threadIdx.x;
+  const bool isv = y >= M::kKHeads, isk = !isv && j >= M::kKDim;
+  const bool live = !isv || j < M::kVDim;
+  const int d = j % M::kKDim;
+  const int c = isv ? 2 * Q + (y - M::kKHeads) * M::kVDim + j : (isk ? Q : 0) + y * M::kKDim + d;
+  float x = 0.f;
+  if (live) {
+    float hist[H], wc[M::kConvK];
+#pragma unroll
+    for (int i = 0; i < H; i++) hist[i] = t - H + i >= 0 ? qkv[int64_t(t - H + i) * ld + c] : state[c * H + t + i];
+#pragma unroll
+    for (int i = 0; i < M::kConvK; i++) wc[i] = w[c * M::kConvK + i];
+    const float in = qkv[int64_t(t) * ld + c];
+    if (raw) raw[int64_t(t) * M::kConvDim + c] = in;
+    float acc = 0.f;
+#pragma unroll
+    for (int i = 0; i < H; i++) acc += wc[i] * hist[i];
+    acc += wc[H] * in;
+    x = siluf(acc);
+    if (t == T - 1)
+#pragma unroll
+      for (int i = 0; i < H; i++)
+        state_out[c * H + i] = T - H + i >= 0 ? qkv[int64_t(T - H + i) * ld + c] : state[c * H + T + i];
+  }
+  if (isv) {
+    const int hv = y - M::kKHeads, gh = (hv % M::kKHeads) * (M::kVHeads / M::kKHeads) + hv / M::kKHeads;
+    if (live) v[(int64_t(t) * M::kVHeads + gh) * M::kVDim + j] = x;
+    return;
+  }
+  __shared__ float red[8];
+  float sq = warp_sum(x * x);
+  if (j % 32 == 0) red[j / 32] = sq;
+  __syncthreads();
+  const float* r = red + (isk ? 4 : 0);
+  sq = r[0] + r[1] + r[2] + r[3];
+  const float n = x * rsqrtf(sq + 1e-6f);
+  if (isk)
+    k[(int64_t(t) * M::kKHeads + y) * M::kKDim + d] = n;
+  else
+    q[(int64_t(t) * M::kKHeads + y) * M::kKDim + d] = n * rsqrtf(float(M::kKDim));
+  if (y == 0 && j < M::kVHeads) {
+    const int hv = j, gh = (hv % M::kKHeads) * (M::kVHeads / M::kKHeads) + hv / M::kKHeads;
+    const float* bt = ba + int64_t(t) * ldb;
+    const float xa = bt[M::kVHeads + hv] + dt[hv];
+    const float sp = xa > 20.f ? xa : log1pf(expf(xa));
+    g[int64_t(t) * M::kVHeads + gh] = sp * a[hv];
+    beta[int64_t(t) * M::kVHeads + gh] = sigmoidf(bt[hv]);
+  }
+}
+
 // gdn_prep for every lane (blockIdx.y), each on its rows and its conv state.
 __global__ void __launch_bounds__(256) gdn_prep_lanes_kernel(const float* qkv, int ld, GdnLanes L, float* raw,
                                                              const float* w, const float* ba, int ldb, const float* a,
@@ -2109,6 +2170,12 @@ void gdn_prep(const float* qkv, int ld, const float* state, float* state_out, fl
               const float* ba, int ldb, const float* a, const float* dt, int T, float* q, float* k, float* v, float* g,
               float* beta, cudaStream_t s) {
   if (T == 0) return;
+  if (T > 1 && state != state_out) {  // (a verify block: a block per (head, token) instead of a loop over the tokens)
+    launch_pdl(gdn_prep_rows_kernel, dim3(M::kKHeads + M::kVHeads, T), dim3(256), 0, s, qkv, ld, state, state_out,
+               raw, w, ba, ldb, a, dt, T, q, k, v, g, beta);
+    Q27_CUDA(cudaGetLastError());
+    return;
+  }
   launch_pdl(gdn_prep_kernel, dim3(M::kKHeads + M::kVHeads), dim3(256), 0, s, qkv, ld, state, state_out, raw, w, ba,
              ldb, a, dt, T, q, k, v, g, beta);
   Q27_CUDA(cudaGetLastError());
