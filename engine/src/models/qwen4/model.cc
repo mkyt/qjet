@@ -1998,6 +1998,7 @@ void Qwen4Model::reset() {
   pos_ = 0, pending_ = 0, mtp_rows_ = 0, spec_k_ = 0;
   mtp_keep_ = true;
   hist_.clear();
+  ext_reset();
   mm_clear();
   const int c = par_;
   Q27_CUDA(cudaMemsetAsync(conv_all_[c], 0, M::kGdnLayers * kConvSt * 4, s_));
@@ -2015,6 +2016,8 @@ void Qwen4Model::reset() {
 void Qwen4Model::configure() {
   const char* a = getenv("QWEN4_SPEC_ADAPT");
   adapt_on_ = !(a && *a && atoi(a) == 0);  // (host-side: the graphs stay)
+  const char* e = getenv("QWEN4_SPEC_EXTEND");
+  ext_max_ = e && *e ? std::max(0, atoi(e)) : 8;
 }
 
 void Qwen4Model::fork() {
@@ -2535,9 +2538,12 @@ void Qwen4Model::verify_body(int k, int topk, int src, int sk) {
     Q27_CUDA(cudaMemcpyAsync(ids_d_, h_io_, size_t(k) * 4, cudaMemcpyHostToDevice, s_));
   } else {
     Q27_CUDA(cudaMemcpyAsync(ids_d_, h_io_, 4, cudaMemcpyHostToDevice, s_));
-    if (k > 1)
-      Q27_CUDA(cudaMemcpyAsync(ids_d_ + 1, src == 1 ? mtp_out_d_ : df_out_, size_t(k - 1) * 4,
+    const int nd = k - 1 - verify_ext_;  // (the drafts, then a lookup extension's rows from the host)
+    if (nd > 0)
+      Q27_CUDA(cudaMemcpyAsync(ids_d_ + 1, src == 1 ? mtp_out_d_ : df_out_, size_t(nd) * 4,
                                cudaMemcpyDeviceToDevice, s_));
+    if (verify_ext_)
+      Q27_CUDA(cudaMemcpyAsync(ids_d_ + 1 + nd, h_io_ + 1 + nd, size_t(verify_ext_) * 4, cudaMemcpyHostToDevice, s_));
   }
   spec_ = true;
   run(k);  // (leaves x_ in xq_ as q8_1)
@@ -2554,7 +2560,7 @@ void Qwen4Model::verify_body(int k, int topk, int src, int sk) {
 }
 
 // ids: the k tokens (src 0), or null with the first token in h_io_[0] and the drafts on the device (src 1 / 2).
-void Qwen4Model::verify_launch(const int32_t* ids, int k, int topk, int src, int sk) {
+void Qwen4Model::verify_launch(const int32_t* ids, int k, int topk, int src, int sk, int ext) {
   Q27_CHECK(k >= 1 && k <= kSpecMax && k <= chunk_, "verify: 1..kSpecMax tokens (and at most prefill_chunk)");
   Q27_CHECK(topk >= 1 && topk <= 64, "verify: topk 1..64");
   drop_pending();
@@ -2567,7 +2573,11 @@ void Qwen4Model::verify_launch(const int32_t* ids, int k, int topk, int src, int
   } else if (mtp_) {
     mtp_flush(h_io_[0]);  // (none kept when the MTP drafted this block or spec steps use DFlash 2)
   }
-  graph_run(vgraphs_, (((sk * 17 + k) * 65 + topk) * 3 + src) * 2 + par_, [&] { verify_body(k, topk, src, sk); });
+  Q27_CHECK(ext >= 0 && ext < k && (ext == 0 || src != 0), "verify: ext rows after the drafts (src 1 / 2)");
+  verify_ext_ = ext;
+  graph_run(vgraphs_, ((((int64_t(ext) * 17 + sk) * 17 + k) * 65 + topk) * 3 + src) * 2 + par_,
+            [&] { verify_body(k, topk, src, sk); });
+  verify_ext_ = 0;
   pend_src_ = src;
   if (!sk) {
     Q27_CUDA(cudaMemcpyAsync(io_ti(), top_i_, size_t(k) * topk * 4, cudaMemcpyDeviceToHost, s_));

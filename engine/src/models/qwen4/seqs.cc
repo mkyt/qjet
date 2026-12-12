@@ -112,6 +112,7 @@ void Qwen4Model::alloc_areas() {
 void Qwen4Model::seq_exchange(SeqHost& h) {
   std::swap(pos_, h.pos);
   std::swap(hist_, h.hist);
+  ext_reset();  // (the lookup extension's index and rule: the running sequence's)
   std::swap(pt_, h.pt);
   std::swap(mm_spans_, h.spans);
   std::swap(plan_, h.plan);

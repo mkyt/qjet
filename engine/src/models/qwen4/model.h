@@ -3,6 +3,7 @@
 // The computation is reference/qwen4/model.py's.
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cuda_fp16.h>
 
@@ -449,7 +450,7 @@ class Qwen4Model {
   // sk > 0: the rows' sorted top-sk logits into top_l_ / top_i_ (the sampler's lists) instead of the top-k log-probs;
   // sk = kNoTop: the logits only (sample_launch follows).
   static constexpr int kNoTop = 65;
-  void verify_body(int k, int topk, int src, int sk = 0);
+  void verify_body(int k, int topk, int src, int sk = 0);  // (verify_ext_: see QWEN4_SPEC_EXTEND)
   // Lanes (lanes.cc)
   struct Lane {
     int area = -1;     // -1: the running sequence
@@ -500,7 +501,8 @@ class Qwen4Model {
   void lanes_verify_body(int R, int topk_mode);
   void lanes_graph(const std::vector<int>& key, const std::function<void()>& body);
   void lane_commit_body(int n);
-  void verify_launch(const int32_t* ids, int k, int topk, int src, int sk = 0);  // up to the copy into io_ti / io_tl
+  // up to the copy into io_ti / io_tl; ext: the last ext rows' tokens from h_io_ (src 1 / 2: after the drafts)
+  void verify_launch(const int32_t* ids, int k, int topk, int src, int sk = 0, int ext = 0);
   int mtp_draft_launch(int32_t next, int D);  // returns the D drafted (fewer near max_tokens); the drafts in mtp_out_d_
   void dflash_draft_launch(int32_t anchor);   // drafts in df_out_
   void spec_default_drafter();  // DFlash 2 D 7 / MTP D 3 / none, or QWEN4_SPEC
@@ -606,6 +608,27 @@ class Qwen4Model {
   bool adapt_fresh_ = false;        // the step launched ahead ran or captured a graph the first time
   int adapt_depth();                         // the next step's D (the policy above)
   void adapt_record(const int32_t* out, int m, double now, int D);  // a step's result into ad_ and T(D)
+  // QWEN4_SPEC_EXTEND (PM-37, the 27B engine's P3-41): a single sequence's drafted step that copies its context gets up
+  // to ext_max_ more verify rows after its drafts (kSpecMax rows in all): the prompt-lookup continuation of the latest
+  // earlier occurrence (3..kExtMatchMax tokens) of the tokens ending at the anchor, past the drafts' positions. It is
+  // still a chain, so the accept stays position-keyed on the target's draws (lossless). Host-side: an n-gram index
+  // over hist_ (direct-mapped: the latest end of a 3- and an 8-token key; a candidate is checked against hist_), and
+  // the rule of the 27B engine (ext_plan / ext_result). Not for masked steps, logprobs or batched lanes.
+  static constexpr int kExtStartMatch = 8, kExtMinMatch = 3, kExtMatchMax = 16, kExtTabBits = 21;
+  int ext_max_ = [] {
+    const char* e = getenv("QWEN4_SPEC_EXTEND");
+    return e && *e ? std::max(0, atoi(e)) : 8;
+  }();
+  int spec_ext_ = 0;                  // the launched step's continuation rows (after its spec_dd_ drafts)
+  int verify_ext_ = 0;                // (verify_body: rows of h_io_[1 + k - 1 - ext ..] copied after the drafts)
+  int32_t ext_tok_[kSpecMax] = {};    // their tokens
+  bool ext_reach_ = false;            // the last step accepted all its rows
+  int ext_prev_ = 0, ext_wait_ = 0, ext_fails_ = 0;  // the last step's rows; the back-off
+  std::vector<int32_t> ext_tab_[2];   // [2^kExtTabBits]: the 3- and 8-token keys' latest end in hist_ (-1: none)
+  size_t ext_indexed_ = 0;            // hist_[0..ext_indexed_) indexed
+  int ext_plan(int D);                // the next step's rows (ext_tok_) for D drafts
+  void ext_result(int D, int E, int m);
+  void ext_reset() { ext_reach_ = false, ext_prev_ = ext_wait_ = ext_fails_ = 0, ext_indexed_ = 0; }
   int spec_left_ = 0;            // tokens the steps may still output (max_new; INT32_MAX: no limit)
   float spec_temp_ = 0.f, spec_topp_ = 1.f, spec_minp_ = 0.f;  // the sampling of the spec steps
   int spec_topk_ = 64;

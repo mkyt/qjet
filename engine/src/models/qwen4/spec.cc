@@ -155,6 +155,7 @@ int32_t Qwen4Model::spec_begin(const int32_t* ids, int n, const Sampling& smp, i
   std::fill(std::begin(adapt_hist_), std::end(adapt_hist_), 0);
   std::fill(std::begin(adapt_lh_), std::end(adapt_lh_), 0);
   ad_ = Adapt{}, adapt_last_sync_ = 0.0;  // (a new request: the prior depth estimate)
+  ext_reach_ = false, ext_prev_ = ext_wait_ = ext_fails_ = 0;
   mtp_keep_ = spec_kind_ == kMtp;
   smp_set(smp);
   const int32_t first = sample_next(ids, n);
@@ -210,6 +211,70 @@ void Qwen4Model::spec_draft_launch(bool adapt) {
   const int nc = spec_probe_ ? DF::kDraft : D;  // (the estimate compares all the drafts with the output)
   if (nc) Q27_CUDA(cudaMemcpyAsync(io_drafts(), drafts, size_t(nc) * 4, cudaMemcpyDeviceToHost, s_));
   spec_src_ = kind, spec_dd_ = D;
+  spec_ext_ = adapt && D >= 1 && !smp_.masked ? ext_plan(D) : 0;  // (a single sequence's step: spec_launch)
+  if (spec_ext_) memcpy(h_io_ + 1 + D, ext_tok_, size_t(spec_ext_) * 4);  // (verify_body copies them after the drafts)
+}
+
+// The lookup extension's rows for a step of D drafts (QWEN4_SPEC_EXTEND): S = hist_, then the anchor (spec_last_).
+// The rule (as the 27B engine's P3-41): it starts on a long match (kExtStartMatch) after a step that accepted all its
+// rows and goes on while the steps do and the lookup matches (kExtMinMatch); an extended step that took fewer
+// continuation tokens than about its rows' cost pauses it for 2, 4, .. 64 steps (ext_result).
+int Qwen4Model::ext_plan(int D) {
+  if (ext_max_ <= 0 || smp_.logprobs >= 0 || spec_last_ < 0) return 0;
+  if (ext_wait_ > 0) {
+    ext_wait_--;
+    return 0;
+  }
+  if (!ext_reach_) return 0;
+  const int E = std::min({ext_max_, kSpecMax - 1 - D, max_tokens_ - pos_ - 1 - D});
+  if (E <= 0) return 0;
+  constexpr int kKeys[2] = {kExtMinMatch, kExtStartMatch};
+  constexpr uint32_t kMask = (1u << kExtTabBits) - 1;
+  const int64_t L = int64_t(hist_.size());
+  auto S = [&](int64_t i) { return i < L ? hist_[size_t(i)] : spec_last_; };
+  auto key = [&](int64_t end, int n) {  // (the n tokens ending at S[end])
+    uint64_t h = 0x9E3779B97F4A7C15ull * uint64_t(n);
+    for (int j = 0; j < n; j++) h = (h ^ uint64_t(uint32_t(S(end - j)))) * 0x100000001B3ull;
+    return uint32_t(h ^ (h >> 29)) & kMask;
+  };
+  if (ext_tab_[0].empty())
+    for (auto& t : ext_tab_) t.assign(size_t(1) << kExtTabBits, -1);
+  if (int64_t(ext_indexed_) > L) ext_indexed_ = 0;  // (a shorter history: indexed again; stale entries fail the check)
+  for (int64_t i = int64_t(ext_indexed_); i < L; i++)
+    for (int t = 0; t < 2; t++)
+      if (i + 1 >= kKeys[t]) ext_tab_[t][key(i, kKeys[t])] = int32_t(i);
+  ext_indexed_ = size_t(L);
+  int64_t best = -1;
+  int bm = 0;
+  for (int t = 1; t >= 0 && bm < kExtStartMatch; t--) {
+    if (L + 1 < kKeys[t]) continue;
+    const int64_t p = ext_tab_[t][key(L, kKeys[t])];
+    if (p < 0 || p >= L) continue;
+    int m = 0;
+    while (m < kExtMatchMax && p - m >= 0 && S(p - m) == S(L - m)) m++;
+    if (m > bm) bm = m, best = p;
+  }
+  if (bm < (ext_prev_ > 0 ? kExtMinMatch : kExtStartMatch)) return 0;
+  // S[best + 1 ..] continues S[.. L]: past the drafts' D positions, the rows (at most S's end)
+  const int64_t c0 = best + 1 + D;
+  const int n = int(std::min<int64_t>(E, L + 1 - c0));
+  for (int i = 0; i < n; i++) ext_tok_[i] = S(c0 + i);
+  return std::max(n, 0);
+}
+
+// The step's result: D drafts and E continuation rows verified, m tokens accepted (the bonus included).
+void Qwen4Model::ext_result(int D, int E, int m) {
+  if (E > 0 && m - 1 >= D) {  // (the walk reached the continuation)
+    const int took = m - 1 - D;
+    if (took >= std::max(2, (m - took) / 4)) {
+      ext_fails_ = 0;
+    } else {
+      ext_fails_ = std::min(ext_fails_ + 1, 6);
+      ext_wait_ = 1 << ext_fails_;
+    }
+  }
+  ext_reach_ = m == D + E + 1;
+  ext_prev_ = E;
 }
 
 // The prior step times (ms, RTX 5090, 400 W, a short context): D = 0 a plain step, else the draft and a verify
@@ -302,13 +367,14 @@ void Qwen4Model::spec_verify_launch() {
   Q27_CHECK(D >= 0, "spec: the step is not drafted");
   spec_dd_ = -1;
   const int32_t* drafts = kind == kMtp ? mtp_out_d_ : kind == kDFlash ? df_out_ : nullptr;
+  const int E = spec_ext_, k = D + 1 + E;  // (E: a lookup extension's rows after the drafts)
   if (smp_dev()) {
-    verify_launch(&spec_last_, D + 1, 1, kind, kNoTop);  // (src = kind: 0 the host's token, 1 / 2 the drafter's)
-    sample_launch(D + 1, drafts, D, pos_ + 1);
+    verify_launch(&spec_last_, k, 1, kind, kNoTop, E);  // (src = kind: 0 the host's token, 1 / 2 the drafter's)
+    sample_launch(k, E ? ids_d_ + 1 : drafts, D + E, pos_ + 1);
   } else {
-    verify_launch(&spec_last_, D + 1, 1, kind, 0);
+    verify_launch(&spec_last_, k, 1, kind, 0, E);
   }
-  spec_k_ = D + 1;
+  spec_k_ = k;
 }
 
 void Qwen4Model::spec_draft(int32_t* chain) {
@@ -347,7 +413,7 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
     spec_launch();
   }
   Q27_CUDA(cudaStreamSynchronize(s_));
-  const int D = spec_k_ - 1;
+  const int D = spec_k_ - 1, E = spec_ext_, Dd = D - E;  // (Dd drafts, then E continuation rows)
   spec_k_ = 0;
   int m = 0;
   if (smp_dev()) {  // (the sampler's count and tokens)
@@ -355,13 +421,17 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
     Q27_CHECK(m >= 1 && m <= D + 1, "spec_step: bad accept result");
     memcpy(out, io_ti() + 1, size_t(m) * 4);
   } else {
-    const int32_t *res = io_ti(), *dr = io_drafts();
+    int32_t ch[kSpecMax];
+    memcpy(ch, io_drafts(), size_t(Dd) * 4);
+    memcpy(ch + Dd, ext_tok_, size_t(E) * 4);
+    const int32_t* res = io_ti();
     int na = 0;
-    while (na < D && res[na] == dr[na]) na++;
-    memcpy(out, dr, size_t(na) * 4);
+    while (na < D && res[na] == ch[na]) na++;
+    memcpy(out, ch, size_t(na) * 4);
     out[na] = res[na];
     m = na + 1;
   }
+  if (!smp_.masked) ext_result(Dd, E, m);
   m = std::min(m, spec_left_);
   bool eos = false, until = false;
   for (int i = 0; i < m; i++) {
@@ -373,7 +443,9 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
   const bool adapt = adapt_on_ && spec_kind_ == kDFlash && !smp_.masked;
   const double now = adapt ? std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count()
                            : 0.0;
-  if (adapt) adapt_record(out, m, now, D);
+  if (adapt) adapt_record(out, m, now, E ? -1 : D);  // (an extended step's time: not a T(D))
+  if (E) memcpy(io_drafts() + Dd, ext_tok_, size_t(E) * 4);  // (after adapt_record: a probe's drafts; for commit)
+  spec_ext_ = 0;
   commit(m);
   sample_read(m);
   last_block_ = D + 1;

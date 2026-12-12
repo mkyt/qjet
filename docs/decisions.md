@@ -215,6 +215,11 @@ gate without an explicit decision, recorded below with its numbers.
   tensor-core launches. Measured (gdnfp4, NVFP4 KV, 400 W): a file rewrite x1.40 (DSpine) / x2.23 (DFlash2), x1.36 /
   x2.1 after 17K tokens of context; the other prompts within 1%. Like the tree, an extended step is not bit-identical
   to plain decoding, so `deterministic` turns it off.
+  Qwen4-35B-A3B has it too (`QWEN4_SPEC_EXTEND`, default 8): its verify is a chain, so the continuation simply goes
+  on after the DFlash 2 drafts, at most 16 rows in all, and the host looks it up (the steps there are launched after
+  the previous one is read, so the rule needs no lag). Its MoE makes rows dearer (8 to 16 rows: +1.4 ms on 6.4), so
+  the gain is smaller: a file rewrite x1.26 (7.4 -> 11.3 tokens per step), the other prompts within 1%, the same
+  tokens. Past 16 rows (x2.5 tokens per step offline) would need wider verify buffers.
 - **No MTP head.** In SGLang on the same GPU, MTP beat DFlash2 only on Japanese prose (+17%).
 - **The draft's sampling temperature stays 1.0.** Drawing the draft's walk at 0.7, 0.4 or argmax did not raise
   acceptance beyond noise (argmax lowered it).
