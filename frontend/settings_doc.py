@@ -212,7 +212,8 @@ DETAILS = {
         "`1:32:2:16`). RTX 5090 at 400 W, WSL2, DFlash 2 steps of one request vs all in VRAM: with 4 GiB in RAM "
         "7–13% slower (static placement 12–33%), with 8 GiB 12–37% (static 54–78%); four requests batched: 29% and "
         "72% (static 34%, 79%). After the topic changes, a request's speed drops below the static placement's for "
-        "the first ~100 tokens and catches up within ~300–500"),
+        "the first ~100 tokens and catches up within ~300–500. The copies run beside the steps "
+        "(`QWEN4_EXPERTS_SWAP_ASYNC`, see Other variables)"),
     "engine.experts_stage": (
         "`libqwen4.so` with `QWEN4_EXPERTS_RAM_GIB`: a forward of at least this many tokens (a prefill chunk) copies "
         "each layer's experts in host memory into one of two VRAM buffers (the size of the largest layer's share) on "

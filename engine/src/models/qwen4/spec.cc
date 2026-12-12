@@ -149,8 +149,8 @@ int32_t Qwen4Model::spec_begin(const int32_t* ids, int n, const Sampling& smp, i
     for (int d = 0; d < 8; d++) fprintf(stderr, " %d", adapt_hist_[d]);
     fprintf(stderr, " L:");
     for (int d = 0; d < 8; d++) fprintf(stderr, " %d", adapt_lh_[d]);
-    fprintf(stderr, " off %.2f S %.2f %.2f %.2f %.2f %.2f %.2f %.2f\n", adapt_off_, ad_.S[0], ad_.S[1], ad_.S[2],
-            ad_.S[3], ad_.S[4], ad_.S[5], ad_.S[6]);
+    fprintf(stderr, " off %.2f tau %.3f rho %.2f S %.2f %.2f %.2f %.2f %.2f %.2f %.2f\n", adapt_off_, adapt_tau_,
+            adapt_rho_, ad_.S[0], ad_.S[1], ad_.S[2], ad_.S[3], ad_.S[4], ad_.S[5], ad_.S[6]);
   }
   std::fill(std::begin(adapt_hist_), std::end(adapt_hist_), 0);
   std::fill(std::begin(adapt_lh_), std::end(adapt_lh_), 0);
@@ -223,7 +223,8 @@ int Qwen4Model::adapt_depth() {
     std::copy(std::begin(kAdaptPriorS), std::end(kAdaptPriorS), ad_.S);
     ad_.init = true;
   }
-  auto T = [&](int D) { return kAdaptPriorT[D] + adapt_off_; };
+  const float ram = ex_nram_ ? adapt_tau_ * adapt_rho_ : 0.f;  // (ms per verify row)
+  auto T = [&](int D) { return kAdaptPriorT[D] + adapt_off_ + ram * float(D + 1); };
   const int dmax = std::min(spec_dmax_, int(DF::kDraft));
   float acc = 1.f, best = 1.f / T(0);
   int bd = 0;
@@ -274,8 +275,26 @@ void Qwen4Model::adapt_record(const int32_t* out, int m, double now, int D) {
   const bool probe = spec_probe_ && D == 0;
   if (adapt_last_sync_ > 0.0 && !adapt_fresh_ && !probe && D >= 0 && D <= DF::kDraft) {
     const float dt = float((now - adapt_last_sync_) * 1e3), x = dt - kAdaptPriorT[D];
-    if (x > -2.f && x < 3.f * kAdaptPriorT[D]) adapt_off_ += 0.05f * (x - adapt_off_);  // (not a pause of the caller's)
+    if (x > -2.f && x < 3.f * kAdaptPriorT[D]) {  // (not a pause of the caller's)
+      if (ex_nram_)
+        adapt_px_ = x, adapt_pd_ = D;  // (adapt_cost, once ex_adapt has counted the step's RAM experts)
+      else
+        adapt_off_ += 0.05f * (x - adapt_off_);
+    }
   }
+}
+
+void Qwen4Model::adapt_cost(float x, int D, int n) {
+  constexpr float kKeep = 0.95f, kRidge = 200.f;
+  const float fn = float(n);
+  adapt_rho_ += 0.1f * (fn / float(D + 1) - adapt_rho_);
+  adapt_w_ = kKeep * adapt_w_ + 1.f, adapt_sn_ = kKeep * adapt_sn_ + fn, adapt_snn_ = kKeep * adapt_snn_ + fn * fn;
+  adapt_sx_ = kKeep * adapt_sx_ + x, adapt_snx_ = kKeep * adapt_snx_ + fn * x;
+  const float b = adapt_snx_ + kRidge * kAdaptTau0, a = adapt_snn_ + kRidge;
+  const float det = adapt_w_ * a - adapt_sn_ * adapt_sn_;
+  if (det <= 1e-3f) return;
+  adapt_tau_ = std::clamp((adapt_w_ * b - adapt_sn_ * adapt_sx_) / det, 0.f, 0.3f);
+  adapt_off_ = (adapt_sx_ - adapt_tau_ * adapt_sn_) / adapt_w_;
 }
 
 void Qwen4Model::spec_verify_launch() {
@@ -362,6 +381,8 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
   if (spec_left_ != INT_MAX) spec_left_ -= m;
   if (eos) spec_left_ = 0;
   ex_adapt(0);
+  if (adapt && adapt_pd_ >= 0 && ex_step_nram_ >= 0) adapt_cost(adapt_px_, adapt_pd_, ex_step_nram_);
+  adapt_pd_ = -1;
   adapt_last_sync_ = 0.0;
   if (ahead && !until && spec_left_ > 0 && pos_ < max_tokens_ && !smp_.masked) {
     launch_ahead();

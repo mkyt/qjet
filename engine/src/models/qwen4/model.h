@@ -251,6 +251,7 @@ class Qwen4Model {
   static constexpr float kAdaptDecay = 0.85f;
   bool ex_adapt_ = false;
   int ex_nram_ = 0;  // experts in RAM now (none: ex_adapt does nothing, the steps keep running ahead)
+  int ex_step_nram_ = -1;  // RAM experts (layer, expert) the counts ex_adapt read last had (-1: none read)
   int ex_tick_ = 0;
   uint32_t *ex_cnt_ = nullptr, *ex_cnt_h_ = nullptr;  // [kLayers][kExperts] (ex_cnt_h_ pinned)
   std::vector<float> ex_score_;
@@ -259,6 +260,24 @@ class Qwen4Model {
   uint8_t* ex_stage_ = nullptr;         // VRAM: one expert's matrix while two swap
   int64_t ex_swaps_ = 0, ex_seen_ = 0, ex_seen_ram_ = 0;  // swaps, decode / verify assignments (from RAM)
   void ex_adapt(int mode = 1);          // between steps (mode: the index of ex_every_)
+  // Swaps beside the steps (QWEN4_EXPERTS_SWAP_ASYNC, on by default without lending): a layer's swap copies the hot
+  // expert from host memory into the layer's spare VRAM slot on sx_ while the steps run; once copied, the table
+  // points at the slot (on s_, between steps) and the cold expert is copied into the hot one's host memory on sx_;
+  // once copied, the table points there and the cold expert's VRAM becomes the layer's spare (free_ev: after the
+  // steps that may still read it). One swap a layer at a time; the steps never wait for a copy.
+  struct ExPend {
+    int phase = 0, hot = -1, cold = -1;  // 0: none, 1: hot -> spare in flight, 2: cold -> host in flight
+    uint8_t* sp[3] = {};                 // the spare slot's matrices (VRAM)
+    const uint8_t *rh[3] = {}, *vc[3] = {};
+    cudaEvent_t ev = nullptr, free_ev = nullptr;
+    bool free_rec = false;
+  };
+  bool ex_async_ = false;
+  cudaStream_t sx_ = nullptr;
+  std::vector<ExPend> ex_pend_;  // [kLayers]
+  void ex_async_progress();      // the swaps whose copy is done: their next phase
+  void ex_async_finish();        // every swap in flight completed (synchronizes)
+  void ex_table_upload(int i);   // layer i's table (and its staging table) from ex_tab_h_ on s_ (pageable)
   // Prefill staging (QWEN4_EXPERTS_STAGE, on by default for long enough forwards): a layer's experts in RAM are one contiguous block of host
   // memory (ex_hbase_, ex_hlen_; swaps keep the block). A prefill chunk copies the next such layer's block into one of
   // two VRAM buffers on a copy stream while the current layer runs, and the grouped GEMMs read the layer's prefill
@@ -562,6 +581,15 @@ class Qwen4Model {
   // T(D) of a step (ms): the prior table plus the moving average of (measured - prior) over the steps of any D (the
   // host's time between the steps, a longer context; the table's shape is kept)
   float adapt_off_ = 0.f;
+  // With experts in host memory: the steps' cost of reading them. Per step, (measured - prior) = off + tau * n
+  // (n: the RAM experts the step read, counted on the GPU; least squares with forgetting, tau's prior kAdaptTau0),
+  // and T(D) adds tau * rho * (D + 1) (rho: RAM experts read per verify row, a moving average; about constant over D).
+  static constexpr float kAdaptTau0 = 0.031f;  // (ms per expert read from RAM, RTX 5090 PCIe 5, the steps blocked)
+  float adapt_tau_ = kAdaptTau0, adapt_rho_ = 0.f;
+  float adapt_w_ = 0.f, adapt_sn_ = 0.f, adapt_snn_ = 0.f, adapt_sx_ = 0.f, adapt_snx_ = 0.f;
+  float adapt_px_ = 0.f;  // (the step's measured - prior, waiting for its n)
+  int adapt_pd_ = -1;
+  void adapt_cost(float x, int D, int n);
   int adapt_hist_[8] = {}, adapt_lh_[8] = {};  // (QWEN4_ADAPT_LOG: the depths chosen, the L seen)
   double adapt_last_sync_ = 0.0;  // (seconds; 0: the step before was not launched ahead)
   int64_t graph_new_ = 0;          // graph_run's eager first runs and captures (a step with one is not timed)

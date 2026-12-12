@@ -137,6 +137,7 @@ Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chun
 
 Qwen4Model::~Qwen4Model() {
   if (s_) cudaStreamSynchronize(s_);
+  if (sx_) cudaStreamSynchronize(sx_);
   try {
     route_stats_dump();
   } catch (...) {
@@ -158,6 +159,10 @@ Qwen4Model::~Qwen4Model() {
   }
   if (ex_tab_h_) cudaFreeHost(ex_tab_h_);
   if (sc_) cudaStreamDestroy(sc_);
+  if (sx_) cudaStreamDestroy(sx_);
+  for (ExPend& p : ex_pend_)
+    for (cudaEvent_t e : {p.ev, p.free_ev})
+      if (e) cudaEventDestroy(e);
   for (cudaEvent_t e : {ev_copied_[0], ev_copied_[1], ev_used_[0], ev_used_[1]})
     if (e) cudaEventDestroy(e);
   if (kvh_moved_) log("qwen4: %lld checkpoints moved to host RAM, %lld brought back", (long long)kvh_moved_, (long long)kvh_back_);
@@ -620,6 +625,22 @@ void Qwen4Model::plan_experts(const SafeTensors& f) {
         mx = std::max(mx, gg_tiled_bytes(GgType(info.ggml), info.shape[1], info.shape[2]));
       }
     ex_stage_ = static_cast<uint8_t*>(dalloc(size_t(mx)));
+    const char* sa = getenv("QWEN4_EXPERTS_SWAP_ASYNC");
+    ex_async_ = ex_adapt_ && n > 0 && !lend_on_ && !(sa && *sa == '0');
+    if (ex_async_) {  // (a spare slot a layer, as large as one of its experts)
+      size_t tot = 0;
+      for (int i = 0; i < L; i++)
+        for (int m = 0; m < 3; m++) tot += (size_t(ex_eb_[i][m]) + 255) / 256 * 256;
+      uint8_t* p = static_cast<uint8_t*>(dalloc(tot));
+      ex_pend_.assign(L, ExPend{});
+      for (int i = 0; i < L; i++) {
+        for (int m = 0; m < 3; m++) ex_pend_[size_t(i)].sp[m] = p, p += (size_t(ex_eb_[i][m]) + 255) / 256 * 256;
+        Q27_CUDA(cudaEventCreateWithFlags(&ex_pend_[size_t(i)].ev, cudaEventDisableTiming));
+        Q27_CUDA(cudaEventCreateWithFlags(&ex_pend_[size_t(i)].free_ev, cudaEventDisableTiming));
+      }
+      Q27_CUDA(cudaStreamCreateWithFlags(&sx_, cudaStreamNonBlocking));
+      log("qwen4: experts swapped beside the steps (%.0f MiB of spare slots)", tot / 1048576.0);
+    }
   }
   ex_nram_ = n;
   if (n)
@@ -783,9 +804,58 @@ void Qwen4Model::ex_stage_issue(int k) {
   ex_staged_ = k;
 }
 
+void Qwen4Model::ex_table_upload(int i) {
+  constexpr int E = M::kExperts;
+  static thread_local std::vector<const uint8_t*> t;  // (pageable: copied before the call returns)
+  t.assign(ex_tab_h_ + size_t(i) * 3 * E, ex_tab_h_ + size_t(i + 1) * 3 * E);
+  Q27_CUDA(cudaMemcpyAsync(const_cast<const uint8_t**>(layers_[i].etab), t.data(), t.size() * sizeof(void*),
+                           cudaMemcpyHostToDevice, s_));
+  if (ex_stage_on_ && ex_k_[i] >= 0) ex_ptab_upload(i);
+}
+
+void Qwen4Model::ex_async_progress() {
+  constexpr int E = M::kExperts;
+  for (int i = 0; i < M::kLayers; i++) {
+    ExPend& p = ex_pend_[size_t(i)];
+    if (!p.phase) continue;
+    const cudaError_t q = cudaEventQuery(p.ev);
+    if (q == cudaErrorNotReady) continue;
+    Q27_CUDA(q);
+    const uint8_t** tab = ex_tab_h_ + size_t(i) * 3 * E;
+    if (p.phase == 1) {  // (the hot expert is in the spare slot: the steps read it there; its host memory is free)
+      for (int m = 0; m < 3; m++) tab[m * E + p.hot] = p.sp[m];
+      ex_ram_[size_t(i) * E + p.hot] = 0;
+      ex_table_upload(i);
+      Q27_CUDA(cudaEventRecord(p.free_ev, s_));  // (the steps before no longer read the hot one's host memory)
+      Q27_CUDA(cudaStreamWaitEvent(sx_, p.free_ev, 0));
+      for (int m = 0; m < 3; m++)
+        Q27_CUDA(cudaMemcpyAsync(const_cast<uint8_t*>(p.rh[m]), p.vc[m], size_t(ex_eb_[i][m]), cudaMemcpyDefault, sx_));
+      Q27_CUDA(cudaEventRecord(p.ev, sx_));
+      p.phase = 2;
+    } else {  // (the cold expert is in host memory: the steps read it there; its VRAM is the next spare)
+      for (int m = 0; m < 3; m++) tab[m * E + p.cold] = p.rh[m], p.sp[m] = const_cast<uint8_t*>(p.vc[m]);
+      ex_ram_[size_t(i) * E + p.cold] = 1;
+      ex_table_upload(i);
+      Q27_CUDA(cudaEventRecord(p.free_ev, s_));
+      p.free_rec = true, p.phase = 0, ex_swaps_++;
+    }
+  }
+}
+
+void Qwen4Model::ex_async_finish() {
+  for (int k = 0; k < 2; k++) {
+    Q27_CUDA(cudaStreamSynchronize(sx_));
+    ex_async_progress();
+  }
+  Q27_CUDA(cudaStreamSynchronize(s_));
+}
+
 void Qwen4Model::ex_adapt(int mode) {
   constexpr int L = M::kLayers, E = M::kExperts;
-  if (!ex_adapt_ || !ex_nram_ || ++ex_tick_ % ex_every_[mode]) return;
+  ex_step_nram_ = -1;
+  if (!ex_adapt_ || !ex_nram_) return;
+  if (ex_async_) ex_async_progress();
+  if (++ex_tick_ % ex_every_[mode]) return;
   Q27_CUDA(cudaMemcpyAsync(ex_cnt_h_, ex_cnt_, size_t(L) * E * 4, cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaMemsetAsync(ex_cnt_, 0, size_t(L) * E * 4, s_));
   Q27_CUDA(cudaStreamSynchronize(s_));  // (and every earlier copy of a round: the mirror may change)
@@ -795,27 +865,40 @@ void Qwen4Model::ex_adapt(int mode) {
     int layer, hot, cold;
   };
   std::vector<Swap> cand;
+  ex_step_nram_ = 0;
   for (int i = 0; i < L; i++) {
     if (!layers_[i].etab) continue;
     float* sc = &ex_score_[size_t(i) * E];
     const uint8_t* ram = &ex_ram_[size_t(i) * E];
     const uint32_t* c = ex_cnt_h_ + size_t(i) * E;
+    const bool busy = ex_async_ && ex_pend_[size_t(i)].phase;  // (counted, no new swap)
     int hot = -1, cold = -1;
     for (int e = 0; e < E; e++) {
       ex_seen_ += c[e];
-      if (ram[e]) ex_seen_ram_ += c[e];
+      if (ram[e]) ex_seen_ram_ += c[e], ex_step_nram_ += c[e] > 0;
       sc[e] = sc[e] * kAdaptDecay + float(c[e]);
       if (ram[e] && (hot < 0 || sc[e] > sc[hot])) hot = e;
       if (!ram[e] && (cold < 0 || sc[e] < sc[cold])) cold = e;
     }
     // (a margin, so two experts of about the same use do not swap back and forth)
-    if (hot >= 0 && cold >= 0 && sc[hot] >= 2.f && sc[hot] > 1.5f * sc[cold] + 1.f)
+    if (!busy && hot >= 0 && cold >= 0 && sc[hot] >= 2.f && sc[hot] > 1.5f * sc[cold] + 1.f)
       cand.push_back({sc[hot] - sc[cold], i, hot, cold});
   }
   std::sort(cand.begin(), cand.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
   if (int(cand.size()) > ex_max_swaps_[mode]) cand.resize(size_t(ex_max_swaps_[mode]));
   for (const Swap& w : cand) {
     const uint8_t** tab = ex_tab_h_ + size_t(w.layer) * 3 * E;
+    if (ex_async_) {  // (phase 1: the hot expert into the spare slot)
+      ExPend& p = ex_pend_[size_t(w.layer)];
+      if (p.free_rec) Q27_CUDA(cudaStreamWaitEvent(sx_, p.free_ev, 0));
+      for (int m = 0; m < 3; m++) {
+        p.rh[m] = tab[m * E + w.hot], p.vc[m] = tab[m * E + w.cold];
+        Q27_CUDA(cudaMemcpyAsync(p.sp[m], p.rh[m], size_t(ex_eb_[w.layer][m]), cudaMemcpyDefault, sx_));
+      }
+      Q27_CUDA(cudaEventRecord(p.ev, sx_));
+      p.phase = 1, p.hot = w.hot, p.cold = w.cold;
+      continue;
+    }
     for (int m = 0; m < 3; m++) {
       const size_t eb = size_t(ex_eb_[w.layer][m]);
       uint8_t* v = const_cast<uint8_t*>(tab[m * E + w.cold]);  // VRAM
