@@ -45,7 +45,7 @@ import config  # noqa: E402
 import structured  # noqa: E402
 import worker  # noqa: E402
 from launch import (CONFIG_KEYS, ENGINE_ENV_DEFAULTS, Launch, default_kv_dtype, default_max_seqs, default_spec,  # noqa: E402,F401
-                    env_settings, gguf_check, is_qwen4, model_dir, model_type, set_engine_env, template_of)
+                    env_settings, gguf_check, is_qwen4, max_seqs_cap, model_dir, model_type, set_engine_env, template_of)
 from stats import HUB, request_meta  # noqa: E402
 from chat import (MARKS, QWEN4_EFFORT, REASONING_EFFORT, STOP_REASON, THINK_END, AnthropicError,  # noqa: E402,F401
                   OutputParser, _partial_suffix, mark_strings, anthropic_messages, anthropic_template_kwargs,
@@ -1992,7 +1992,8 @@ def model_setup(cli=None):
         max_seqs = opt("max_seqs", "MAX_SEQS", int, 0)
         launch = Launch(base, dict(env_settings(), weights=weights,
                                    kv_dtype=opt("kv_dtype", "KV_DTYPE", str, None) or default_kv_dtype(weights), spec=spec,
-                                   max_seqs=max(1, min(max_seqs or default_max_seqs(weights), 8)), max_tokens=max_tokens),
+                                   max_seqs=max(1, min(max_seqs or default_max_seqs(weights), max_seqs_cap(weights))),
+                                   max_tokens=max_tokens),
                         tokenizer=fingerprint(path))
         cfg = launch.config(launch.settings)
     except (ValueError, FileNotFoundError) as e:

@@ -165,7 +165,8 @@ class Scheduler:
         self.rates = {}          # n -> [tokens per request, seconds] with n requests decoding together (decayed sums)
         self.blocked = None      # why the first waiting request waits ("kv", "speed") or None
         self.held_until = (None, 0.0)  # (request, time): skip checking it again until then
-        self.batch = self.spec and cfg.get("batch_decode", True) and self.engine.max_lanes > 1
+        self.batch = cfg.get("batch_decode", True) and self.engine.max_lanes > 1
+        self.use_spec_api = self.spec or self.batch
         self.chunk = cfg["prefill_chunk"]
         self.image_tokens = int(os.environ.get("IMAGE_TOKENS") or 16384)  # (the engine's image table: rows)
         self.share = cfg["decode_share"]
@@ -751,7 +752,7 @@ class Scheduler:
                 else None
             if s.gm is not None:
                 write_mask(self.engine, s.gm, 0)
-            if self.spec:
+            if self.use_spec_api:
                 tok = self.engine.spec_begin(rest, s.temperature, s.top_k, s.top_p, seed=s.seed, max_new=left,
                                              until=until, ignore_eos=s.ignore_eos, **extra)
             else:
@@ -791,12 +792,13 @@ class Scheduler:
             now = time.time()
             last = (others and now + step >= t0 + turn) or self.conn.poll(0) or bool(self.returns)
             ts = time.time()
-            if self.spec:
+            if self.use_spec_api:
                 if s.gm is not None:
                     write_masks(self.engine, s.gm, self.engine.spec_draft(), 0, self.eos)
                 toks = self.engine.spec_step(ahead=not last)
                 self.m["q27:spec_verify_calls_total"] += 1
-                self.count_draft(s, toks, self.engine.last_step_block - 1)
+                if self.spec:
+                    self.count_draft(s, toks, self.engine.last_step_block - 1)
             else:
                 if s.gm is not None:
                     write_mask(self.engine, s.gm, 0)
@@ -813,7 +815,7 @@ class Scheduler:
         dt = time.time() - t0
         s.last_run = time.time()
         s.decode_s += dt
-        if not others and self.spec:
+        if not others and self.use_spec_api:
             self.measure(1, len(s.out) - n0, dt)
         if has_prefill:
             self.credit -= dt
@@ -836,7 +838,8 @@ class Scheduler:
             self.m["q27:batched_steps_total"] += 1
             for z, (s, toks) in enumerate(zip(seqs, new)):
                 s.steps += 1
-                self.count_draft(s, toks, max(1, self.engine.last_lane_block(z) or 8) - 1)
+                if self.spec:
+                    self.count_draft(s, toks, max(1, self.engine.last_lane_block(z) or 8) - 1)
                 self.emit(s, toks, self.engine.logprobs(z) if s.logprobs >= 0 else None)
             if (any(s.dead or s.phase != DECODE for s in seqs) or time.time() >= t0 + turn or self.conn.poll(0)
                     or self.returns):
@@ -896,7 +899,7 @@ class Scheduler:
             self.m["q27:grammar_restarts_total"] += 1
             self.restart(s)
             s.est_cached = len(s.prompt) - 1
-        elif began and self.spec:
+        elif began and self.use_spec_api:
             self.engine.spec_set_masked(None if s is self.cur else s.area)
 
     def send_toks(self, s, out, logprobs=None):
