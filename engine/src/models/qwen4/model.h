@@ -139,6 +139,7 @@ class Qwen4Model {
   // launched ahead). spec_set_masked: the running sequence is masked from its next step on (the grammar starts after
   // the reasoning; until no longer ends a step; a step launched ahead is dropped).
   static constexpr int kMaskWords = M::kVocab / 32;
+  static constexpr int kMaxLanes = qw4::kMaxLanes;
   static constexpr int kMaskRows = kLaneSlot * kMaxLanes;
   uint32_t* mask_rows() const { return mask_host_; }
   void spec_draft(int32_t* chain);
@@ -462,7 +463,14 @@ class Qwen4Model {
   std::vector<Lane> lanes_, lane_last_;  // the step's lanes (lanes_ only while it runs), the last step's
   bool lanes_on_ = false;     // run() is a batched verify (lanes_)
   bool lanes_select_all_ = false;  // all verify rows fit the sparse attention selection budget
-  bool lanes_drafted_ = false;  // spec_draft_lanes drafted lanes_ (spec_step_lanes verifies them)
+  bool lanes_in_place_ = false;    // all lanes have D=0 (k=1): update GDN/conv in place, skip commit replay
+  bool lanes_drafted_ = false;
+  bool ssm_commit_pending_ = false;
+  void flush_ssm_commit() {
+    if (!ssm_commit_pending_) return;
+    join();
+    ssm_commit_pending_ = false;
+  }  // spec_draft_lanes drafted lanes_ (spec_step_lanes verifies them)
   int bound_ = -1;            // the lane whose sequence the members hold (-1: the running sequence's own)
   int64_t gtag_ = 0;          // graph keys of a bound lane (its area and slot: their pointers)
   int lrow_ = 0;              // sample_launch / df_ctx: the lane's first row

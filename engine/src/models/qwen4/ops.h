@@ -12,6 +12,9 @@
 
 namespace q27::qw4 {
 
+// Maximum concurrent lanes in a Qwen4 batched step (decoupled from q27::kMaxLanes = 8).
+constexpr int kMaxLanes = 32;
+
 // out[r][d] = x[r][d] / rms(x[r]) * w[(r % wrows) * D + d], D a multiple of 32, rows ld floats apart (out: D apart).
 void rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, int wrows, float eps, float* out,
               cudaStream_t s);
@@ -131,13 +134,13 @@ struct GdnLanes {
   int r0[kMaxLanes], k[kMaxLanes];
   const float* conv[kMaxLanes];  // conv state in
   float* conv_out[kMaxLanes];    // conv state out
-  const float* ssm[kMaxLanes];   // delta-rule state in
+  float* ssm[kMaxLanes];         // delta-rule state in (and out when inplace)
 };
 void gdn_prep_lanes(const float* qkv, int ld, const GdnLanes& L, float* raw, const float* w, const float* ba, int ldb,
                     const float* a, const float* dt, float* q, float* k, float* v, float* g, float* beta,
                     cudaStream_t s);
 void gdn_recurrent_lanes(const float* q, const float* k, const float* v, const float* g, const float* beta,
-                         const GdnLanes& L, float* o, cudaStream_t s);
+                         const GdnLanes& L, float* o, cudaStream_t s, bool inplace = false);
 // Speculative verify: the conv states of `layers` layers after n of their raw inputs raw [layer][rs][kConvDim]
 // (gdn_prep's raw): out = the last 3 of [in | raw[0 .. n)], in / out [layer][kConvDim][3].
 void gdn_conv_commit(const float* raw, int rs, int n, const float* in, float* out, int layers, cudaStream_t s);
@@ -283,6 +286,19 @@ void df_lanes_rows(const int32_t* lids, int B, const int32_t* drafts, int nd, co
 void df_select_lanes(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb,
                      const bf16* succ_cb, const int32_t* ids, int B, int n, int nd, float* lattice, int32_t* out,
                      cudaStream_t s);
+struct PleRowsLanes {
+  int n = 0;
+  int r0[kMaxLanes], k[kMaxLanes];
+  const int32_t* prev[kMaxLanes];
+};
+void ple_rows_lanes(const int32_t* ids, const PleRowsLanes& L, const PleIds& p, int32_t* rows, int max_k,
+                    cudaStream_t s);
+struct AddPosLanes {
+  int n = 0;
+  int k[kMaxLanes];
+  int* pos[kMaxLanes];
+};
+void add_pos_lanes(const AddPosLanes& L, cudaStream_t s);
 struct PleLanes {
   int n;
   int r0[kMaxLanes], k[kMaxLanes];

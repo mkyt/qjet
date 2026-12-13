@@ -91,7 +91,7 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
     for (int y = 0; y < z; y++) Q27_CHECK(lanes[y] != lanes[z], "spec_step_lanes: a sequence twice");
   }
   Q27_CHECK(running <= 1, "spec_step_lanes: the running sequence twice");
-  seq_quiesce();  // (the running sequence's step launched ahead dropped)
+  if (pending_ || spec_dd_ >= 0) seq_quiesce();  // (the running sequence's step launched ahead dropped)
   spec_k_ = 0, spec_dd_ = -1;
   lane_staged_nd_ = 0;
   lanes_.assign(n, Lane{});
@@ -139,7 +139,7 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
     return !(e && atoi(e) == 0);
   }();
   const int lane_dmax = (adaptive_d && batch && n > 1)
-                            ? std::min(spec_dmax_, n <= 3 ? spec_dmax_ : n == 4 ? 4 : 3)
+                            ? std::min(spec_dmax_, n <= 3 ? spec_dmax_ : n == 4 ? 4 : n <= 8 ? 3 : n <= 16 ? 2 : 1)
                             : spec_dmax_;
   int r0 = 0, max_d = 0;
   for (int z = 0; z < n; z++) {
@@ -166,10 +166,13 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
       }
       l.k = l.D + 1, l.r0 = r0;
       r0 += l.k;
-      if (!batch) Q27_CUDA(cudaMemcpyAsync(ids_d_ + l.r0, h_io_, 4, cudaMemcpyHostToDevice, s_));
-      if (l.D && !batch)
-        Q27_CUDA(cudaMemcpyAsync(ids_d_ + l.r0 + 1, l.src == kMtp ? mtp_out_d_ : df_out_, size_t(l.D) * 4,
-                                 cudaMemcpyDeviceToDevice, s_));
+      if (!batch && (l.D || max_d > 0)) {
+        Q27_CUDA(cudaMemcpyAsync(ids_d_ + l.r0, h_io_, 4, cudaMemcpyHostToDevice, s_));
+        if (l.D)
+          Q27_CUDA(cudaMemcpyAsync(ids_d_ + l.r0 + 1, l.src == kMtp ? mtp_out_d_ : df_out_, size_t(l.D) * 4,
+                                   cudaMemcpyDeviceToDevice, s_));
+      }
+      if (!batch) max_d = std::max(max_d, l.D);
     } catch (...) {
       lane_bind(z);
       lanes_.clear();
@@ -177,7 +180,20 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
     }
     lane_bind(z);
   }
-  if (!batch) return;
+  if (!batch) {
+    if (max_d == 0) {
+      // Every lane is D=0 (k=1): upload all n anchors in one contiguous H2D copy.
+      Q27_CUDA(cudaMemcpyAsync(ids_d_, lane_anc_h_, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
+    } else if (lanes_[0].D == 0) {
+      // Earlier lanes had D=0 before a later lane had D>0; copy any skipped anchors.
+      for (int z = 0; z < n; z++) {
+        if (lanes_[z].D == 0)
+          Q27_CUDA(cudaMemcpyAsync(ids_d_ + lanes_[z].r0, lane_anc_h_ + z, 4, cudaMemcpyHostToDevice, s_));
+      }
+    }
+    flush_ssm_commit();
+    return;
+  }
   const int nd = std::clamp(max_d, 1, DF::kDraft);
   // (the pointers: the lanes' areas, slots, draft counts and rows; the copies of each lane's anchor and drafts in the
   // graph too: the verify's tokens and the commit's)
@@ -218,6 +234,7 @@ void Qwen4Model::lanes_graph(const std::vector<int>& key, const std::function<vo
     return body();
   }
   if (!it->second) {
+    flush_ssm_commit();
     cudaGraph_t g = nullptr;
     Q27_CUDA(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
     body();
@@ -306,8 +323,9 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
     const int pos = l.area < 0 ? pos_ : areas_[l.area].h.pos;
     return (pos + l.k) / M::kGroup <= M::kSelGroups;
   });
-  // The verify graph also depends on whether the indexer must rank any groups.
-  std::vector<int> key = {par_, R, topk_mode, lanes_select_all_};
+  lanes_in_place_ = std::all_of(lanes_.begin(), lanes_.end(), [](const Lane& l) { return l.D == 0 && l.k == 1; });
+  // The verify graph also depends on whether the indexer must rank any groups and whether GDN updates in place.
+  std::vector<int> key = {par_, R, topk_mode, lanes_select_all_, lanes_in_place_};
   for (const Lane& l : lanes_) key.insert(key.end(), {l.area, l.k});
   static const int lane_moe_max = [] {
     if (const char* e = getenv("QWEN4_MOE_VEC_MAX"); e && *e) return atoi(e);
@@ -315,6 +333,7 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
   }();
   lanes_on_ = true, moe_vec_max_ = lane_moe_max;
   try {
+    flush_ssm_commit();
     lanes_graph(key, [&] { lanes_verify_body(R, topk_mode); });
   } catch (...) {
     lanes_on_ = false, moe_vec_max_ = kMoeVecMax;
@@ -421,13 +440,17 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
     counts[z] = m;
     lane_bind(z);
   }
-  // Batched commit across all n lanes: launch small s2_ kernels first so they overlap the start of SSM replay on s_.
-  fork();
-  qw4::gdn_conv_commit_lanes(vraw_, vrows_, M::kGdnLayers, cconv, s2_);
-  qw4::ple_commit_lanes(ids_d_, pkey_, cple, s2_);
-  if (dflash_) qw4::df_ctx_store_lanes(df_kv_, max_m, cdf, s2_);
-  qw4::gdn_recurrent_commit_lanes(vq_, vk_, vv_, vg_, vb_, vrows_, int64_t(kSsmSt), M::kGdnLayers, cssm, s_);
-  join();
+  // Batched commit across all n lanes: run lightweight commits on s_ (updating df_ring, pos_d_, ple, conv)
+  // and overlap the heavy SSM state replay on s2_ with the next step's DFlash 2 draft on s_ (joined before verify).
+  if (dflash_) qw4::df_ctx_store_lanes(df_kv_, max_m, cdf, s_);
+  qw4::ple_commit_lanes(ids_d_, pkey_, cple, s_);
+  if (!lanes_in_place_) {
+    qw4::gdn_conv_commit_lanes(vraw_, vrows_, M::kGdnLayers, cconv, s_);
+    fork();
+    qw4::gdn_recurrent_commit_lanes(vq_, vk_, vv_, vg_, vb_, vrows_, int64_t(kSsmSt), M::kGdnLayers, cssm, s2_);
+    ssm_commit_pending_ = true;
+  }
+  lanes_in_place_ = false;
   lane_last_ = lanes_;
   lanes_.clear();
   ex_adapt();
