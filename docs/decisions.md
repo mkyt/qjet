@@ -186,7 +186,7 @@ gate without an explicit decision, recorded below with its numbers.
   accept 4 to 23% more tokens per step but the step grows from 14.1 to 15.7 (2 paths) and about 20 ms (4 paths):
   with sampling, 2 paths were +4% on code, +6% on prose and -4% on JSON, about break-even. Kept as
   `Q27_SPEC_PATHS`.
-- **Best-first verify trees (`Q27_SPEC_TREE`): the default with DSpine.** The trie above copies whole low-probability walks. A best-first tree
+- **P3-40: best-first verify trees (`Q27_SPEC_TREE`), the default with DSpine.** The trie above copies whole low-probability walks. A best-first tree
   adds one node at a time, the drafted continuation of highest path probability over the draft's 16 x 16 candidate
   tables, so 16 rows hold the likely branches near the root and the argmax chain deeper. Offline, on recorded steps
   (the target's tokens do not depend on the draft, so any tree can be scored on them), 16 tree rows accepted 1.15

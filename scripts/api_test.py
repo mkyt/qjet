@@ -13,6 +13,8 @@ message.output_text.logprobs, plain and streamed), and biased requests next to a
 alone.
 Server: requests run at once give the same greedy text as one at a time (switching sequences is exact), a
 closed connection cancels its request, /v1/models and /metrics.
+The checks that compare a request alone with requests at once need engine.deterministic on for Qwen3.8-27B
+(Q27_DETERMINISTIC=1): by default a request alone verifies best-first trees and batched steps chains.
 
     python3 scripts/api_test.py [--base-url http://127.0.0.1:8000] [--only concurrency]
 """
