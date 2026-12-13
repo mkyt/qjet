@@ -15,6 +15,7 @@ template void gdn_chunked<Qwen4_35B_A3B>(const float*, const float*, float*, con
 
 namespace {
 using M4 = Qwen4_35B_A3B;
+template <bool kInPlace>
 __global__ void __launch_bounds__(256) gdn_recurrent_lanes_kernel(const float* q, const float* k, const float* v,
                                                                   const float* g, const float* beta, qw4::GdnLanes L,
                                                                   float* o) {
@@ -24,7 +25,7 @@ __global__ void __launch_bounds__(256) gdn_recurrent_lanes_kernel(const float* q
   const int64_t r = L.r0[z];
   gdn_recurrent_body<M4, true>(q + r * M4::kKHeads * M4::kKDim, k + r * M4::kKHeads * M4::kKDim,
                                v + r * M4::kVHeads * M4::kVDim, g + r * M4::kVHeads, beta + r * M4::kVHeads, L.k[z],
-                               L.ssm[z], nullptr, o + r * M4::kVHeads * M4::kVDim);
+                               L.ssm[z], kInPlace ? L.ssm[z] : nullptr, o + r * M4::kVHeads * M4::kVDim);
 }
 __global__ void __launch_bounds__(256) gdn_recurrent_commit_lanes_kernel(const float* q, const float* k, const float* v,
                                                                          const float* g, const float* beta,
@@ -42,10 +43,14 @@ __global__ void __launch_bounds__(256) gdn_recurrent_commit_lanes_kernel(const f
 }  // namespace
 
 void qw4::gdn_recurrent_lanes(const float* q, const float* k, const float* v, const float* g, const float* beta,
-                              const GdnLanes& L, float* o, cudaStream_t s) {
+                              const GdnLanes& L, float* o, cudaStream_t s, bool inplace) {
   if (L.n == 0) return;
-  launch_pdl(gdn_recurrent_lanes_kernel, dim3(M4::kVHeads, M4::kVDim / kCols, L.n), dim3(256), 0, s, q, k, v, g, beta,
-             L, o);
+  if (inplace)
+    launch_pdl(gdn_recurrent_lanes_kernel<true>, dim3(M4::kVHeads, M4::kVDim / kCols, L.n), dim3(256), 0, s, q, k, v, g,
+               beta, L, o);
+  else
+    launch_pdl(gdn_recurrent_lanes_kernel<false>, dim3(M4::kVHeads, M4::kVDim / kCols, L.n), dim3(256), 0, s, q, k, v,
+               g, beta, L, o);
   Q27_CUDA(cudaGetLastError());
 }
 

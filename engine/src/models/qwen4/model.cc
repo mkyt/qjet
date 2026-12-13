@@ -2112,11 +2112,18 @@ void Qwen4Model::ple_fetch(int T) {
   } else {
     fork();
   }
-  if (lanes_on_)  // (each lane from its own last two ids; the updated ones are not kept: commit replays them)
-    each_lane([&](int, int r0, int k) {
-      qw4::ple_rows(ids_d_ + r0, k, ple_prev_[par_], ple_prev_[1 - par_], ple_ids_, prow_ + r0 * M::kPleHeads, sp);
+  if (lanes_on_) {  // (each lane from its own last two ids; the updated ones are not kept: commit replays them)
+    qw4::PleRowsLanes pl{};
+    int max_k = 0;
+    each_lane([&](int z, int r0, int k) {
+      pl.n = z + 1;
+      pl.r0[z] = r0;
+      pl.k[z] = k;
+      pl.prev[z] = ple_prev_[par_];
+      max_k = std::max(max_k, k);
     });
-  else
+    qw4::ple_rows_lanes(ids_d_, pl, ple_ids_, prow_, max_k, sp);
+  } else
     qw4::ple_rows(ids_d_, T, ple_prev_[par_], ple_prev_[spec_ ? 1 - par_ : par_], ple_ids_, prow_, sp);
   const int n = T * M::kPleHeads;
   if (ple_io_) {  // (the rows from the file: ple_exchange waits for PleIo's thread; graphs keep it)
@@ -2191,18 +2198,18 @@ void Qwen4Model::gdn(int i, int T) {
     gdn_recurrent_to<M>(q, kk, v, g, b, k, 0, ssm_st(gi, c), lanes_on_ ? nullptr : ssm_st(gi, 1 - c), 0, 1,
                         go_ + r * M::kVHeads * M::kVDim, s_);
   };
-  if (lanes_on_) {  // (each lane on its own state, not updated: commit replays into it; the other copy a scratch)
+  if (lanes_on_) {  // (each lane on its own state; in-place when D=0, else commit replays into it)
     qw4::GdnLanes gl{};
     each_lane([&](int z, int r0, int k) {
       gl.n = z + 1, gl.r0[z] = r0, gl.k[z] = k;
-      gl.conv[z] = conv_st(gi, c), gl.conv_out[z] = conv_st(gi, 1 - c), gl.ssm[z] = ssm_st(gi, c);
+      gl.conv[z] = conv_st(gi, c), gl.conv_out[z] = conv_st(gi, lanes_in_place_ ? c : 1 - c), gl.ssm[z] = ssm_st(gi, c);
     });
     const size_t V = size_t(vrows_);
     float *q = vq_ + gi * V * M::kKHeads * M::kKDim, *kk = vk_ + gi * V * M::kKHeads * M::kKDim,
           *v = vv_ + gi * V * M::kVHeads * M::kVDim, *g = vg_ + gi * V * M::kVHeads, *b = vb_ + gi * V * M::kVHeads;
-    qw4::gdn_prep_lanes(qkvz_, kGdnIn, gl, vraw_ + gi * V * M::kConvDim, L.conv_w, qkvz_ + kQkvz, kGdnIn, L.ssm_a,
-                        L.dt, q, kk, v, g, b, s_);
-    qw4::gdn_recurrent_lanes(q, kk, v, g, b, gl, go_, s_);
+    qw4::gdn_prep_lanes(qkvz_, kGdnIn, gl, lanes_in_place_ ? nullptr : vraw_ + gi * V * M::kConvDim, L.conv_w,
+                        qkvz_ + kQkvz, kGdnIn, L.ssm_a, L.dt, q, kk, v, g, b, s_);
+    qw4::gdn_recurrent_lanes(q, kk, v, g, b, gl, go_, s_, lanes_in_place_);
   } else if (spec_) {
     keep(0, T);
   } else if (T <= 4) {
@@ -2439,9 +2446,15 @@ void Qwen4Model::run(int T) {
   qw4::act_quant(lo_, M::kHcRank, T, xq_, xds_, s_);
   mm(out_up_, T, gate8_);
   qw4::mix_quant(h_, rinv_, out_norm_, gate8_, T, x_, xq_, xds_, s_);
-  if (lanes_on_)
-    each_lane([&](int, int, int k) { qw4::add_pos(pos_d_, k, s_); });
-  else
+  if (lanes_on_) {
+    qw4::AddPosLanes ap{};
+    each_lane([&](int z, int, int k) {
+      ap.n = z + 1;
+      ap.k[z] = k;
+      ap.pos[z] = pos_d_;
+    });
+    qw4::add_pos_lanes(ap, s_);
+  } else
     qw4::add_pos(pos_d_, T, s_);
 }
 
@@ -2574,6 +2587,7 @@ void Qwen4Model::graph_run(std::map<int64_t, cudaGraphExec_t>& m, int64_t key, c
 // ---------------------------------------------------------------- speculative verify
 
 void Qwen4Model::drop_pending() {
+  flush_ssm_commit();
   lanes_drafted_ = false;  // (any other call drops the lanes spec_draft_lanes drafted)
   if (!pending_) return;
   if (spec_k_ && smp_dev() && penalized())  // (its counted tokens: the step runs again as it would have)

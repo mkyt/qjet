@@ -272,9 +272,13 @@ void Qwen4Model::seq_swap(int a) {
   seq_upload();
 }
 
-void Qwen4Model::seq_drop(int a) { area_free(parked(a), true); }
+void Qwen4Model::seq_drop(int a) {
+  flush_ssm_commit();
+  area_free(parked(a), true);
+}
 
 void Qwen4Model::seq_suspend(int a) {
+  flush_ssm_commit();
   Area& A = parked(a);
   if (A.h.pos > 0 && A.h.hist.size() == size_t(A.h.pos)) save_ckpt(A.dev, A.h);  // (the parked state as it is)
   seq_drop(a);

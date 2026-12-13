@@ -696,36 +696,37 @@ __global__ void __launch_bounds__(kHcUpThreads) hc_up_fused_kernel(const float* 
 // warp w takes rows k kD + n of stream k = w / 2, n of half w % 2, and the tokens' 8 n8 tiles. The products and their
 // fp32 updates are gemm_gg's (gg_many_kernel, Q8_0: acc = fma(s_row d_tok, c, acc) per 32 values in order), and the
 // mix the expression of mix_quant_kernel in the same order, so the outputs are the same bit for bit.
-constexpr int kUpMixToks = 64, kUpMixRow = M::kHcRank + 16;
+constexpr int kUpMixRow = M::kHcRank + 16;
+template <int kToks>
 __global__ void __launch_bounds__(256) hc_up_mix_kernel(const int8_t* a, const float2* ads, const uint8_t* wt,
                                                         const float* h, const float* rinv, const float* w,
                                                         int T, float* mixed, int8_t* q, float2* ds) {
   pdl_trigger();
   pdl_wait();
-  constexpr int kU = 272, kSteps = M::kHcRank / 32;
-  __shared__ __align__(16) uint8_t sm[kUpMixToks * M::kHc * 32 * 4];  // codes + (d, S), then the gate tile
-  static_assert(kUpMixToks * kUpMixRow + kUpMixToks * kSteps * 8 <= int(sizeof(sm)), "hc_up_mix: shared memory");
+  constexpr int kU = 272, kSteps = M::kHcRank / 32, kNT = kToks / 8;
+  __shared__ __align__(16) uint8_t sm[kToks * M::kHc * 32 * 4];  // codes + (d, S), then the gate tile
+  static_assert(kToks * kUpMixRow + kToks * kSteps * 8 <= int(sizeof(sm)), "hc_up_mix: shared memory");
   int8_t* xs = reinterpret_cast<int8_t*>(sm);
-  float2* dss = reinterpret_cast<float2*>(sm + kUpMixToks * kUpMixRow);
-  const int n0 = blockIdx.x * 32, t0 = blockIdx.y * kUpMixToks;
+  float2* dss = reinterpret_cast<float2*>(sm + kToks * kUpMixRow);
+  const int n0 = blockIdx.x * 32, t0 = blockIdx.y * kToks;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
-  for (int i = threadIdx.x; i < kUpMixToks * (M::kHcRank / 16); i += 256) {
+  for (int i = threadIdx.x; i < kToks * (M::kHcRank / 16); i += 256) {
     const int r = i / (M::kHcRank / 16), p = i % (M::kHcRank / 16);
     const int tok = min(t0 + r, T - 1);
     *reinterpret_cast<uint4*>(xs + r * kUpMixRow + 16 * p) =
         *reinterpret_cast<const uint4*>(a + int64_t(tok) * M::kHcRank + 16 * p);
   }
-  for (int i = threadIdx.x; i < kUpMixToks * kSteps; i += 256) {
+  for (int i = threadIdx.x; i < kToks * kSteps; i += 256) {
     const int r = i / kSteps, u = i % kSteps;
-    dss[u * kUpMixToks + r] = ads[int64_t(min(t0 + r, T - 1)) * kSteps + u];
+    dss[u * kToks + r] = ads[int64_t(min(t0 + r, T - 1)) * kSteps + u];
   }
   __syncthreads();
   const int k = warp / 2, row0 = k * kD + n0 + 16 * (warp % 2);
   const uint8_t* u0 = wt + int64_t(row0 + g) * kU;
   const uint8_t* u1 = wt + int64_t(row0 + g + 8) * kU;
-  float acc[8][4];
+  float acc[kNT][4];
 #pragma unroll
-  for (int nt = 0; nt < 8; nt++) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.f;
+  for (int nt = 0; nt < kNT; nt++) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.f;
 #pragma unroll
   for (int u = 0; u < kSteps; u++) {
     const uint32_t af[4] = {*reinterpret_cast<const uint32_t*>(u0 + 16 + 32 * u + 4 * t),
@@ -735,7 +736,7 @@ __global__ void __launch_bounds__(256) hc_up_mix_kernel(const int8_t* a, const f
     const float s0 = __half2float(*reinterpret_cast<const __half*>(u0 + 2 * u));
     const float s1 = __half2float(*reinterpret_cast<const __half*>(u1 + 2 * u));
 #pragma unroll
-    for (int nt = 0; nt < 8; nt++) {
+    for (int nt = 0; nt < kNT; nt++) {
       const int8_t* xr = xs + (nt * 8 + g) * kUpMixRow + 32 * u;
       const uint32_t bf[2] = {*reinterpret_cast<const uint32_t*>(xr + 4 * t),
                               *reinterpret_cast<const uint32_t*>(xr + 16 + 4 * t)};
@@ -745,7 +746,7 @@ __global__ void __launch_bounds__(256) hc_up_mix_kernel(const int8_t* a, const f
           "{%10, %10, %10, %10};\n"
           : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])
           : "r"(af[0]), "r"(af[1]), "r"(af[2]), "r"(af[3]), "r"(bf[0]), "r"(bf[1]), "r"(0));
-      const float2 da = dss[u * kUpMixToks + nt * 8 + 2 * t], db = dss[u * kUpMixToks + nt * 8 + 2 * t + 1];
+      const float2 da = dss[u * kToks + nt * 8 + 2 * t], db = dss[u * kToks + nt * 8 + 2 * t + 1];
       float* a4 = acc[nt];
       a4[0] = fmaf(s0 * da.x, float(c[0]), a4[0]);
       a4[1] = fmaf(s0 * db.x, float(c[1]), a4[1]);
@@ -757,7 +758,7 @@ __global__ void __launch_bounds__(256) hc_up_mix_kernel(const int8_t* a, const f
   float* gt = reinterpret_cast<float*>(sm);
   const int nl = 16 * (warp % 2) + g;
 #pragma unroll
-  for (int nt = 0; nt < 8; nt++) {
+  for (int nt = 0; nt < kNT; nt++) {
     const int tk = nt * 8 + 2 * t;
     gt[(tk * M::kHc + k) * 32 + nl] = acc[nt][0];
     gt[((tk + 1) * M::kHc + k) * 32 + nl] = acc[nt][1];
@@ -766,7 +767,7 @@ __global__ void __launch_bounds__(256) hc_up_mix_kernel(const int8_t* a, const f
   }
   __syncthreads();
   const int64_t n = n0 + lane;
-  for (int r = warp; r < kUpMixToks; r += 8) {  // (warp-uniform: q8_1_warp's shuffles)
+  for (int r = warp; r < kToks; r += 8) {  // (warp-uniform: q8_1_warp's shuffles)
     const int64_t tt = t0 + r;
     if (tt >= T) break;
     float sv = 0.f;
@@ -835,6 +836,38 @@ __global__ void hc_combine_kernel(float* h, const float* y, const float* lo, int
 }
 
 // ---------------------------------------------------------------- PLE
+
+__global__ void ple_rows_lanes_kernel(const int32_t* ids, PleRowsLanes L, PleIds p, int32_t* rows) {
+  pdl_trigger();
+  pdl_wait();
+  const int z = blockIdx.y, t = blockIdx.x * blockDim.x + threadIdx.x;
+  if (t >= L.k[z]) return;
+  const int32_t* lids = ids + L.r0[z];
+  const int32_t* prev = L.prev[z];
+  auto tok = [&](int j) -> int64_t { return j >= 0 ? lids[j] : prev[2 + j]; };
+  const int64_t eos = M::kPleEos;
+  const int64_t c0 = lids[t];
+  int64_t c1 = tok(t - 1);
+  bool cut = c1 == eos;
+  c1 = cut ? eos : c1;
+  int64_t c2 = tok(t - 2);
+  cut = cut || c2 == eos;
+  c2 = cut ? eos : c2;
+  const int64_t v2 = (c0 * p.mult[0]) ^ (c1 * p.mult[1]);
+  const int64_t v3 = v2 ^ (c2 * p.mult[2]);
+  int32_t* out = rows + int64_t(L.r0[z] + t) * M::kPleHeads;
+  for (int h = 0; h < M::kPleHeads; h++) {
+    const int64_t v = h < M::kPleHeadsPerNgram ? v2 : v3;
+    out[h] = int32_t(v % p.vocab[h] + p.offset[h]);
+  }
+}
+
+__global__ void add_pos_lanes_kernel(AddPosLanes L) {
+  pdl_trigger();
+  pdl_wait();
+  const int z = threadIdx.x;
+  if (z < L.n) *L.pos[z] += L.k[z];
+}
 
 __global__ void ple_rows_kernel(const int32_t* ids, int T, const int32_t* prev, PleIds p, int32_t* rows) {
   pdl_trigger();
@@ -2289,8 +2322,15 @@ void mix_quant(const float* h, const float* rinv, const float* w, const float* g
 void hc_up_mix(const int8_t* a, const float2* ads, const uint8_t* wt, const float* h, const float* rinv,
                const float* w, int T, float* mixed, int8_t* q, float2* ds, cudaStream_t s) {
   if (T == 0) return;
-  launch_pdl(hc_up_mix_kernel, dim3(kD / 32, (T + kUpMixToks - 1) / kUpMixToks), dim3(256), 0, s, a, ads, wt, h, rinv,
-             w, T, mixed, q, ds);
+  if (T <= 16)
+    launch_pdl(hc_up_mix_kernel<16>, dim3(kD / 32, (T + 15) / 16), dim3(256), 0, s, a, ads, wt, h, rinv, w, T, mixed,
+               q, ds);
+  else if (T <= 64)
+    launch_pdl(hc_up_mix_kernel<32>, dim3(kD / 32, (T + 31) / 32), dim3(256), 0, s, a, ads, wt, h, rinv, w, T, mixed,
+               q, ds);
+  else
+    launch_pdl(hc_up_mix_kernel<64>, dim3(kD / 32, (T + 63) / 64), dim3(256), 0, s, a, ads, wt, h, rinv, w, T, mixed,
+               q, ds);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -2332,6 +2372,19 @@ void hc_add(float* h, const float* y, int T, cudaStream_t s) {
 
 void hc_combine(float* h, const float* y, const float* lo, int ld, int T, cudaStream_t s) {
   launch_pdl(hc_combine_kernel, dim3(blocks(int64_t(T) * kHD, 256)), dim3(256), 0, s, h, y, lo, ld, T);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void ple_rows_lanes(const int32_t* ids, const PleRowsLanes& L, const PleIds& p, int32_t* rows, int max_k,
+                    cudaStream_t s) {
+  if (L.n == 0 || max_k == 0) return;
+  launch_pdl(ple_rows_lanes_kernel, dim3(blocks(max_k, 32), L.n), dim3(32), 0, s, ids, L, p, rows);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void add_pos_lanes(const AddPosLanes& L, cudaStream_t s) {
+  if (L.n == 0) return;
+  launch_pdl(add_pos_lanes_kernel, dim3(1), dim3(32), 0, s, L);
   Q27_CUDA(cudaGetLastError());
 }
 
