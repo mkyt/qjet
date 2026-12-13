@@ -14,6 +14,7 @@
 // acc += (s_row * d_tok) * dot - m_row * S_tok (S = d * sum of the token's codes: a K-quant's minimum). A
 // (row, token)'s arithmetic does not depend on M, and the K split depends only on (N, K), so a token's outputs are
 // the same in every batch (speculative verify rows equal decode rows).
+#include <cooperative_groups.h>
 #include <cuda_fp16.h>
 
 #include <algorithm>
@@ -1596,6 +1597,54 @@ __global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_down_kernel(GgMoeParams
   p.y[int64_t(a) * p.rows + 32 * k + lane] = y;
 }
 
+// One token's experts (A <= 8 assignments, a = the expert slot): gg_moe_down_kernel's per-row arithmetic in a grid
+// (A, row groups), the A CTAs of a row group one cluster; each CTA keeps its rows' outputs in shared memory, then
+// rank r sums a 1 / A slice of the rows over the cluster in assignment order (y = sum_a w[a] y_a: the expert sum of
+// combine_rms_quant_kernel, the same order and operations) and writes it to ysum.
+template <GgType kT>
+__global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_down_sum_kernel(GgMoeParams p, const float* ew, float* ysum) {
+  namespace cg = cooperative_groups;
+  constexpr int U = gg_unit_bytes(kT);
+  __shared__ float red[kMoeWarps][32];
+  __shared__ float out[kMoeWarps * 32];
+  __shared__ MoeAct act;
+  extern __shared__ __align__(16) uint8_t smem[];
+  pdl_trigger();
+  if (!p.early) pdl_wait();
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, nw = blockDim.x / 32, chunks = p.K / kChunk;
+  const int ks = min(moe_ks(chunks), nw), per = nw / ks, a = blockIdx.x, k = blockIdx.y * per + warp / ks,
+            kw = warp % ks;
+  const int e = p.early ? __ldcg(p.eids + a) : p.eids[a];
+  float acc[1] = {0.f};
+  const int64_t off = int64_t(2 * k) * chunks * 16 * U;
+  const uint8_t* const base[1] = {p.t0 ? p.t0[e] + off : p.w0 + int64_t(e) * p.ebytes + off};
+  uint8_t* slot = smem + warp * 32 * U;
+  moe_row_dots_one<kT, 1>(base, chunks, uint32_t(__cvta_generic_to_shared(slot)), slot, act.x, act.ds, kw, ks, true, [&] {
+    if (p.early) pdl_wait();
+    moe_stage_one(act, p.a + int64_t(a) * p.K, p.ds + int64_t(a) * (p.K / kQ8Block), p.K);
+  }, acc);
+  red[warp][lane] = acc[0];
+  __syncthreads();
+  if (!kw) {
+    float y = 0.f;
+    for (int j = 0; j < ks; j++) y += red[warp + j][lane];
+    out[(warp / ks) * 32 + lane] = y;
+  }
+  cg::cluster_group cluster = cg::this_cluster();
+  cluster.sync();
+  const int R = per * 32, A = gridDim.x, n = R / A;
+  if (threadIdx.x < n) {
+    const int i = a * n + threadIdx.x;
+    float v = 0.f;
+    for (int j = 0; j < A; j++) {
+      const float we = ew[j];
+      v += we * cluster.map_shared_rank(out, j)[i];
+    }
+    ysum[int64_t(blockIdx.y) * R + i] = v;
+  }
+  cluster.sync();  // (the others still read this CTA's rows)
+}
+
 // CTAs of up to kMoeWarps warps (fewer when the tile slots, slot bytes per warp, do not fit), rows / 32 row blocks.
 template <class K>
 void moe_launch_one(K kernel, int slot, int A, int rows, int chunks, cudaStream_t s, const GgMoeParams& p) {
@@ -1914,6 +1963,37 @@ void gg_moe_down(GgType type, int A, int N, int K, const int8_t* a, const float2
     else                                                                                                          \
       moe_launch(gg_moe_kernel<T, false>, 32 * gg_unit_bytes(T), A, N, K / kChunk, s, p);                         \
     break;
+    Q27_GG_TYPES(Q27_GG_MOE)
+#undef Q27_GG_MOE
+  }
+  Q27_CUDA(cudaGetLastError());
+}
+
+void gg_moe_down_sum(GgType type, int A, int N, int K, const int8_t* a, const float2* ds, const int32_t* eids,
+                     const uint8_t* w, const float* ew, float* y, cudaStream_t s, const uint8_t* const* tw, bool early) {
+  Q27_CHECK(A >= 1 && A <= 8 && N % 256 == 0 && K % kChunk == 0 && K <= kMoeMaxK, "gg_moe_down_sum: shapes");
+  GgMoeParams p{};
+  p.early = early;
+  p.A = A, p.K = K, p.rows = N, p.topk = 1, p.a = a, p.ds = ds, p.eids = eids, p.w0 = w, p.t0 = tw;
+  p.ebytes = gg_tiled_bytes(type, N, K);
+  constexpr int kDyn = 99 * 1024 - int(sizeof(MoeAct)) - kMoeWarps * 2 * 32 * 4;
+  switch (type) {
+#define Q27_GG_MOE(T)                                                                                             \
+  case T: {                                                                                                       \
+    static bool set = false;                                                                                      \
+    if (!set) {                                                                                                   \
+      Q27_CUDA(cudaFuncSetAttribute(gg_moe_down_sum_kernel<T>, cudaFuncAttributeMaxDynamicSharedMemorySize, kDyn)); \
+      set = true;                                                                                                 \
+    }                                                                                                             \
+    const int slot = 32 * gg_unit_bytes(T);                                                                       \
+    int nw = kMoeWarps;                                                                                           \
+    while (nw > 1 && nw * slot > kDyn) nw /= 2;                                                                   \
+    const int per = nw / std::min(moe_ks(K / kChunk), nw);                                                        \
+    Q27_CHECK((N / 32) % per == 0 && (per * 32) % A == 0, "gg_moe_down_sum: rows");                               \
+    launch_pdl_cluster(gg_moe_down_sum_kernel<T>, dim3(unsigned(A), unsigned(N / 32 / per)), dim3(nw * 32),       \
+                       size_t(nw * slot), s, A, p, ew, y);                                                        \
+    break;                                                                                                        \
+  }
     Q27_GG_TYPES(Q27_GG_MOE)
 #undef Q27_GG_MOE
   }

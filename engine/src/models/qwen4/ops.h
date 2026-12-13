@@ -57,9 +57,13 @@ void hc_up_fused(const float* part, int splits, int ld, float* lo, const uint8_t
                  const float* rinv, const float* w, float* mixed, int8_t* q, float2* ds, cudaStream_t s);
 // One token: combine_rms_quant (y, the dense output) fused into hc down (Q8_0 [N][kHD], tiled): the updated h into
 // h_out, rinv, and down's K-split partials part [kHD / 256][N] (the same values as combine_rms_quant + skinny_gg's).
+// sh (or null): y is the experts' weighted sum (gg_moe_down_sum) and sh the shared expert, gated by sigmoid(*sg):
+// combine_moe_rms_quant's update.
 void hc_down_fused(const float* h, float* h_out, const float* y, const float* lo, int ld, const float* w, float eps,
-                   float* rinv, const uint8_t* wt, int N, int K, float* part, cudaStream_t s);
+                   float* rinv, const uint8_t* wt, int N, int K, float* part, cudaStream_t s, const float* sh = nullptr,
+                   const float* sg = nullptr);
 // hc_combine (y dense) / hc_combine_moe, then rms_quant of the updated h with the next read's weight w [kHc][kHidden].
+// combine_moe_rms_quant with ew null: ey is already the experts' weighted sum (a row per token, gg_moe_down_sum).
 void combine_rms_quant(float* h, const float* y, const float* lo, int ld, int T, const float* w, float eps, float* rinv,
                        int8_t* q, float2* ds, cudaStream_t s);
 void combine_moe_rms_quant(float* h, const float* ey, const int32_t* slot, const float* ew, const float* sh,

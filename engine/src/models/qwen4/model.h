@@ -542,10 +542,13 @@ class Qwen4Model {
   float* ssm_st(int gi, int c) { return ssm_all_[c] + size_t(gi) * kSsmSt; }
   // -> x_ (sub-layer input, also in xq_), lo_ (inject logits); normed: xn_ / xq_ hold the RMSNorm already.
   void hc_pre(const Layer& L, bool attn, int T, bool normed);
-  // One token: the dense residual update (y_) fused into hc down, then hc_up_fused.
+  // One token: a residual update fused into hc down, then hc_up_fused. y: the dense output (y_), or the experts'
+  // weighted sum (ym_) with sh / sg the shared expert and its gate logit.
   bool hc_fusable(const Layer& L, bool attn, int T) const;
-  void hc_pre_fused(const Layer& L, bool attn);
+  void hc_pre_fused(const Layer& L, bool attn, const float* y, const float* sh = nullptr, const float* sg = nullptr);
   float* h2_ = nullptr;  // [kHD]: hc_down_fused's updated h
+  float* ym_ = nullptr;  // one token's expert sum (gg_moe_down_sum)
+  bool pre_done_ = false;  // the next layer's attention hc_pre already ran (fused into the MoE's update)
   void up_mix(const LinearGg& up, const float* norm, int T);
   void ple_fetch(int T);
   void ple(const Layer& L, int T);

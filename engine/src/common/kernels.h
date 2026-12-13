@@ -405,6 +405,11 @@ void gg_moe_gate_up(GgType type, int A, int topk, int I, int K, const int8_t* a,
                     bool early = false);
 void gg_moe_down(GgType type, int A, int N, int K, const int8_t* a, const float2* ds, const int32_t* eids,
                  const uint8_t* w, float* y, cudaStream_t s, const uint8_t* const* tw = nullptr, bool early = false);
+// One token's A <= 8 experts (a the expert slot, ew[a] its weight): y = sum_a ew[a] * expert(a) . hq[a] in one kernel
+// (clusters of the A CTAs of a row group), the same values as gg_moe_down then the expert sum of combine_moe_rms_quant.
+void gg_moe_down_sum(GgType type, int A, int N, int K, const int8_t* a, const float2* ds, const int32_t* eids,
+                     const uint8_t* w, const float* ew, float* y, cudaStream_t s, const uint8_t* const* tw = nullptr,
+                     bool early = false);
 int gg_moe_vec_tiles(int A, int experts);
 int gg_moe_vec_tile_rows();
 void gg_moe_grouped_vec_gate_up(GgType type, int A, int experts, int I, int K, const int8_t* a, const float2* ds,

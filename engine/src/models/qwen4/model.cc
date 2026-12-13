@@ -1666,6 +1666,7 @@ void Qwen4Model::alloc_buffers() {
   eg_ = dalloc_t<float>(A * M::kExpertInter);
   eu_ = dalloc_t<float>(A * M::kExpertInter);
   ey_ = dalloc_t<float>(A * kD);
+  ym_ = dalloc_t<float>(kD);
   exq_ = dalloc_t<int8_t>(A * kD);
   exds_ = dalloc_t<float2>(A * kD / 32);
   ehq_ = dalloc_t<int8_t>(A * M::kExpertInter);
@@ -2074,12 +2075,12 @@ bool Qwen4Model::hc_fusable(const Layer& L, bool attn, int T) const {
          size_t(kHD / 256) * M::kHcDownPad * sizeof(float) <= skinny_ws_bytes_;
 }
 
-void Qwen4Model::hc_pre_fused(const Layer& L, bool attn) {
+void Qwen4Model::hc_pre_fused(const Layer& L, bool attn, const float* y, const float* sh, const float* sg) {
   const float* norm = attn ? L.hc_attn_norm : L.hc_ffn_norm;
   const LinearGg& down = attn ? L.hc_attn_down : L.hc_ffn_down;
   const LinearGg& up = attn ? L.hc_attn_up : L.hc_ffn_up;
   float* part = static_cast<float*>(skinny_ws_);
-  qw4::hc_down_fused(h_, h2_, y_, lo_, M::kHcDownPad, norm, M::kEps, rinv_, down.w, down.out, down.in, part, s_);
+  qw4::hc_down_fused(h_, h2_, y, lo_, M::kHcDownPad, norm, M::kEps, rinv_, down.w, down.out, down.in, part, s_, sh, sg);
   qw4::hc_up_fused(part, kHD / 256, down.out, lo_, up.w, h2_, h_, rinv_, norm, x_, xq_, xds_, s_);
 }
 
@@ -2322,6 +2323,22 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
     // (early: down's first weights copied while gate / up runs; eids routed before gate / up's predecessor)
     const bool early = A <= 64;
     gg_moe_gate_up(L.gate_e.type, A, E, I, kD, xq_, xds_, eids_, L.gate_e.w, L.up_e.w, ehq_, ehds_, s_, tg, tu, early);
+    // One token: the experts' weighted sum in down (clusters), then the update fused into the next layer's
+    // attention hc down when it can be (hc_down_fused with the shared expert), else combine_moe_rms_quant of the sum.
+    if (T == 1 && next_norm_) {
+      gg_moe_down_sum(L.down_e.type, A, kD, I, ehq_, ehds_, eids_, L.down_e.w, ew_, ym_, s_, td, early);
+      join();
+      const int nx = layer + 1;
+      if (layer >= 0 && layer != stop_ && nx < M::kLayers && nx != M::kPleLayer &&
+          next_norm_ == layers_[nx].hc_attn_norm && hc_fusable(layers_[nx], true, T)) {
+        hc_pre_fused(layers_[nx], true, ym_, sh_, rlog_ + M::kExperts);
+        pre_done_ = true;
+        return;
+      }
+      qw4::combine_moe_rms_quant(h_, ym_, nullptr, nullptr, sh_, rlog_ + M::kExperts, kRouter, lo_, M::kHcDownPad, T,
+                                 next_norm_, M::kEps, rinv_, xq_, xds_, s_);
+      return;
+    }
     gg_moe_down(L.down_e.type, A, kD, I, ehq_, ehds_, eids_, L.down_e.w, ey_, s_, td, early);
     join();
     moe_out(nullptr, T);
@@ -2393,7 +2410,8 @@ void Qwen4Model::run(int T) {
   for (int i = 0; i < M::kLayers; i++) {
     const Layer& L = layers_[i];
     if (i == M::kPleLayer) ple(L, T);
-    hc_pre(L, true, T, normed);
+    if (!pre_done_) hc_pre(L, true, T, normed);
+    pre_done_ = false;
     if (dflash_ && stop_ < 0 && df_tap_[i] >= 0) df_tap(i, T);
     if (M::is_attn(i)) {
       qsa(L, st_[i], pos_d_, T);
@@ -2402,7 +2420,7 @@ void Qwen4Model::run(int T) {
       gdn(i, T);
     }
     if (hc_fusable(L, false, T)) {  // (the dense residual update fused into hc down; the MoE's stays apart)
-      hc_pre_fused(L, false);
+      hc_pre_fused(L, false, y_);
     } else {
       qw4::combine_rms_quant(h_, y_, lo_, M::kHcDownPad, T, L.hc_ffn_norm, M::kEps, rinv_, xq_, xds_, s_);
       hc_pre(L, false, T, true);

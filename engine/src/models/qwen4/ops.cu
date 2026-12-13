@@ -378,8 +378,8 @@ __global__ void __launch_bounds__(256) rms_quant_kernel(const float* x, int64_t 
 // The residual update of a sub-layer, then the next read's RMSNorm and q8_1 (rms_quant), block per token t (256
 // threads, 8 values each; y read once for the token's rows r = t * kHc + s, or for kHc / gridDim.y of them: few tokens
 // spread the rows over blockIdx.y): h[r] += 2 sigmoid(lo[t][kHcRank + s] / kHc)
-// * y[t], y the dense output (kMoe false) or the MoE's (hc_combine_moe's y); then q / ds / rinv as rms_quant with the
-// weight w (rows kHc).
+// * y[t], y the dense output (kMoe false) or the MoE's (hc_combine_moe's y; my.w null: my.ey the experts' sum, a row
+// per token); then q / ds / rinv as rms_quant with the weight w (rows kHc).
 struct MoeY {
   const float* ey;
   const int32_t* slot;
@@ -396,9 +396,9 @@ __global__ void __launch_bounds__(256) combine_rms_quant_kernel(float* h, const 
   float yv[8];
   if constexpr (kMoe) {
 #pragma unroll
-    for (int j = 0; j < 8; j++) yv[j] = 0.f;
+    for (int j = 0; j < 8; j++) yv[j] = my.w ? 0.f : my.ey[int64_t(t) * kD + i0 + j];
 #pragma unroll
-    for (int e = 0; e < M::kExpertsUsed; e++) {
+    for (int e = 0; e < (my.w ? M::kExpertsUsed : 0); e++) {
       const float we = my.w[t * M::kExpertsUsed + e];
       const float* er = my.ey + int64_t(my.slot ? my.slot[t * M::kExpertsUsed + e] : t * M::kExpertsUsed + e) * kD + i0;
       const float4 a = *reinterpret_cast<const float4*>(er), b = *reinterpret_cast<const float4*>(er + 4);
@@ -461,14 +461,14 @@ __global__ void __launch_bounds__(256) combine_rms_quant_kernel(float* h, const 
 // threads: a lane per row (rows 64 blockIdx.x + 32 warp + lane), the rows' units loaded before the dependency wait.
 // Each CTA recomputes its stream's 1 / rms (block_sum's order: lane l of warp r takes the 8-value groups of virtual
 // threads (4 r + g) 32 + l); the updated h goes to h_out (CTAs x = 0, their split's 256 values: the other CTAs still
-// read h), rinv[s] from CTA (0, 8 s). Outputs: down's K-split partials part [kHD / 256][N]. (The MoE's update read by
-// every CTA, 8 experts' rows, is slower than combine_moe_rms_quant apart.)
+// read h), rinv[s] from CTA (0, 8 s). Outputs: down's K-split partials part [kHD / 256][N]. sh: the MoE's update,
+// y the experts' sum from gg_moe_down_sum (every CTA reading the 8 experts' rows itself is slower than apart).
 constexpr int kHcDnThreads = 64, kHcDnU = 272;
 __global__ void __launch_bounds__(kHcDnThreads) hc_down_fused_kernel(const float* h, float* h_out, const float* y,
                                                                        const float* lo, int ld,
                                                                        const float* w, float eps, float* rinv,
                                                                        const uint8_t* wt, int N, int chunks,
-                                                                       float* part) {
+                                                                       float* part, const float* sh, const float* sg) {
   constexpr int kSteps = 256 / 32;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, j = blockIdx.y;
   const int row = blockIdx.x * 64 + warp * 32 + lane;
@@ -494,12 +494,17 @@ __global__ void __launch_bounds__(kHcDnThreads) hc_down_fused_kernel(const float
   pdl_trigger();
   pdl_wait();
   const float c = 2.f * sigmoidf(lo[M::kHcRank + sidx] / M::kHc);
+  const float sgv = sh ? sigmoidf(*sg) : 0.f;
   float v[4][8], ss[4];
 #pragma unroll
   for (int g = 0; g < 4; g++) {
     const int i0 = ((warp * 4 + g) * 32 + lane) * 8;
     const float4 ya = *reinterpret_cast<const float4*>(y + i0), yb = *reinterpret_cast<const float4*>(y + i0 + 4);
-    const float yv[8] = {ya.x, ya.y, ya.z, ya.w, yb.x, yb.y, yb.z, yb.w};
+    float yv[8] = {ya.x, ya.y, ya.z, ya.w, yb.x, yb.y, yb.z, yb.w};
+    if (sh) {
+#pragma unroll
+      for (int e = 0; e < 8; e++) yv[e] += sh[i0 + e] * sgv;
+    }
     const float* hr = h + sidx * kD + i0;
     const float4 a = *reinterpret_cast<const float4*>(hr), b = *reinterpret_cast<const float4*>(hr + 4);
     const float hv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
@@ -2297,10 +2302,11 @@ void hc_up_fused(const float* part, int splits, int ld, float* lo, const uint8_t
 }
 
 void hc_down_fused(const float* h, float* h_out, const float* y, const float* lo, int ld, const float* w, float eps,
-                   float* rinv, const uint8_t* wt, int N, int K, float* part, cudaStream_t s) {
+                   float* rinv, const uint8_t* wt, int N, int K, float* part, cudaStream_t s, const float* sh,
+                   const float* sg) {
   Q27_CHECK(K == kHD && N <= 64 * 8, "hc_down_fused: kHD inputs");
   launch_pdl(hc_down_fused_kernel, dim3((N + 63) / 64, K / 256), dim3(kHcDnThreads), 0, s, h, h_out, y, lo, ld, w, eps,
-             rinv, wt, N, K / 256, part);
+             rinv, wt, N, K / 256, part, sh, sg);
   Q27_CUDA(cudaGetLastError());
 }
 
