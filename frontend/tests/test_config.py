@@ -92,7 +92,7 @@ QWEN4_EXPERTS_ADAPT = "0"
 
 @pytest.mark.parametrize("text,profile,match", [
     ("", "[engine]\nmax_seq = 2\n", "did you mean 'max_seqs'"),
-    ("", "[engine]\nmax_seqs = 9\n", "from 1 to 8"),
+    ("", "[engine]\nmax_seqs = 33\n", "from 1 to 32"),
     ("", "[engine]\nkv_dtype = 'fp4'\n", "one of"),
     ("", "[model]\nvision = true\n", "one of"),
     ("", "engin = {}\n", "did you mean 'engine'"),
@@ -158,7 +158,7 @@ def test_set_value_keeps_comments(tmp_path):
     assert r.request_defaults()["chat_template_kwargs"] == {"enable_thinking": False}
     config.set_value(path, "engine.max_seqs", None, profile="mine")
     assert "max_seqs" not in (tmp_path / "profiles/mine.toml").read_text(encoding="utf-8")
-    with pytest.raises(config.ConfigError, match="from 1 to 8"):
+    with pytest.raises(config.ConfigError, match="from 1 to 32"):
         config.set_value(path, "engine.max_seqs", 0, profile="mine")
     with pytest.raises(config.ConfigError, match="no profile"):
         config.set_value(path, "profile", "nope")
@@ -195,7 +195,7 @@ def test_export_and_import(tmp_path, capsys):
     assert name == "risky" and any("LD_PRELOAD" in line for line in lines)
     bad = tmp_path / "bad.toml"
     bad.write_text("[engine]\nmax_seqs = 99\n", encoding="utf-8")
-    with pytest.raises(config.ConfigError, match="from 1 to 8"):
+    with pytest.raises(config.ConfigError, match="from 1 to 32"):
         config.import_profile(other, bad)
     assert not (other.parent / "profiles/bad.toml").exists()
 
@@ -238,7 +238,7 @@ def test_schema_defaults_are_the_codes():
     assert config.BY_KEY["engine.kv_dtype"].default["qwen3_5"] == launch.default_kv_dtype("gdnfp4")
     assert config.BY_KEY["engine.max_tokens"].default == launch.MAX_CONTEXT
     assert config.BY_KEY["engine.max_tokens"].hi == launch.QWEN4_MAX_CONTEXT
-    assert config.BY_KEY["engine.max_seqs"].hi == launch.MAX_SEQS
+    assert config.BY_KEY["engine.max_seqs"].hi == launch.QWEN4_MAX_SEQS
     assert config.BY_KEY["engine.act_a4x2"].choices == launch.CHOICES["act_a4x2"]
     assert config.BY_KEY["model.vision"].choices == launch.CHOICES["vision"]
     assert config.BY_KEY["engine.kv_dtype"].choices == launch.CHOICES["kv_dtype"]

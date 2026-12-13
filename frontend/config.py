@@ -204,7 +204,7 @@ SCHEMA = [
     S("engine.max_tokens_fit", "MAX_TOKENS_FIT", "bool", True, "engine", "Lower max_tokens to what the KV pool holds "
       "(false: do not start instead)"),
     S("engine.max_seqs", "MAX_SEQS", "int", {"qwen3_5": 8, QWEN4: 4}, "engine", "Requests the engine can run at once; "
-      "more wait", lo=1, hi=8),
+      "more wait (Qwen3.8-27B at most 8; Qwen4-35B-A3B at most 32)", lo=1, hi=32),
     S("engine.vram_budget_gib", "VRAM_BUDGET_GIB", "float", None, "engine", "VRAM budget of the engine (only lowers the "
       "automatic one)", lo=4, auto="free VRAM minus server.wddm_margin_gib"),
     S("engine.min_kv_tokens", "MIN_KV_TOKENS", "int", 0, "engine", "Do not start if the KV pool would hold fewer tokens", lo=0,

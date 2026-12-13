@@ -23,6 +23,7 @@ CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16"), "spec": ("dspine
 # decode / verify GEMMs only (prefill unchanged), all = every NVFP4 GEMM (prefill about -40%). The engine takes these
 # names, or 0 / 2 / 1.
 MAX_SEQS = 8                # (the engine's lanes of a batched step)
+QWEN4_MAX_SEQS = 32         # Qwen4-35B-A3B supports up to 32 batched lanes (qw4::kMaxLanes)
 MAX_CONTEXT = 262144        # max_position_embeddings of the checkpoint
 QWEN4_MAX_CONTEXT = 1048576  # Qwen4-35B-A3B's native context (past the VRAM with QWEN4_KV_RAM_GIB)
 MIN_BUDGET_GIB = 4.0
@@ -113,6 +114,11 @@ def default_max_seqs(weights):
     return 4 if is_qwen4(weights) else 8
 
 
+def max_seqs_cap(weights):
+    """Upper bound on MAX_SEQS for weights (32 for Qwen4-35B-A3B, 8 for Qwen3.8-27B)."""
+    return QWEN4_MAX_SEQS if is_qwen4(weights) else MAX_SEQS
+
+
 def default_kv_dtype(weights):
     """KV_DTYPE when unset: nvfp4, Qwen4-35B-A3B fp8 (its quality gate: FP8 KV about f16's KL against llama.cpp,
     NVFP4 +35%)."""
@@ -127,7 +133,8 @@ def env_settings():
     return {"weights": env("WEIGHTS", "gdnfp4"), "kv_dtype": env("KV_DTYPE") or default_kv_dtype(env("WEIGHTS", "gdnfp4")),
             "spec": os.environ.get("SPEC") or ("dflash2" if is_qwen4(env("WEIGHTS", "gdnfp4")) else default_spec()),
             "vision": env("VISION") or "host",
-            "max_seqs": max(1, min(int(env("MAX_SEQS") or default_max_seqs(env("WEIGHTS", "gdnfp4"))), MAX_SEQS)),
+            "max_seqs": max(1, min(int(env("MAX_SEQS") or default_max_seqs(env("WEIGHTS", "gdnfp4"))),
+                                   max_seqs_cap(env("WEIGHTS", "gdnfp4")))),
             "max_tokens": int(env("MAX_TOKENS", MAX_CONTEXT)), "vram_budget_gib": float(budget) if budget else None,
             "act_a4x2": act_a4x2_setting(env("Q27_ACT_A4X2"))}
 
@@ -244,7 +251,8 @@ class Launch:
             if s[k] not in values:
                 raise ValueError(f"{k}: one of {', '.join(values)}")
         top = QWEN4_MAX_CONTEXT if getattr(self, "model", None) == "qwen4_moe" else MAX_CONTEXT
-        for k, lo, hi in (("max_seqs", 1, MAX_SEQS), ("max_tokens", 2048, top)):
+        top_seqs = QWEN4_MAX_SEQS if getattr(self, "model", None) == "qwen4_moe" else MAX_SEQS
+        for k, lo, hi in (("max_seqs", 1, top_seqs), ("max_tokens", 2048, top)):
             v = s[k]
             if isinstance(v, bool) or not isinstance(v, int) or not lo <= v <= hi:
                 raise ValueError(f"{k}: an integer from {lo} to {hi}")
