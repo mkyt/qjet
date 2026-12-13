@@ -1604,6 +1604,7 @@ void Qwen4Model::alloc_buffers() {
   ids_d_ = dalloc_t<int32_t>(C);
   x_ = dalloc_t<float>(size_t(C) * kD);
   h_ = dalloc_t<float>(size_t(C) * kHD);
+  h2_ = dalloc_t<float>(kHD);
   xn_ = dalloc_t<float>(size_t(C) * kHD);
   rinv_ = dalloc_t<float>(size_t(C) * M::kHc);
   lo_ = dalloc_t<float>(size_t(C) * M::kHcDownPad);
@@ -2048,8 +2049,38 @@ void Qwen4Model::hc_pre(const Layer& L, bool attn, int T, bool normed) {
   const LinearGg& down = attn ? L.hc_attn_down : L.hc_ffn_down;
   const LinearGg& up = attn ? L.hc_attn_up : L.hc_ffn_up;
   if (!normed) qw4::rms_quant(h_, kD, T * M::kHc, norm, M::kHc, M::kEps, rinv_, xq_, xds_, s_);
+  // One token: down's K-split partials summed in hc_up_fused (with act_quant and mix_quant).
+  if (T == 1 && up.type == GgType::kQ8_0 && up.in == M::kHcRank && up.out == kHD && !up.vtiled &&
+      !down.vtiled) {
+    const int sp = skinny_gg_parts(down.type, 1, down.out, down.in, xq_, xds_, down.w, nullptr, 0.f, lo_, skinny_ws_,
+                                   skinny_ws_bytes_, s_, false);
+    if (sp > 1) {
+      qw4::hc_up_fused(static_cast<const float*>(skinny_ws_), sp, down.out, lo_, up.w, h_, nullptr, rinv_, norm, x_, xq_,
+                       xds_, s_);
+      return;
+    }
+    up_mix(up, norm, T);
+    return;
+  }
   mm(down, T, lo_);
   up_mix(up, norm, T);  // (xq_: x_, the sub-layer's input)
+}
+
+bool Qwen4Model::hc_fusable(const Layer& L, bool attn, int T) const {
+  const LinearGg& down = attn ? L.hc_attn_down : L.hc_ffn_down;
+  const LinearGg& up = attn ? L.hc_attn_up : L.hc_ffn_up;
+  return T == 1 && down.type == GgType::kQ8_0 && up.type == GgType::kQ8_0 && !down.vtiled &&
+         !up.vtiled && down.in == kHD && down.out == M::kHcDownPad && up.in == M::kHcRank && up.out == kHD &&
+         size_t(kHD / 256) * M::kHcDownPad * sizeof(float) <= skinny_ws_bytes_;
+}
+
+void Qwen4Model::hc_pre_fused(const Layer& L, bool attn) {
+  const float* norm = attn ? L.hc_attn_norm : L.hc_ffn_norm;
+  const LinearGg& down = attn ? L.hc_attn_down : L.hc_ffn_down;
+  const LinearGg& up = attn ? L.hc_attn_up : L.hc_ffn_up;
+  float* part = static_cast<float*>(skinny_ws_);
+  qw4::hc_down_fused(h_, h2_, y_, lo_, M::kHcDownPad, norm, M::kEps, rinv_, down.w, down.out, down.in, part, s_);
+  qw4::hc_up_fused(part, kHD / 256, down.out, lo_, up.w, h2_, h_, rinv_, norm, x_, xq_, xds_, s_);
 }
 
 // x_ = hc_mix(h_, up(silu(lo_ / kHc))) and x_ as q8_1 in xq_ / xds_. More than 64 tokens with a Q8_0 up: one kernel
@@ -2370,8 +2401,12 @@ void Qwen4Model::run(int T) {
     } else {
       gdn(i, T);
     }
-    qw4::combine_rms_quant(h_, y_, lo_, M::kHcDownPad, T, L.hc_ffn_norm, M::kEps, rinv_, xq_, xds_, s_);
-    hc_pre(L, false, T, true);
+    if (hc_fusable(L, false, T)) {  // (the dense residual update fused into hc down; the MoE's stays apart)
+      hc_pre_fused(L, false);
+    } else {
+      qw4::combine_rms_quant(h_, y_, lo_, M::kHcDownPad, T, L.hc_ffn_norm, M::kEps, rinv_, xq_, xds_, s_);
+      hc_pre(L, false, T, true);
+    }
     next_norm_ = i + 1 == M::kPleLayer ? nullptr : i + 1 < M::kLayers ? layers_[i + 1].hc_attn_norm : out_norm_;
     moe(L, T, i);  // (combined into h_, and rms_quant with next_norm_)
     normed = next_norm_ != nullptr;

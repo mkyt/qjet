@@ -1802,7 +1802,12 @@ int gg_splits(int N, int K) {
 
 void skinny_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, const float* c,
                float beta, float* d, void* ws, size_t ws_bytes, cudaStream_t s) {
-  if (M == 0) return;
+  skinny_gg_parts(type, M, N, K, a, ds, w, c, beta, d, ws, ws_bytes, s, true);
+}
+
+int skinny_gg_parts(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w,
+                    const float* c, float beta, float* d, void* ws, size_t ws_bytes, cudaStream_t s, bool reduce) {
+  if (M == 0) return 0;
   Q27_CHECK(M <= kMaxM && N % 16 == 0 && K % kChunk == 0, "skinny_gg: M <= 64, N a multiple of 16, K of 256");
   GgParams p{};
   p.M = M, p.N = N, p.K = K, p.chunks = K / kChunk;
@@ -1828,11 +1833,12 @@ void skinny_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* 
 #undef Q27_GG_SK
   }
   Q27_CUDA(cudaGetLastError());
-  if (p.splits > 1) {
+  if (reduce && p.splits > 1) {
     const int64_t n = int64_t(M) * N;
     launch_pdl(gg_reduce_kernel, dim3(unsigned((n + 255) / 256)), dim3(256), 0, s, p);
     Q27_CUDA(cudaGetLastError());
   }
+  return p.splits;
 }
 
 void gg_dequant(GgType type, const uint8_t* src, int rows, int K, int64_t src_row_bytes, bf16* out, cudaStream_t s) {

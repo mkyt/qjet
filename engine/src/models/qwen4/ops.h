@@ -49,6 +49,16 @@ void rms_quant(const float* x, int64_t ld, int rows, const float* w, int wrows, 
 void hc_up_mix(const int8_t* a, const float2* ads, const uint8_t* wt, const float* h, const float* rinv,
                const float* w, int T, float* mixed, int8_t* q, float2* ds, cudaStream_t s);
 void act_quant(const float* lo, int ld, int T, int8_t* q, float2* ds, cudaStream_t s);
+// One token: lo = the sum of hc down's K-split partials (part [splits][ld], gg_reduce's order), then act_quant, hc_up
+// (Q8_0, kHcRank inputs, tiled) and mix_quant in one kernel; the same outputs as gg_reduce + act_quant + skinny_gg +
+// mix_quant.
+// h_dst (or null): h copied there (hc_down_fused's updated h back into the residual).
+void hc_up_fused(const float* part, int splits, int ld, float* lo, const uint8_t* wt, const float* h, float* h_dst,
+                 const float* rinv, const float* w, float* mixed, int8_t* q, float2* ds, cudaStream_t s);
+// One token: combine_rms_quant (y, the dense output) fused into hc down (Q8_0 [N][kHD], tiled): the updated h into
+// h_out, rinv, and down's K-split partials part [kHD / 256][N] (the same values as combine_rms_quant + skinny_gg's).
+void hc_down_fused(const float* h, float* h_out, const float* y, const float* lo, int ld, const float* w, float eps,
+                   float* rinv, const uint8_t* wt, int N, int K, float* part, cudaStream_t s);
 // hc_combine (y dense) / hc_combine_moe, then rms_quant of the updated h with the next read's weight w [kHc][kHidden].
 void combine_rms_quant(float* h, const float* y, const float* lo, int ld, int T, const float* w, float eps, float* rinv,
                        int8_t* q, float2* ds, cudaStream_t s);

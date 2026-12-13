@@ -386,6 +386,10 @@ void gg_tile(const uint8_t* src, GgType type, int rows, int K, int64_t src_row_b
 // token's outputs do not depend on M. ws: the splits' partials, gg_splits(N, K) * M * N floats.
 void skinny_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, const float* c,
                float beta, float* d, void* ws, size_t ws_bytes, cudaStream_t s);
+// skinny_gg without the reduce when reduce is false: returns the splits; with more than 1, the partials are in ws
+// ([splits][M][N], split order) and d is not written.
+int skinny_gg_parts(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w,
+                    const float* c, float beta, float* d, void* ws, size_t ws_bytes, cudaStream_t s, bool reduce);
 int gg_splits(int N, int K);
 // Routed experts for few tokens (MoE decode), the expert of assignment a (token a / topk) read from eids[a] on the
 // device: gate / up [E * I][K] (one type) -> hq [A][I] = q8_1(silu(gate . x) * (up . x)) (hds [A][I / 32]); down

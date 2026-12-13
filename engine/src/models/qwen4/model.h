@@ -542,6 +542,10 @@ class Qwen4Model {
   float* ssm_st(int gi, int c) { return ssm_all_[c] + size_t(gi) * kSsmSt; }
   // -> x_ (sub-layer input, also in xq_), lo_ (inject logits); normed: xn_ / xq_ hold the RMSNorm already.
   void hc_pre(const Layer& L, bool attn, int T, bool normed);
+  // One token: the dense residual update (y_) fused into hc down, then hc_up_fused.
+  bool hc_fusable(const Layer& L, bool attn, int T) const;
+  void hc_pre_fused(const Layer& L, bool attn);
+  float* h2_ = nullptr;  // [kHD]: hc_down_fused's updated h
   void up_mix(const LinearGg& up, const float* norm, int T);
   void ple_fetch(int T);
   void ple(const Layer& L, int T);

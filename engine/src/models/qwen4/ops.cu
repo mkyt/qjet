@@ -455,6 +455,122 @@ __global__ void __launch_bounds__(256) combine_rms_quant_kernel(float* h, const 
   }
 }
 
+// One token (decode): the dense residual update of the previous sub-layer and the next read's RMSNorm
+// (combine_rms_quant's arithmetic) in every CTA of hc down (Q8_0 [kHcDownPad][kHD], tiled, one 256-value chunk per
+// split = blockIdx.y; gg_vec_kernel's per-row arithmetic), so the down GEMV reads no activation from memory. 64
+// threads: a lane per row (rows 64 blockIdx.x + 32 warp + lane), the rows' units loaded before the dependency wait.
+// Each CTA recomputes its stream's 1 / rms (block_sum's order: lane l of warp r takes the 8-value groups of virtual
+// threads (4 r + g) 32 + l); the updated h goes to h_out (CTAs x = 0, their split's 256 values: the other CTAs still
+// read h), rinv[s] from CTA (0, 8 s). Outputs: down's K-split partials part [kHD / 256][N]. (The MoE's update read by
+// every CTA, 8 experts' rows, is slower than combine_moe_rms_quant apart.)
+constexpr int kHcDnThreads = 64, kHcDnU = 272;
+__global__ void __launch_bounds__(kHcDnThreads) hc_down_fused_kernel(const float* h, float* h_out, const float* y,
+                                                                       const float* lo, int ld,
+                                                                       const float* w, float eps, float* rinv,
+                                                                       const uint8_t* wt, int N, int chunks,
+                                                                       float* part) {
+  constexpr int kSteps = 256 / 32;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, j = blockIdx.y;
+  const int row = blockIdx.x * 64 + warp * 32 + lane;
+  const bool live = row < N;
+  uint32_t wu[kHcDnU / 4];
+  if (live) {
+    const uint4* src =
+        reinterpret_cast<const uint4*>(wt + (int64_t(row / 16) * chunks + j) * (16 * kHcDnU) + (row % 16) * kHcDnU);
+#pragma unroll
+    for (int i = 0; i < kHcDnU / 16; i++) {
+      const uint4 v = __ldg(src + i);
+      wu[4 * i] = v.x, wu[4 * i + 1] = v.y, wu[4 * i + 2] = v.z, wu[4 * i + 3] = v.w;
+    }
+  }
+  const int sidx = j / 8, off = (j % 8) * 256, vw = j % 8;  // the split's stream, offset, virtual warp
+  const bool mine = warp == vw / 4;                          // (this warp holds the split's values, group vw % 4)
+  float wn[8];
+#pragma unroll
+  for (int e = 0; e < 8; e++) wn[e] = mine ? w[sidx * kD + off + lane * 8 + e] : 0.f;
+  __shared__ __align__(16) int8_t act[256];
+  __shared__ float2 ads[kSteps];
+  __shared__ float red[8];
+  pdl_trigger();
+  pdl_wait();
+  const float c = 2.f * sigmoidf(lo[M::kHcRank + sidx] / M::kHc);
+  float v[4][8], ss[4];
+#pragma unroll
+  for (int g = 0; g < 4; g++) {
+    const int i0 = ((warp * 4 + g) * 32 + lane) * 8;
+    const float4 ya = *reinterpret_cast<const float4*>(y + i0), yb = *reinterpret_cast<const float4*>(y + i0 + 4);
+    const float yv[8] = {ya.x, ya.y, ya.z, ya.w, yb.x, yb.y, yb.z, yb.w};
+    const float* hr = h + sidx * kD + i0;
+    const float4 a = *reinterpret_cast<const float4*>(hr), b = *reinterpret_cast<const float4*>(hr + 4);
+    const float hv[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+    ss[g] = 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; e++) v[g][e] = hv[e] + c * yv[e], ss[g] += v[g][e] * v[g][e];
+  }
+#pragma unroll
+  for (int g = 0; g < 4; g++) ss[g] = warp_sum(ss[g]);
+  if (lane == 0) {
+#pragma unroll
+    for (int g = 0; g < 4; g++) red[warp * 4 + g] = ss[g];
+  }
+  __syncthreads();
+  float tot = 0.f;
+  for (int i = 0; i < 8; i++) tot += red[i];
+  const float inv = rsqrtf(tot / kD + eps);
+  if (mine) {
+    float x[8];
+#pragma unroll
+    for (int e = 0; e < 8; e++) {  // (the group vw % 4 of this warp; constant-index selects)
+      const int g = vw % 4;
+      x[e] = g == 0 ? v[0][e] : g == 1 ? v[1][e] : g == 2 ? v[2][e] : v[3][e];
+    }
+    if (blockIdx.x == 0) {
+      float* ho = h_out + sidx * kD + off + lane * 8;
+      *reinterpret_cast<float4*>(ho) = make_float4(x[0], x[1], x[2], x[3]);
+      *reinterpret_cast<float4*>(ho + 4) = make_float4(x[4], x[5], x[6], x[7]);
+      if (vw == 0 && lane == 0) rinv[sidx] = inv;
+    }
+    float am = 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; e++) x[e] = x[e] * inv * wn[e], am = fmaxf(am, fabsf(x[e]));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 1));
+    am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, 2));
+    const float d = am / 127.f;
+    int sum = 0;
+    uint32_t pk[2] = {0, 0};
+#pragma unroll
+    for (int e = 0; e < 8; e++) {
+      const int cq = am == 0.f ? 0 : int(roundf(x[e] / d));
+      sum += cq;
+      pk[e / 4] |= uint32_t(uint8_t(int8_t(cq))) << (8 * (e % 4));
+    }
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+    *reinterpret_cast<uint2*>(act + lane * 8) = make_uint2(pk[0], pk[1]);
+    if (lane % 4 == 0) {
+      const float d16 = __half2float(__float2half_rn(d));
+      ads[lane / 4] = make_float2(d16, d16 * float(sum));
+    }
+  }
+  __syncthreads();
+  if (!live) return;
+  float acc = 0.f;
+#pragma unroll
+  for (int u = 0; u < kSteps; u++) {
+    const uint4* xa = reinterpret_cast<const uint4*>(act + 32 * u);
+    const uint4 x0 = xa[0], x1 = xa[1];
+    const uint32_t* qw = wu + 4 + 8 * u;
+    int cc = 0;
+    cc = __dp4a(int(qw[0]), int(x0.x), cc), cc = __dp4a(int(qw[1]), int(x0.y), cc);
+    cc = __dp4a(int(qw[2]), int(x0.z), cc), cc = __dp4a(int(qw[3]), int(x0.w), cc);
+    cc = __dp4a(int(qw[4]), int(x1.x), cc), cc = __dp4a(int(qw[5]), int(x1.y), cc);
+    cc = __dp4a(int(qw[6]), int(x1.z), cc), cc = __dp4a(int(qw[7]), int(x1.w), cc);
+    const float s0 = __half2float(reinterpret_cast<const __half*>(wu)[u]);
+    acc = fmaf(s0 * ads[u].x, float(cc), acc);
+  }
+  part[int64_t(j) * N + row] = acc;
+}
+
 // q8_1 of silu(lo[t][i] / kHc), i < kHcRank (thread per value).
 __global__ void act_quant_kernel(const float* lo, int ld, int T, int8_t* q, float2* ds) {
   pdl_trigger();
@@ -480,6 +596,94 @@ __global__ void mix_quant_kernel(const float* h, const float* rinv, const float*
   s /= M::kHc;
   mixed[i] = s;
   q8_1_warp(s, q + i, ds + i / 32);
+}
+
+// One token (decode): hc down's K-split partials (part [splits][ld], in split order: gg_reduce's sums) -> lo (kept
+// for the combine's inject rows), q8_1 of silu(lo / kHc) (act_quant's), hc_up (Q8_0 [kHD][kHcRank], one chunk: row r's
+// 272-byte unit at wt + 272 r; gg_vec_kernel's per-row arithmetic) and mix_quant, in one kernel. CTA: 32 outputs n,
+// warp k = stream k (lane: row k kD + n0 + lane); the rows' units are loaded before the dependency wait.
+constexpr int kHcUpThreads = 64 * M::kHc;  // (warps kHc.. only help with the partials' sums)
+// The sum of a value's K-split partials in split order (gg_reduce_kernel's), the loads issued together.
+__device__ __forceinline__ float split_sum(const float* part, int splits, int ld, int i) {
+  constexpr int kB = 32;
+  float v = 0.f;
+  int sp = 0;
+  for (; sp < splits; sp += kB) {
+    float t[kB];
+#pragma unroll
+    for (int j = 0; j < kB; j++) t[j] = sp + j < splits ? __ldcg(part + int64_t(sp + j) * ld + i) : 0.f;
+#pragma unroll
+    for (int j = 0; j < kB; j++)
+      if (sp + j < splits) v += t[j];
+  }
+  return v;
+}
+__global__ void __launch_bounds__(kHcUpThreads) hc_up_fused_kernel(const float* part, int splits, int ld, float* lo,
+                                                                     const uint8_t* wt, const float* h, float* h_dst,
+                                                                     const float* rinv, const float* w, float* mixed,
+                                                                     int8_t* q, float2* ds) {
+  constexpr int kU = 272, kSteps = M::kHcRank / 32;
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, n0 = blockIdx.x * 32;
+  const bool up_warp = warp < M::kHc;
+  uint32_t wu[kU / 4];
+  if (up_warp) {
+    const uint4* src = reinterpret_cast<const uint4*>(wt + int64_t(warp * kD + n0 + lane) * kU);
+#pragma unroll
+    for (int i = 0; i < kU / 16; i++) {
+      const uint4 v = __ldg(src + i);
+      wu[4 * i] = v.x, wu[4 * i + 1] = v.y, wu[4 * i + 2] = v.z, wu[4 * i + 3] = v.w;
+    }
+  }
+  float wv[M::kHc];  // (warp 0: the norm weight of the mix, not produced by the predecessors)
+#pragma unroll
+  for (int k = 0; k < M::kHc; k++) wv[k] = warp == 0 ? w[k * kD + n0 + lane] : 0.f;
+  __shared__ __align__(16) int8_t act[M::kHcRank];
+  __shared__ float2 ads[kSteps];
+  __shared__ float gt[M::kHc][32];
+  pdl_trigger();
+  pdl_wait();
+  float hv[M::kHc], rv[M::kHc];  // (warp 0: the mix's h and rinv, read beside the partials)
+#pragma unroll
+  for (int k = 0; k < M::kHc; k++) {
+    hv[k] = warp == 0 ? h[k * kD + n0 + lane] : 0.f;
+    rv[k] = warp == 0 ? rinv[k] : 0.f;
+  }
+  if (h_dst && warp == 0) {  // (hc_down_fused's updated h, back into the residual)
+#pragma unroll
+    for (int k = 0; k < M::kHc; k++) h_dst[k * kD + n0 + lane] = hv[k];
+  }
+  for (int i = threadIdx.x; i < ld; i += kHcUpThreads) {  // (warp-uniform below kHcRank: q8_1_warp's shuffles)
+    const float v = split_sum(part, splits, ld, i);
+    if (blockIdx.x == 0) lo[i] = v;
+    if (i < M::kHcRank) q8_1_warp(siluf(v / M::kHc), act + i, ads + i / 32);
+  }
+  __syncthreads();
+  float acc = 0.f;
+#pragma unroll
+  for (int u = 0; u < kSteps; u++) {
+    if (!up_warp) break;
+    const uint4* xa = reinterpret_cast<const uint4*>(act + 32 * u);
+    const uint4 x0 = xa[0], x1 = xa[1];
+    const uint32_t* qw = wu + 4 + 8 * u;
+    int c = 0;
+    c = __dp4a(int(qw[0]), int(x0.x), c), c = __dp4a(int(qw[1]), int(x0.y), c);
+    c = __dp4a(int(qw[2]), int(x0.z), c), c = __dp4a(int(qw[3]), int(x0.w), c);
+    c = __dp4a(int(qw[4]), int(x1.x), c), c = __dp4a(int(qw[5]), int(x1.y), c);
+    c = __dp4a(int(qw[6]), int(x1.z), c), c = __dp4a(int(qw[7]), int(x1.w), c);
+    const float s0 = __half2float(reinterpret_cast<const __half*>(wu)[u]);
+    acc = fmaf(s0 * ads[u].x, float(c), acc);
+  }
+  if (up_warp) gt[warp][lane] = acc;
+  __syncthreads();
+  if (warp == 0) {  // mix_quant_kernel's expression and order
+    const int n = n0 + lane;
+    float sm = 0.f;
+#pragma unroll
+    for (int k = 0; k < M::kHc; k++) sm += hv[k] * rv[k] * wv[k] * sigmoidf(gt[k][lane]);
+    sm /= M::kHc;
+    mixed[n] = sm;
+    q8_1_warp(sm, q + n, ds + n / 32);
+  }
 }
 
 // hc_up (Q8_0 [kHD][kHcRank], tiled: with one chunk, row r's 272-byte unit at w + 272 r) and mix_quant in one kernel
@@ -2082,6 +2286,21 @@ void hc_up_mix(const int8_t* a, const float2* ads, const uint8_t* wt, const floa
   if (T == 0) return;
   launch_pdl(hc_up_mix_kernel, dim3(kD / 32, (T + kUpMixToks - 1) / kUpMixToks), dim3(256), 0, s, a, ads, wt, h, rinv,
              w, T, mixed, q, ds);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void hc_up_fused(const float* part, int splits, int ld, float* lo, const uint8_t* wt, const float* h, float* h_dst,
+                 const float* rinv, const float* w, float* mixed, int8_t* q, float2* ds, cudaStream_t s) {
+  launch_pdl(hc_up_fused_kernel, dim3(kD / 32), dim3(kHcUpThreads), 0, s, part, splits, ld, lo, wt, h, h_dst, rinv, w,
+             mixed, q, ds);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void hc_down_fused(const float* h, float* h_out, const float* y, const float* lo, int ld, const float* w, float eps,
+                   float* rinv, const uint8_t* wt, int N, int K, float* part, cudaStream_t s) {
+  Q27_CHECK(K == kHD && N <= 64 * 8, "hc_down_fused: kHD inputs");
+  launch_pdl(hc_down_fused_kernel, dim3((N + 63) / 64, K / 256), dim3(kHcDnThreads), 0, s, h, h_out, y, lo, ld, w, eps,
+             rinv, wt, N, K / 256, part);
   Q27_CUDA(cudaGetLastError());
 }
 
