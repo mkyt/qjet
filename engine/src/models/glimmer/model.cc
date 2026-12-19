@@ -1,4 +1,5 @@
-// Muse Glimmer 1.5 30B runner (see model.h).
+// Muse Glimmer 1.5 30B runner (see model.h): construction, the forward pass, logits. The sequences, the prefix cache
+// and sampling are seqs.cc.
 #include "model.h"
 
 #include <algorithm>
@@ -19,34 +20,37 @@ size_t kv_row_bytes(KvType t) {
   return t == KvType::BF16 ? 2 * GM::kHeadDim : t == KvType::FP8 ? GM::kHeadDim : GM::kHeadDim / 2 + GM::kHeadDim / 16;
 }
 
+constexpr double kGiB = 1073741824.0;
+// Device memory outside the pools (cuBLAS workspaces, the kernels' lazy areas, later the CUDA graphs).
+constexpr size_t kReserve = size_t(512) << 20;
+
 }  // namespace
 
-GlimmerModel::GlimmerModel(const std::string& model_dir, int max_tokens, int prefill_chunk, KvType kv)
-    : max_tokens_(max_tokens), prefill_chunk_(prefill_chunk), kv_type_(kv) {
+GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
+  const KvType kv = opt_.kv;
   Q27_CHECK(kv == KvType::BF16 || kv == KvType::FP8 || kv == KvType::NVFP4, "glimmer: KV type bf16, fp8 or nvfp4");
-  Q27_CHECK(prefill_chunk >= 1 && max_tokens >= 1, "glimmer: bad sizes");
-  max_tokens_ = int(round_up(max_tokens, kPageTokens));
-  ckpt_ = std::make_unique<SafeTensors>(model_dir);
+  Q27_CHECK(opt_.prefill_chunk >= 1 && opt_.max_tokens >= 1, "glimmer: bad sizes");
+  Q27_CHECK(opt_.max_seqs >= 1 && opt_.max_seqs <= kMaxLanes, "glimmer: MAX_SEQS 1..8");
+  Q27_CHECK(opt_.checkpoint_interval >= kPageTokens, "glimmer: CHECKPOINT_INTERVAL of 64 tokens at least");
+  opt_.max_tokens = int(round_up(opt_.max_tokens, kPageTokens));
+  vram_ = make_budget();
+  ckpt_ = std::make_unique<SafeTensors>(opt_.model_dir);
   w_.plan(*ckpt_, dev_weights_);
   dev_weights_.commit();
   Q27_CUDA(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
   w_.load(s_);
 
-  // KV: every layer's planes for max_tokens positions (identity page table).
-  const int pages = max_tokens_ / kPageTokens;
-  std::vector<std::pair<size_t, size_t>> kvo;
-  for (int i = 0; i < M::kLayers; i++) {
-    const KvType t = M::is_global(i) ? kv_type_ : KvType::BF16;
-    const size_t plane = size_t(max_tokens_) * M::kKvHeads * kv_row_bytes(t);
-    kvo.push_back({kv_.add("layer " + std::to_string(i) + " K", plane), kv_.add("layer " + std::to_string(i) + " V", plane)});
-  }
-  kv_.commit();
-  for (auto& [k, v] : kvo) kv_k_.push_back(kv_.at<void>(k)), kv_v_.push_back(kv_.at<void>(v));
-
-  const int C = prefill_chunk_, R = std::max(C, 64);
+  // Activations, sampling and the bookkeeping buffers (the page tables for max_tokens; MAX_TOKENS_FIT only lowers
+  // it).
+  areas_.resize(size_t(opt_.max_seqs - 1));
+  const int A = 1 + int(areas_.size());
+  max_pages_ = opt_.max_tokens / kPageTokens + 1;  // (+1: the speculative rows past the end, later)
+  const int C = opt_.prefill_chunk, R = std::max(C, 64);
   const int R128 = int(round_up(R, 128));
+  spage_bytes_ = size_t(kPageTokens) * M::kKvHeads * kv_row_bytes(KvType::BF16);
+  gpage_bytes_ = size_t(kPageTokens) * M::kKvHeads * kv_row_bytes(kv);
   auto add = [&](const char* what, size_t bytes) { return act_.add(what, bytes); };
-  const size_t o_pages = add("page table", size_t(pages) * 4), o_pos = add("position", 4),
+  const size_t o_gpt = add("page tables", size_t(max_pages_) * 4 * 2), o_pos = add("position", 4),
                o_ids = add("ids", size_t(R) * 4), o_x = add("x", size_t(R) * M::kHidden * 4),
                o_y = add("y", size_t(R) * M::kHidden * 4), o_p = add("q|k|v|gate", size_t(R) * M::kQkvg * 4),
                o_q = add("q", size_t(R) * M::kHeads * M::kHeadDim * 4),
@@ -63,9 +67,18 @@ GlimmerModel::GlimmerModel(const std::string& model_dir, int max_tokens, int pre
                o_mq = add("mlp activations nvfp4", size_t(R) * M::kInter / 2),
                o_msf = add("mlp activation scales", size_t(sf_bytes(R128, M::kInter / 16))),
                o_ws = add("skinny workspace", kSkinnyWsBytes), o_ti = add("top-k ids", size_t(kLogitRows) * 64 * 4),
-               o_tl = add("top-k logp", size_t(kLogitRows) * 64 * 4);
+               o_tl = add("top-k logp", size_t(kLogitRows) * 64 * 4),
+               o_wp = add("window pages", size_t(kWindowPages) * 4),
+               o_stage = add("sliding window stage (prefix cache)",
+                             opt_.state_cache_gib > 0 ? size_t(2 * M::kSwaLayers) * kWindowPages * spage_bytes_ : 16),
+               o_planes = add("sliding planes", size_t(2 * M::kSwaLayers) * sizeof(char*)),
+               o_pen = add("penalty counts", size_t(A) * M::kVocab * 4), o_bias = add("logit bias", A * sizeof(BiasList)),
+               o_mask = add("grammar masks", size_t(kMaskRows) * kMaskWords * 4), o_lp = add("logprobs", sizeof(Logprobs)),
+               o_lpv = add("logprob scratch", kMaxTopLogprobs * 8), o_key = add("draw key", 8),
+               o_smp = add("sampled", 4);
   act_.commit();
-  pages_ = act_.at<int32_t>(o_pages), pos_dev_ = act_.at<int32_t>(o_pos), ids_ = act_.at<int32_t>(o_ids);
+  gpt_ = act_.at<int32_t>(o_gpt), spt_ = gpt_ + max_pages_;
+  pos_dev_ = act_.at<int32_t>(o_pos), ids_ = act_.at<int32_t>(o_ids);
   x_ = act_.at<float>(o_x), y_ = act_.at<float>(o_y), p_ = act_.at<float>(o_p), q_ = act_.at<float>(o_q);
   gu_ = act_.at<float>(o_gu), logits_ = act_.at<float>(o_logits), head_tmp_ = act_.at<float>(o_head);
   gub_ = act_.at<bf16>(o_gub);
@@ -73,16 +86,75 @@ GlimmerModel::GlimmerModel(const std::string& model_dir, int max_tokens, int pre
   aq_ = act_.at<uint8_t>(o_aq), asf_ = act_.at<uint8_t>(o_asf), mq_ = act_.at<uint8_t>(o_mq);
   msf_ = act_.at<uint8_t>(o_msf), skinny_ws_ = act_.at<void>(o_ws);
   topk_ids_ = act_.at<int32_t>(o_ti), topk_logp_ = act_.at<float>(o_tl);
+  pages_dev_ = act_.at<int32_t>(o_wp), stage_ = act_.at<char>(o_stage), splanes_ = act_.at<char*>(o_planes);
+  pen_ = act_.at<uint32_t>(o_pen), bias_ = act_.at<BiasList>(o_bias), mask_dev_ = act_.at<uint32_t>(o_mask);
+  lp_dev_ = act_.at<Logprobs>(o_lp), lpv_ = act_.at<float>(o_lpv);
+  lpi_ = reinterpret_cast<int32_t*>(lpv_ + kMaxTopLogprobs);
+  skey_ = act_.at<uint64_t>(o_key), sampled_ = act_.at<int32_t>(o_smp);
   Q27_CUDA(cudaMemsetAsync(skinny_ws_, 0, kSkinnyWsBytes, s_));
   Q27_CUDA(cudaMemsetAsync(asf_, 0, size_t(sf_bytes(R128, M::kHidden / 16)), s_));
   Q27_CUDA(cudaMemsetAsync(msf_, 0, size_t(sf_bytes(R128, M::kInter / 16)), s_));
-  std::vector<int32_t> ident(pages);
-  for (int p = 0; p < pages; p++) ident[p] = p;
-  Q27_CUDA(cudaMemcpyAsync(pages_, ident.data(), ident.size() * 4, cudaMemcpyHostToDevice, s_));
-  Q27_CUDA(cudaStreamSynchronize(s_));
+  Q27_CUDA(cudaMemsetAsync(gpt_, 0, size_t(max_pages_) * 4 * 2, s_));
+  Q27_CUDA(cudaMemsetAsync(pen_, 0, size_t(A) * M::kVocab * 4, s_));
+  Q27_CUDA(cudaMemsetAsync(bias_, 0, A * sizeof(BiasList), s_));
+  Q27_CUDA(cudaHostAlloc(&mask_host_, size_t(kMaskRows) * kMaskWords * 4, cudaHostAllocDefault));
+  memset(mask_host_, 0xFF, size_t(kMaskRows) * kMaskWords * 4);
+  Q27_CUDA(cudaHostAlloc(&lp_, sizeof(Logprobs), cudaHostAllocDefault));
+
+  // The KV pools. Sliding: a window (+ the page being filled) per sequence and the pages of one prefill chunk.
+  // Global: KV_POOL_TOKENS, else what the budget leaves.
+  const int spages = opt_.max_seqs * (kWindowPages + 1) + (C + kPageTokens - 1) / kPageTokens + 2;
+  const size_t sbytes = size_t(spages) * spage_bytes_ * 2 * M::kSwaLayers;
+  const size_t gpp = gpage_bytes_ * 2 * M::kGlobalLayers;  // (one page of every global layer, K and V)
+  int gpages = 0;
+  if (opt_.kv_pool_tokens > 0) {
+    gpages = (opt_.kv_pool_tokens + kPageTokens - 1) / kPageTokens + 1;
+  } else {
+    const size_t used = dev_weights_.size() + act_.size() + sbytes + kReserve;
+    gpages = vram_.budget > used ? int(std::min<size_t>((vram_.budget - used) / gpp, size_t(1) << 30)) : 0;
+  }
+  if ((gpages - 1) * kPageTokens < opt_.max_tokens) {
+    const int L = std::max(0, gpages - 1) * kPageTokens / 1024 * 1024;
+    Q27_CHECK(opt_.fit_max_tokens && L >= std::max(1024, C),
+              "not enough VRAM: a context of " + std::to_string(opt_.max_tokens) + " tokens needs " +
+                  std::to_string(opt_.max_tokens / kPageTokens) + " KV pages of " + std::to_string(gpp >> 10) +
+                  " KiB, the budget leaves " + std::to_string(std::max(0, gpages - 1)) +
+                  " (MAX_TOKENS_FIT=1 lowers MAX_TOKENS)");
+    log("glimmer: max_tokens %d does not fit the KV pool: lowered to %d (MAX_TOKENS_FIT)", opt_.max_tokens, L);
+    opt_.max_tokens = L;
+  }
+  gpool_.init(gpages);
+  spool_.init(spages);
+  std::vector<std::pair<size_t, size_t>> kvo;
+  for (int i = 0; i < M::kLayers; i++) {
+    const bool g = M::is_global(i);
+    const size_t plane = g ? size_t(gpages) * gpage_bytes_ : size_t(spages) * spage_bytes_;
+    const std::string n = (g ? "global layer " : "sliding layer ") + std::to_string(i);
+    kvo.push_back({kv_.add(n + " K", plane), kv_.add(n + " V", plane)});
+  }
+  kv_.commit();
+  std::vector<char*> planes;
+  for (int i = 0; i < M::kLayers; i++) {
+    kv_k_.push_back(kv_.at<char>(kvo[i].first)), kv_v_.push_back(kv_.at<char>(kvo[i].second));
+    if (!M::is_global(i)) planes.push_back(kv_k_.back()), planes.push_back(kv_v_.back());
+  }
+  Q27_CUDA(cudaMemcpyAsync(splanes_, planes.data(), planes.size() * sizeof(char*), cudaMemcpyHostToDevice, s_));
+  check_and_log(vram_, {&dev_weights_, &kv_, &act_});
+
+  // The prefix cache: pinned slots of one sliding window each, allocated as needed.
+  cache_on_ = opt_.state_cache_gib > 0;
+  slot_bytes_ = size_t(2 * M::kSwaLayers) * kWindowPages * spage_bytes_;
+  max_slots_ = cache_on_ ? std::max(1, int(opt_.state_cache_gib * kGiB / double(slot_bytes_))) : 0;
+  sync();
+  seq_ = new_seq();
+  for (auto& a : areas_) a.seq = new_seq();
   reset();
-  log("glimmer: %d tokens, prefill chunk %d, global KV %s", max_tokens_, prefill_chunk_,
-      kv_type_ == KvType::BF16 ? "bf16" : kv_type_ == KvType::FP8 ? "fp8" : "nvfp4");
+  const std::string cache =
+      cache_on_ ? std::to_string(max_slots_) + " slots of " + std::to_string(slot_bytes_ >> 20) + " MiB" : "off";
+  log("glimmer: %d tokens, prefill chunk %d, global KV %s, %d sequences; KV pools: global %d pages (%d tokens, "
+      "%.2f GiB), sliding %d pages (%.2f GiB); prefix cache %s",
+      opt_.max_tokens, C, kv == KvType::BF16 ? "bf16" : kv == KvType::FP8 ? "fp8" : "nvfp4", opt_.max_seqs, gpages - 1,
+      (gpages - 1) * kPageTokens, double(gpages) * double(gpp) / kGiB, spages, double(sbytes) / kGiB, cache.c_str());
 }
 
 GlimmerModel::~GlimmerModel() {
@@ -90,19 +162,18 @@ GlimmerModel::~GlimmerModel() {
     cudaStreamSynchronize(s_);
     cudaStreamDestroy(s_);
   }
+  for (char* m : slot_mem_) cudaFreeHost(m);
+  if (mask_host_) cudaFreeHost(mask_host_);
+  if (lp_) cudaFreeHost(lp_);
 }
 
-void GlimmerModel::reset() {
-  pos_ = 0;
-  Q27_CUDA(cudaMemsetAsync(pos_dev_, 0, 4, s_));
-  Q27_CUDA(cudaStreamSynchronize(s_));
-}
+void GlimmerModel::sync() const { Q27_CUDA(cudaStreamSynchronize(s_)); }
 
 GKv GlimmerModel::kv_of(int i) const {
   GKv kv;
   kv.k = kv_k_[i], kv.v = kv_v_[i];
-  kv.type = M::is_global(i) ? kv_type_ : KvType::BF16;
-  kv.pages = pages_;
+  kv.type = M::is_global(i) ? opt_.kv : KvType::BF16;
+  kv.pages = M::is_global(i) ? gpt_ : spt_;
   return kv;
 }
 
@@ -144,7 +215,6 @@ void GlimmerModel::mlp(int i, int T) {
 }
 
 void GlimmerModel::chunk(int T, int last_layer) {
-  Q27_CHECK(pos_ + T <= max_tokens_, "sequence longer than max_tokens");
   embed_fp4(w_.embed, ids_, T, x_, s_);
   for (int i = 0; i <= last_layer; i++) {
     attn(i, T);
@@ -166,17 +236,37 @@ void GlimmerModel::logits(const float* x_rows, int rows) {
   softcap(logits_, int64_t(rows) * M::kVocab, w_.out_mult, s_);
 }
 
+// One forward chunk of T tokens at seq_.pos (the pages first; a checkpoint after it when the plan says so).
+void GlimmerModel::run(const int32_t* ids, int T) {
+  Q27_CHECK(seq_.pos + T <= opt_.max_tokens, "sequence longer than max_tokens");
+  for (int t = 0; t < T; t++) Q27_CHECK(ids[t] >= 0 && ids[t] < M::kVocab, "token id out of range");
+  ensure_pages(seq_.pos + T);
+  Q27_CUDA(cudaMemcpyAsync(ids_, ids, size_t(T) * 4, cudaMemcpyHostToDevice, s_));
+  chunk(T);
+  seq_.pos += T;
+  seq_.ids.insert(seq_.ids.end(), ids, ids + T);
+  release_behind(seq_);
+  while (!seq_.plan.empty() && seq_.plan.front() <= seq_.pos) {
+    if (seq_.plan.front() == seq_.pos) save_checkpoint(seq_);
+    seq_.plan.erase(seq_.plan.begin());
+  }
+}
+
+int GlimmerModel::chunk_cut(int T) const {
+  for (int p : seq_.plan)
+    if (p > seq_.pos) return std::min(T, p - seq_.pos);
+  return T;
+}
+
 void GlimmerModel::forward_topk(const int32_t* ids, int n, int k,
                                 const std::function<void(int, const int32_t*, const float*)>& sink, bool last_only) {
   Q27_CHECK(k >= 1 && k <= 64, "top-k: k 1..64");
   std::vector<int32_t> hid(size_t(kLogitRows) * k);
   std::vector<float> hlp(hid.size());
   for (int c0 = 0, T = 0; c0 < n; c0 += T) {
-    T = std::min(prefill_chunk_, n - c0);
-    const int p0 = pos_;
-    Q27_CUDA(cudaMemcpyAsync(ids_, ids + c0, size_t(T) * 4, cudaMemcpyHostToDevice, s_));
-    chunk(T);
-    pos_ += T;
+    T = chunk_cut(std::min(opt_.prefill_chunk, n - c0));
+    const int p0 = seq_.pos;
+    run(ids + c0, T);
     const int first = last_only ? (c0 + T == n ? T - 1 : T) : 0;
     for (int r0 = first; r0 < T; r0 += kLogitRows) {
       const int rows = std::min(kLogitRows, T - r0);
@@ -184,33 +274,32 @@ void GlimmerModel::forward_topk(const int32_t* ids, int n, int k,
       logsoftmax_topk(logits_, rows, M::kVocab, k, topk_ids_, topk_logp_, s_);
       Q27_CUDA(cudaMemcpyAsync(hid.data(), topk_ids_, size_t(rows) * k * 4, cudaMemcpyDeviceToHost, s_));
       Q27_CUDA(cudaMemcpyAsync(hlp.data(), topk_logp_, size_t(rows) * k * 4, cudaMemcpyDeviceToHost, s_));
-      Q27_CUDA(cudaStreamSynchronize(s_));
+      sync();
       for (int r = 0; r < rows; r++) sink(p0 + r0 + r, hid.data() + size_t(r) * k, hlp.data() + size_t(r) * k);
     }
   }
-  Q27_CUDA(cudaStreamSynchronize(s_));
+  sync();
 }
 
 int GlimmerModel::prefill(const int32_t* ids, int n, int budget) {
   int done = 0;
-  while (n - done > prefill_chunk_ && done < budget) {
-    const int T = prefill_chunk_;
-    Q27_CUDA(cudaMemcpyAsync(ids_, ids + done, size_t(T) * 4, cudaMemcpyHostToDevice, s_));
-    chunk(T);
-    pos_ += T;
+  while (n - done > opt_.prefill_chunk && done < budget) {
+    const int T = chunk_cut(opt_.prefill_chunk);
+    run(ids + done, T);
     done += T;
   }
-  Q27_CUDA(cudaStreamSynchronize(s_));
+  sync();
   return done;
 }
 
 void GlimmerModel::forward_hidden(const int32_t* ids, int n, int layer, float* out) {
-  Q27_CHECK(n >= 1 && n <= prefill_chunk_ && layer >= -1 && layer < M::kLayers, "forward_hidden: bad arguments");
+  Q27_CHECK(n >= 1 && n <= opt_.prefill_chunk && layer >= -1 && layer < M::kLayers, "forward_hidden: bad arguments");
   reset();
+  ensure_pages(n);
   Q27_CUDA(cudaMemcpyAsync(ids_, ids, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
   chunk(n, layer);
   Q27_CUDA(cudaMemcpyAsync(out, x_, size_t(n) * M::kHidden * 4, cudaMemcpyDeviceToHost, s_));
-  Q27_CUDA(cudaStreamSynchronize(s_));
+  sync();
   reset();
 }
 
@@ -220,7 +309,19 @@ std::string GlimmerModel::memory_report() const {
     o << "pool\t" << p->name() << "\t" << (p->host() ? 1 : 0) << "\t" << p->size() << "\n";
     for (auto& [what, bytes] : p->items()) o << "item\t" << p->name() << "\t" << what << "\t" << bytes << "\n";
   }
+  const size_t slots = slot_mem_.size() * slot_bytes_;
+  o << "pool\tstate cache\t1\t" << slots << "\n";
+  if (slots) o << "item\tstate cache\tprefix cache sliding windows (STATE_HOST_CACHE)\t" << slots << "\n";
+  o << "slots\t" << slot_mem_.size() << "\t" << slot_bytes_ << "\n";
+  o << "kvpage\t" << gpage_bytes_ * 2 * M::kGlobalLayers << "\n";
   return o.str();
+}
+
+void GlimmerModel::device_memory(int64_t* out) const {
+  size_t fr = 0, tot = 0;
+  Q27_CUDA(cudaMemGetInfo(&fr, &tot));
+  out[0] = int64_t(fr), out[1] = int64_t(tot), out[2] = int64_t(vram_.free_at_start);
+  out[3] = int64_t(dev_weights_.size() + kv_.size() + act_.size());
 }
 
 }  // namespace q27

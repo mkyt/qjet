@@ -361,6 +361,21 @@ __global__ void silu_quant_kernel(const G* gu, int T, float ag, float au, float 
   quant16(v, input_scale, t, kb, I, q, sf);
 }
 
+
+// stage [plane][n][page_bytes] <-> page pages[j] of each plane (to_stage: from the pages).
+__global__ void copy_pages_kernel(char* const* planes, const int32_t* pages, size_t page_bytes, char* stage, int n,
+                                  bool to_stage) {
+  const int j = blockIdx.x, pl = blockIdx.y;
+  uint4* pg = reinterpret_cast<uint4*>(planes[pl] + size_t(pages[j]) * page_bytes);
+  uint4* st = reinterpret_cast<uint4*>(stage + (size_t(pl) * n + j) * page_bytes);
+  for (size_t i = threadIdx.x; i < page_bytes / 16; i += blockDim.x) {
+    if (to_stage)
+      st[i] = pg[i];
+    else
+      pg[i] = st[i];
+  }
+}
+
 __global__ void softcap_kernel(float* x, int64_t n, float scale) {
   const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i < n) x[i] = tanhf(x[i] * scale / M::kSoftcap) * M::kSoftcap;
@@ -427,6 +442,13 @@ void silu_quant_fp4(const G* gu, int T, float ag, float au, float input_scale, u
 }
 template void silu_quant_fp4<float>(const float*, int, float, float, float, uint8_t*, uint8_t*, cudaStream_t);
 template void silu_quant_fp4<bf16>(const bf16*, int, float, float, float, uint8_t*, uint8_t*, cudaStream_t);
+
+void copy_pages(char* const* planes, int nplanes, const int32_t* pages, int n, size_t page_bytes, char* stage,
+                bool to_stage, cudaStream_t s) {
+  if (n == 0) return;
+  copy_pages_kernel<<<dim3(n, nplanes), 256, 0, s>>>(planes, pages, page_bytes, stage, n, to_stage);
+  Q27_CUDA(cudaGetLastError());
+}
 
 void softcap(float* logits, int64_t n, float scale, cudaStream_t s) {
   if (n == 0) return;

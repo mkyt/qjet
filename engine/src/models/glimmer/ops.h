@@ -62,6 +62,10 @@ void norm_quant_fp4(const float* x, const bf16* w, int T, float input_scale, uin
 template <class G>
 void silu_quant_fp4(const G* gu, int T, float ag, float au, float input_scale, uint8_t* q, uint8_t* sf, cudaStream_t s);
 
+// stage [plane][n][page_bytes] <-> page pages[j] (device [n]) of each of the nplanes planes (device array).
+void copy_pages(char* const* planes, int nplanes, const int32_t* pages, int n, size_t page_bytes, char* stage,
+                bool to_stage, cudaStream_t s);
+
 // logits = tanh(logits * scale / kSoftcap) * kSoftcap, in place ([n] values).
 void softcap(float* logits, int64_t n, float scale, cudaStream_t s);
 

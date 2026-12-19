@@ -1,7 +1,10 @@
 // C ABI of libglimmer.so, the Muse Glimmer library. The engine entry points carry the same names and arguments as
-// libq27.so's (engine/python/q27lib.py drives either); this first version has the forward ones that golden.py uses.
-// The model-independent entry points (the last error, the shared kernels' wrappers) are common/capi.cc.
+// libq27.so's (engine/python/q27lib.py drives either): the forward ones golden.py uses and the ones the server's engine
+// process (frontend/worker.py) uses without speculative decoding: one-token sampling, grammar masks, logit bias,
+// parking areas (MAX_SEQS), the prefix cache. The model-independent entry points (the last error, the shared kernels'
+// wrappers) are common/capi.cc.
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 
@@ -12,37 +15,58 @@
 using namespace q27;
 using namespace q27::capi;
 
+namespace {
+
+GlimmerModel* G(void* m) { return static_cast<GlimmerModel*>(m); }
+
+double env_double(const char* name, double dflt) {
+  const char* e = getenv(name);
+  return e && *e ? atof(e) : dflt;
+}
+
+}  // namespace
+
 extern "C" {
 
 // model_dir: the checkpoint directory; kv_type: the global layers' KvType code (0 BF16, 1 FP8, 2 NVFP4); draft_dir:
-// not yet supported (must be null / empty).
+// not yet supported (must be null / empty). From the environment: MAX_SEQS (1), STATE_HOST_CACHE (GiB, 0: no prefix
+// cache), CHECKPOINT_INTERVAL (8192), KV_POOL_TOKENS (0: what the VRAM budget leaves), MAX_TOKENS_FIT.
 void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type, const char* draft_dir) {
   GlimmerModel* m = nullptr;
   guard([&] {
     Q27_CHECK(kv_type >= 0 && kv_type <= 2, "glimmer: KV type code 0..2");
     Q27_CHECK(!draft_dir || !*draft_dir, "glimmer: no drafter support yet");
-    m = new GlimmerModel(model_dir, max_tokens > 0 ? max_tokens : 32768, prefill_chunk > 0 ? prefill_chunk : 2048,
-                         KvType(kv_type));
+    GlimmerModel::Options o;
+    o.model_dir = model_dir;
+    o.max_tokens = max_tokens > 0 ? max_tokens : 32768;
+    o.prefill_chunk = prefill_chunk > 0 ? prefill_chunk : 2048;
+    o.kv = KvType(kv_type);
+    o.max_seqs = std::clamp(int(env_double("MAX_SEQS", 1)), 1, kMaxLanes);
+    o.state_cache_gib = std::max(0.0, env_double("STATE_HOST_CACHE", 0));
+    o.checkpoint_interval = std::max(64, int(env_double("CHECKPOINT_INTERVAL", 8192)) / 64 * 64);
+    o.kv_pool_tokens = std::max(0, int(env_double("KV_POOL_TOKENS", 0)));
+    const char* fit = getenv("MAX_TOKENS_FIT");
+    o.fit_max_tokens = fit && *fit == '1';
+    m = new GlimmerModel(o);
   });
   return m;
 }
 
-void q27_destroy(void* m) { delete static_cast<GlimmerModel*>(m); }
+void q27_destroy(void* m) { delete G(m); }
 
 int q27_reset(void* m) {
-  return guard([&] { static_cast<GlimmerModel*>(m)->reset(); });
+  return guard([&] { G(m)->reset(); });
 }
 
-int q27_pos(void* m) { return static_cast<GlimmerModel*>(m)->pos(); }
+int q27_pos(void* m) { return G(m)->pos(); }
 
-int q27_max_tokens(void* m) { return static_cast<GlimmerModel*>(m)->max_tokens(); }
+int q27_max_tokens(void* m) { return G(m)->max_tokens(); }
 
 // Top-k next-token log-probs for every one of the n positions: out_ids / out_logp [n][k].
 int q27_forward_topk(void* m, const int32_t* ids, int n, int k, int32_t* out_ids, float* out_logp) {
   return guard([&] {
-    auto* model = static_cast<GlimmerModel*>(m);
-    const int p0 = model->pos();
-    model->forward_topk(ids, n, k, [&](int pos, const int32_t* ti, const float* tl) {
+    const int p0 = G(m)->pos();
+    G(m)->forward_topk(ids, n, k, [&](int pos, const int32_t* ti, const float* tl) {
       memcpy(out_ids + size_t(pos - p0) * k, ti, size_t(k) * 4);
       memcpy(out_logp + size_t(pos - p0) * k, tl, size_t(k) * 4);
     });
@@ -52,7 +76,7 @@ int q27_forward_topk(void* m, const int32_t* ids, int n, int k, int32_t* out_ids
 // The same for the last of the n positions only: out_ids / out_logp [k].
 int q27_forward_last_topk(void* m, const int32_t* ids, int n, int k, int32_t* out_ids, float* out_logp) {
   return guard([&] {
-    static_cast<GlimmerModel*>(m)->forward_topk(
+    G(m)->forward_topk(
         ids, n, k,
         [&](int, const int32_t* ti, const float* tl) {
           memcpy(out_ids, ti, size_t(k) * 4);
@@ -62,15 +86,89 @@ int q27_forward_last_topk(void* m, const int32_t* ids, int n, int k, int32_t* ou
   });
 }
 
-// Prompt chunks before q27_forward_topk (*done: tokens run, see GlimmerModel::prefill).
+// Prompt chunks before q27_forward_topk / q27_forward_sample (*done: tokens run, see GlimmerModel::prefill).
 int q27_prefill(void* m, const int32_t* ids, int n, int budget, int spec, int* done) {
   (void)spec;
-  return guard([&] { *done = static_cast<GlimmerModel*>(m)->prefill(ids, n, budget); });
+  return guard([&] { *done = G(m)->prefill(ids, n, budget); });
 }
 
+// One token (GlimmerModel::forward_sample), libq27.so's signature: the draw keyed by the seed and the token's position.
+int q27_forward_sample(void* m, const int32_t* ids, int n, float temperature, int top_k, float top_p, uint64_t seed,
+                       float min_p, float presence, float frequency, int logprobs, int32_t* out, int masked,
+                       int biased) {
+  return guard([&] {
+    GlimmerModel::Sampling smp;
+    smp.temperature = temperature, smp.top_k = top_k, smp.top_p = top_p, smp.min_p = min_p;
+    smp.presence = presence, smp.frequency = frequency, smp.seed = seed, smp.logprobs = logprobs;
+    smp.masked = masked != 0, smp.biased = biased != 0;
+    *out = G(m)->forward_sample(ids, n, smp);
+  });
+}
+
+// Grammar masks (GlimmerModel::mask_rows): the pinned rows the host writes (row 0: q27_forward_sample's); words per
+// row, rows.
+void* q27_mask_rows(void* m, int* words, int* rows) {
+  *words = GlimmerModel::kMaskWords, *rows = GlimmerModel::kMaskRows;
+  return G(m)->mask_rows();
+}
+
+// Logprobs of the token the last q27_forward_sample returned: their count (0: none were asked for), lp[16] the
+// tokens' own, top_id / top_lp [16][20] the top entries.
+int q27_logprobs(void* m, int lane, int* top, float* lp, int32_t* top_id, float* top_lp) {
+  const Logprobs& l = G(m)->logprobs(lane);
+  *top = l.n ? l.top : 0;
+  memcpy(lp, l.lp, sizeof l.lp);
+  memcpy(top_id, l.top_id, sizeof l.top_id);
+  memcpy(top_lp, l.top_lp, sizeof l.top_lp);
+  return l.n;
+}
+
+int q27_penalty_init(void* m, const int32_t* ids, int n) {
+  return guard([&] { G(m)->penalty_init(ids, n); });
+}
+
+int q27_bias_set(void* m, const int32_t* ids, const float* vals, int n, int eos_before) {
+  return guard([&] { G(m)->bias_set(ids, vals, n, eos_before); });
+}
+
+// No speculative steps yet: a single sequence's block is its one token, no batched steps.
+int q27_spec_block(void*) { return 1; }
+int q27_last_step_block(void*) { return 1; }
+int q27_max_lanes(void*) { return 1; }
+
+// Parking areas (MAX_SEQS - 1, GlimmerModel::seq_*) and the prefix cache (STATE_HOST_CACHE).
+int q27_park_slots(void* m) { return G(m)->park_slots(); }
+int q27_seq_park(void* m, int* area) {
+  return guard([&] { *area = G(m)->seq_park(); });
+}
+int q27_seq_unpark(void* m, int area) {
+  return guard([&] { G(m)->seq_unpark(area); });
+}
+int q27_seq_swap(void* m, int area) {
+  return guard([&] { G(m)->seq_swap(area); });
+}
+int q27_seq_drop(void* m, int area) {
+  return guard([&] { G(m)->seq_drop(area); });
+}
+int q27_seq_suspend(void* m, int area) {
+  return guard([&] { G(m)->seq_suspend(area); });
+}
+int q27_prefix_begin(void* m, const int32_t* ids, int n, const int32_t* at, int nat, int spec, int* cached) {
+  (void)spec;
+  return guard([&] { *cached = G(m)->prefix_begin(ids, n, at, nat); });
+}
+int q27_checkpoint(void* m) {
+  return guard([&] { G(m)->checkpoint(); });
+}
+int q27_cache_grow(void* m, int n, int* added) {
+  return guard([&] { *added = G(m)->cache_grow(n); });
+}
+int q27_cache_stats(void* m, int64_t* out) {
+  return guard([&] { G(m)->cache_stats(out); });
+}
 int q27_memory_report(void* m, char* buf, int cap) {
   std::string r;
-  if (guard([&] { r = static_cast<GlimmerModel*>(m)->memory_report(); }) != 0) return -1;
+  if (guard([&] { r = G(m)->memory_report(); }) != 0) return -1;
   if (cap > 0) {
     const size_t n = std::min(r.size(), size_t(cap - 1));
     memcpy(buf, r.data(), n);
@@ -78,10 +176,19 @@ int q27_memory_report(void* m, char* buf, int cap) {
   }
   return int(r.size());
 }
+int q27_device_memory(void* m, int64_t* out) {
+  return guard([&] { G(m)->device_memory(out); });
+}
+int q27_kv_lend(void*, int64_t, int* id) {
+  *id = -1;
+  return 0;
+}
+int q27_kv_unlend(void*, int) { return 0; }
+int64_t q27_kv_lent(void*) { return 0; }
 
 // Tests: the residual stream after layer `layer` (-1: the normed embedding) of n tokens from position 0, out [n][6656].
 int q27_forward_hidden(void* m, const int32_t* ids, int n, int layer, float* out) {
-  return guard([&] { static_cast<GlimmerModel*>(m)->forward_hidden(ids, n, layer, out); });
+  return guard([&] { G(m)->forward_hidden(ids, n, layer, out); });
 }
 
 int q27_has_draft(void*) { return 0; }

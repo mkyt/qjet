@@ -100,6 +100,7 @@ qjet_add_model(glimmer glimmer glimmer
   src/models/glimmer/norm.cu
   src/models/glimmer/weights.cc
   src/models/glimmer/model.cc
+  src/models/glimmer/seqs.cc
   src/models/glimmer/capi.cc
 )
 
