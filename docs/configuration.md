@@ -742,8 +742,8 @@ The requests decoding at once (`MAX_SEQS`, 8) run batched steps: one forward ove
 reads its own positions and pages), each row computed as in a step of its request alone, so the tokens are the same as
 one at a time (greedy and sampled). A drafted request verifies `GLIMMER_LANE_ROWS` rows (4; 16 in all at least: 8
 each with 2 requests); requests with grammar masks, penalties, logit bias or logprobs verify their last token alone.
-With the server (RTX 5090 at 400 W, 1,024 tokens per stream, `scripts/bench_concurrent.py`): 247 / 172 tokens/s with
-one request (reasoning / code), 583 / 520 in all with 4, 740 / 672 with 8.
+With the server (RTX 5090 at 400 W, 1,024 tokens per stream, `scripts/bench_concurrent.py`): 288 / 198 tokens/s with
+one request (reasoning / code), 672 / 595 in all with 4, 981 / 888 with 8.
 
 ## Windows package
 
