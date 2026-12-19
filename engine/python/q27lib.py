@@ -8,7 +8,7 @@ import os
 import sys
 
 # One engine library per model architecture (Phase M), picked by the checkpoint's config.json model_type.
-MODEL_LIBS = {"qwen3_5": "q27", "qwen4_moe": "qwen4"}  # Qwen3.8-27B, Qwen4-35B-A3B
+MODEL_LIBS = {"qwen3_5": "q27", "qwen4_moe": "qwen4", "muse_glimmer": "glimmer"}  # Qwen3.8-27B, Qwen4-35B-A3B, Muse Glimmer
 # A GGUF file's general.architecture -> the model_type it stands for (a GGUF has no config.json).
 GGUF_ARCHS = {"qwen35": "qwen3_5", "qwen4exp": "qwen4_moe"}
 DEFAULT_MODEL_TYPE = "qwen3_5"   # the kernel tests and a model directory without config.json

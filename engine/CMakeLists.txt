@@ -94,3 +94,12 @@ qjet_add_model(qwen4 qwen4 qwen4
   src/models/qwen4/capi.cc
 )
 
+# Muse Glimmer 1.5 30B (config.json model_type muse_glimmer): libglimmer.so / glimmer.dll.
+qjet_add_model(glimmer glimmer glimmer
+  src/models/glimmer/ops.cu
+  src/models/glimmer/norm.cu
+  src/models/glimmer/weights.cc
+  src/models/glimmer/model.cc
+  src/models/glimmer/capi.cc
+)
+

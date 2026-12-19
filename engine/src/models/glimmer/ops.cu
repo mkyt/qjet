@@ -1,0 +1,438 @@
+// Muse Glimmer's own kernels (see ops.h).
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_fp8.h>
+
+#include "kv_quant.cuh"
+#include "ops.h"
+
+namespace q27 {
+namespace glimmer {
+namespace {
+
+constexpr int kRowThreads = M::kHidden / 16;  // 416: a thread per 16 elements of a hidden row
+
+__device__ float block_sum(float v) {
+  __shared__ float red[32];
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  __syncthreads();  // red may still be read by a previous call
+  if (lane == 0) red[warp] = v;
+  __syncthreads();
+  v = lane < int(blockDim.x / 32) ? red[lane] : 0.f;
+  for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+  return v;
+}
+
+__device__ __forceinline__ void load16(const bf16* p, float* v) {
+  const uint4* src = reinterpret_cast<const uint4*>(p);
+#pragma unroll
+  for (int j = 0; j < 2; j++) {
+    const uint4 t = src[j];
+    const uint32_t w[4] = {t.x, t.y, t.z, t.w};
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+      const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[k]));
+      v[8 * j + 2 * k] = f.x, v[8 * j + 2 * k + 1] = f.y;
+    }
+  }
+}
+
+__device__ __forceinline__ void load16(const float* p, float* v) {
+  const float4* src = reinterpret_cast<const float4*>(p);
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const float4 t = src[j];
+    v[4 * j] = t.x, v[4 * j + 1] = t.y, v[4 * j + 2] = t.z, v[4 * j + 3] = t.w;
+  }
+}
+
+__device__ __forceinline__ float e4m3_float(uint8_t b) {
+  return float(__half(__nv_cvt_fp8_to_halfraw(__nv_fp8_storage_t(b), __NV_E4M3)));
+}
+
+// 16 NVFP4 values (8 code bytes, dim 2i in the low nibble of byte i) times their scale.
+__device__ __forceinline__ void fp4x16(const uint8_t* codes, float sf, float* v) {
+  const uint2 raw = *reinterpret_cast<const uint2*>(codes);
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    const uint32_t byte = ((i < 4 ? raw.x : raw.y) >> (8 * (i % 4))) & 0xffu;
+    uint32_t h;
+    asm("{\n .reg .b8 t;\n cvt.u8.u32 t, %1;\n cvt.rn.f16x2.e2m1x2 %0, t;\n}" : "=r"(h) : "r"(byte));
+    const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+    v[2 * i] = f.x * sf, v[2 * i + 1] = f.y * sf;
+  }
+}
+
+__global__ void dequant_rows_kernel(const uint8_t* w, const uint8_t* sf, int K, int64_t n16, bf16* out) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;  // a block of 16 values
+  if (i >= n16) return;
+  float v[16];
+  fp4x16(w + i * 8, e4m3_float(sf[i]), v);
+  uint32_t packed[8];
+#pragma unroll
+  for (int j = 0; j < 8; j++) {
+    __nv_bfloat162 b2 = __floats2bfloat162_rn(v[2 * j], v[2 * j + 1]);
+    packed[j] = *reinterpret_cast<uint32_t*>(&b2);
+  }
+  uint4* o = reinterpret_cast<uint4*>(out + i * 16);
+  o[0] = make_uint4(packed[0], packed[1], packed[2], packed[3]);
+  o[1] = make_uint4(packed[4], packed[5], packed[6], packed[7]);
+}
+
+__device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16(x)); }
+
+__global__ void embed_kernel(const uint8_t* w, const uint8_t* sf, float global, const int32_t* ids, float* x) {
+  const int t = blockIdx.x, kb = threadIdx.x;
+  const int64_t row = ids[t];
+  float v[16];
+  fp4x16(w + row * (M::kHidden / 2) + kb * 8, e4m3_float(sf[row * (M::kHidden / 16) + kb]), v);
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 16; j++) {
+    v[j] = bf16r(v[j] * global);
+    ss += v[j] * v[j];
+  }
+  const float r = rsqrtf(block_sum(ss) / M::kHidden + M::kEps);
+  float* o = x + int64_t(t) * M::kHidden + kb * 16;
+#pragma unroll
+  for (int j = 0; j < 16; j++) o[j] = bf16r(v[j] * r);
+}
+
+__global__ void norm_bf16_kernel(const float* x, const bf16* w, float eps, bool offset, bf16* out) {
+  const int t = blockIdx.x, kb = threadIdx.x;
+  float v[16];
+  load16(x + int64_t(t) * M::kHidden + kb * 16, v);
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 16; j++) ss += v[j] * v[j];
+  const float r = rsqrtf(block_sum(ss) / M::kHidden + eps);
+  bf16* o = out + int64_t(t) * M::kHidden + kb * 16;
+#pragma unroll
+  for (int j = 0; j < 16; j++) {
+    const float wj = __bfloat162float(w[kb * 16 + j]);
+    o[j] = __float2bfloat16(v[j] * r * (offset ? 1.f + wj : wj));
+  }
+}
+
+__global__ void post_norm_add_kernel(float* x, const float* y, const bf16* w) {
+  const int t = blockIdx.x, kb = threadIdx.x;
+  float v[16];
+  load16(y + int64_t(t) * M::kHidden + kb * 16, v);
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 16; j++) ss += v[j] * v[j];
+  const float r = rsqrtf(block_sum(ss) / M::kHidden + M::kPostEps);
+  float* o = x + int64_t(t) * M::kHidden + kb * 16;
+#pragma unroll
+  for (int j = 0; j < 16; j++) o[j] += bf16r(v[j] * r * (1.f + __bfloat162float(w[kb * 16 + j])));
+}
+
+// ---------------------------------------------------------------- KV rows
+
+__host__ __device__ constexpr int kv_row_bytes(KvType t) {
+  return t == KvType::BF16 ? 2 * M::kHeadDim : t == KvType::FP8 ? M::kHeadDim : M::kHeadDim / 2 + M::kHeadDim / 16;
+}
+
+__device__ __forceinline__ int64_t kv_slot(const int32_t* pages, int pos, int head) {
+  return (int64_t(pages[pos / kPageTokens]) * kPageTokens + pos % kPageTokens) * M::kKvHeads + head;
+}
+
+// Thread d of kHeadDim writes dim d of a row.
+__device__ __forceinline__ void kv_store(void* plane, KvType type, int64_t slot, float x, int d) {
+  char* row = static_cast<char*>(plane) + slot * kv_row_bytes(type);
+  if (type == KvType::BF16)
+    reinterpret_cast<bf16*>(row)[d] = __float2bfloat16(x);
+  else if (type == KvType::FP8)
+    reinterpret_cast<uint8_t*>(row)[d] = to_kv<uint8_t>(x);
+  else
+    store_fp4<M>(reinterpret_cast<uint8_t*>(row), x, d);
+}
+
+// 16 dims d0 .. d0 + 15 of a row as floats.
+__device__ __forceinline__ void kv_load16(const void* plane, KvType type, int64_t slot, int d0, float* x) {
+  const char* row = static_cast<const char*>(plane) + slot * kv_row_bytes(type);
+  if (type == KvType::BF16) {
+    load16(reinterpret_cast<const bf16*>(row) + d0, x);
+  } else if (type == KvType::FP8) {
+    const uint4 raw = *reinterpret_cast<const uint4*>(row + d0);
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&raw);
+#pragma unroll
+    for (int i = 0; i < 16; i++) x[i] = e4m3_float(b[i]);
+  } else {
+    load8_fp4<M>(reinterpret_cast<const uint8_t*>(row), d0, x);
+    load8_fp4<M>(reinterpret_cast<const uint8_t*>(row), d0 + 8, x + 8);
+  }
+}
+
+// ---------------------------------------------------------------- q / k prep
+
+constexpr int kD = M::kHeadDim;
+
+__global__ void __launch_bounds__(kD) qk_prep_kernel(const float* p, int ldp, const int32_t* pos_dev, bool rope,
+                                                      GKv kv, float* q_out) {
+  __shared__ float cs[kD];  // cos | sin of the 64 frequencies at this position
+  __shared__ float xs[kD];
+  const int t = blockIdx.x, d = threadIdx.x;
+  const int pos = *pos_dev + t;
+  if (rope && d < kD / 2) {
+    const double inv = pow(double(M::kRopeTheta), -double(2 * d) / kD);
+    const double f = double(pos) * inv;
+    cs[d] = float(cos(f));
+    cs[kD / 2 + d] = float(sin(f));
+  }
+  __syncthreads();
+  const float* row = p + int64_t(t) * ldp;
+  for (int h = 0; h < M::kHeads + 2 * M::kKvHeads; h++) {
+    float x = row[h * kD + d];
+    if (h < M::kHeads + M::kKvHeads) {  // q, k: weightless RMSNorm (+ RoPE)
+      const float r = rsqrtf(block_sum(x * x) / kD + M::kEps);
+      x *= r;
+      if (h < M::kHeads) x *= M::kQkScale;
+      if (rope) {
+        __syncthreads();
+        xs[d] = x;
+        __syncthreads();
+        const int i = d % (kD / 2);
+        const float c = cs[i], s = cs[kD / 2 + i];
+        x = d < kD / 2 ? x * c - xs[d + kD / 2] * s : x * c + xs[d - kD / 2] * s;
+      }
+    }
+    if (h < M::kHeads) {
+      q_out[(int64_t(t) * M::kHeads + h) * kD + d] = bf16r(x);
+    } else if (h < M::kHeads + M::kKvHeads) {
+      kv_store(kv.k, kv.type, kv_slot(kv.pages, pos, h - M::kHeads), x, d);
+    } else {
+      kv_store(kv.v, kv.type, kv_slot(kv.pages, pos, h - M::kHeads - M::kKvHeads), x, d);
+    }
+  }
+}
+
+// ---------------------------------------------------------------- attention
+//
+// CTA = (KV head g, kAQ query tokens): its 64 rows are the 16 query heads of g for each token (row = token * 16 +
+// head). Keys in tiles of 32 through shared memory (fp32); a quad of threads owns a row: scores of 8 keys each,
+// online softmax over the quad, then 32 of the row's 128 output dims (d = lane % 4 + 4 i).
+
+constexpr int kAQ = 4;
+constexpr int kARows = kAQ * M::kGqa;  // 64
+constexpr int kAK = 32;
+constexpr int kAThreads = 256;
+constexpr int kQPad = kD + 4, kKPad = kD + 1, kPPad = kAK + 1;
+constexpr size_t kASmem = (size_t(kARows) * kQPad + size_t(kAK) * kKPad + size_t(kAK) * kD + size_t(kARows) * kPPad) * 4;
+
+__global__ void __launch_bounds__(kAThreads) attention_kernel(const float* q, const float* gate, int ldg, int T,
+                                                              const int32_t* pos_dev, int window, GKv kv, bf16* out) {
+  extern __shared__ float sm[];
+  float* sQ = sm;
+  float* sK = sQ + kARows * kQPad;
+  float* sV = sK + kAK * kKPad;
+  float* sP = sV + kAK * kD;
+  const int g = blockIdx.x, t0 = blockIdx.y * kAQ, tid = threadIdx.x;
+  const int nq = min(kAQ, T - t0);
+  const int pos0 = *pos_dev;
+  for (int i = tid; i < kARows * kD; i += kAThreads) {
+    const int r = i / kD, d = i % kD, tq = r / M::kGqa, h = g * M::kGqa + r % M::kGqa;
+    sQ[r * kQPad + d] = tq < nq ? q[(int64_t(t0 + tq) * M::kHeads + h) * kD + d] : 0.f;
+  }
+  const int r = tid / 4, part = tid % 4;
+  const int tq = r / M::kGqa;
+  const int qpos = pos0 + t0 + tq;
+  const bool live = tq < nq;
+  const int khi = pos0 + t0 + nq - 1;  // keys kmin .. khi
+  const int kmin = window > 0 ? max(0, pos0 + t0 - window + 1) : 0;
+  const float scale = rsqrtf(float(kD));
+  float m = -INFINITY, l = 0.f, acc[32];
+#pragma unroll
+  for (int i = 0; i < 32; i++) acc[i] = 0.f;
+  const int lk = tid / 8, ld = (tid % 8) * 16;  // loader: key lk, dims ld .. ld + 15
+  for (int k0 = kmin / kAK * kAK; k0 <= khi; k0 += kAK) {
+    __syncthreads();  // the previous tile's reads are done (and sQ is visible on the first pass)
+    {
+      const int kpos = k0 + lk;
+      float kx[16], vx[16];
+      if (kpos >= kmin && kpos <= khi) {
+        const int64_t slot = kv_slot(kv.pages, kpos, g);
+        kv_load16(kv.k, kv.type, slot, ld, kx);
+        kv_load16(kv.v, kv.type, slot, ld, vx);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 16; i++) kx[i] = vx[i] = 0.f;
+      }
+#pragma unroll
+      for (int i = 0; i < 16; i++) sK[lk * kKPad + ld + i] = kx[i], sV[lk * kD + ld + i] = vx[i];
+    }
+    __syncthreads();
+    float s[8];
+    float tmax = -INFINITY;
+#pragma unroll
+    for (int e = 0; e < 8; e++) {
+      const int j = part + 4 * e, kpos = k0 + j;
+      float dot = 0.f;
+#pragma unroll 8
+      for (int d = 0; d < kD; d++) dot += sQ[r * kQPad + d] * sK[j * kKPad + d];
+      const bool ok = live && kpos >= kmin && kpos <= qpos && (window <= 0 || kpos > qpos - window);
+      s[e] = ok ? dot * scale : -INFINITY;
+      tmax = fmaxf(tmax, s[e]);
+    }
+    tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1));
+    tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 2));
+    const float mnew = fmaxf(m, tmax);
+    const float alpha = mnew == -INFINITY ? 1.f : expf(m - mnew);
+    float psum = 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; e++) {
+      const float pe = mnew == -INFINITY ? 0.f : expf(s[e] - mnew);
+      sP[r * kPPad + part + 4 * e] = pe;
+      psum += pe;
+    }
+    psum += __shfl_xor_sync(0xffffffffu, psum, 1);
+    psum += __shfl_xor_sync(0xffffffffu, psum, 2);
+    l = l * alpha + psum;
+    m = mnew;
+    __syncwarp();  // the quad's P is visible to it (a quad is one warp's lanes)
+#pragma unroll
+    for (int i = 0; i < 32; i++) acc[i] *= alpha;
+    for (int j = 0; j < kAK; j++) {
+      const float pj = sP[r * kPPad + j];
+#pragma unroll
+      for (int i = 0; i < 32; i++) acc[i] += pj * sV[j * kD + part + 4 * i];
+    }
+  }
+  if (!live) return;
+  const int h = g * M::kGqa + r % M::kGqa, t = t0 + tq;
+  const float inv = l > 0.f ? 1.f / l : 0.f;
+  const float* gr = gate + int64_t(t) * ldg + h * kD;
+  bf16* o = out + (int64_t(t) * M::kHeads + h) * kD;
+#pragma unroll
+  for (int i = 0; i < 32; i++) {
+    const int d = part + 4 * i;
+    o[d] = __float2bfloat16(acc[i] * inv * (1.f / (1.f + expf(-gr[d]))));
+  }
+}
+
+
+// One block of 16 values to NVFP4 (quant_block16's arithmetic): codes at q[m][kb * 8], the scale swizzled.
+__device__ __forceinline__ void quant16(const float* v, float input_scale, int m, int kb, int K, uint8_t* q, uint8_t* sf) {
+  float amax = 0.f;
+#pragma unroll
+  for (int j = 0; j < 16; j++) amax = fmaxf(amax, fabsf(v[j]));
+  const float gs = 1.f / input_scale;
+  const __nv_fp8_storage_t sfq = __nv_cvt_float_to_fp8(gs * amax / 6.f, __NV_SATFINITE, __NV_E4M3);
+  const float sff = e4m3_float(sfq);
+  const float inv = sff != 0.f ? gs / sff : 0.f;
+  uint32_t packed[2] = {0, 0};
+#pragma unroll
+  for (int j = 0; j < 8; j++) packed[j / 4] |= uint32_t(cvt_e2m1x2(v[2 * j] * inv, v[2 * j + 1] * inv)) << (8 * (j % 4));
+  *reinterpret_cast<uint2*>(q + int64_t(m) * (K / 2) + kb * 8) = make_uint2(packed[0], packed[1]);
+  sf[sf_offset(m, kb, K / 16)] = sfq;
+}
+
+__global__ void norm_quant_kernel(const float* x, const bf16* w, float input_scale, uint8_t* q, uint8_t* sf) {
+  const int t = blockIdx.x, kb = threadIdx.x;
+  float v[16];
+  load16(x + int64_t(t) * M::kHidden + kb * 16, v);
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 16; j++) ss += v[j] * v[j];
+  const float r = rsqrtf(block_sum(ss) / M::kHidden + M::kEps);
+#pragma unroll
+  for (int j = 0; j < 16; j++) v[j] = bf16r(v[j] * r * (1.f + __bfloat162float(w[kb * 16 + j])));
+  quant16(v, input_scale, t, kb, M::kHidden, q, sf);
+}
+
+__device__ __forceinline__ float as_float(float x) { return x; }
+__device__ __forceinline__ float as_float(bf16 x) { return __bfloat162float(x); }
+
+// gu [T][2 I]: the interleaved gate | up (kernels.h glu_row) before their alphas; thread per 16 outputs.
+template <class G>
+__global__ void silu_quant_kernel(const G* gu, int T, float ag, float au, float input_scale, uint8_t* q, uint8_t* sf) {
+  constexpr int I = M::kInter;
+  const int t = blockIdx.y, kb = blockIdx.x * blockDim.x + threadIdx.x;
+  if (kb >= I / 16) return;
+  const G* row = gu + int64_t(t) * 2 * I;
+  float v[16];
+#pragma unroll
+  for (int j = 0; j < 16; j++) {
+    const int c = kb * 16 + j;
+    const float g = bf16r(as_float(row[glu_row(c, 0)])) * ag, u = bf16r(as_float(row[glu_row(c, 1)])) * au;
+    v[j] = bf16r(g / (1.f + expf(-g)) * u);
+  }
+  quant16(v, input_scale, t, kb, I, q, sf);
+}
+
+__global__ void softcap_kernel(float* x, int64_t n, float scale) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i < n) x[i] = tanhf(x[i] * scale / M::kSoftcap) * M::kSoftcap;
+}
+
+}  // namespace
+
+void dequant_fp4_rows(const Fp4Rows& m, int r0, int n, bf16* out, cudaStream_t s) {
+  const int64_t n16 = int64_t(n) * m.K / 16;
+  if (n16 == 0) return;
+  dequant_rows_kernel<<<unsigned((n16 + 255) / 256), 256, 0, s>>>(m.w + int64_t(r0) * m.K / 2,
+                                                                  m.sf + int64_t(r0) * m.K / 16, m.K, n16, out);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void embed_fp4(const Fp4Rows& table, const int32_t* ids, int T, float* x, cudaStream_t s) {
+  if (T == 0) return;
+  embed_kernel<<<T, kRowThreads, 0, s>>>(table.w, table.sf, table.global, ids, x);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void norm_bf16(const float* x, const bf16* w, int T, float eps, bool offset, bf16* out, cudaStream_t s) {
+  if (T == 0) return;
+  norm_bf16_kernel<<<T, kRowThreads, 0, s>>>(x, w, eps, offset, out);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void post_norm_add(float* x, const float* y, const bf16* w, int T, cudaStream_t s) {
+  if (T == 0) return;
+  post_norm_add_kernel<<<T, kRowThreads, 0, s>>>(x, y, w);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void qk_prep(const float* p, int ldp, int T, const int32_t* pos_dev, bool rope, GKv kv, float* q_out, cudaStream_t s) {
+  if (T == 0) return;
+  qk_prep_kernel<<<T, kD, 0, s>>>(p, ldp, pos_dev, rope, kv, q_out);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void attention(const float* q, const float* gate, int ldg, int T, const int32_t* pos_dev, int window, GKv kv, bf16* out,
+               cudaStream_t s) {
+  if (T == 0) return;
+  static bool attr = false;
+  if (!attr) {
+    Q27_CUDA(cudaFuncSetAttribute(attention_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kASmem)));
+    attr = true;
+  }
+  attention_kernel<<<dim3(M::kKvHeads, (T + kAQ - 1) / kAQ), kAThreads, kASmem, s>>>(q, gate, ldg, T, pos_dev, window,
+                                                                                      kv, out);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void norm_quant_fp4(const float* x, const bf16* w, int T, float input_scale, uint8_t* q, uint8_t* sf, cudaStream_t s) {
+  if (T == 0) return;
+  norm_quant_kernel<<<T, kRowThreads, 0, s>>>(x, w, input_scale, q, sf);
+  Q27_CUDA(cudaGetLastError());
+}
+
+template <class G>
+void silu_quant_fp4(const G* gu, int T, float ag, float au, float input_scale, uint8_t* q, uint8_t* sf, cudaStream_t s) {
+  if (T == 0) return;
+  silu_quant_kernel<G><<<dim3((M::kInter / 16 + 127) / 128, T), 128, 0, s>>>(gu, T, ag, au, input_scale, q, sf);
+  Q27_CUDA(cudaGetLastError());
+}
+template void silu_quant_fp4<float>(const float*, int, float, float, float, uint8_t*, uint8_t*, cudaStream_t);
+template void silu_quant_fp4<bf16>(const bf16*, int, float, float, float, uint8_t*, uint8_t*, cudaStream_t);
+
+void softcap(float* logits, int64_t n, float scale, cudaStream_t s) {
+  if (n == 0) return;
+  softcap_kernel<<<unsigned((n + 255) / 256), 256, 0, s>>>(logits, n, scale);
+  Q27_CUDA(cudaGetLastError());
+}
+
+}  // namespace glimmer
+}  // namespace q27

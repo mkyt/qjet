@@ -1,0 +1,69 @@
+// Muse Glimmer's own kernels (ops.cu): the NVFP4 embedding, the sandwich norms, q / k preparation with the paged KV
+// write, sliding-window / global attention with the output gate, W4A16 weights dequantized for the BF16 GEMMs, the
+// logit softcap. The MLP runs on the shared NVFP4 kernels (norm.cuh, gemm_mma.cu, skinny.cu).
+#pragma once
+
+#include <cstdint>
+
+#include "glimmer.h"
+#include "kernels.h"
+
+namespace q27 {
+namespace glimmer {
+
+using M = Glimmer30B;
+
+// An NVFP4 matrix [rows][K] with row-major e4m3 scales [rows][K / 16] (the checkpoint's layout; the W4A16 layers).
+struct Fp4Rows {
+  const uint8_t* w = nullptr;
+  const uint8_t* sf = nullptr;
+  float global = 0.f;  // weight_scale_2
+  int rows = 0, K = 0;
+};
+
+// out[r][k] = e2m1 * e4m3 of rows r0 .. r0 + n - 1 (exact in BF16; the global scale is the GEMM's alpha).
+void dequant_fp4_rows(const Fp4Rows& m, int r0, int n, bf16* out, cudaStream_t s);
+
+// x[t] = rms(bf16(dequant(embed[ids[t]]))) (weightless, eps), rounded to BF16, as fp32 [T][hidden].
+void embed_fp4(const Fp4Rows& table, const int32_t* ids, int T, float* x, cudaStream_t s);
+
+// out[t] = bf16(x[t] / rms(x[t]) * (offset ? 1 + w : w)) ([T][hidden]; the input of the W4A16 projections).
+void norm_bf16(const float* x, const bf16* w, int T, float eps, bool offset, bf16* out, cudaStream_t s);
+
+// x[t] += bf16(y[t] / rms(y[t]) * (1 + w)) (the post-attention / post-feedforward norms, eps kPostEps).
+void post_norm_add(float* x, const float* y, const bf16* w, int T, cudaStream_t s);
+
+// A layer's KV cache: pages of kPageTokens tokens x kKvHeads rows (bf16 / e4m3 values of kHeadDim, or NVFP4 rows
+// of kHeadDim / 2 code bytes + kHeadDim / 16 scales), K and V in separate planes; the page table maps a position's
+// page (pos / kPageTokens) to its physical page.
+struct GKv {
+  void* k = nullptr;
+  void* v = nullptr;
+  KvType type = KvType::BF16;
+  const int32_t* pages = nullptr;
+};
+
+// From the fused projection p [T][kQkvg] (q | k | v | gate, rows ldp floats apart) of the tokens at pos0 = *pos_dev
+// + t: q and k per head RMSNorm (weightless, kEps), q * kQkScale, RoPE (neox, kRopeTheta) when rope; q to q_out
+// [T][kHeads][kHeadDim] (rounded to BF16), k and v into the cache.
+void qk_prep(const float* p, int ldp, int T, const int32_t* pos_dev, bool rope, GKv kv, float* q_out, cudaStream_t s);
+
+// Causal attention of the T queries (positions *pos_dev + t) over the cache, keys at positions > q - window when
+// window > 0; softmax(q . k / sqrt(kHeadDim)) . v times sigmoid(gate) (gate rows ldg floats apart), BF16 out [T][kHeads
+// * kHeadDim].
+void attention(const float* q, const float* gate, int ldg, int T, const int32_t* pos_dev, int window, GKv kv, bf16* out,
+               cudaStream_t s);
+
+// The MLP's input: the pre-feedforward norm (1 + w, kEps), rounded to BF16, NVFP4 with the static input scale
+// (q [T][hidden / 2], sf swizzled).
+void norm_quant_fp4(const float* x, const bf16* w, int T, float input_scale, uint8_t* q, uint8_t* sf, cudaStream_t s);
+// silu(gate) * up from the interleaved gate | up GEMM output gu [T][2 kInter] (alpha 1: ag / au applied here, each
+// rounded to BF16 first as a BF16 GEMM output), rounded to BF16, NVFP4 for the down GEMM.
+template <class G>
+void silu_quant_fp4(const G* gu, int T, float ag, float au, float input_scale, uint8_t* q, uint8_t* sf, cudaStream_t s);
+
+// logits = tanh(logits * scale / kSoftcap) * kSoftcap, in place ([n] values).
+void softcap(float* logits, int64_t n, float scale, cudaStream_t s);
+
+}  // namespace glimmer
+}  // namespace q27
