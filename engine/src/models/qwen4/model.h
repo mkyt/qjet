@@ -464,13 +464,15 @@ class Qwen4Model {
   bool lanes_on_ = false;     // run() is a batched verify (lanes_)
   bool lanes_select_all_ = false;  // all verify rows fit the sparse attention selection budget
   bool lanes_in_place_ = false;    // all lanes have D=0 (k=1): update GDN/conv in place, skip commit replay
-  bool lanes_drafted_ = false;
+  bool lanes_drafted_ = false;     // spec_draft_lanes drafted lanes_ (spec_step_lanes verifies them)
+  // A batched step's SSM commit runs on s2_ beside the next step's draft: s_ waits for it (join) before anything
+  // that reads or writes the lanes' states (the next verify, a park / unpark / swap / drop / reset, a graph capture).
   bool ssm_commit_pending_ = false;
   void flush_ssm_commit() {
     if (!ssm_commit_pending_) return;
     join();
     ssm_commit_pending_ = false;
-  }  // spec_draft_lanes drafted lanes_ (spec_step_lanes verifies them)
+  }
   int bound_ = -1;            // the lane whose sequence the members hold (-1: the running sequence's own)
   int64_t gtag_ = 0;          // graph keys of a bound lane (its area and slot: their pointers)
   int lrow_ = 0;              // sample_launch / df_ctx: the lane's first row

@@ -1993,6 +1993,7 @@ void Qwen4Model::route_stats_dump() {
 }
 
 void Qwen4Model::reset() {
+  flush_ssm_commit();  // (a batched step's SSM commit on s2_ writes the states cleared and copied below)
   Q27_CUDA(cudaStreamSynchronize(s_));  // (the work using the pages and pt_host_ done)
   route_stats_dump();
   release_pages();

@@ -166,7 +166,6 @@ class Scheduler:
         self.blocked = None      # why the first waiting request waits ("kv", "speed") or None
         self.held_until = (None, 0.0)  # (request, time): skip checking it again until then
         self.batch = cfg.get("batch_decode", True) and self.engine.max_lanes > 1
-        self.use_spec_api = self.spec or self.batch
         self.chunk = cfg["prefill_chunk"]
         self.image_tokens = int(os.environ.get("IMAGE_TOKENS") or 16384)  # (the engine's image table: rows)
         self.share = cfg["decode_share"]
@@ -587,6 +586,11 @@ class Scheduler:
                 self.engine.reset()
                 self.cur = None
                 return None
+
+    @property
+    def use_spec_api(self):
+        """Steps through spec_begin / spec_step: with a drafter, or batched steps without one (D = 0 lanes)."""
+        return self.spec or self.batch
 
     def load(self, s):
         """Makes s the engine's running sequence (parks the running one, if it is still alive)."""

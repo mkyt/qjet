@@ -506,7 +506,7 @@ ones (the file's key in [the reference](docs/configuration.md#profile-settings))
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `MAX_TOKENS` | 262144 | Context limit of one request (Qwen4-35B-A3B: up to 1048576, with `QWEN4_KV_RAM_GIB` [for its KV cache](#a-1m-token-context-qwen4-35b-a3b)) |
-| `MAX_SEQS` | 8 (4 for Qwen4-35B-A3B) | Requests that can run at once (1–8); how many actually run is decided while running, from the free KV cache |
+| `MAX_SEQS` | 8 (4 for Qwen4-35B-A3B) | Requests that can run at once (1–8; Qwen4-35B-A3B 1–32); how many actually run is decided while running, from the free KV cache |
 | `KV_DTYPE` | `nvfp4` (`fp8` for Qwen4-35B-A3B) | `nvfp4`, `fp8k_nvfp4v` (FP8 K, NVFP4 V), `fp8` or `bf16` (f16 for Qwen4-35B-A3B) |
 | `WEIGHTS` | `gdnfp4` | The model and its weights ([Models and downloads](#models-and-downloads)): `gdnfp4`, `nvidia` (NVIDIA's checkpoint as is), `quasar`, a GGUF of Qwen3.8-27B or Qwen4-35B-A3B named as llama.cpp names it (`ORG/NAME:QUANT` or a `.gguf` file), another checkpoint of Qwen3.8-27B on the Hugging Face Hub (`ORG/NAME[@REVISION]`, [below](#other-checkpoints)), or a model directory |
 | `SPEC` | `dspine` | `dspine`, `dflash2` or `none` (Qwen4-35B-A3B: its drafter, DFlash 2 or MTP with `QWEN4_SPEC`, or `none`) |

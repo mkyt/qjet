@@ -103,7 +103,8 @@ DETAILS = {
         "1: start with `MAX_TOKENS` lowered to what the KV pool holds (a multiple of 1,024). 0: fail to start "
         "instead (the service then restarts every 60 s). The engine library (`q27lib.Engine`) defaults to 0"),
     "engine.max_seqs": (
-        "Requests the engine can run at once (1–8); more wait in a queue. How many actually run is decided while "
+        "Requests the engine can run at once (Qwen3.8-27B 1–8, Qwen4-35B-A3B 1–32); more wait in a queue. How many "
+        "actually run is decided while "
         "running (`ADMIT_KV`, `MIN_SEQ_TPS`, `target_seqs` of the admin API). Each request beyond the first has a "
         "189.6 MiB parking area at the top of the KV pool, lent to the KV cache while unused (P7-13), so "
         "`MAX_SEQS=8` costs about 0.25 GiB of fixed per-request buffers. KV pool with gdnfp4, NVFP4 KV and DFlash2: "
