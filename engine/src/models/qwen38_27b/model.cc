@@ -1690,12 +1690,16 @@ void Model::spec_flush() {
     return;
   }
   if (!spec_pending_) return;
-  // Verify blocks of zero tokens: only the replay of the last commit (conv and recurrent states).
+  // Verify blocks of zero tokens: only the replay of the last commit (conv and recurrent states). Always the tree
+  // kernels: they stage up to kTreeMax committed rows (a step with the lookup extension commits up to 32), the chain
+  // kernels only kSpecBlock; with T = 0 neither reads the tree. (verify_paths_ is not the pending step's: a cached
+  // graph launch leaves the value of the last captured or eager body, e.g. 1 after a batched step.)
   for (int i = 0; i < kLayers; i++) {
     if (is_attn(i)) continue;
     const auto& G = w_.layers[i].gdn;
     const int gi = i - i / kAttnEvery;
-    const GdnSpec sp = gdn_spec(gi);
+    GdnSpec sp = gdn_spec(gi);
+    sp.paths = kTreePaths;
     gdn_verify_prep<M27>(big1_, kConvDim, 0, conv_ + size_t(gi) * kConvDim * (kConvK - 1), G.conv, h_, G.a, G.b, q_, sp, s_);
     gdn_verify<M27>(q_, 0, G.A_log, G.dt_bias, ssm_ + size_t(gi) * kVHeads * kKDim * kVDim, big2_, kVHeads * kVDim, G.norm,
                kEps, n_, nullptr, 1.f, sp, s_);
