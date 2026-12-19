@@ -206,6 +206,8 @@ class GlimmerModel {
   Pool dev_weights_{"weights"}, kv_{"kv"}, act_{"activations"};
   cudaStream_t s_ = nullptr;
   bool gemv_on_ = true;  // W4A16 decode GEMVs (GLIMMER_GEMV=0: dequantize + BF16 GEMM, as prefill)
+  bool attn_dec_on_ = true;  // split-K decode attention (GLIMMER_ATTN_DEC=0: the prefill kernel)
+  float* attn_ws_ = nullptr;  // its partials
   int max_pages_ = 0;  // logical pages of a sequence
 
   // KV pools: page p of layer i holds K rows [64][kKvHeads] at kv_k_[i] + p * page bytes (V likewise); page 0 is the

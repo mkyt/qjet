@@ -324,6 +324,139 @@ __global__ void __launch_bounds__(kAThreads) attention_kernel(const float* q, co
 }
 
 
+// Decode attention (steps of up to 16 rows, batched steps), split over the keys (flash-decoding): CTA = (KV head g,
+// group of up to 4 rows of one sequence, split s). Each row splits its own keys kmin(p) .. p (p its position; kmin the
+// window's start) into kDecSplits parts of the same size (a multiple of 64, at least 64), so its partials depend only on
+// p: a row's result is the same alone, in a verify block or in a batched step. The keys are walked in tiles of 32 at
+// absolute positions, as attention_kernel does, each row masking the keys outside its own part. Partials: acc (not
+// normalized), m, l per (row of the pass, head, split); attention_combine merges the splits in order.
+constexpr int kDecSplits = 64;
+constexpr int kDecPassRows = 32;  // rows per pass (the partials' workspace)
+
+__device__ __forceinline__ void dec_range(int p, int window, int s, int& ks, int& ke) {
+  const int kmin = window > 0 ? max(0, p - window + 1) : 0, nk = p - kmin + 1;
+  const int kps = max(64, ((nk + kDecSplits - 1) / kDecSplits + 63) & ~63);
+  ks = kmin + s * kps, ke = min(ks + kps, p + 1);
+}
+
+__global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q, int T, const int32_t* pos_dev,
+                                                                  int window, GKv kv, int g0, int prow0, float* parts) {
+  extern __shared__ float sm[];
+  float* sQ = sm;
+  float* sK = sQ + kARows * kQPad;
+  float* sV = sK + kAK * kKPad;
+  float* sP = sV + kAK * kD;
+  const int g = blockIdx.x, split = blockIdx.z, tid = threadIdx.x;
+  int t0 = (g0 + blockIdx.y) * kAQ, nq = min(kAQ, T - t0), pos0 = *pos_dev;
+  const int32_t* pages = kv.pages;
+  if (kv.rlane) {
+    t0 = kv.lgroup[g0 + blockIdx.y];
+    const int z = kv.rlane[t0];
+    nq = min(kAQ, kv.lfirst[z + 1] - t0), pos0 = pos_dev[z] - kv.lfirst[z], pages += int64_t(z) * kv.lane_stride;
+  }
+  for (int i = tid; i < kARows * kD; i += kAThreads) {
+    const int r = i / kD, d = i % kD, tq = r / M::kGqa, h = g * M::kGqa + r % M::kGqa;
+    sQ[r * kQPad + d] = tq < nq ? q[(int64_t(t0 + tq) * M::kHeads + h) * kD + d] : 0.f;
+  }
+  const int r = tid / 4, part = tid % 4;
+  const int tq = r / M::kGqa;
+  const bool live = tq < nq;
+  int ks, ke;  // this row's keys of the split
+  dec_range(pos0 + t0 + min(tq, nq - 1), window, split, ks, ke);
+  // The group's keys: the union of its rows' parts (each row masks the others').
+  int lo, hi;
+  {
+    int a, b;
+    dec_range(pos0 + t0, window, split, lo, a);
+    dec_range(pos0 + t0 + nq - 1, window, split, b, hi);
+    lo = min(lo, b), hi = max(a, hi) - 1;
+  }
+  const float scale = rsqrtf(float(kD));
+  float m = -INFINITY, l = 0.f, acc[32];
+#pragma unroll
+  for (int i = 0; i < 32; i++) acc[i] = 0.f;
+  const int lk = tid / 8, ld = (tid % 8) * 16;
+  for (int k0 = lo / kAK * kAK; k0 <= hi; k0 += kAK) {
+    __syncthreads();
+    {
+      const int kpos = k0 + lk;
+      float kx[16], vx[16];
+      if (kpos >= lo && kpos <= hi) {
+        const int64_t slot = kv_slot(pages, kpos, g);
+        kv_load16(kv.k, kv.type, slot, ld, kx);
+        kv_load16(kv.v, kv.type, slot, ld, vx);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 16; i++) kx[i] = vx[i] = 0.f;
+      }
+#pragma unroll
+      for (int i = 0; i < 16; i++) sK[lk * kKPad + ld + i] = kx[i], sV[lk * kD + ld + i] = vx[i];
+    }
+    __syncthreads();
+    float sc[8];
+    float tmax = -INFINITY;
+#pragma unroll
+    for (int e = 0; e < 8; e++) {
+      const int j = part + 4 * e, kpos = k0 + j;
+      float dot = 0.f;
+#pragma unroll 8
+      for (int d = 0; d < kD; d++) dot += sQ[r * kQPad + d] * sK[j * kKPad + d];
+      const bool ok = live && kpos >= ks && kpos < ke;
+      sc[e] = ok ? dot * scale : -INFINITY;
+      tmax = fmaxf(tmax, sc[e]);
+    }
+    tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1));
+    tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 2));
+    const float mnew = fmaxf(m, tmax);
+    const float alpha = mnew == -INFINITY ? 1.f : expf(m - mnew);
+    float psum = 0.f;
+#pragma unroll
+    for (int e = 0; e < 8; e++) {
+      const float pe = mnew == -INFINITY ? 0.f : expf(sc[e] - mnew);
+      sP[r * kPPad + part + 4 * e] = pe;
+      psum += pe;
+    }
+    psum += __shfl_xor_sync(0xffffffffu, psum, 1);
+    psum += __shfl_xor_sync(0xffffffffu, psum, 2);
+    l = l * alpha + psum;
+    m = mnew;
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < 32; i++) acc[i] *= alpha;
+    for (int j = 0; j < kAK; j++) {
+      const float pj = sP[r * kPPad + j];
+#pragma unroll
+      for (int i = 0; i < 32; i++) acc[i] += pj * sV[j * kD + part + 4 * i];
+    }
+  }
+  if (!live) return;
+  const int h = g * M::kGqa + r % M::kGqa, pr = t0 + tq - prow0;
+  float* pp = parts + ((int64_t(pr) * M::kHeads + h) * kDecSplits + split) * (kD + 2);
+#pragma unroll
+  for (int i = 0; i < 32; i++) pp[part + 4 * i] = acc[i];
+  if (part == 0) pp[kD] = m, pp[kD + 1] = l;
+}
+
+// out[t][h] = sum_s acc_s exp(m_s - M) / sum_s l_s exp(m_s - M) * sigmoid(gate), the splits in order (a split with no
+// keys: m -inf, l 0).
+__global__ void __launch_bounds__(kD) attention_combine_kernel(const float* part, const float* gate, int ldg,
+                                                               int prow0, bf16* out) {
+  const int pr = blockIdx.x / M::kHeads, h = blockIdx.x % M::kHeads, d = threadIdx.x, t = prow0 + pr;
+  const float* pp = part + (int64_t(pr) * M::kHeads + h) * kDecSplits * (kD + 2);
+  float mx = -INFINITY;
+  for (int s = 0; s < kDecSplits; s++) mx = fmaxf(mx, pp[s * (kD + 2) + kD]);
+  float L = 0.f, a = 0.f;
+  for (int s = 0; s < kDecSplits; s++) {
+    const float ms = pp[s * (kD + 2) + kD];
+    if (ms == -INFINITY) continue;
+    const float w = expf(ms - mx);
+    L += pp[s * (kD + 2) + kD + 1] * w;
+    a += pp[s * (kD + 2) + d] * w;
+  }
+  const float g = gate[int64_t(t) * ldg + h * kD + d];
+  out[(int64_t(t) * M::kHeads + h) * kD + d] = __float2bfloat16(a * (L > 0.f ? 1.f / L : 0.f) * (1.f / (1.f + expf(-g))));
+}
+
 // One block of 16 values to NVFP4 (quant_block16's arithmetic): codes at q[m][kb * 8], the scale swizzled.
 __device__ __forceinline__ void quant16(const float* v, float input_scale, int m, int kb, int K, uint8_t* q, uint8_t* sf) {
   float amax = 0.f;
@@ -514,6 +647,32 @@ void attention(const float* q, const float* gate, int ldg, int T, const int32_t*
   const int groups = kv.rlane ? kv.ngroups : (T + kAQ - 1) / kAQ;
   attention_kernel<<<dim3(M::kKvHeads, groups), kAThreads, kASmem, s>>>(q, gate, ldg, T, pos_dev, window, kv, out);
   Q27_CUDA(cudaGetLastError());
+}
+
+size_t attention_dec_ws_bytes() { return size_t(kDecPassRows) * M::kHeads * kDecSplits * (kD + 2) * 4; }
+
+void attention_dec(const float* q, const float* gate, int ldg, int T, const int32_t* pos_dev, int window, GKv kv,
+                   const int32_t* lgroup_host, bf16* out, float* ws, cudaStream_t s) {
+  if (T == 0) return;
+  static bool attr = false;
+  if (!attr) {
+    Q27_CUDA(cudaFuncSetAttribute(attention_dec_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kASmem)));
+    attr = true;
+  }
+  // Passes of whole groups, kDecPassRows rows at most (the groups of a batched step: lgroup_host).
+  const int groups = kv.rlane ? kv.ngroups : (T + kAQ - 1) / kAQ;
+  auto first = [&](int gi) { return gi >= groups ? T : kv.rlane ? lgroup_host[gi] : gi * kAQ; };
+  for (int g0 = 0; g0 < groups;) {
+    int g1 = g0 + 1;
+    while (g1 < groups && first(g1 + 1) - first(g0) <= kDecPassRows) g1++;
+    const int prow0 = first(g0), rows = first(g1) - prow0;
+    attention_dec_kernel<<<dim3(M::kKvHeads, g1 - g0, kDecSplits), kAThreads, kASmem, s>>>(q, T, pos_dev, window, kv,
+                                                                                         g0, prow0, ws);
+    Q27_CUDA(cudaGetLastError());
+    attention_combine_kernel<<<rows * M::kHeads, kD, 0, s>>>(ws, gate, ldg, prow0, out);
+    Q27_CUDA(cudaGetLastError());
+    g0 = g1;
+  }
 }
 
 void norm_quant_fp4(const float* x, const bf16* w, int T, float input_scale, uint8_t* q, uint8_t* sf, cudaStream_t s) {

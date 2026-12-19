@@ -725,9 +725,10 @@ Speculative decoding (`SPEC`, on when the drafter is downloaded) uses meta-model
 (`Muse-Glimmer-1.5-30B-NVFP4-assistant`, 5 layers, NVFP4 W4A16, 1.8 GB): each step drafts 15 tokens in one pass over
 the drafter's context (the target's layers 1, 13, 25, 37 and 49 of the last 2,048 positions) and the target verifies
 them in one forward of 16 rows; every row's token is drawn with its position's key, so the output is the same as
-without the drafter (greedy and sampled). One request, in-process, 256 tokens (RTX 5090 at 400 W): 3.5–7.7 tokens per
-step greedy and 2.8–5.3 at temperature 1.0 (Japanese prose, English story, Python, arithmetic, C++ with Japanese
-comments), 88–195 tokens/s greedy against 25 without the drafter. Requests with grammar masks, logprobs, logit bias or
+without the drafter (greedy and sampled). One request, in-process, 256 tokens (RTX 5090 at 400 W): 2.8–7.1 tokens per
+step greedy and 2.6–6.4 at temperature 1.0 (Japanese prose, English story, Python, arithmetic, C++ with Japanese
+comments), 87–220 tokens/s greedy. Without the drafter, one token per step: 68 tokens/s at a 1K context, 59 at 16K,
+48 at 60K (decode attention splits each row's keys over 64 blocks). Requests with grammar masks, logprobs, logit bias or
 penalties decode one token per step.
 The chat API takes the model's message format: the reasoning (`reasoning_content`), text for the user, and tool calls
 (`<atem:function_calls>`, one per message, parallel calls as consecutive messages); `reasoning_effort` is `low`,
@@ -895,6 +896,7 @@ All default to the faster setting. Except those marked static, they can be switc
 | `QWEN4_MOE_GRP_MIN=16` | `libqwen4.so`: a decode or verify forward of at least this many rows runs the routed experts as grouped small tiles (up to 4 rows of one expert per CTA: each weight chunk decoded once for the tile, gate / up / SiLU / quantization fused) instead of one CTA per assignment. The same arithmetic per row: outputs identical |
 | `QWEN4_SH_GRP_MIN=8` | `libqwen4.so`: from this many rows the shared expert runs through the same grouped small tiles (tiles of 4 rows); `0`: never. Outputs identical |
 | `GLIMMER_GEMV=1` | `libglimmer.so`: decode forwards (up to 16 rows) multiply the W4A16 weights (attention projections, `lm_head`) as NVFP4 directly; `0`: dequantize them to BF16 and run the GEMM, as prefill does |
+| `GLIMMER_ATTN_DEC=1` | `libglimmer.so`: decode, verify and batched forwards split each row's keys over 64 blocks (a fixed split by the row's own position, so a row's result does not depend on the rows beside it) and merge them; `0`, for testing: the prefill attention kernel (one block per 4 rows and KV head: 25.6 / 6.6 / 2.4 tokens/s at 1K / 16K / 60K against 67.9 / 59.4 / 48.0) |
 | `GLIMMER_DRAFT_EMBED_NORM=0` | `libglimmer.so` with the drafter, for testing: `1` feeds the drafter's block the target's normed embedding rows instead of the raw ones. Raw: 3.5–7.7 tokens per step greedy on 5 prompts; normed 3.1–6.1 |
 | `GLIMMER_DRAFT_HEAD_SCALE=0.0625` | `libglimmer.so` with the drafter, for testing: the scale of the drafter's last hidden rows when they are quantized to NVFP4 for the candidate head (the target's `lm_head`) |
 | `GLIMMER_DRAFT_VOCAB=/path/ids.txt` | `libglimmer.so` with the drafter: a draft vocabulary (token ids one per line, a multiple of 128), as `Q27_DRAFT_VOCAB` for Qwen3.8-27B (which Glimmer ignores: its ids are Qwen's). Unset: the whole vocabulary but its last 64 reserved special tokens |

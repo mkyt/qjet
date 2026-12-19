@@ -71,6 +71,13 @@ void qk_prep(const float* p, int ldp, int T, const int32_t* pos_dev, bool rope, 
 void attention(const float* q, const float* gate, int ldg, int T, const int32_t* pos_dev, int window, GKv kv, bf16* out,
                cudaStream_t s);
 
+// The same for decode steps (T <= kGemvMaxRows) and batched steps, split over the keys: a row's result depends only on
+// its position (the same alone, in a verify block, batched). lgroup_host: a batched step's groups (host copy of
+// kv.lgroup). ws: attention_dec_ws_bytes().
+size_t attention_dec_ws_bytes();
+void attention_dec(const float* q, const float* gate, int ldg, int T, const int32_t* pos_dev, int window, GKv kv,
+                   const int32_t* lgroup_host, bf16* out, float* ws, cudaStream_t s);
+
 // The MLP's input: the pre-feedforward norm (1 + w, kEps), rounded to BF16, NVFP4 with the static input scale
 // (q [T][hidden / 2], sf swizzled).
 void norm_quant_fp4(const float* x, const bf16* w, int T, float input_scale, uint8_t* q, uint8_t* sf, cudaStream_t s);

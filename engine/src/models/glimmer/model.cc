@@ -77,7 +77,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
                o_asf = add("activation scales", size_t(sf_bytes(R128, M::kHidden / 16))),
                o_mq = add("mlp activations nvfp4", size_t(R) * M::kInter / 2),
                o_msf = add("mlp activation scales", size_t(sf_bytes(R128, M::kInter / 16))),
-               o_ws = add("skinny workspace", kSkinnyWsBytes), o_ti = add("top-k ids", size_t(kLogitRows) * 64 * 4),
+               o_ws = add("skinny workspace", kSkinnyWsBytes), o_aws = add("decode attention partials", attention_dec_ws_bytes()), o_ti = add("top-k ids", size_t(kLogitRows) * 64 * 4),
                o_tl = add("top-k logp", size_t(kLogitRows) * 64 * 4),
                o_wp = add("window pages", size_t(kWindowPages) * 4),
                o_stage = add("sliding window stage (prefix cache)",
@@ -115,7 +115,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   gub_ = act_.at<bf16>(o_gub);
   xb_ = act_.at<bf16>(o_xb), ob_ = act_.at<bf16>(o_ob), w16_ = act_.at<bf16>(o_w16);
   aq_ = act_.at<uint8_t>(o_aq), asf_ = act_.at<uint8_t>(o_asf), mq_ = act_.at<uint8_t>(o_mq);
-  msf_ = act_.at<uint8_t>(o_msf), skinny_ws_ = act_.at<void>(o_ws);
+  msf_ = act_.at<uint8_t>(o_msf), skinny_ws_ = act_.at<void>(o_ws), attn_ws_ = act_.at<float>(o_aws);
   topk_ids_ = act_.at<int32_t>(o_ti), topk_logp_ = act_.at<float>(o_tl);
   pages_dev_ = act_.at<int32_t>(o_wp), stage_ = act_.at<char>(o_stage), splanes_ = act_.at<char*>(o_planes);
   pen_ = act_.at<uint32_t>(o_pen), bias_ = act_.at<BiasList>(o_bias), mask_dev_ = act_.at<uint32_t>(o_mask);
@@ -230,6 +230,8 @@ GlimmerModel::~GlimmerModel() {
 }
 
 void GlimmerModel::configure() {
+  const char* ad = getenv("GLIMMER_ATTN_DEC");  // (A/B: 0 = the prefill attention in decode too)
+  attn_dec_on_ = !(ad && *ad == '0');
   const char* e = getenv("GLIMMER_GEMV");  // (A/B: 0 = the dequantize + BF16 GEMM path in decode too)
   gemv_on_ = !(e && *e == '0');
   if (const char* h = getenv("GLIMMER_DRAFT_HEAD_SCALE"); h && *h) lm_in_scale_ = float(atof(h));
@@ -271,7 +273,11 @@ void GlimmerModel::attn(int i, int T) {
   const int32_t* pos = lanes_fwd_ ? lio_dev_->pos : pos_dev_;
   qk_prep(p_, M::kQkvg, T, pos, !global, kv, q_, s_);
   const float* gate = p_ + (M::kHeads + 2 * M::kKvHeads) * M::kHeadDim;
-  attention(q_, gate, M::kQkvg, T, pos, global ? 0 : M::kWindow, kv, ob_, s_);
+  if ((T <= kGemvMaxRows || lanes_fwd_) && attn_dec_on_)  // (decode, verify, batched: split over the keys)
+    attention_dec(q_, gate, M::kQkvg, T, pos, global ? 0 : M::kWindow, kv, lanes_fwd_ ? lio_host_->lgroup : nullptr,
+                  ob_, attn_ws_, s_);
+  else
+    attention(q_, gate, M::kQkvg, T, pos, global ? 0 : M::kWindow, kv, ob_, s_);
   w4a16(L.o, ob_, T, y_);
   post_norm_add(x_, y_, L.post_attn_norm, T, s_);
 }
