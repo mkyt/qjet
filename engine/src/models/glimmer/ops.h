@@ -30,6 +30,8 @@ void dequant_fp4_rows(const Fp4Rows& m, int r0, int n, bf16* out, cudaStream_t s
 constexpr int kGemvMaxRows = 16;
 constexpr int kGemvLaneRows = kMaxLanes * 16;
 void gemv_fp4_bf16(const Fp4Rows& m, const bf16* x, int T, float* out, int ldo, cudaStream_t s);
+// The same on tensor cores (K a multiple of 128): an output's arithmetic does not depend on T or the row's place.
+void gemv_fp4_tc(const Fp4Rows& m, const bf16* x, int T, float* out, int ldo, cudaStream_t s);
 
 // x[t] = rms(bf16(dequant(embed[ids[t]]))) (weightless, eps), rounded to BF16, as fp32 [T][hidden]; normed false:
 // the BF16 rows without the norm (the drafter's block input).

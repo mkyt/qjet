@@ -44,9 +44,9 @@ void GlimmerModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, in
     Q27_CHECK(q[z]->left > 0, "spec_step_lanes: max_new tokens already output, or an end-of-sequence id");
     if (q[z]->pos >= opt_.max_tokens) throw KvFull("glimmer: the sequence would exceed max_tokens");
     const int P = q[z]->pos;
-    // (the verify rows of a drafted lane: GLIMMER_LANE_ROWS / n, at most 16; every row costs the batched step; 1: no
-    // drafts)
-    const int cap = n > 1 ? std::clamp(lane_rows_ / n, 1, kSpecBlock) : kSpecBlock;
+    // (the verify rows of a drafted lane: GLIMMER_LANE_ROWS, at least 16 in all, at most 16 a lane; every row costs
+    // the batched step; 0: one row, no drafts)
+    const int cap = n == 1 ? kSpecBlock : lane_rows_ == 0 ? 1 : std::clamp(std::max(lane_rows_, kSpecBlock / n), 1, kSpecBlock);
     D[z] = plain_step(q[z]->smp) ? 0 : std::max(0, std::min({cap - 1, opt_.max_tokens - P - 1, q[z]->left - 1}));
     T[z] = D[z] + 1;
   }

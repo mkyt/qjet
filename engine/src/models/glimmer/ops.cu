@@ -554,6 +554,110 @@ __global__ void __launch_bounds__(256) gemv_fp4_kernel(const uint8_t* w, const u
     gemv_rows<TM>(wr, sr, global, r, K, x, min(TM, T - c0), out, ldo, lane);
 }
 
+// Two NVFP4 codes (one byte, the even dim in the low nibble) times their scale, as BF16 (exact: 2 x 4 significant bits).
+__device__ __forceinline__ uint32_t fp4pair_bf16(uint32_t byte, float sf) {
+  uint32_t h;
+  asm("{\n .reg .b8 t;\n cvt.u8.u32 t, %1;\n cvt.rn.f16x2.e2m1x2 %0, t;\n}" : "=r"(h) : "r"(byte));
+  const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+  const __nv_bfloat162 b = __floats2bfloat162_rn(f.x * sf, f.y * sf);
+  return *reinterpret_cast<const uint32_t*>(&b);
+}
+
+__device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+      : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// W4A16 on tensor cores (decode, verify and batched rows): mma m16n8k16 with A = 16 weight rows (dequantized to BF16,
+// exact) and B = 8 activation rows, FP32 accumulators. The 8 warps of a block take the K chunks of 128 values w, w + 8,
+// ... and their sums are added in warp order, so an output depends only on its weight row and its activation row:
+// the same for 1 row, a verify block or a batched step (whatever RT, NT and the row's place in its tile). In a chunk,
+// lane (g, q) holds values 32 q .. 32 q + 31 of rows g and g + 8; its mma i takes values 4 i .. 4 i + 3 (k slots
+// 2 q, 2 q + 1, 2 q + 8, 2 q + 9), the activations in the same order.
+constexpr int kTcSplit = 8;
+template <int RT, int NT>
+__global__ void __launch_bounds__(256) gemv_tc_kernel(const uint8_t* w, const uint8_t* sf, float global, int rows,
+                                                      int K, const bf16* x, int T, float* out, int ldo) {
+  __shared__ float red[kTcSplit][RT * 16][NT * 8 + 1];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane >> 2, q = lane & 3;
+  const int r0 = blockIdx.x * RT * 16;
+  float acc[RT][NT][4];
+#pragma unroll
+  for (int i = 0; i < RT; i++)
+#pragma unroll
+    for (int j = 0; j < NT; j++) acc[i][j][0] = acc[i][j][1] = acc[i][j][2] = acc[i][j][3] = 0.f;
+  const uint8_t* wr[RT][2];
+  const uint8_t* sr[RT][2];
+#pragma unroll
+  for (int i = 0; i < RT; i++)
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+      const int r = min(r0 + i * 16 + g + 8 * h, rows - 1);  // (rows past the end: computed, not stored)
+      wr[i][h] = w + int64_t(r) * K / 2;
+      sr[i][h] = sf + int64_t(r) * K / 16;
+    }
+  for (int c = warp; c < K / 128; c += kTcSplit) {
+    const int kb = c * 128 + 32 * q;
+    uint32_t b[NT][16];
+#pragma unroll
+    for (int j = 0; j < NT; j++) {
+      const int n = j * 8 + g;
+      if (n < T) {
+        const uint4* src = reinterpret_cast<const uint4*>(x + int64_t(n) * K + kb);
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+          const uint4 v = src[u];
+          b[j][4 * u] = v.x, b[j][4 * u + 1] = v.y, b[j][4 * u + 2] = v.z, b[j][4 * u + 3] = v.w;
+        }
+      } else {
+#pragma unroll
+        for (int u = 0; u < 16; u++) b[j][u] = 0u;
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < RT; i++) {
+      uint32_t wv[2][4];
+      float s[2][2];
+#pragma unroll
+      for (int h = 0; h < 2; h++) {
+        const uint4 v = *reinterpret_cast<const uint4*>(wr[i][h] + kb / 2);
+        wv[h][0] = v.x, wv[h][1] = v.y, wv[h][2] = v.z, wv[h][3] = v.w;
+        const uint16_t s2 = *reinterpret_cast<const uint16_t*>(sr[i][h] + kb / 16);
+        s[h][0] = e4m3_float(uint8_t(s2 & 0xffu)), s[h][1] = e4m3_float(uint8_t(s2 >> 8));
+      }
+#pragma unroll
+      for (int m = 0; m < 8; m++) {
+        uint32_t a[4];
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+          const uint32_t word = wv[h][m / 2] >> (16 * (m % 2));  // bytes 2 m, 2 m + 1: values 4 m .. 4 m + 3
+          a[h] = fp4pair_bf16(word & 0xffu, s[h][m / 4]);
+          a[2 + h] = fp4pair_bf16((word >> 8) & 0xffu, s[h][m / 4]);
+        }
+#pragma unroll
+        for (int j = 0; j < NT; j++) mma_bf16(acc[i][j], a, b[j][2 * m], b[j][2 * m + 1]);
+      }
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < RT; i++)
+#pragma unroll
+    for (int j = 0; j < NT; j++)
+#pragma unroll
+      for (int e = 0; e < 4; e++) red[warp][i * 16 + g + 8 * (e / 2)][j * 8 + 2 * q + (e % 2)] = acc[i][j][e];
+  __syncthreads();
+  for (int o = threadIdx.x; o < RT * 16 * NT * 8; o += blockDim.x) {
+    const int rr = o / (NT * 8), n = o % (NT * 8), r = r0 + rr;
+    if (r >= rows || n >= T) continue;
+    float v = 0.f;
+#pragma unroll
+    for (int k = 0; k < kTcSplit; k++) v += red[k][rr][n];
+    out[int64_t(n) * ldo + r] = v * global;
+  }
+}
+
 
 // stage [plane][n][page_bytes] <-> page pages[j] of each plane (to_stage: from the pages).
 __global__ void copy_pages_kernel(char* const* planes, const int32_t* pages, size_t page_bytes, char* stage, int n,
@@ -597,6 +701,28 @@ void gemv_fp4_bf16(const Fp4Rows& m, const bf16* x, int T, float* out, int ldo, 
     gemv_fp4_kernel<8><<<grid, 256, 0, s>>>(m.w, m.sf, m.global, m.rows, m.K, x, T, out, ldo);
   else
     gemv_fp4_kernel<16><<<grid, 256, 0, s>>>(m.w, m.sf, m.global, m.rows, m.K, x, T, out, ldo);
+  Q27_CUDA(cudaGetLastError());
+}
+
+template <int RT, int NT>
+static void gemv_tc_launch(const Fp4Rows& m, const bf16* x, int T, float* out, int ldo, cudaStream_t s) {
+  const unsigned grid = unsigned((m.rows + RT * 16 - 1) / (RT * 16));
+  gemv_tc_kernel<RT, NT><<<grid, 32 * kTcSplit, 0, s>>>(m.w, m.sf, m.global, m.rows, m.K, x, T, out, ldo);
+}
+
+void gemv_fp4_tc(const Fp4Rows& m, const bf16* x, int T, float* out, int ldo, cudaStream_t s) {
+  Q27_CHECK(T >= 1 && T <= kGemvLaneRows && m.K % 128 == 0, "gemv_fp4_tc: 1..128 rows, K a multiple of 128");
+  for (int c0 = 0; c0 < T; c0 += 32) {  // (32 activation rows a launch)
+    const int n = min(32, T - c0);
+    const bf16* xc = x + int64_t(c0) * m.K;
+    float* oc = out + int64_t(c0) * ldo;
+    if (n <= 8)
+      gemv_tc_launch<1, 1>(m, xc, n, oc, ldo, s);
+    else if (n <= 16)
+      gemv_tc_launch<1, 2>(m, xc, n, oc, ldo, s);
+    else
+      gemv_tc_launch<1, 4>(m, xc, n, oc, ldo, s);
+  }
   Q27_CUDA(cudaGetLastError());
 }
 

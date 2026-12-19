@@ -206,6 +206,7 @@ class GlimmerModel {
   Pool dev_weights_{"weights"}, kv_{"kv"}, act_{"activations"};
   cudaStream_t s_ = nullptr;
   bool gemv_on_ = true;  // W4A16 decode GEMVs (GLIMMER_GEMV=0: dequantize + BF16 GEMM, as prefill)
+  bool gemv_tc_ = true;  // (the W4A16 GEMVs on tensor cores; GLIMMER_GEMV=1: CUDA cores)
   bool attn_dec_on_ = true;  // split-K decode attention (GLIMMER_ATTN_DEC=0: the prefill kernel)
   float* attn_ws_ = nullptr;  // its partials
   int max_pages_ = 0;  // logical pages of a sequence
@@ -300,7 +301,7 @@ class GlimmerModel {
   uint64_t* lrng_ = nullptr;     // device [kMaxLanes][2]
   SpecTree* ltrees_ = nullptr;   // device [kMaxLanes]
   int draft_lanes_ = 1;          // lanes of 16 rows a drafter call takes (its batch row budget)
-  int lane_rows_ = 24;           // a batched step's verify rows, shared by its drafted lanes (GLIMMER_LANE_ROWS)
+  int lane_rows_ = 4;            // a drafted lane's verify rows in a batched step, 16 in all at least (GLIMMER_LANE_ROWS)
   bool draft_embed_norm_ = false;  // (A/B: GLIMMER_DRAFT_EMBED_NORM=1 feeds the normed embedding)
 };
 

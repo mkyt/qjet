@@ -232,8 +232,9 @@ GlimmerModel::~GlimmerModel() {
 void GlimmerModel::configure() {
   const char* ad = getenv("GLIMMER_ATTN_DEC");  // (A/B: 0 = the prefill attention in decode too)
   attn_dec_on_ = !(ad && *ad == '0');
-  const char* e = getenv("GLIMMER_GEMV");  // (A/B: 0 = the dequantize + BF16 GEMM path in decode too)
+  const char* e = getenv("GLIMMER_GEMV");  // (A/B: 0 = the dequantize + BF16 GEMM path in decode too, 1 = CUDA cores)
   gemv_on_ = !(e && *e == '0');
+  gemv_tc_ = !(e && *e == '1');
   if (const char* h = getenv("GLIMMER_DRAFT_HEAD_SCALE"); h && *h) lm_in_scale_ = float(atof(h));
   if (const char* l = getenv("GLIMMER_LANE_ROWS"); l && *l) lane_rows_ = std::max(0, atoi(l));
   const char* en = getenv("GLIMMER_DRAFT_EMBED_NORM");
@@ -257,7 +258,7 @@ GKv GlimmerModel::kv_of(int i) const {
 
 void GlimmerModel::w4a16(const Fp4Rows& m, const bf16* x, int T, float* out) {
   if ((T <= kGemvMaxRows || lanes_fwd_) && gemv_on_) {
-    gemv_fp4_bf16(m, x, T, out, m.rows, s_);
+    (gemv_tc_ ? gemv_fp4_tc : gemv_fp4_bf16)(m, x, T, out, m.rows, s_);
     return;
   }
   dequant_fp4_rows(m, 0, m.rows, w16_, s_);
@@ -334,7 +335,7 @@ void GlimmerModel::logits(const float* x_rows, int rows) {
   norm_bf16(x_rows, w_.final_norm, rows, M::kEps, false, xb_, s_);
   const Fp4Rows& h = w_.lm_head;
   if ((rows <= kGemvMaxRows || lanes_fwd_) && gemv_on_) {
-    gemv_fp4_bf16(h, xb_, rows, logits_, M::kVocab, s_);
+    (gemv_tc_ ? gemv_fp4_tc : gemv_fp4_bf16)(h, xb_, rows, logits_, M::kVocab, s_);
     softcap(logits_, int64_t(rows) * M::kVocab, w_.out_mult, s_);
     return;
   }

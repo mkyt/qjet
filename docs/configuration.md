@@ -725,24 +725,25 @@ Speculative decoding (`SPEC`, on when the drafter is downloaded) uses meta-model
 (`Muse-Glimmer-1.5-30B-NVFP4-assistant`, 5 layers, NVFP4 W4A16, 1.8 GB): each step drafts 15 tokens in one pass over
 the drafter's context (the target's layers 1, 13, 25, 37 and 49 of the last 2,048 positions) and the target verifies
 them in one forward of 16 rows; every row's token is drawn with its position's key, so the output is the same as
-without the drafter (greedy and sampled). One request, in-process, 256 tokens (RTX 5090 at 400 W): 2.8–7.1 tokens per
-step greedy and 2.6–6.4 at temperature 1.0 (Japanese prose, English story, Python, arithmetic, C++ with Japanese
-comments), 87–220 tokens/s greedy. Without the drafter, one token per step: 68 tokens/s at a 1K context, 59 at 16K,
+without the drafter (greedy and sampled). One request, in-process, 256 tokens (RTX 5090 at 400 W): 2.9–6.9 tokens per
+step greedy and 2.4–5.2 at temperature 1.0 (Japanese prose, English story, Python, arithmetic, C++ with Japanese
+comments), 144–346 tokens/s greedy (a step of 16 rows: 20 ms). Without the drafter, one token per step: 68 tokens/s at a 1K context, 59 at 16K,
 48 at 60K (decode attention splits each row's keys over 64 blocks). Requests with grammar masks, logprobs, logit bias or
 penalties decode one token per step.
 The chat API takes the model's message format: the reasoning (`reasoning_content`), text for the user, and tool calls
 (`<atem:function_calls>`, one per message, parallel calls as consecutive messages); `reasoning_effort` is `low`,
 `medium`, `high` or `xhigh` (the template's default). The template has no thinking switch: thinking off
 (`enable_thinking: false`, `reasoning_effort: "none"`) renders an empty reasoning message, so the model answers or calls
-a tool at once. The sampling defaults are the checkpoint's (temperature 1.0, top_p
+a tool at once; the server renders the history's assistant turns with the same empty reasoning, so a conversation's
+next turn reuses the cached outputs. The sampling defaults are the checkpoint's (temperature 1.0, top_p
 0.95, top_k 64). Not yet: images and video.
 
 The requests decoding at once (`MAX_SEQS`, 8) run batched steps: one forward over every request's verify rows (each
 reads its own positions and pages), each row computed as in a step of its request alone, so the tokens are the same as
-one at a time (greedy and sampled). The drafted requests share `GLIMMER_LANE_ROWS` verify rows (24: 3 each with 8
-requests, 6 with 4); requests with grammar masks, penalties, logit bias or logprobs verify their last token alone. With
-the server (RTX 5090 at 400 W, 1,024 tokens per stream, `scripts/bench_concurrent.py`): 110 / 92 tokens/s with one
-request (reasoning / code), 263 / 234 in all with 4, 331 / 315 with 8.
+one at a time (greedy and sampled). A drafted request verifies `GLIMMER_LANE_ROWS` rows (4; 16 in all at least: 8
+each with 2 requests); requests with grammar masks, penalties, logit bias or logprobs verify their last token alone.
+With the server (RTX 5090 at 400 W, 1,024 tokens per stream, `scripts/bench_concurrent.py`): 247 / 172 tokens/s with
+one request (reasoning / code), 583 / 520 in all with 4, 740 / 672 with 8.
 
 ## Windows package
 
@@ -895,12 +896,12 @@ All default to the faster setting. Except those marked static, they can be switc
 | `QWEN4_EXPERTS_SWAP_ASYNC=1` | `libqwen4.so` with `QWEN4_EXPERTS_RAM_GIB` and `QWEN4_EXPERTS_ADAPT` (default `1`; not with `QWEN4_EXPERTS_LEND`): the swaps copy beside the steps on their own stream instead of before the next step: a layer's hot expert goes from host memory into a spare VRAM slot of the layer (one an expert's size per layer, 80 MiB in all), the table points there once it is copied, then the cold expert goes into the hot one's host memory, and its VRAM slot becomes the spare; one swap per layer at a time, and the steps never wait for a copy (the outputs are identical). `0`: the copies before the next step (an expert's swap cost the step about 0.4 ms). A request's speculative steps also copy the routing counts as each step ends and choose and issue the swaps while the next step runs (the counts come from the routing kernel itself). RTX 5090 at 400 W, WSL2, DFlash 2, one request, 16 runs (geometric mean) against the copies before the next step: 8 GiB in RAM 1.12x tokens/s with the adaptive depth (code and conversation 1.19–1.34x), 1.06–1.08x at fixed depths; 4 GiB 1.04–1.05x |
 | `QWEN4_MOE_GRP_MIN=16` | `libqwen4.so`: a decode or verify forward of at least this many rows runs the routed experts as grouped small tiles (up to 4 rows of one expert per CTA: each weight chunk decoded once for the tile, gate / up / SiLU / quantization fused) instead of one CTA per assignment. The same arithmetic per row: outputs identical |
 | `QWEN4_SH_GRP_MIN=8` | `libqwen4.so`: from this many rows the shared expert runs through the same grouped small tiles (tiles of 4 rows); `0`: never. Outputs identical |
-| `GLIMMER_GEMV=1` | `libglimmer.so`: decode forwards (up to 16 rows) multiply the W4A16 weights (attention projections, `lm_head`) as NVFP4 directly; `0`: dequantize them to BF16 and run the GEMM, as prefill does |
+| `GLIMMER_GEMV=2` | `libglimmer.so`: decode, verify and batched forwards multiply the W4A16 weights (attention projections, `lm_head`) as NVFP4 directly on tensor cores (each output's arithmetic is the same whatever the rows beside it); `1`: the same on CUDA cores (a 16-row verify step 32 ms instead of 20); `0`: dequantize them to BF16 and run the GEMM, as prefill does |
 | `GLIMMER_ATTN_DEC=1` | `libglimmer.so`: decode, verify and batched forwards split each row's keys over 64 blocks (a fixed split by the row's own position, so a row's result does not depend on the rows beside it) and merge them; `0`, for testing: the prefill attention kernel (one block per 4 rows and KV head: 25.6 / 6.6 / 2.4 tokens/s at 1K / 16K / 60K against 67.9 / 59.4 / 48.0) |
 | `GLIMMER_DRAFT_EMBED_NORM=0` | `libglimmer.so` with the drafter, for testing: `1` feeds the drafter's block the target's normed embedding rows instead of the raw ones. Raw: 3.5–7.7 tokens per step greedy on 5 prompts; normed 3.1–6.1 |
 | `GLIMMER_DRAFT_HEAD_SCALE=0.0625` | `libglimmer.so` with the drafter, for testing: the scale of the drafter's last hidden rows when they are quantized to NVFP4 for the candidate head (the target's `lm_head`) |
 | `GLIMMER_DRAFT_VOCAB=/path/ids.txt` | `libglimmer.so` with the drafter: a draft vocabulary (token ids one per line, a multiple of 128), as `Q27_DRAFT_VOCAB` for Qwen3.8-27B (which Glimmer ignores: its ids are Qwen's). Unset: the whole vocabulary but its last 64 reserved special tokens |
-| `GLIMMER_LANE_ROWS=24` | `libglimmer.so` with the drafter: the verify rows a batched step's drafted requests share (each gets this / requests, at most 16, at least 1: below one row each, a batched step drafts nothing). A row costs the step about 0.8 ms on the decode GEMV, so fewer, more likely drafts win with many requests. Measured in-process (RTX 5090 at 400 W, 192 tokens per request, greedy / temperature 1.0, tokens/s in all): 4 requests: 0 rows 164 / 165, 16 rows 318 / 233, 24 rows 298 / 218, 64 rows 213 / 148; 8 requests: 0 rows 279 / 279, 16 rows 359 / 323, 24 rows 392 / 323, 64 rows 308 / 234 |
+| `GLIMMER_LANE_ROWS=4` | `libglimmer.so` with the drafter: the verify rows of a drafted request in a batched step (16 in all at least, at most 16 a request; `0`: one row, no drafts). Measured in-process (RTX 5090 at 400 W, 192 tokens per request, greedy / temperature 1.0, tokens/s in all): 2 requests: 8 rows each 350 / 285, 12 rows 290 / 239, 16 rows 268 / 219; 4 requests: 0 rows 254 / 254, 4 rows 536 / 486, 6 rows 515 / 460, 8 rows 518 / 441, 16 rows 390 / 330; 8 requests: 0 rows 481 / 480, 3 rows 640 / 584, 4 rows 679 / 615, 6 rows 646 / 564, 8 rows 597 / 507 |
 | `QWEN4_DF_TRIM=1` | `libqwen4.so`: batched DFlash 2 drafts run only the rows of each block they verify (the anchor and the drafts kept; the drafter is causal, so the drafts are the same as a whole block's). `0`: whole blocks |
 | `QWEN4_MOE_VEC_MAX` | `libqwen4.so`, for testing: rows of a batched verify (several requests' DFlash 2 / MTP steps) up to which the routed experts run as decode steps do (default: every row the step can hold). Past it they run as the prefill's grouped GEMM, whose results depend on the row count, so a request's batched tokens may then differ from its tokens alone |
 | `QWEN4_MTP_VOCAB=/path/ids.txt` | `libqwen4.so` with a drafter (`Engine(..., draft=...)`, comma-separated: unsloth's `mtp-*.gguf` or its directory, the directory of RadixArk's `Qwen4-35B-A3B-Dflash2`): the draft vocabulary of the MTP drafts and of the DFlash 2 candidates, token ids one per line (`tools/draft_vocab.py`); the drafts score only these rows of the lm_head (a draft outside it just gets rejected). `engine/python` sets `bench/draft-vocab/vocab-64k.txt` when unset; `none` for the full vocabulary |
