@@ -1,4 +1,6 @@
 // Muse Glimmer's own kernels (see ops.h).
+#include <algorithm>
+#include <cstdlib>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_fp8.h>
@@ -189,7 +191,8 @@ __global__ void __launch_bounds__(kD) qk_prep_kernel(const float* p, int ldp, co
   }
   __syncthreads();
   const float* row = p + int64_t(t) * ldp;
-  for (int h = 0; h < M::kHeads + 2 * M::kKvHeads; h++) {
+  const int h = blockIdx.y;  // (a block per row and head: q heads, k heads, v heads)
+  {
     float x = row[h * kD + d];
     if (h < M::kHeads + M::kKvHeads) {  // q, k: weightless RMSNorm (+ RoPE)
       const float r = rsqrtf(block_sum(x * x) / kD + M::kEps);
@@ -332,6 +335,8 @@ __global__ void __launch_bounds__(kAThreads) attention_kernel(const float* q, co
 // normalized), m, l per (row of the pass, head, split); attention_combine merges the splits in order.
 constexpr int kDecSplits = 64;
 constexpr int kDecPassRows = 32;  // rows per pass (the partials' workspace)
+constexpr int kDKPad = kD + 4;    // (key rows read as float4)
+constexpr size_t kDSmem = (size_t(kARows) * kQPad + size_t(kAK) * kDKPad + size_t(kAK) * kD + size_t(kARows) * kPPad) * 4;
 
 __device__ __forceinline__ void dec_range(int p, int window, int s, int& ks, int& ke) {
   const int kmin = window > 0 ? max(0, p - window + 1) : 0, nk = p - kmin + 1;
@@ -344,7 +349,7 @@ __global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q
   extern __shared__ float sm[];
   float* sQ = sm;
   float* sK = sQ + kARows * kQPad;
-  float* sV = sK + kAK * kKPad;
+  float* sV = sK + kAK * kDKPad;
   float* sP = sV + kAK * kD;
   const int g = blockIdx.x, split = blockIdx.z, tid = threadIdx.x;
   int t0 = (g0 + blockIdx.y) * kAQ, nq = min(kAQ, T - t0), pos0 = *pos_dev;
@@ -354,13 +359,9 @@ __global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q
     const int z = kv.rlane[t0];
     nq = min(kAQ, kv.lfirst[z + 1] - t0), pos0 = pos_dev[z] - kv.lfirst[z], pages += int64_t(z) * kv.lane_stride;
   }
-  for (int i = tid; i < kARows * kD; i += kAThreads) {
-    const int r = i / kD, d = i % kD, tq = r / M::kGqa, h = g * M::kGqa + r % M::kGqa;
-    sQ[r * kQPad + d] = tq < nq ? q[(int64_t(t0 + tq) * M::kHeads + h) * kD + d] : 0.f;
-  }
   const int r = tid / 4, part = tid % 4;
   const int tq = r / M::kGqa;
-  const bool live = tq < nq;
+  const bool live = tq < nq, live_warp = (tid / 32) * 8 / M::kGqa < nq;  // (a warp's 8 rows: one token)
   int ks, ke;  // this row's keys of the split
   dec_range(pos0 + t0 + min(tq, nq - 1), window, split, ks, ke);
   // The group's keys: the union of its rows' parts (each row masks the others').
@@ -370,6 +371,18 @@ __global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q
     dec_range(pos0 + t0, window, split, lo, a);
     dec_range(pos0 + t0 + nq - 1, window, split, b, hi);
     lo = min(lo, b), hi = max(a, hi) - 1;
+  }
+  if (lo > hi) {  // (no keys in this split for any of the rows: an empty partial)
+    if (live && part == 0) {
+      float* pp = parts + ((int64_t(t0 + tq - prow0) * M::kHeads + g * M::kGqa + r % M::kGqa) * kDecSplits + split) *
+                              (kD + 2);
+      pp[kD] = -INFINITY, pp[kD + 1] = 0.f;
+    }
+    return;
+  }
+  for (int i = tid; i < kARows * kD; i += kAThreads) {
+    const int r = i / kD, d = i % kD, tq = r / M::kGqa, h = g * M::kGqa + r % M::kGqa;
+    sQ[r * kQPad + d] = tq < nq ? q[(int64_t(t0 + tq) * M::kHeads + h) * kD + d] : 0.f;
   }
   const float scale = rsqrtf(float(kD));
   float m = -INFINITY, l = 0.f, acc[32];
@@ -390,19 +403,34 @@ __global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q
         for (int i = 0; i < 16; i++) kx[i] = vx[i] = 0.f;
       }
 #pragma unroll
-      for (int i = 0; i < 16; i++) sK[lk * kKPad + ld + i] = kx[i], sV[lk * kD + ld + i] = vx[i];
+      for (int i = 0; i < 16; i++) sK[lk * kDKPad + ld + i] = kx[i], sV[lk * kD + ld + i] = vx[i];
     }
     __syncthreads();
-    float sc[8];
+    if (!live_warp) continue;  // (a warp of padding rows: nothing to add)
+    float sc[8], dot[8];
     float tmax = -INFINITY;
 #pragma unroll
+    for (int e = 0; e < 8; e++) dot[e] = 0.f;
+    {
+      const float* qr = sQ + r * kQPad;
+#pragma unroll 4
+      for (int d = 0; d < kD; d += 4) {  // (each dot in d order, as one key at a time)
+        const float4 qv = *reinterpret_cast<const float4*>(qr + d);
+#pragma unroll
+        for (int e = 0; e < 8; e++) {
+          const float4 kv4 = *reinterpret_cast<const float4*>(sK + (part + 4 * e) * kDKPad + d);
+          dot[e] = fmaf(qv.x, kv4.x, dot[e]);
+          dot[e] = fmaf(qv.y, kv4.y, dot[e]);
+          dot[e] = fmaf(qv.z, kv4.z, dot[e]);
+          dot[e] = fmaf(qv.w, kv4.w, dot[e]);
+        }
+      }
+    }
+#pragma unroll
     for (int e = 0; e < 8; e++) {
-      const int j = part + 4 * e, kpos = k0 + j;
-      float dot = 0.f;
-#pragma unroll 8
-      for (int d = 0; d < kD; d++) dot += sQ[r * kQPad + d] * sK[j * kKPad + d];
+      const int kpos = k0 + part + 4 * e;
       const bool ok = live && kpos >= ks && kpos < ke;
-      sc[e] = ok ? dot * scale : -INFINITY;
+      sc[e] = ok ? dot[e] * scale : -INFINITY;
       tmax = fmaxf(tmax, sc[e]);
     }
     tmax = fmaxf(tmax, __shfl_xor_sync(0xffffffffu, tmax, 1));
@@ -423,17 +451,21 @@ __global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q
     __syncwarp();
 #pragma unroll
     for (int i = 0; i < 32; i++) acc[i] *= alpha;
-    for (int j = 0; j < kAK; j++) {
+    for (int j = 0; j < kAK; j++) {  // (acc[4 i + c]: dim 16 i + 4 part + c)
       const float pj = sP[r * kPPad + j];
+      const float* vr = sV + j * kD + 4 * part;
 #pragma unroll
-      for (int i = 0; i < 32; i++) acc[i] += pj * sV[j * kD + part + 4 * i];
+      for (int i = 0; i < 8; i++) {
+        const float4 v = *reinterpret_cast<const float4*>(vr + 16 * i);
+        acc[4 * i] += pj * v.x, acc[4 * i + 1] += pj * v.y, acc[4 * i + 2] += pj * v.z, acc[4 * i + 3] += pj * v.w;
+      }
     }
   }
   if (!live) return;
   const int h = g * M::kGqa + r % M::kGqa, pr = t0 + tq - prow0;
   float* pp = parts + ((int64_t(pr) * M::kHeads + h) * kDecSplits + split) * (kD + 2);
 #pragma unroll
-  for (int i = 0; i < 32; i++) pp[part + 4 * i] = acc[i];
+  for (int i = 0; i < 32; i++) pp[16 * (i / 4) + 4 * part + i % 4] = acc[i];  // (rows kD + 2 apart: not float4)
   if (part == 0) pp[kD] = m, pp[kD + 1] = l;
 }
 
@@ -716,12 +748,16 @@ void gemv_fp4_tc(const Fp4Rows& m, const bf16* x, int T, float* out, int ldo, cu
     const int n = min(32, T - c0);
     const bf16* xc = x + int64_t(c0) * m.K;
     float* oc = out + int64_t(c0) * ldo;
+    // (more weight rows a warp for more activation rows, where there are blocks enough: the activations are read
+    // once for RT row tiles; an output's arithmetic is the same whatever RT)
+    const int rt = n <= 8 ? 1 : m.rows >= 340 * 64 ? 4 : m.rows >= 170 * 32 ? 2 : 1;
     if (n <= 8)
       gemv_tc_launch<1, 1>(m, xc, n, oc, ldo, s);
     else if (n <= 16)
-      gemv_tc_launch<1, 2>(m, xc, n, oc, ldo, s);
+      rt >= 4 ? gemv_tc_launch<4, 2>(m, xc, n, oc, ldo, s) : rt == 2 ? gemv_tc_launch<2, 2>(m, xc, n, oc, ldo, s)
+              : gemv_tc_launch<1, 2>(m, xc, n, oc, ldo, s);
     else
-      gemv_tc_launch<1, 4>(m, xc, n, oc, ldo, s);
+      rt >= 2 ? gemv_tc_launch<2, 4>(m, xc, n, oc, ldo, s) : gemv_tc_launch<1, 4>(m, xc, n, oc, ldo, s);
   }
   Q27_CUDA(cudaGetLastError());
 }
@@ -758,7 +794,7 @@ void post_norm_add(float* x, const float* y, const bf16* w, int T, cudaStream_t 
 
 void qk_prep(const float* p, int ldp, int T, const int32_t* pos_dev, bool rope, GKv kv, float* q_out, cudaStream_t s) {
   if (T == 0) return;
-  qk_prep_kernel<<<T, kD, 0, s>>>(p, ldp, pos_dev, rope, kv, q_out);
+  qk_prep_kernel<<<dim3(T, M::kHeads + 2 * M::kKvHeads), kD, 0, s>>>(p, ldp, pos_dev, rope, kv, q_out);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -782,7 +818,7 @@ void attention_dec(const float* q, const float* gate, int ldg, int T, const int3
   if (T == 0) return;
   static bool attr = false;
   if (!attr) {
-    Q27_CUDA(cudaFuncSetAttribute(attention_dec_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kASmem)));
+    Q27_CUDA(cudaFuncSetAttribute(attention_dec_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kDSmem)));
     attr = true;
   }
   // Passes of whole groups, kDecPassRows rows at most (the groups of a batched step: lgroup_host).
@@ -792,7 +828,7 @@ void attention_dec(const float* q, const float* gate, int ldg, int T, const int3
     int g1 = g0 + 1;
     while (g1 < groups && first(g1 + 1) - first(g0) <= kDecPassRows) g1++;
     const int prow0 = first(g0), rows = first(g1) - prow0;
-    attention_dec_kernel<<<dim3(M::kKvHeads, g1 - g0, kDecSplits), kAThreads, kASmem, s>>>(q, T, pos_dev, window, kv,
+    attention_dec_kernel<<<dim3(M::kKvHeads, g1 - g0, kDecSplits), kAThreads, kDSmem, s>>>(q, T, pos_dev, window, kv,
                                                                                          g0, prow0, ws);
     Q27_CUDA(cudaGetLastError());
     attention_combine_kernel<<<rows * M::kHeads, kD, 0, s>>>(ws, gate, ldg, prow0, out);
