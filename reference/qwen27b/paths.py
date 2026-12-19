@@ -135,10 +135,21 @@ def gguf_model_type(path) -> str | None:
 
 
 def model_type(weights: str) -> str:
-    """The model WEIGHTS name (qwen3_5: Qwen3.8-27B, qwen4_moe: Qwen4-35B-A3B): a GGUF's by its header, else
-    Qwen3.8-27B's. FileNotFoundError when a GGUF is not downloaded."""
+    """The model WEIGHTS name (qwen3_5: Qwen3.8-27B, qwen4_moe: Qwen4-35B-A3B, muse_glimmer: Muse Glimmer 1.5 30B): a
+    GGUF's by its header, a checkpoint's by its config.json (glimmer: Muse Glimmer's tested one), else Qwen3.8-27B's.
+    FileNotFoundError when a GGUF is not downloaded."""
     gguf = gguf_path(weights)
-    return (gguf_model_type(gguf) or "qwen3_5") if gguf else "qwen3_5"
+    if gguf:
+        return gguf_model_type(gguf) or "qwen3_5"
+    if weights == "glimmer":
+        return "muse_glimmer"
+    if weights in WEIGHT_VARIANTS:
+        return "qwen3_5"
+    try:
+        cfg = json.loads((engine_target(weights) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, FileNotFoundError):
+        return "qwen3_5"
+    return "muse_glimmer" if cfg.get("model_type") == "muse_glimmer" else "qwen3_5"
 
 
 # Files a GGUF stands for that the server reads from a model directory, made from its header (gguf_model_dir): the

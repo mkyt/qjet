@@ -321,7 +321,7 @@ void GlimmerModel::cache_stats(int64_t* out) const {
                          gpool_.free_pages(),
                          ckpt_pages(),
                          gpool_.pages() - 1,
-                         spool_.pages() - 1,
+                         0,  // park_pages: a parked sequence keeps its own pages (the sliding pool has room for all)
                          int64_t(slot_mem_.size())};
   memcpy(out, v, sizeof v);
 }

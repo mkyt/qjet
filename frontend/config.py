@@ -51,8 +51,10 @@ import tomllib
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PROFILE_DIR = ROOT / "frontend/profiles"
 PACKAGE_FILE = ROOT / "package.toml"  # (the Windows package's defaults; none in a checkout)
-FAMILIES = ("qwen3_5", "qwen4_moe")
+FAMILIES = ("qwen3_5", "qwen4_moe", "muse_glimmer")
 QWEN4 = "qwen4_moe"
+GLIMMER = "muse_glimmer"
+FAMILY_NAMES = {"qwen3_5": "Qwen3.8-27B", QWEN4: "Qwen4-35B-A3B", GLIMMER: "Muse Glimmer 1.5 30B"}
 
 
 class ConfigError(ValueError):
@@ -185,26 +187,28 @@ SCHEMA = [
     S("model.weights", "WEIGHTS", "str", "gdnfp4", "engine", "The weights: a weight variant of Qwen3.8-27B NVFP4 (gdnfp4, "
       "nvidia, quasar), ORG/NAME[@REVISION] of a checkpoint, a GGUF as llama.cpp names it (ORG/NAME[@REVISION]:QUANT "
       "or a .gguf file), or a model directory"),
-    S("model.spec", "SPEC", "choice", {"qwen3_5": None, QWEN4: "dflash2"}, "engine", "Speculative decoding: dspine, "
-      "dflash2 or none (Qwen4-35B-A3B: on, with the drafter of model.drafter, or none)",
+    S("model.spec", "SPEC", "choice", {"qwen3_5": None, QWEN4: "dflash2", GLIMMER: "none"}, "engine", "Speculative "
+      "decoding: dspine, dflash2 or none (Qwen4-35B-A3B: on, with the drafter of model.drafter, or none; Muse Glimmer: "
+      "none so far)",
       choices=("dspine", "dflash2", "none"), auto="dspine (dflash2 when only DFlash2 is downloaded)"),
     S("model.drafter", "QWEN4_SPEC", "str", None, "engine", "Qwen4-35B-A3B: the drafter, loaded alone: dflash:D (D 1..7) "
       "or mtp:D", family=QWEN4, auto="dflash:7"),
-    S("model.vision", "VISION", "choice", "host", "engine", "Image and video input: the vision tower in pinned host "
+    S("model.vision", "VISION", "choice", {"qwen3_5": "host", QWEN4: "host", GLIMMER: "off"}, "engine", "Image and video input: the vision tower in pinned host "
       "memory (host), in VRAM (fp8, bf16), or none (off)", choices=("host", "fp8", "bf16", "off")),
     S("model.mmproj", "QJET_MMPROJ", "str", None, "engine", "A GGUF's vision tower: the mmproj GGUF file",
       auto="mmproj-BF16.gguf of the GGUF's repository"),
-    S("model.served_model_name", "SERVED_MODEL_NAME", "str", {"qwen3_5": "qwen3.8-27b", QWEN4: "qwen4-35b-a3b"}, "engine",
+    S("model.served_model_name", "SERVED_MODEL_NAME", "str", {"qwen3_5": "qwen3.8-27b", QWEN4: "qwen4-35b-a3b",
+      GLIMMER: "muse-glimmer-1.5-30b"}, "engine",
       "The model's name in /v1/models (requests may use any name)"),
     # ---- profile: the engine and its memory
-    S("engine.kv_dtype", "KV_DTYPE", "choice", {"qwen3_5": "nvfp4", QWEN4: "fp8"}, "engine", "KV cache type "
-      "(Qwen4-35B-A3B: bf16 is f16)", choices=KV_DTYPES),
+    S("engine.kv_dtype", "KV_DTYPE", "choice", {"qwen3_5": "nvfp4", QWEN4: "fp8", GLIMMER: "bf16"}, "engine", "KV cache "
+      "type (Qwen4-35B-A3B: bf16 is f16; Muse Glimmer: of its global layers, the sliding ones are bf16)", choices=KV_DTYPES),
     S("engine.max_tokens", "MAX_TOKENS", "int", 262144, "engine", "Context limit of one request (Qwen3.8-27B at most "
       "262,144; Qwen4-35B-A3B 1,048,576, past the VRAM with engine.kv_ram_gib)", lo=2048, hi=1048576),
     S("engine.max_tokens_fit", "MAX_TOKENS_FIT", "bool", True, "engine", "Lower max_tokens to what the KV pool holds "
       "(false: do not start instead)"),
-    S("engine.max_seqs", "MAX_SEQS", "int", {"qwen3_5": 8, QWEN4: 4}, "engine", "Requests the engine can run at once; "
-      "more wait (Qwen3.8-27B 1..8, Qwen4-35B-A3B 1..32)", lo=1, hi=32),
+    S("engine.max_seqs", "MAX_SEQS", "int", {"qwen3_5": 8, QWEN4: 4, GLIMMER: 4}, "engine", "Requests the engine can run "
+      "at once; more wait (Qwen3.8-27B and Muse Glimmer 1..8, Qwen4-35B-A3B 1..32)", lo=1, hi=32),
     S("engine.vram_budget_gib", "VRAM_BUDGET_GIB", "float", None, "engine", "VRAM budget of the engine (only lowers the "
       "automatic one)", lo=4, auto="free VRAM minus server.wddm_margin_gib"),
     S("engine.min_kv_tokens", "MIN_KV_TOKENS", "int", 0, "engine", "Do not start if the KV pool would hold fewer tokens", lo=0,
@@ -261,7 +265,7 @@ SCHEMA = [
     # ---- profile: the defaults of a request (the request's own values win)
     S("request_defaults.temperature", None, "float", 1.0, "now", "Sampling temperature", lo=0),
     S("request_defaults.top_p", None, "float", 0.95, "now", "top_p", lo=0, hi=1),
-    S("request_defaults.top_k", None, "int", 20, "now", "top_k (0 or less: none)"),
+    S("request_defaults.top_k", None, "int", {"qwen3_5": 20, QWEN4: 20, GLIMMER: 64}, "now", "top_k (0 or less: none)"),
     S("request_defaults.min_p", None, "float", 0.0, "now", "min_p", lo=0, hi=1),
     S("request_defaults.presence_penalty", None, "float", 0.0, "now", "presence_penalty", lo=-2, hi=2),
     S("request_defaults.frequency_penalty", None, "float", 0.0, "now", "frequency_penalty", lo=-2, hi=2),
@@ -503,7 +507,7 @@ class Config:
             if s.key not in values:
                 values[s.key], sources[s.key] = s.default_for(fam), "default"
             elif s.family and s.family != fam and sources[s.key] not in ("default",) and values[s.key] is not None:
-                notes.append(f"{s.key}: only for {'Qwen4-35B-A3B' if s.family == QWEN4 else 'Qwen3.8-27B'} (ignored "
+                notes.append(f"{s.key}: only for {FAMILY_NAMES.get(s.family, s.family)} (ignored "
                              f"with {weights})")
         values["profile"], sources["profile"] = name, ("environment" if self.env_value("QJET_PROFILE") else
                                                        "global" if self.user.get("profile") else
@@ -555,11 +559,13 @@ def family_of(weights, hf_home=None):
         try:
             if hf_home:
                 paths.HF_HUB = pathlib.Path(hf_home) / "hub"
-            return QWEN4 if paths.model_type(weights) == QWEN4 else "qwen3_5"
+            t = paths.model_type(weights)
+            return t if t in FAMILIES else "qwen3_5"
         finally:
             paths.HF_HUB = hub
     except (FileNotFoundError, ValueError, ImportError, KeyError, OSError):
-        return QWEN4 if re.search(r"qwen4", weights or "", re.I) else "qwen3_5"
+        return (QWEN4 if re.search(r"qwen4", weights or "", re.I) else
+                GLIMMER if re.search(r"glimmer", weights or "", re.I) else "qwen3_5")
 
 
 # ------------------------------------------------------------ the server's environment
@@ -811,6 +817,8 @@ def base_profile(weights):
     """The shipped profile of the model of these weights."""
     if family_of(weights) == QWEN4:
         return "qwen4-35b"
+    if family_of(weights) == GLIMMER:
+        return "muse-glimmer-30b"
     return "qwen3.8-27b-gguf" if ":" in str(weights) or str(weights).endswith(".gguf") else "qwen3.8-27b"
 
 
@@ -892,7 +900,7 @@ def schema_markdown():
             if s.auto is not None:
                 d = s.auto
             elif isinstance(s.default, dict):
-                d = "; ".join(f"{'Qwen4-35B-A3B' if f == QWEN4 else 'Qwen3.8-27B'} `{toml_value(v) if v is not None else 'auto'}`"
+                d = "; ".join(f"{FAMILY_NAMES.get(f, f)} `{toml_value(v) if v is not None else 'auto'}`"
                               for f, v in s.default.items())
             else:
                 d = "unset" if s.default is None else f"`{toml_value(s.default)}`"

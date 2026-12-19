@@ -102,16 +102,27 @@ def default_spec():
 
 def is_qwen4(weights):
     """Whether weights name a Qwen4-35B-A3B GGUF (libqwen4); False when they are not downloaded."""
+    return family(weights) == "qwen4_moe"
+
+
+def family(weights):
+    """The model of weights (paths.model_type: qwen3_5, qwen4_moe, muse_glimmer); qwen3_5 when they are not
+    downloaded."""
     try:
-        return model_type(weights) == "qwen4_moe"
+        return model_type(weights)
     except (FileNotFoundError, ValueError):
-        return False
+        return "qwen3_5"
+
+
+def is_glimmer(weights):
+    """Whether weights are Muse Glimmer 1.5 30B's (libglimmer)."""
+    return family(weights) == "muse_glimmer"
 
 
 def default_max_seqs(weights):
     """MAX_SEQS when unset: 8, Qwen4-35B-A3B 4 (each request beyond the first has a parking area of about 87 MiB
     taken from the KV)."""
-    return 4 if is_qwen4(weights) else 8
+    return 4 if is_qwen4(weights) or is_glimmer(weights) else 8
 
 
 def max_seqs_cap(weights):
@@ -122,7 +133,12 @@ def max_seqs_cap(weights):
 def default_kv_dtype(weights):
     """KV_DTYPE when unset: nvfp4, Qwen4-35B-A3B fp8 (its quality gate: FP8 KV about f16's KL against llama.cpp,
     NVFP4 +35%)."""
-    return "fp8" if is_qwen4(weights) else "nvfp4"
+    return "fp8" if is_qwen4(weights) else "bf16" if is_glimmer(weights) else "nvfp4"
+
+
+def default_spec_of(weights):
+    """SPEC when unset for weights: Qwen4-35B-A3B dflash2, Muse Glimmer none (no drafter yet), else default_spec()."""
+    return "dflash2" if is_qwen4(weights) else "none" if is_glimmer(weights) else default_spec()
 
 
 def env_settings():
@@ -131,8 +147,8 @@ def env_settings():
     env = os.environ.get
     budget = env("VRAM_BUDGET_GIB")
     return {"weights": env("WEIGHTS", "gdnfp4"), "kv_dtype": env("KV_DTYPE") or default_kv_dtype(env("WEIGHTS", "gdnfp4")),
-            "spec": os.environ.get("SPEC") or ("dflash2" if is_qwen4(env("WEIGHTS", "gdnfp4")) else default_spec()),
-            "vision": env("VISION") or "host",
+            "spec": os.environ.get("SPEC") or default_spec_of(env("WEIGHTS", "gdnfp4")),
+            "vision": env("VISION") or ("off" if is_glimmer(env("WEIGHTS", "gdnfp4")) else "host"),
             "max_seqs": max(1, min(int(env("MAX_SEQS") or default_max_seqs(env("WEIGHTS", "gdnfp4"))),
                                    max_seqs_cap(env("WEIGHTS", "gdnfp4")))),
             "max_tokens": int(env("MAX_TOKENS", MAX_CONTEXT)), "vram_budget_gib": float(budget) if budget else None,
@@ -196,7 +212,7 @@ class Launch:
         self.base = base            # the rest of the engine's configuration (prefill chunk, scheduling, ...)
         self.tokenizer = tokenizer  # fingerprint() of the server's tokenizer: weights with another one are refused
         # (weights of another model are refused: the server's prompts; weights not downloaded yet count as Qwen3.8-27B's)
-        self.model = "qwen4_moe" if is_qwen4(settings["weights"]) else "qwen3_5"
+        self.model = family(settings["weights"])
         self.lock = threading.Lock()
         self.plans_cache = {}
         self.planner = None
@@ -220,7 +236,7 @@ class Launch:
                 out[w] = gguf_check(w)
                 if out[w]:
                     continue
-                if ("qwen4_moe" if is_qwen4(w) else "qwen3_5") != self.model:
+                if family(w) != self.model:
                     out[w] = f"{w}: another model than the profile's (choose a profile of that model)"
                     continue
                 if self.tokenizer and fingerprint(path) != self.tokenizer:
@@ -250,7 +266,7 @@ class Launch:
         for k, values in CHOICES.items():
             if s[k] not in values:
                 raise ValueError(f"{k}: one of {', '.join(values)}")
-        top = QWEN4_MAX_CONTEXT if getattr(self, "model", None) == "qwen4_moe" else MAX_CONTEXT
+        top = QWEN4_MAX_CONTEXT if getattr(self, "model", None) in ("qwen4_moe", "muse_glimmer") else MAX_CONTEXT
         top_seqs = QWEN4_MAX_SEQS if getattr(self, "model", None) == "qwen4_moe" else MAX_SEQS
         for k, lo, hi in (("max_seqs", 1, top_seqs), ("max_tokens", 2048, top)):
             v = s[k]
@@ -269,8 +285,9 @@ class Launch:
     def config(self, s):
         """The engine's configuration (worker.run) for settings s; FileNotFoundError when weights are missing."""
         path = model_dir(s["weights"])
-        qwen4 = model_type(s["weights"]) == "qwen4_moe"
-        draft = snapshot(*DRAFTS[s["spec"]]) if s["spec"] in DRAFTS and not qwen4 else None
+        fam = family(s["weights"])
+        qwen4 = fam == "qwen4_moe"
+        draft = snapshot(*DRAFTS[s["spec"]]) if s["spec"] in DRAFTS and fam == "qwen3_5" else None
         eos = json.loads((path / "generation_config.json").read_text(encoding="utf-8"))["eos_token_id"]
         eos = eos if isinstance(eos, list) else [eos]
         gg = gguf_path(s["weights"])
@@ -291,7 +308,7 @@ class Launch:
             # (DFlash 2 by default) when spec is not none, only that one (the other's VRAM goes to the KV).
             model = str(gg)
             draft = qwen4_spec_drafts(gg) if s["spec"] != "none" else None
-        return dict(self.base, model=model, model_dir=str(path), model_type="qwen4_moe" if qwen4 else "qwen3_5",
+        return dict(self.base, model=model, model_dir=str(path), model_type=fam,
                     weights=s["weights"], draft=str(draft) if draft else None,
                     max_tokens=s["max_tokens"], kv_dtype=kv_dtype,
                     max_seqs=s["max_seqs"],
@@ -307,8 +324,8 @@ class Launch:
         out, jobs = [None] * len(settings_list), {}
         with self.lock:
             for i, s in enumerate(settings_list):
-                if is_qwen4(s["weights"]):  # (libqwen4 has no memory planner; the planner process keeps libq27)
-                    out[i] = {"error": "Qwen4-35B-A3B is sized when the engine loads (no planner)", "unplanned": True}
+                if family(s["weights"]) != "qwen3_5":  # (libqwen4 and libglimmer have no memory planner)
+                    out[i] = {"error": "the model is sized when the engine loads (no planner)", "unplanned": True}
                     continue
                 try:
                     cfg = self.config(s)
@@ -336,7 +353,7 @@ class Launch:
     def plans(self, s, device):
         """The plan of settings s and, for each setting, the plans with one value changed (the page's choices)."""
         variants = {"weights": self.weights_list(), **CHOICES, **VARIANTS}
-        if self.model == "qwen4_moe":
+        if self.model in ("qwen4_moe", "muse_glimmer"):
             variants["max_tokens"] = VARIANTS["max_tokens"] + (524288, QWEN4_MAX_CONTEXT)
         listed = [s]
         for k, values in variants.items():

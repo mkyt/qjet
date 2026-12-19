@@ -44,8 +44,11 @@ sys.path.insert(0, str(ROOT / "reference"))
 import config  # noqa: E402
 import structured  # noqa: E402
 import worker  # noqa: E402
+from glimmer_chat import GLIMMER_EFFORT, GLIMMER_MARKS, GlimmerParser  # noqa: E402
+from glimmer_chat import forced_call as glimmer_forced_call  # noqa: E402
 from launch import (CONFIG_KEYS, ENGINE_ENV_DEFAULTS, Launch, default_kv_dtype, default_max_seqs, default_spec,  # noqa: E402,F401
-                    env_settings, gguf_check, is_qwen4, max_seqs_cap, model_dir, model_type, set_engine_env, template_of)
+                    default_spec_of, env_settings, gguf_check, is_glimmer, is_qwen4, max_seqs_cap, model_dir, model_type,
+                    set_engine_env, template_of)
 from stats import HUB, request_meta  # noqa: E402
 from chat import (MARKS, QWEN4_EFFORT, REASONING_EFFORT, STOP_REASON, THINK_END, AnthropicError,  # noqa: E402,F401
                   OutputParser, _partial_suffix, mark_strings, anthropic_messages, anthropic_template_kwargs,
@@ -56,7 +59,7 @@ from chat import (MARKS, QWEN4_EFFORT, REASONING_EFFORT, STOP_REASON, THINK_END,
 MODEL_NAME = os.environ.get("SERVED_MODEL_NAME") or "qwen3.8-27b"
 # The defaults of a request's options: generation_config.json of the checkpoint (sampling), else the profile's
 # [request_defaults] (Server.defaults).
-DEFAULTS = {k: v for k, v in ((s.name, s.default) for s in config.SCHEMA if s.section == "request_defaults")}
+DEFAULTS = {s.name: s.default_for("qwen3_5") for s in config.SCHEMA if s.section == "request_defaults"}
 SPEC_MARGIN = 16  # a verify block writes up to 16 positions past the committed length (DSpine; DFlash2 8)
 KEEPALIVE_S = 10.0
 DUMP_DIR = os.environ.get("API_DUMP_DIR")  # debug: write every POST body there
@@ -534,6 +537,13 @@ def client_gone(sock):
         return True
 
 
+def mark_with(text, marks):
+    """text with the strings of marks ({token string: character}) as their characters."""
+    for k, v in marks.items():
+        text = text.replace(k, v)
+    return text
+
+
 class Detokenizer:
     """Incremental detokenization: text is released only at complete UTF-8 characters. marks: {token string:
     character} of tokens written as that character (chat.MARKS, for the output parser)."""
@@ -592,8 +602,9 @@ class Generation:
         # matches both where the model wrote the markers as tokens and where it wrote them as text.
         stop = [s for s in stop if s]
         self.stop_of = {s: s for s in stop}
+        marks = getattr(server, "marks", MARKS)
         if marked:
-            self.stop_of.update({mark_strings(s): s for s in stop})
+            self.stop_of.update({mark_with(s, marks): s for s in stop})
         self.stops = list(self.stop_of)
         self.prompt_tokens = len(ids)
         self.finish, self.stop_sequence, self.cached = None, None, 0
@@ -608,7 +619,7 @@ class Generation:
         self.hide = set(getattr(server.engine, "cfg", {}).get("eos", ())) if sampling.get("ignore_eos") else set()
         gen = getattr(getattr(server, "local", None), "model_gen", None)  # (the model the prompt was made for)
         self.rid, self.q = server.engine.submit(req) if gen is None else server.engine.submit(req, model_gen=gen)
-        self.detok = Detokenizer(server.tok, server.tok_lock, MARKS if marked else None)
+        self.detok = Detokenizer(server.tok, server.tok_lock, marks if marked else None)
         self.text, self.sent = "", 0
         self.lps, self.lp_taken, self.lp_all = [], 0, False
 
@@ -848,8 +859,23 @@ class Server:
 
     @property
     def efforts(self):
-        """The reasoning_effort values of the engine's model (chat.REASONING_EFFORT, QWEN4_EFFORT)."""
-        return QWEN4_EFFORT if self.engine.cfg.get("model_type") == "qwen4_moe" else REASONING_EFFORT
+        """The reasoning_effort values of the engine's model (chat.REASONING_EFFORT, QWEN4_EFFORT, GLIMMER_EFFORT)."""
+        t = self.engine.cfg.get("model_type")
+        return QWEN4_EFFORT if t == "qwen4_moe" else GLIMMER_EFFORT if t == "muse_glimmer" else REASONING_EFFORT
+
+    @property
+    def glimmer(self):
+        """Muse Glimmer's chat format (glimmer_chat.py) instead of `<think>` and qwen3_coder tool calls."""
+        return (getattr(getattr(self, "engine", None), "cfg", None) or {}).get("model_type") == "muse_glimmer"
+
+    @property
+    def marks(self):
+        """The control tokens the output parser splits at, as the detokenizer writes them (chat.MARKS)."""
+        return GLIMMER_MARKS if self.glimmer else MARKS
+
+    def parser(self, thinking, tools):
+        """The output parser of a chat request (tools: None when calls are not parsed)."""
+        return (GlimmerParser if self.glimmer else OutputParser)(thinking, tools, marked=True)
 
     def use_template_of(self, weights):
         """Renders prompts with the chat template of `weights` from here on (an engine start on them; their tokenizer
@@ -887,12 +913,22 @@ class Server:
                 raise ApiError(400, str(e)) from e
             ids, spans, srcs, videos = proc.prepare(ids, media, self.pads, self.encode, opts)
             images = (spans, srcs, videos)
+        if self.glimmer and kwargs.get("enable_thinking", True) is False:
+            ids = ids + self.no_reasoning()
         return ids, images
+
+    def no_reasoning(self):
+        """Glimmer's thinking off (its template has no switch): an empty reasoning message after the generation
+        prompt, so the output starts with the next message (`<|start|>assistant to=...`)."""
+        return self.encode(" to=self") + [self.tok.token_id("<|message|>"), self.tok.token_id("<|eom|>")]
 
     def force(self, choice, thinking):
         """The worker's forced output of a tool choice ((mode, name), chat.tool_choice_of), or None: the start of a
         call, at the start of the answer, or with thinking after the reasoning's end (`</think>`, then a blank line
         as the template renders it)."""
+        if self.glimmer:  # (after the first message, the reasoning: its <|eom|>; thinking off: at once)
+            text = glimmer_forced_call(*choice)
+            return None if text is None else (self.tok.token_id("<|eom|>") if thinking else None, self.encode(text))
         text = forced_call(*choice)
         if text is None:
             return None
@@ -900,14 +936,18 @@ class Server:
             return (None, self.encode(text))
         return (self.tok.token_id(THINK_END), self.encode("\n\n" + text))
 
-    def constrain(self, fmt, choice, tools, thinking):
+    def constrain(self, fmt, choice, tools, thinking, raw=False):
         """The worker's grammar of an output format ((what, value), structured.*_format; None: free text), or None. It
         applies after the reasoning; while the model may call tools (tool_choice auto) it may call them instead. A
-        forced tool call has no format."""
+        forced tool call has no format. raw: the completions API's text (no chat format around it)."""
         try:
             spec = fmt()
             if spec is None or choice[0] in ("required", "named"):
                 return None
+            if self.glimmer and not raw:  # (the answer: a message to the user after the reasoning, or tool calls)
+                ids = [self.tok.token_id(t) for t in ("<|start|>", "<|message|>", "<|eom|>")]
+                g = structured.grammar(spec, glimmer=(ids, bool(tools) and choice[0] == "auto"))
+                return {"grammar": g, "grammar_after": ids[2] if thinking else None}
             calls = ((self.tok.token_id("<tool_call>"), self.tok.token_id("</tool_call>"))
                      if tools and choice[0] == "auto" else None)
             g = structured.grammar(spec, lead_ws=thinking, calls=calls)
@@ -1305,7 +1345,7 @@ class Handler(BaseHTTPRequestHandler):
         gen = Generation(self.srv, ids, min(max_new, left), sampling,
                          stops_of(body.get("stop")), images, self.connection, keep, self.srv.force(choice, thinking),
                          grammar, marked=True)
-        parser = OutputParser(thinking, tools if parse_tools else None, marked=True)
+        parser = self.srv.parser(thinking, tools if parse_tools else None)
         rid, created, model = f"chatcmpl-{gen.rid[4:]}", int(time.time()), self._model(body)
         single_call = body.get("parallel_tool_calls") is False or choice[0] == "named"
         if stream:
@@ -1403,7 +1443,7 @@ class Handler(BaseHTTPRequestHandler):
         max_new = min(body.get("max_tokens") or self.srv.defaults.get("max_tokens") or 16, left)
         stream = bool(body.get("stream"))
         nlp = logprobs_of(body, chat=False)
-        grammar = self.srv.constrain(lambda: structured.chat_format(body), ("auto", None), None, False)
+        grammar = self.srv.constrain(lambda: structured.chat_format(body), ("auto", None), None, False, raw=True)
         sampling = dict(sampling_of(body, defaults=self.srv.defaults), logprobs=nlp, **token_controls_of(body, self.srv.vocab, max_new))
         gen = Generation(self.srv, ids, max_new, sampling, stops_of(body.get("stop")),
                          None, self.connection, (lambda: self._keepalive_comment()) if stream else None, None, grammar)
@@ -1456,7 +1496,7 @@ class Handler(BaseHTTPRequestHandler):
         gen = Generation(self.srv, ids, min(body["max_tokens"], left), sampling_of(body, defaults=self.srv.defaults),
                          stops_of(body.get("stop_sequences")), images, self.connection, keep, self.srv.force(choice, thinking),
                          grammar, marked=True)
-        parser = OutputParser(thinking, tools if parse_tools else None, marked=True)
+        parser = self.srv.parser(thinking, tools if parse_tools else None)
         mid, model = f"msg_{gen.rid[4:]}", self._model(body)
         omit = (body.get("thinking") or {}).get("display") == "omitted" if isinstance(body.get("thinking"), dict) else False
 
@@ -1576,7 +1616,7 @@ class Handler(BaseHTTPRequestHandler):
         gen = Generation(self.srv, ids, max_new, dict(sampling_of(body, defaults=self.srv.defaults), logprobs=nlp), (), images, self.connection,
                          (lambda: self._keepalive_comment()) if stream else None, self.srv.force(choice, thinking),
                          grammar, marked=True)
-        parser = OutputParser(thinking, tools if parse_tools else None, marked=True)
+        parser = self.srv.parser(thinking, tools if parse_tools else None)
         resp = {"id": f"resp_{gen.rid[4:]}", "object": "response", "created_at": int(time.time()), "status": "in_progress",
                 "model": self._model(body), "output": [], "instructions": body.get("instructions"),
                 "parallel_tool_calls": body.get("parallel_tool_calls", True), "tool_choice": body.get("tool_choice", "auto"),
@@ -1982,12 +2022,12 @@ def model_setup(cli=None):
                 "admit_kv": bool(opt("admit_kv", "ADMIT_KV", int, 1)), "kv_reserve": opt("kv_reserve", "KV_RESERVE_TOKENS", int, 4096),
                 "decode_share": opt("decode_share", "DECODE_SHARE", float, 0.5),
                 "quantum_ms": opt("quantum_ms", "SCHED_QUANTUM_MS", float, 50.0),
-                "batch_decode": bool(opt("batch_decode", "BATCH_DECODE", int, 1)), "im_start": tok.token_id("<|im_start|>"),
+                "batch_decode": bool(opt("batch_decode", "BATCH_DECODE", int, 1)), "im_start": tok.token_id("<|im_start|>") or tok.token_id("<|start|>"),
                 "user": tok.encode("user")[0], "breaks": tok.paragraph_breaks(),
                 "engine_python": str(ROOT / "engine/python"), "tokenizer": str(pathlib.Path(path) / "tokenizer.json")}
         # Images by default with the vision tower in pinned host memory (no KV pool cost); the library default is off.
         spec_set = opt("spec", "SPEC", str, None)
-        spec = spec_set or ("dflash2" if qwen4 else default_spec())  # (Qwen4: on or none, DFlash 2 by default)
+        spec = spec_set or default_spec_of(weights)  # (Qwen4: on or none, DFlash 2 by default; Muse Glimmer: none)
         max_tokens = opt("max_tokens", "MAX_TOKENS", int, 262144)
         max_seqs = opt("max_seqs", "MAX_SEQS", int, 0)
         launch = Launch(base, dict(env_settings(), weights=weights,
@@ -2004,7 +2044,8 @@ def model_setup(cli=None):
     if not spec_set and spec == "dflash2" and not qwen4:  # (default_spec: DSpine is not downloaded)
         note = ("the DSpine draft (the default) is not downloaded, so the DFlash2 draft is used: "
                 "scripts/download-weights.sh gets DSpine (4.1 GB), or set SPEC=dflash2 to keep DFlash2")
-    name = env("SERVED_MODEL_NAME") or ("qwen4-35b-a3b" if qwen4 else "qwen3.8-27b")
+    name = env("SERVED_MODEL_NAME") or ("qwen4-35b-a3b" if qwen4 else "muse-glimmer-1.5-30b" if is_glimmer(weights)
+                                        else "qwen3.8-27b")
     return types.SimpleNamespace(weights=weights, qwen4=qwen4, tok=tok, launch=launch, cfg=cfg, max_tokens=max_tokens,
                                  model_name=name, note=note, derived=derived)
 

@@ -307,7 +307,7 @@ def tool_choice_tests(cl):
           and not msg.get("content") and ch["finish_reason"] == "tool_calls", json.dumps(r)[:400])
     check("tool_choice: logprobs cover the forced tokens too",
           st == 200 and len(ch["logprobs"]["content"]) == r["usage"]["completion_tokens"]
-          and any(e["logprob"] == 0.0 and e["token"] == "<tool_call>" for e in ch["logprobs"]["content"]),
+          and any(e["logprob"] == 0.0 and e["token"] in ("<tool_call>", "<|start|>") for e in ch["logprobs"]["content"]),
           f"{len((ch.get('logprobs') or {}).get('content') or [])} entries, usage {r.get('usage')}")
     check("tool_choice: the forced output counted (q27:forced_outputs_total)", metric("q27:forced_outputs_total") == forced0 + 1)
 
@@ -500,7 +500,7 @@ def main():
     cl = Client(args.base_url)
     st, models = cl.get("/v1/models")
     m = json.loads(models)["data"][0]
-    check("/v1/models", st == 200 and m["id"] in ("qwen3.8-27b", "qwen4-35b-a3b") and m["max_model_len"] > 0, f"{m['id']} {m['max_model_len']}")
+    check("/v1/models", st == 200 and m["id"] in ("qwen3.8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b") and m["max_model_len"] > 0, f"{m['id']} {m['max_model_len']}")
     for part in args.only.split(","):
         {"openai": openai_tests, "anthropic": anthropic_tests, "tool_choice": tool_choice_tests,
          "structured": structured_tests, "controls": controls_tests, "concurrency": concurrency_tests, "cancel": cancel_tests}[part](cl)

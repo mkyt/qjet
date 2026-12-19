@@ -1,0 +1,18 @@
+# Muse Glimmer 1.5 30B (meta-models' NVFP4 checkpoint): plain decoding for now (its DFlash 2 drafter comes later),
+# the global layers' KV in BF16, 4 requests at once. The sampling defaults are the checkpoint's.
+description = "Muse Glimmer 1.5 30B NVFP4, BF16 KV, 262K context, 4 requests at once"
+
+[model]
+weights = "glimmer"
+spec = "none"
+vision = "off"
+
+[engine]
+kv_dtype = "bf16"
+max_tokens = 262144
+max_seqs = 4
+
+[request_defaults]
+temperature = 1.0
+top_p = 0.95
+top_k = 64
