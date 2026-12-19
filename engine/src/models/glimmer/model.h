@@ -118,6 +118,15 @@ class GlimmerModel {
   void spec_set_masked(int area);   // grammar masks from the sequence's next step on (-1: the running one)
   int spec_block() const { return draft_ ? kSpecBlock : 1; }
   int last_step_block() const { return last_block_; }
+  // Batched steps: the decoding sequences lanes[0..n) (-1: the running one, else a parking area; each after its
+  // spec_begin) run one step together, each verifying its own block (16 rows with the drafter; 1 for a sequence with
+  // grammar masks, penalties, logit bias or logprobs, or without the drafter), with the same tokens as spec_step of
+  // each alone. out [n][16]: lane z's tokens, counts[z] of them. A masked lane's mask row is mask_rows() row 16 z
+  // (spec_draft_lanes gives its verify token).
+  int max_lanes() const { return opt_.max_seqs; }
+  void spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts);
+  void spec_draft_lanes(const int32_t* lanes, int n, int32_t* chain);
+  int last_lane_block(int z) const { return z >= 0 && z < kMaxLanes ? lane_block_[z] : 0; }
   void device_memory(int64_t* out) const;  // free now, total, free at the start, budget
 
  private:
@@ -152,6 +161,10 @@ class GlimmerModel {
   void attn(int i, int T);
   void mlp(int i, int T);
   void w4a16(const glimmer::Fp4Rows& m, const bf16* x, int T, float* out);
+  // A batched step's forward: lanes_kv_ set (the rows' lanes, groups, positions and tables), the decode kernels for
+  // every row count (each row computed as in a step alone).
+  glimmer::GKv lanes_kv_;
+  bool lanes_fwd_ = false;
   void logits(const float* x_rows, int rows);  // final norm + lm_head + softcap into logits_
   glimmer::GKv kv_of(int layer) const;
   // Pages for positions [0, end) of the running sequence (the sliding pool from the window of seq_.pos on). Throws
@@ -177,6 +190,14 @@ class GlimmerModel {
   void draft_ctx(int rows, int pos_add);  // the drafter's context of rows of cap_ (positions pos_dev_ + pos_add ..)
   void ring_copy(int a, int dir);                  // drafter ring -> area a's (dir 0), back (1), exchanged (2)
   void ring_slot(char* slot, bool to_slot, int area = -1);  // drafter ring (or area's) <-> a checkpoint's slot
+  // Pages of s for positions [0, end) (the sliding pool from the window of s.pos on); returns the first logical page
+  // changed (max_pages_: none). Throws KvFull as ensure_pages.
+  int add_pages(Seq& s, int end);
+  Seq& lane_seq(int a) { return a < 0 ? seq_ : areas_[size_t(a)].seq; }
+  bool plain_step(const Sampling& smp) const {  // a step of one token (no drafts)
+    return !draft_ || smp.masked || smp.biased || smp.logprobs >= 0 || smp.presence != 0.f || smp.frequency != 0.f;
+  }
+  void mlp_rows(int i, int r0, int T);  // the MLP of rows r0 .. r0 + T - 1 (T <= 64: the skinny kernels)
 
   Options opt_;
   std::unique_ptr<SafeTensors> ckpt_;
@@ -216,7 +237,7 @@ class GlimmerModel {
   BiasList* bias_ = nullptr;    // [1 + areas]
   uint32_t* mask_host_ = nullptr;  // pinned [kMaskRows][kMaskWords]
   uint32_t* mask_dev_ = nullptr;
-  Logprobs *lp_ = nullptr, *lp_dev_ = nullptr;  // mapped pinned (the sampler's result)
+  Logprobs *lp_ = nullptr, *lp_dev_ = nullptr;  // [kMaxLanes] (the sampler's result per lane)
   float* lpv_ = nullptr;
   int32_t* lpi_ = nullptr;
   Logprobs last_lp_[kMaxLanes] = {};
@@ -252,6 +273,32 @@ class GlimmerModel {
   int32_t* io_ = nullptr;        // pinned [64]
   size_t ring_bytes_ = 0;        // the drafter's ring (K and V of every layer)
   int last_block_ = 1;
+  int lane_block_[kMaxLanes] = {};
+  // Batched steps: what a step uploads (pinned host staging, one copy to the device), the page tables after it
+  // (lane z's global table at tables + z * max_pages_, the sliding ones from kMaxLanes * max_pages_ on).
+  struct LaneIo {
+    int32_t pos[kMaxLanes];                    // the lanes' positions (their anchors')
+    int32_t pos_end[kMaxLanes];                // after the step's rows (the logit bias's position)
+    int32_t dpos[kMaxLanes];                   // the drafted lanes' positions (in their order)
+    int32_t lfirst[kMaxLanes + 1];             // lane z's rows lfirst[z] .. lfirst[z + 1] - 1
+    int32_t rlane[glimmer::kGemvLaneRows];     // a row's lane
+    int32_t lgroup[glimmer::kGemvLaneRows];    // the attention groups' first rows
+    int32_t vids[glimmer::kGemvLaneRows];      // the verify rows' ids (the anchors; the drafts copied in after)
+    int32_t bids[glimmer::kGemvLaneRows];      // the drafter's blocks (anchor, mask x 15 per drafted lane)
+    uint64_t keys[glimmer::kGemvLaneRows];     // the draw keys of the verify rows
+    int32_t* tables() { return reinterpret_cast<int32_t*>(this + 1); }
+  };
+  size_t lio_bytes_ = 0;
+  LaneIo* lio_host_ = nullptr;
+  LaneIo* lio_dev_ = nullptr;
+  int32_t* ldraft_ = nullptr;    // device [kMaxLanes * 16]: the drafter's output (its blocks' rows)
+  int32_t* ltok_ = nullptr;      // device [kMaxLanes * 16]: the target's tokens of the verify rows
+  int32_t* lmap_ = nullptr;      // device [kMaxLanes * kLaneSlot]: the drafter's context row map (identity)
+  int32_t* lkept_ = nullptr;     // device [kMaxLanes]: rows kept per lane
+  uint64_t* lrng_ = nullptr;     // device [kMaxLanes][2]
+  SpecTree* ltrees_ = nullptr;   // device [kMaxLanes]
+  int draft_lanes_ = 1;          // lanes of 16 rows a drafter call takes (its batch row budget)
+  int lane_rows_ = 24;           // a batched step's verify rows, shared by its drafted lanes (GLIMMER_LANE_ROWS)
   bool draft_embed_norm_ = false;  // (A/B: GLIMMER_DRAFT_EMBED_NORM=1 feeds the normed embedding)
 };
 

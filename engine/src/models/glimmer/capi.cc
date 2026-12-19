@@ -135,7 +135,16 @@ int q27_bias_set(void* m, const int32_t* ids, const float* vals, int n, int eos_
 // draws are keyed by the seed and the token's position).
 int q27_spec_block(void* m) { return G(m)->spec_block(); }
 int q27_last_step_block(void* m) { return G(m)->last_step_block(); }
-int q27_max_lanes(void*) { return 1; }
+// Batched steps (GlimmerModel::spec_step_lanes): MAX_SEQS lanes (1: none).
+int q27_max_lanes(void* m) { return G(m)->max_lanes(); }
+int q27_spec_step_lanes(void* m, const int32_t* lanes, int n, int32_t* out, int32_t* counts) {
+  return guard([&] { G(m)->spec_step_lanes(lanes, n, out, counts); });
+}
+int q27_spec_draft_lanes(void* m, const int32_t* lanes, int n, int32_t* chain) {
+  return guard([&] { G(m)->spec_draft_lanes(lanes, n, chain); });
+}
+int q27_last_lane_block(void* m, int z) { return G(m)->last_lane_block(z); }
+int q27_last_lane_draft(void* m, int z) { return G(m)->last_lane_block(z); }
 
 int q27_spec_begin(void* m, const int32_t* ids, int n, float temperature, int top_k, float top_p, uint64_t seed,
                    float uniform, int max_new, float min_p, float presence, float frequency, int logprobs,

@@ -25,8 +25,10 @@ struct Fp4Rows {
 void dequant_fp4_rows(const Fp4Rows& m, int r0, int n, bf16* out, cudaStream_t s);
 
 // The same product without the BF16 copy (decode): out[t][r] (rows ldo floats apart) = global * x[t] . row r, x [T][K]
-// BF16, T <= kGemvMaxRows.
+// BF16, T <= kGemvMaxRows (a decode step), up to kGemvLaneRows for a batched step: the rows in chunks of 16, each
+// row's arithmetic the same whatever T (a weight row read from DRAM once).
 constexpr int kGemvMaxRows = 16;
+constexpr int kGemvLaneRows = kMaxLanes * 16;
 void gemv_fp4_bf16(const Fp4Rows& m, const bf16* x, int T, float* out, int ldo, cudaStream_t s);
 
 // x[t] = rms(bf16(dequant(embed[ids[t]]))) (weightless, eps), rounded to BF16, as fp32 [T][hidden]; normed false:
@@ -44,12 +46,19 @@ void post_norm_add(float* x, const float* y, const bf16* w, int T, cudaStream_t 
 // A layer's KV cache: pages of kPageTokens tokens x kKvHeads rows (bf16 / e4m3 values of kHeadDim, or NVFP4 rows
 // of kHeadDim / 2 code bytes + kHeadDim / 16 scales), K and V in separate planes; the page table maps a position's
 // page (pos / kPageTokens) to its physical page.
+// Batched steps (lanes): rows of several sequences packed, lane z in rows lfirst[z] .. lfirst[z + 1] - 1 (device
+// [n + 1]), row t's lane rlane[t]; row t is at position pos_dev[z] + t - lfirst[z] and reads lane z's page table
+// pages + z * lane_stride. Attention runs groups of up to 4 rows of one lane: group g starts at row lgroup[g] (device
+// [ngroups]). rlane null: one sequence (rows at *pos_dev + t, the table pages).
 struct GKv {
   void* k = nullptr;
   void* v = nullptr;
   KvType type = KvType::BF16;
   const int32_t* pages = nullptr;
+  const int32_t *rlane = nullptr, *lfirst = nullptr, *lgroup = nullptr;
+  int lane_stride = 0, ngroups = 0;
 };
+constexpr int kAttnGroup = 4;  // query rows of an attention CTA
 
 // From the fused projection p [T][kQkvg] (q | k | v | gate, rows ldp floats apart) of the tokens at pos0 = *pos_dev
 // + t: q and k per head RMSNorm (weightless, kEps), q * kQkScale, RoPE (neox, kRopeTheta) when rope; q to q_out

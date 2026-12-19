@@ -208,7 +208,7 @@ SCHEMA = [
       "262,144; Qwen4-35B-A3B 1,048,576, past the VRAM with engine.kv_ram_gib)", lo=2048, hi=1048576),
     S("engine.max_tokens_fit", "MAX_TOKENS_FIT", "bool", True, "engine", "Lower max_tokens to what the KV pool holds "
       "(false: do not start instead)"),
-    S("engine.max_seqs", "MAX_SEQS", "int", {"qwen3_5": 8, QWEN4: 4, GLIMMER: 4}, "engine", "Requests the engine can run "
+    S("engine.max_seqs", "MAX_SEQS", "int", {"qwen3_5": 8, QWEN4: 4, GLIMMER: 8}, "engine", "Requests the engine can run "
       "at once; more wait (Qwen3.8-27B and Muse Glimmer 1..8, Qwen4-35B-A3B 1..32)", lo=1, hi=32),
     S("engine.vram_budget_gib", "VRAM_BUDGET_GIB", "float", None, "engine", "VRAM budget of the engine (only lowers the "
       "automatic one)", lo=4, auto="free VRAM minus server.wddm_margin_gib"),

@@ -122,7 +122,7 @@ def is_glimmer(weights):
 def default_max_seqs(weights):
     """MAX_SEQS when unset: 8, Qwen4-35B-A3B 4 (each request beyond the first has a parking area of about 87 MiB
     taken from the KV)."""
-    return 4 if is_qwen4(weights) or is_glimmer(weights) else 8
+    return 4 if is_qwen4(weights) else 8
 
 
 def max_seqs_cap(weights):

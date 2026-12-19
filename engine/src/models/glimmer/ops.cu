@@ -175,7 +175,12 @@ __global__ void __launch_bounds__(kD) qk_prep_kernel(const float* p, int ldp, co
   __shared__ float cs[kD];  // cos | sin of the 64 frequencies at this position
   __shared__ float xs[kD];
   const int t = blockIdx.x, d = threadIdx.x;
-  const int pos = *pos_dev + t;
+  const int32_t* pages = kv.pages;
+  int pos = *pos_dev + t;
+  if (kv.rlane) {
+    const int z = kv.rlane[t];
+    pages += int64_t(z) * kv.lane_stride, pos = pos_dev[z] + t - kv.lfirst[z];
+  }
   if (rope && d < kD / 2) {
     const double inv = pow(double(M::kRopeTheta), -double(2 * d) / kD);
     const double f = double(pos) * inv;
@@ -202,9 +207,9 @@ __global__ void __launch_bounds__(kD) qk_prep_kernel(const float* p, int ldp, co
     if (h < M::kHeads) {
       q_out[(int64_t(t) * M::kHeads + h) * kD + d] = bf16r(x);
     } else if (h < M::kHeads + M::kKvHeads) {
-      kv_store(kv.k, kv.type, kv_slot(kv.pages, pos, h - M::kHeads), x, d);
+      kv_store(kv.k, kv.type, kv_slot(pages, pos, h - M::kHeads), x, d);
     } else {
-      kv_store(kv.v, kv.type, kv_slot(kv.pages, pos, h - M::kHeads - M::kKvHeads), x, d);
+      kv_store(kv.v, kv.type, kv_slot(pages, pos, h - M::kHeads - M::kKvHeads), x, d);
     }
   }
 }
@@ -215,7 +220,7 @@ __global__ void __launch_bounds__(kD) qk_prep_kernel(const float* p, int ldp, co
 // head). Keys in tiles of 32 through shared memory (fp32); a quad of threads owns a row: scores of 8 keys each,
 // online softmax over the quad, then 32 of the row's 128 output dims (d = lane % 4 + 4 i).
 
-constexpr int kAQ = 4;
+constexpr int kAQ = kAttnGroup;
 constexpr int kARows = kAQ * M::kGqa;  // 64
 constexpr int kAK = 32;
 constexpr int kAThreads = 256;
@@ -229,9 +234,15 @@ __global__ void __launch_bounds__(kAThreads) attention_kernel(const float* q, co
   float* sK = sQ + kARows * kQPad;
   float* sV = sK + kAK * kKPad;
   float* sP = sV + kAK * kD;
-  const int g = blockIdx.x, t0 = blockIdx.y * kAQ, tid = threadIdx.x;
-  const int nq = min(kAQ, T - t0);
-  const int pos0 = *pos_dev;
+  const int g = blockIdx.x, tid = threadIdx.x;
+  // (pos0 + t: row t's position; a batched step's group is rows of one lane)
+  int t0 = blockIdx.y * kAQ, nq = min(kAQ, T - t0), pos0 = *pos_dev;
+  const int32_t* pages = kv.pages;
+  if (kv.rlane) {
+    t0 = kv.lgroup[blockIdx.y];
+    const int z = kv.rlane[t0];
+    nq = min(kAQ, kv.lfirst[z + 1] - t0), pos0 = pos_dev[z] - kv.lfirst[z], pages += int64_t(z) * kv.lane_stride;
+  }
   for (int i = tid; i < kARows * kD; i += kAThreads) {
     const int r = i / kD, d = i % kD, tq = r / M::kGqa, h = g * M::kGqa + r % M::kGqa;
     sQ[r * kQPad + d] = tq < nq ? q[(int64_t(t0 + tq) * M::kHeads + h) * kD + d] : 0.f;
@@ -253,7 +264,7 @@ __global__ void __launch_bounds__(kAThreads) attention_kernel(const float* q, co
       const int kpos = k0 + lk;
       float kx[16], vx[16];
       if (kpos >= kmin && kpos <= khi) {
-        const int64_t slot = kv_slot(kv.pages, kpos, g);
+        const int64_t slot = kv_slot(pages, kpos, g);
         kv_load16(kv.k, kv.type, slot, ld, kx);
         kv_load16(kv.v, kv.type, slot, ld, vx);
       } else {
@@ -363,15 +374,11 @@ __global__ void silu_quant_kernel(const G* gu, int T, float ag, float au, float 
 }
 
 
-// W4A16 GEMV (decode): out[t][r] = global * sum_k x[t][k] * w[r][k], a warp per weight row, each lane 32 values (two
-// scale blocks) per step; the T activation rows (BF16) are read from L1 / L2.
+// W4A16 GEMV: TM activation rows (T live) against weight row r, a warp; each lane 32 values (two scale blocks) per
+// step, the rows (BF16) from L1 / L2.
 template <int TM>
-__global__ void __launch_bounds__(256) gemv_fp4_kernel(const uint8_t* w, const uint8_t* sf, float global, int rows, int K,
-                                                       const bf16* x, int T, float* out, int ldo) {
-  const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
-  if (r >= rows) return;
-  const uint8_t* wr = w + int64_t(r) * K / 2;
-  const uint8_t* sr = sf + int64_t(r) * K / 16;
+__device__ __forceinline__ void gemv_rows(const uint8_t* wr, const uint8_t* sr, float global, int r, int K,
+                                          const bf16* x, int T, float* out, int ldo, int lane) {
   float acc[TM];
 #pragma unroll
   for (int t = 0; t < TM; t++) acc[t] = 0.f;
@@ -400,6 +407,20 @@ __global__ void __launch_bounds__(256) gemv_fp4_kernel(const uint8_t* w, const u
     if (lane == 0 && t < T) out[int64_t(t) * ldo + r] = a * global;
   }
 }
+
+// W4A16 GEMV (decode, and a batched step's rows in chunks of TM): out[t][r] = global * sum_k x[t][k] * w[r][k], a warp per weight row, each lane 32 values (two
+// scale blocks) per step; the T activation rows (BF16) are read from L1 / L2.
+template <int TM>
+__global__ void __launch_bounds__(256) gemv_fp4_kernel(const uint8_t* w, const uint8_t* sf, float global, int rows, int K,
+                                                       const bf16* x, int T, float* out, int ldo) {
+  const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+  if (r >= rows) return;
+  const uint8_t* wr = w + int64_t(r) * K / 2;
+  const uint8_t* sr = sf + int64_t(r) * K / 16;
+  for (int c0 = 0; c0 < T; c0 += TM, x += int64_t(TM) * K, out += int64_t(TM) * ldo)  // (chunks: from L1 / L2)
+    gemv_rows<TM>(wr, sr, global, r, K, x, min(TM, T - c0), out, ldo, lane);
+}
+
 
 // stage [plane][n][page_bytes] <-> page pages[j] of each plane (to_stage: from the pages).
 __global__ void copy_pages_kernel(char* const* planes, const int32_t* pages, size_t page_bytes, char* stage, int n,
@@ -431,7 +452,7 @@ void dequant_fp4_rows(const Fp4Rows& m, int r0, int n, bf16* out, cudaStream_t s
 }
 
 void gemv_fp4_bf16(const Fp4Rows& m, const bf16* x, int T, float* out, int ldo, cudaStream_t s) {
-  Q27_CHECK(T >= 1 && T <= kGemvMaxRows && m.K % 32 == 0, "gemv_fp4_bf16: 1..16 rows, K a multiple of 32");
+  Q27_CHECK(T >= 1 && T <= kGemvLaneRows && m.K % 32 == 0, "gemv_fp4_bf16: 1..128 rows, K a multiple of 32");
   const dim3 grid(unsigned((m.rows + 7) / 8));
   if (T == 1)
     gemv_fp4_kernel<1><<<grid, 256, 0, s>>>(m.w, m.sf, m.global, m.rows, m.K, x, T, out, ldo);
@@ -490,8 +511,8 @@ void attention(const float* q, const float* gate, int ldg, int T, const int32_t*
     Q27_CUDA(cudaFuncSetAttribute(attention_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kASmem)));
     attr = true;
   }
-  attention_kernel<<<dim3(M::kKvHeads, (T + kAQ - 1) / kAQ), kAThreads, kASmem, s>>>(q, gate, ldg, T, pos_dev, window,
-                                                                                      kv, out);
+  const int groups = kv.rlane ? kv.ngroups : (T + kAQ - 1) / kAQ;
+  attention_kernel<<<dim3(M::kKvHeads, groups), kAThreads, kASmem, s>>>(q, gate, ldg, T, pos_dev, window, kv, out);
   Q27_CUDA(cudaGetLastError());
 }
 

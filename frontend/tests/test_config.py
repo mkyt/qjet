@@ -235,7 +235,7 @@ def test_schema_defaults_are_the_codes():
 
     assert server.DEFAULTS["temperature"] == 1.0 and server.DEFAULTS["top_p"] == 0.95 and server.DEFAULTS["top_k"] == 20
     assert config.BY_KEY["engine.max_seqs"].default == {"qwen3_5": launch.default_max_seqs("gdnfp4"), "qwen4_moe": 4,
-                                                        "muse_glimmer": 4}
+                                                        "muse_glimmer": 8}
     assert config.BY_KEY["engine.kv_dtype"].default["qwen3_5"] == launch.default_kv_dtype("gdnfp4")
     assert config.BY_KEY["engine.max_tokens"].default == launch.MAX_CONTEXT
     assert config.BY_KEY["engine.max_tokens"].hi == launch.QWEN4_MAX_CONTEXT

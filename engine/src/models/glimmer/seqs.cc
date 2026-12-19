@@ -67,22 +67,27 @@ int GlimmerModel::alloc_page(bool global) {
   }
 }
 
-void GlimmerModel::ensure_pages(int end) {
+int GlimmerModel::add_pages(Seq& s, int end) {
   const int last = (end - 1) / kPageTokens;
   Q27_CHECK(last < max_pages_, "sequence longer than max_tokens");
   int changed = max_pages_;
   for (int lp = 0; lp <= last; lp++) {
-    if (seq_.gp[lp]) continue;
+    if (s.gp[lp]) continue;
     const int p = alloc_page(true);
     if (p < 0) throw KvFull("glimmer: the KV pool is out of pages (global layers)");
-    seq_.gp[lp] = p, changed = std::min(changed, lp);
+    s.gp[lp] = p, changed = std::min(changed, lp);
   }
-  for (int lp = window_page0(seq_.pos); lp <= last; lp++) {
-    if (seq_.sp[lp]) continue;
+  for (int lp = window_page0(s.pos); lp <= last; lp++) {
+    if (s.sp[lp]) continue;
     const int p = alloc_page(false);
     if (p < 0) throw KvFull("glimmer: the KV pool is out of pages (sliding layers)");
-    seq_.sp[lp] = p, changed = std::min(changed, lp);
+    s.sp[lp] = p, changed = std::min(changed, lp);
   }
+  return changed;
+}
+
+void GlimmerModel::ensure_pages(int end) {
+  const int changed = add_pages(seq_, end);
   if (changed < max_pages_) upload_tables(changed);
 }
 

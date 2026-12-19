@@ -495,7 +495,7 @@ void Draft::propose_lanes(const DraftLanes& lanes, const int32_t* block_ids, con
   for (int z = 0; z < lanes.n; z++) Q27_CHECK(lanes.lr.rows(z) == kBlock, "draft propose_lanes: DFlash2 blocks of 8");
   const int T = kBlock * lanes.n;
   const ActOut ao = act();
-  embed_gather(embed, block_ids, T, kHidden, x_, s);
+  if (embed) embed_gather(embed, block_ids, T, kHidden, x_, s);  // (null: the caller wrote x_rows())
   draft_norm(x_, layers_[0].in_norm, T, h_, ao, nullptr, s);
   for (int l = 0; l < kLayers; l++) {
     const auto& L = layers_[l];
