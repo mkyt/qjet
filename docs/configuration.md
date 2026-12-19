@@ -18,7 +18,7 @@ profile is shared as its file ([Sharing a profile](#sharing-a-profile)).
 | `qwen3.8-27b-gguf` | Qwen3.8-27B from unsloth's GGUF `UD-Q4_K_XL` ([GGUF files](#gguf-files)) |
 | `qwen4-35b` | Qwen4-35B-A3B from unsloth's GGUF `UD-Q4_K_XL`, DFlash 2, 262K context, 4 requests at once ([Qwen4-35B-A3B](#qwen4-35b-a3b)) |
 | `qwen4-35b-1m` | Qwen4-35B-A3B as `qwen4-35b`, with the 1,048,576-token context: 12 GiB of the KV and 3 GiB of experts in pinned host RAM |
-| `muse-glimmer-30b` | Muse Glimmer 1.5 30B NVFP4 (`WEIGHTS=glimmer`, meta-models' checkpoint), BF16 KV, 262K context, 4 requests at once; no speculative decoding or images yet |
+| `muse-glimmer-30b` | Muse Glimmer 1.5 30B NVFP4 (`WEIGHTS=glimmer`, meta-models' checkpoint), BF16 KV, 262K context, 4 requests at once, speculative decoding with its DFlash 2 drafter; no images yet |
 
 - **The file**: `QJET_CONFIG`, by default `config/qjet.toml` (Docker mounts `config/` at `/config`; the Windows
   package: `qjet.toml` next to the program), with the global settings and the profile to use. Start from
@@ -144,7 +144,7 @@ The tables of a profile's file (`[model]` and so on; the top level has `descript
 | Key | Variable | Models | Default | Takes effect | Meaning |
 | --- | --- | --- | --- | --- | --- |
 | `weights` | `WEIGHTS` | both | `"gdnfp4"` | engine restart | `gdnfp4`: GDN projections in NVFP4, attention projections FP8 ([juzbox/Qwen3.8-27B-NVFP4-GDN](https://huggingface.co/juzbox/Qwen3.8-27B-NVFP4-GDN), pinned revision, `scripts/download-weights.sh`; PQ-14). `nvidia`: NVIDIA's checkpoint as is (GDN / attention projections FP8). A GGUF, named as llama.cpp's `-hf` names it: `ORG/NAME:QUANT` or `ORG/NAME@REVISION:QUANT` (e.g. `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL`), or a `.gguf` file; everything from it, llama.cpp's blocks as they are, the tokenizer and chat template from its header and the vision tower from the repository's `mmproj-BF16.gguf` (see [GGUF files](#gguf-files); `scripts/download_weights.py --weights ORG/NAME:QUANT` fetches both). unsloth's `UD-Q4_K_XL` (17.7 GB) is closer to the BF16 original than gdnfp4 (golden KL 0.0071 against 0.043) but slower: prefill about 0.35 times, decode about 0.85 times. `quasar`: the QUASAR-QAT checkpoint, every projection NVFP4, weaker at parallel tool calls (`scripts/download-weights.sh --quasar`; its BF16 `lm_head` is replaced by NVIDIA's NVFP4 one through `Q27_LM_HEAD_CKPT`). Or another NVFP4 checkpoint of Qwen3.8-27B on the Hugging Face Hub, e.g. a fine-tune: `ORG/NAME` (its main branch) or `ORG/NAME@REVISION`, downloaded with `scripts/download_weights.py --weights ORG/NAME` (which first checks that the engine takes it) or `scripts/download-weights.sh --repo ORG/NAME` (see [Other checkpoints](#other-checkpoints)). A GGUF of Qwen4-35B-A3B, named the same way, e.g. `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` (both files, the n-gram table in pinned host memory: 11.5 GB of RAM), with RadixArk's DFlash 2 drafter (`libqwen4.so`; see [Qwen4-35B-A3B](#qwen4-35b-a3b)). Or a model directory inside the container. From Python: `qwen27b.weights.engine_target(...)`; scripts take `--weights` |
-| `spec` | `SPEC` | both | dspine (dflash2 when only DFlash2 is downloaded) | engine restart | `dspine` (speculative decoding with the DSpine draft, `tencent/Qwen3.8-27B-DSpine-b16`: blocks of up to 16, adaptive width), `dflash2` (the DFlash2 draft, blocks of 8) or `none`. Unset with only DFlash2 downloaded (a checkout from before DSpine became the default), the server uses DFlash2 and logs a warning; `scripts/download-weights.sh` gets DSpine |
+| `spec` | `SPEC` | both | dspine (dflash2 when only DFlash2 is downloaded); Muse Glimmer: dflash2 when its drafter is downloaded, else none | engine restart | `dspine` (speculative decoding with the DSpine draft, `tencent/Qwen3.8-27B-DSpine-b16`: blocks of up to 16, adaptive width), `dflash2` (the DFlash2 draft, blocks of 8) or `none`. Unset with only DFlash2 downloaded (a checkout from before DSpine became the default), the server uses DFlash2 and logs a warning; `scripts/download-weights.sh` gets DSpine |
 | `drafter` | `QWEN4_SPEC` | Qwen4-35B-A3B | dflash:7 | engine restart | the drafter of the speculative steps (`spec_begin` / `spec_step`; `dflash:D` with D 1..7, `mtp:D`, `none` for plain steps). Default: `dflash:7` when the DFlash 2 drafter is loaded, else `mtp:3`. `Engine.spec_set_drafter` changes it at run time; the server loads only the drafter it names. Measured (greedy, 512 tokens): DFlash 2 D 7 suits structured output and code (1,013 / 806 tok/s), D 3 conversation (503), MTP D 2 prose (406 English, 309 Japanese) |
 | `vision` | `VISION` | both | Qwen3.8-27B `"host"`; Qwen4-35B-A3B `"host"`; Muse Glimmer 1.5 30B `"off"` | engine restart | Image input. `host`: the vision tower's BF16 weights (0.86 GiB) stay in pinned host memory and are streamed to the GPU one layer ahead of the computation; the KV pool loses 192 tokens, small images take +13 ms (the copy is about 20 ms), 1024x1024 and larger +1–4 ms; output identical to `bf16`. `fp8`: E4M3 weights with per-row scales on the GPU, widened per layer (0.43 GiB; embedding error about 3x that of `bf16`, answers can change). `bf16`: BF16 weights on the GPU (fastest, 0.86 GiB). `off`: requests with images get HTTP 400 (the engine library's default). Activations and the weight staging (90 MiB) share the prefill's buffers |
 | `mmproj` | `QJET_MMPROJ` | both (GGUF weights) | mmproj-BF16.gguf of the GGUF's repository | engine restart | A GGUF of either model: the mmproj GGUF of the vision tower (images and videos; `VISION`), BF16. Default: the first `mmproj*.gguf` by name next to the model GGUF or in its parent directory (unsloth's `mmproj-BF16.gguf` at the repository's root) |
@@ -712,20 +712,29 @@ Muse Glimmer 1.5 30B (meta-models' NVFP4 checkpoint, 15.7 GB on the GPU) has its
 (`libglimmer.so`): `WEIGHTS=glimmer` (or the profile `muse-glimmer-30b`) serves the tested revision.
 
 ```bash
-scripts/download-weights.sh --weights meta-models/Muse-Glimmer-1.5-30B-NVFP4   # into ./hf
+scripts/download-weights.sh --weights glimmer   # the checkpoint and its DFlash 2 drafter, into ./hf
 QJET_PROFILE=muse-glimmer-30b docker compose up -d serve
 ```
 
 Of its 52 layers, 13 attend to the whole context (their KV is the paged pool the prefix cache shares, `KV_DTYPE`) and
 39 to the last 2,048 tokens (BF16, only that window per request), so the KV is about 13 KiB per token with BF16: the
 whole 262K context with 4 requests at once on a 32 GB card. A prefix-cache checkpoint keeps its global KV pages in the
-pool and copies the sliding window (80 MiB) to pinned host memory (`STATE_HOST_CACHE`).
+pool and copies the sliding window (80 MiB) and the drafter's context (40 MiB) to pinned host memory
+(`STATE_HOST_CACHE`).
+Speculative decoding (`SPEC`, on when the drafter is downloaded) uses meta-models' DFlash 2 drafter
+(`Muse-Glimmer-1.5-30B-NVFP4-assistant`, 5 layers, NVFP4 W4A16, 1.8 GB): each step drafts 15 tokens in one pass over
+the drafter's context (the target's layers 1, 13, 25, 37 and 49 of the last 2,048 positions) and the target verifies
+them in one forward of 16 rows; every row's token is drawn with its position's key, so the output is the same as
+without the drafter (greedy and sampled). One request, in-process, 256 tokens (RTX 5090 at 400 W): 3.5–7.7 tokens per
+step greedy and 2.8–5.3 at temperature 1.0 (Japanese prose, English story, Python, arithmetic, C++ with Japanese
+comments), 88–195 tokens/s greedy against 25 without the drafter. Requests with grammar masks, logprobs, logit bias or
+penalties decode one token per step.
 The chat API takes the model's message format: the reasoning (`reasoning_content`), text for the user, and tool calls
 (`<atem:function_calls>`, one per message, parallel calls as consecutive messages); `reasoning_effort` is `low`,
 `medium`, `high` or `xhigh` (the template's default). The template has no thinking switch: thinking off
 (`enable_thinking: false`, `reasoning_effort: "none"`) renders an empty reasoning message, so the model answers or calls
 a tool at once. The sampling defaults are the checkpoint's (temperature 1.0, top_p
-0.95, top_k 64). Not yet: speculative decoding (its DFlash 2 drafter), batched decode steps, images and video.
+0.95, top_k 64). Not yet: batched decode steps, images and video.
 
 ## Windows package
 
@@ -879,6 +888,9 @@ All default to the faster setting. Except those marked static, they can be switc
 | `QWEN4_MOE_GRP_MIN=16` | `libqwen4.so`: a decode or verify forward of at least this many rows runs the routed experts as grouped small tiles (up to 4 rows of one expert per CTA: each weight chunk decoded once for the tile, gate / up / SiLU / quantization fused) instead of one CTA per assignment. The same arithmetic per row: outputs identical |
 | `QWEN4_SH_GRP_MIN=8` | `libqwen4.so`: from this many rows the shared expert runs through the same grouped small tiles (tiles of 4 rows); `0`: never. Outputs identical |
 | `GLIMMER_GEMV=1` | `libglimmer.so`: decode forwards (up to 16 rows) multiply the W4A16 weights (attention projections, `lm_head`) as NVFP4 directly; `0`: dequantize them to BF16 and run the GEMM, as prefill does |
+| `GLIMMER_DRAFT_EMBED_NORM=0` | `libglimmer.so` with the drafter, for testing: `1` feeds the drafter's block the target's normed embedding rows instead of the raw ones. Raw: 3.5–7.7 tokens per step greedy on 5 prompts; normed 3.1–6.1 |
+| `GLIMMER_DRAFT_HEAD_SCALE=0.0625` | `libglimmer.so` with the drafter, for testing: the scale of the drafter's last hidden rows when they are quantized to NVFP4 for the candidate head (the target's `lm_head`) |
+| `GLIMMER_DRAFT_VOCAB=/path/ids.txt` | `libglimmer.so` with the drafter: a draft vocabulary (token ids one per line, a multiple of 128), as `Q27_DRAFT_VOCAB` for Qwen3.8-27B (which Glimmer ignores: its ids are Qwen's). Unset: the whole vocabulary but its last 64 reserved special tokens |
 | `QWEN4_DF_TRIM=1` | `libqwen4.so`: batched DFlash 2 drafts run only the rows of each block they verify (the anchor and the drafts kept; the drafter is causal, so the drafts are the same as a whole block's). `0`: whole blocks |
 | `QWEN4_MOE_VEC_MAX` | `libqwen4.so`, for testing: rows of a batched verify (several requests' DFlash 2 / MTP steps) up to which the routed experts run as decode steps do (default: every row the step can hold). Past it they run as the prefill's grouped GEMM, whose results depend on the row count, so a request's batched tokens may then differ from its tokens alone |
 | `QWEN4_MTP_VOCAB=/path/ids.txt` | `libqwen4.so` with a drafter (`Engine(..., draft=...)`, comma-separated: unsloth's `mtp-*.gguf` or its directory, the directory of RadixArk's `Qwen4-35B-A3B-Dflash2`): the draft vocabulary of the MTP drafts and of the DFlash 2 candidates, token ids one per line (`tools/draft_vocab.py`); the drafts score only these rows of the lm_head (a draft outside it just gets rejected). `engine/python` sets `bench/draft-vocab/vocab-64k.txt` when unset; `none` for the full vocabulary |

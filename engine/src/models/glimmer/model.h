@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 
+#include "../qwen38_27b/draft.h"  // (the DFlash2 drafter, built with Glimmer's dimensions)
 #include "glimmer.h"
 #include "memory.h"
 #include "ops.h"
@@ -36,6 +37,7 @@ class GlimmerModel {
     int checkpoint_interval = 8192;
     int kv_pool_tokens = 0;     // the global pool (KV_POOL_TOKENS; 0: what the VRAM budget leaves)
     bool fit_max_tokens = false;  // lower max_tokens to what the global pool holds instead of failing (MAX_TOKENS_FIT)
+    std::string draft_dir;      // the DFlash2 drafter's checkpoint (empty: no speculative decoding)
   };
   explicit GlimmerModel(const Options& opt);
   ~GlimmerModel();
@@ -103,6 +105,19 @@ class GlimmerModel {
   void cache_stats(int64_t* out) const;
   std::string memory_report() const;
   void configure();  // re-reads the experiment switches (GLIMMER_GEMV)
+
+  // Speculative decoding with the DFlash2 drafter (a chain of up to 15 drafts verified in one forward of 16 rows).
+  // spec_begin runs ids and returns the first token (as forward_sample); each spec_step returns the next tokens (the
+  // accepted drafts and the target's own token after them, 1..16; the tokens are the ones forward_sample would draw:
+  // every row is drawn by its position's key). until: a token that ends a step as its last one; max_new: the tokens
+  // to output at most (0: no limit). Steps with grammar masks, penalties, logit bias or logprobs decode one token.
+  bool has_draft() const { return bool(draft_); }
+  int32_t spec_begin(const int32_t* ids, int n, const Sampling& smp, int max_new, int until, bool ignore_eos);
+  int spec_step(int32_t* out);
+  void spec_draft(int32_t* chain);  // a masked step's verify tokens: the last token (no drafts)
+  void spec_set_masked(int area);   // grammar masks from the sequence's next step on (-1: the running one)
+  int spec_block() const { return draft_ ? kSpecBlock : 1; }
+  int last_step_block() const { return last_block_; }
   void device_memory(int64_t* out) const;  // free now, total, free at the start, budget
 
  private:
@@ -113,10 +128,16 @@ class GlimmerModel {
     std::vector<int32_t> ids;
     std::vector<int32_t> gp, sp;
     std::vector<int32_t> plan;  // checkpoint positions of the running prefill (ascending)
+    // Speculative decoding (spec_begin): the last token (not yet run), the tokens left, the step's end token.
+    int32_t last = -1;
+    int left = 0, until = -1;
+    bool ignore_eos = false;
+    Sampling smp;
   };
   struct Area {
     bool used = false;
     Seq seq;
+    size_t ring = 0;  // act_ offset of the parked sequence's drafter context ring (K then V)
   };
   struct Ckpt {
     std::vector<int32_t> ids;  // the tokens [0, pos)
@@ -145,7 +166,7 @@ class GlimmerModel {
   void window_copy(const std::vector<int32_t>& sp, int sp0, int n, char* slot, bool to_slot);
   int chunk_cut(int T) const;  // a chunk's length from seq_.pos: up to the next planned checkpoint
   void run(const int32_t* ids, int T);  // one forward chunk at seq_.pos (checkpoint when the plan says so)
-  void save_checkpoint(const Seq& s);
+  void save_checkpoint(const Seq& s, int area = -1);  // (area: s is parked there, with its drafter ring)
   bool evict_checkpoint();
   int take_slot();  // a free slot (allocating one if allowed), -1: none
   void park_rows(int a);  // exchanges the running sequence's penalty counts / bias with area a's
@@ -153,6 +174,9 @@ class GlimmerModel {
   void set_pos_dev();     // pos_dev_ = seq_.pos
   void sync() const;
   int ckpt_pages() const;  // global pages only checkpoints hold
+  void draft_ctx(int rows, int pos_add);  // the drafter's context of rows of cap_ (positions pos_dev_ + pos_add ..)
+  void ring_copy(int a, int dir);                  // drafter ring -> area a's (dir 0), back (1), exchanged (2)
+  void ring_slot(char* slot, bool to_slot, int area = -1);  // drafter ring (or area's) <-> a checkpoint's slot
 
   Options opt_;
   std::unique_ptr<SafeTensors> ckpt_;
@@ -211,6 +235,24 @@ class GlimmerModel {
   void* skinny_ws_ = nullptr;
   int32_t* topk_ids_ = nullptr;
   float* topk_logp_ = nullptr;
+
+  // The drafter.
+  std::unique_ptr<Draft> draft_;
+  Pool host_{"host", true};      // (DSpine's codebook: unused)
+  bf16* cap_ = nullptr;          // context features of a chunk [prefill_chunk][5 x hidden]
+  uint8_t* lm_sfz_ = nullptr;    // the lm_head's block scales swizzled (the drafter's candidates, skinny_fp4)
+  float lm_in_scale_ = 0.0625f;  // the candidates' activation scale (GLIMMER_DRAFT_HEAD_SCALE)
+  int32_t* vids_ = nullptr;      // device [kSpecBlock]: the verify block (anchor, drafts)
+  int32_t* bids_ = nullptr;      // device [kSpecBlock]: the drafter's block (anchor, mask x 15)
+  uint64_t* vkeys_ = nullptr;    // device [kSpecBlock]: the draw keys of the verify rows
+  int32_t* vtok_ = nullptr;      // device [kSpecBlock]: the target's tokens of the verify rows
+  uint64_t* rng_ = nullptr;      // device [2] (the selector's; greedy walks)
+  SpecTree* tree_ = nullptr;
+  int32_t* src_ = nullptr;
+  int32_t* io_ = nullptr;        // pinned [64]
+  size_t ring_bytes_ = 0;        // the drafter's ring (K and V of every layer)
+  int last_block_ = 1;
+  bool draft_embed_norm_ = false;  // (A/B: GLIMMER_DRAFT_EMBED_NORM=1 feeds the normed embedding)
 };
 
 }  // namespace q27

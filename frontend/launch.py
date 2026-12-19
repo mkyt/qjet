@@ -13,7 +13,7 @@ import multiprocessing as mp
 import os
 import threading
 
-from qwen27b.paths import (DFLASH2, DRAFTS, DSPINE, WEIGHT_VARIANTS, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem,
+from qwen27b.paths import (DFLASH2, DRAFTS, DSPINE, GLIMMER_DFLASH2, WEIGHT_VARIANTS, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem,
                            model_type, qwen4_spec_drafts, snapshot, unreadable_repos)
 from tokenizer import fingerprint
 
@@ -137,8 +137,11 @@ def default_kv_dtype(weights):
 
 
 def default_spec_of(weights):
-    """SPEC when unset for weights: Qwen4-35B-A3B dflash2, Muse Glimmer none (no drafter yet), else default_spec()."""
-    return "dflash2" if is_qwen4(weights) else "none" if is_glimmer(weights) else default_spec()
+    """SPEC when unset for weights: Qwen4-35B-A3B dflash2, Muse Glimmer dflash2 when its drafter is downloaded (else
+    none), else default_spec()."""
+    if is_glimmer(weights):
+        return "dflash2" if downloaded(GLIMMER_DFLASH2) else "none"
+    return "dflash2" if is_qwen4(weights) else default_spec()
 
 
 def env_settings():
@@ -288,6 +291,8 @@ class Launch:
         fam = family(s["weights"])
         qwen4 = fam == "qwen4_moe"
         draft = snapshot(*DRAFTS[s["spec"]]) if s["spec"] in DRAFTS and fam == "qwen3_5" else None
+        if fam == "muse_glimmer" and s["spec"] != "none":  # (its one drafter, DFlash 2, for any spec but none)
+            draft = snapshot(*GLIMMER_DFLASH2)
         eos = json.loads((path / "generation_config.json").read_text(encoding="utf-8"))["eos_token_id"]
         eos = eos if isinstance(eos, list) else [eos]
         gg = gguf_path(s["weights"])

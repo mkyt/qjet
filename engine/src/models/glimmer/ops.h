@@ -29,8 +29,11 @@ void dequant_fp4_rows(const Fp4Rows& m, int r0, int n, bf16* out, cudaStream_t s
 constexpr int kGemvMaxRows = 16;
 void gemv_fp4_bf16(const Fp4Rows& m, const bf16* x, int T, float* out, int ldo, cudaStream_t s);
 
-// x[t] = rms(bf16(dequant(embed[ids[t]]))) (weightless, eps), rounded to BF16, as fp32 [T][hidden].
-void embed_fp4(const Fp4Rows& table, const int32_t* ids, int T, float* x, cudaStream_t s);
+// x[t] = rms(bf16(dequant(embed[ids[t]]))) (weightless, eps), rounded to BF16, as fp32 [T][hidden]; normed false:
+// the BF16 rows without the norm (the drafter's block input).
+void embed_fp4(const Fp4Rows& table, const int32_t* ids, int T, float* x, cudaStream_t s, bool normed = true);
+// out[t][0..D) = bf16(x[t]) (x [T][D] fp32, out rows ld apart): the drafter's context features.
+void rows_bf16(const float* x, int T, int D, bf16* out, int64_t ld, cudaStream_t s);
 
 // out[t] = bf16(x[t] / rms(x[t]) * (offset ? 1 + w : w)) ([T][hidden]; the input of the W4A16 projections).
 void norm_bf16(const float* x, const bf16* w, int T, float eps, bool offset, bf16* out, cudaStream_t s);

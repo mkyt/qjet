@@ -82,7 +82,8 @@ __global__ void dequant_rows_kernel(const uint8_t* w, const uint8_t* sf, int K, 
 
 __device__ __forceinline__ float bf16r(float x) { return __bfloat162float(__float2bfloat16(x)); }
 
-__global__ void embed_kernel(const uint8_t* w, const uint8_t* sf, float global, const int32_t* ids, float* x) {
+__global__ void embed_kernel(const uint8_t* w, const uint8_t* sf, float global, const int32_t* ids, float* x,
+                             bool normed) {
   const int t = blockIdx.x, kb = threadIdx.x;
   const int64_t row = ids[t];
   float v[16];
@@ -93,7 +94,7 @@ __global__ void embed_kernel(const uint8_t* w, const uint8_t* sf, float global, 
     v[j] = bf16r(v[j] * global);
     ss += v[j] * v[j];
   }
-  const float r = rsqrtf(block_sum(ss) / M::kHidden + M::kEps);
+  const float r = normed ? rsqrtf(block_sum(ss) / M::kHidden + M::kEps) : 1.f;
   float* o = x + int64_t(t) * M::kHidden + kb * 16;
 #pragma unroll
   for (int j = 0; j < 16; j++) o[j] = bf16r(v[j] * r);
@@ -445,9 +446,21 @@ void gemv_fp4_bf16(const Fp4Rows& m, const bf16* x, int T, float* out, int ldo, 
   Q27_CUDA(cudaGetLastError());
 }
 
-void embed_fp4(const Fp4Rows& table, const int32_t* ids, int T, float* x, cudaStream_t s) {
+void embed_fp4(const Fp4Rows& table, const int32_t* ids, int T, float* x, cudaStream_t s, bool normed) {
   if (T == 0) return;
-  embed_kernel<<<T, kRowThreads, 0, s>>>(table.w, table.sf, table.global, ids, x);
+  embed_kernel<<<T, kRowThreads, 0, s>>>(table.w, table.sf, table.global, ids, x, normed);
+  Q27_CUDA(cudaGetLastError());
+}
+
+__global__ void rows_bf16_kernel(const float* x, int D, bf16* out, int64_t ld) {
+  const float* r = x + int64_t(blockIdx.x) * D;
+  bf16* o = out + int64_t(blockIdx.x) * ld;
+  for (int c = threadIdx.x; c < D; c += blockDim.x) o[c] = __float2bfloat16(r[c]);
+}
+
+void rows_bf16(const float* x, int T, int D, bf16* out, int64_t ld, cudaStream_t s) {
+  if (T == 0) return;
+  rows_bf16_kernel<<<T, 256, 0, s>>>(x, D, out, ld);
   Q27_CUDA(cudaGetLastError());
 }
 

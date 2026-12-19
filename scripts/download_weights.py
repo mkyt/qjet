@@ -19,6 +19,8 @@ Q4_K_M, or its only model file). Before a download its header (a few MB) is chec
   - Qwen4-35B-A3B (qwen4exp): its two files (the second holds the n-gram table, IQ4_NL), the repository's mmproj GGUF
     (not with VISION=off), llama.cpp's MTP GGUF of the repository with QWEN4_SPEC=mtp:D, and the DFlash 2 drafter
     (paths.QWEN4_DFLASH2) unless SPEC=none.
+Muse Glimmer 1.5 30B (--weights glimmer or its repository): the checkpoint and its DFlash 2 drafter
+(paths.GLIMMER_DFLASH2; not with --no-draft).
 Either way the tokenizer, the chat template and the end-of-turn tokens come from the GGUF (Qwen's vocabulary).
 
 huggingface_hub under WSL with a 9p mount of a Windows drive leaves links (LX symlinks) that Windows programs cannot
@@ -347,7 +349,13 @@ def main():
     for opt, w in [("--weights", args.weights)] + [("--also", a) for a in args.also]:
         spec = ggufmeta.parse(w)
         main = opt == "--weights"
-        if w in VARIANT_PINS or w == "bf16":
+        if w == "glimmer" or (paths.hf_repo(w) or ("",))[0] == paths.GLIMMER[0]:
+            # Muse Glimmer 1.5 30B: the tested revision unless one is named, and its DFlash 2 drafter (not Qwen's)
+            rev = (paths.hf_repo(w) or (None, None))[1] if w != "glimmer" else None
+            add((paths.GLIMMER[0], rev or paths.GLIMMER[1], "check-main" if main else "check", None))
+            if main and not args.no_draft:
+                add((*paths.GLIMMER_DFLASH2, None, None))
+        elif w in VARIANT_PINS or w == "bf16":
             add(*[(pin[0], pin[1], None, pin[2] if len(pin) > 2 else None) for pin in VARIANT_PINS.get(w, [paths.BF16])])
             if main and not args.no_draft:
                 add(draft27)
@@ -389,7 +397,7 @@ def main():
         snap = base / "snapshots" / commit
         if check == "check" and "config.json" not in names and ggufmeta.model_files(names):
             check = "gguf"  # (ORG/NAME of a repository of GGUF files: llama.cpp's default file)
-        elif check == "check" and main and not args.no_draft:
+        elif check == "check" and main and not args.no_draft and repo != paths.GLIMMER[0]:
             add(draft27)
         gguf_ok = False
         if check == "gguf":

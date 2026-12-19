@@ -38,6 +38,12 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   vram_ = make_budget();
   ckpt_ = std::make_unique<SafeTensors>(opt_.model_dir);
   w_.plan(*ckpt_, dev_weights_);
+  size_t o_lmsf = 0;
+  if (!opt_.draft_dir.empty()) {  // (its weights and buffers in this model's pools)
+    draft_ = std::make_unique<Draft>(opt_.draft_dir, dev_weights_, act_, host_, std::max(opt_.prefill_chunk, kSpecBlock));
+    o_lmsf = dev_weights_.add("lm_head block scales, swizzled (the drafter's candidates)",
+                              size_t(sf_bytes(M::kVocab, M::kHidden / 16)));
+  }
   dev_weights_.commit();
   Q27_CUDA(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
   w_.load(s_);
@@ -78,6 +84,15 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
                o_mask = add("grammar masks", size_t(kMaskRows) * kMaskWords * 4), o_lp = add("logprobs", sizeof(Logprobs)),
                o_lpv = add("logprob scratch", kMaxTopLogprobs * 8), o_key = add("draw key", 8),
                o_smp = add("sampled", 4);
+  size_t o_cap = 0, o_vids = 0, o_bids = 0, o_vkeys = 0, o_vtok = 0, o_rng = 0, o_tree = 0, o_src = 0;
+  if (draft_) {
+    o_cap = add("drafter context features", size_t(R) * size_t(ddims::kCtxFeatures * M::kHidden) * 2);
+    o_vids = add("verify ids", kSpecBlock * 4), o_bids = add("draft block ids", kSpecBlock * 4);
+    o_vkeys = add("verify draw keys", kSpecBlock * 8), o_vtok = add("verify tokens", kSpecBlock * 4);
+    o_rng = add("selector rng", 16), o_tree = add("draft tree", sizeof(SpecTree)), o_src = add("draft source", 4);
+    ring_bytes_ = 2 * draft_->ring_layers_bytes();
+    for (auto& a : areas_) a.ring = add("parked drafter ring", ring_bytes_);
+  }
   act_.commit();
   gpt_ = act_.at<int32_t>(o_gpt), spt_ = gpt_ + max_pages_;
   pos_dev_ = act_.at<int32_t>(o_pos), ids_ = act_.at<int32_t>(o_ids);
@@ -93,6 +108,21 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   lp_dev_ = act_.at<Logprobs>(o_lp), lpv_ = act_.at<float>(o_lpv);
   lpi_ = reinterpret_cast<int32_t*>(lpv_ + kMaxTopLogprobs);
   skey_ = act_.at<uint64_t>(o_key), sampled_ = act_.at<int32_t>(o_smp);
+  if (draft_) {
+    cap_ = act_.at<bf16>(o_cap), vids_ = act_.at<int32_t>(o_vids), bids_ = act_.at<int32_t>(o_bids);
+    vkeys_ = act_.at<uint64_t>(o_vkeys), vtok_ = act_.at<int32_t>(o_vtok), rng_ = act_.at<uint64_t>(o_rng);
+    tree_ = act_.at<SpecTree>(o_tree), src_ = act_.at<int32_t>(o_src);
+    lm_sfz_ = dev_weights_.at<uint8_t>(o_lmsf);
+    if (host_.size()) host_.commit();
+    draft_->bind();
+    draft_->choice.tree = tree_, draft_->choice.src = src_;
+    draft_->load(s_);
+    Q27_CUDA(cudaMemsetAsync(lm_sfz_, 0, size_t(sf_bytes(M::kVocab, M::kHidden / 16)), s_));
+    swizzle_sf(w_.lm_head.sf, M::kVocab, M::kHidden / 16, lm_sfz_, s_);
+    Q27_CUDA(cudaMemsetAsync(rng_, 0, 16, s_));
+    draft_->reset(s_);
+    Q27_CUDA(cudaHostAlloc(&io_, 64 * 4, cudaHostAllocDefault));
+  }
   Q27_CUDA(cudaMemsetAsync(skinny_ws_, 0, kSkinnyWsBytes, s_));
   Q27_CUDA(cudaMemsetAsync(asf_, 0, size_t(sf_bytes(R128, M::kHidden / 16)), s_));
   Q27_CUDA(cudaMemsetAsync(msf_, 0, size_t(sf_bytes(R128, M::kInter / 16)), s_));
@@ -145,7 +175,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
 
   // The prefix cache: pinned slots of one sliding window each, allocated as needed.
   cache_on_ = opt_.state_cache_gib > 0;
-  slot_bytes_ = size_t(2 * M::kSwaLayers) * kWindowPages * spage_bytes_;
+  slot_bytes_ = size_t(2 * M::kSwaLayers) * kWindowPages * spage_bytes_ + ring_bytes_;  // (and the drafter's ring)
   max_slots_ = cache_on_ ? std::max(1, int(opt_.state_cache_gib * kGiB / double(slot_bytes_))) : 0;
   sync();
   seq_ = new_seq();
@@ -167,11 +197,15 @@ GlimmerModel::~GlimmerModel() {
   for (char* m : slot_mem_) cudaFreeHost(m);
   if (mask_host_) cudaFreeHost(mask_host_);
   if (lp_) cudaFreeHost(lp_);
+  if (io_) cudaFreeHost(io_);
 }
 
 void GlimmerModel::configure() {
   const char* e = getenv("GLIMMER_GEMV");  // (A/B: 0 = the dequantize + BF16 GEMM path in decode too)
   gemv_on_ = !(e && *e == '0');
+  if (const char* h = getenv("GLIMMER_DRAFT_HEAD_SCALE"); h && *h) lm_in_scale_ = float(atof(h));
+  const char* en = getenv("GLIMMER_DRAFT_EMBED_NORM");
+  draft_embed_norm_ = en && *en == '1';
 }
 
 void GlimmerModel::sync() const { Q27_CUDA(cudaStreamSynchronize(s_)); }
@@ -230,6 +264,10 @@ void GlimmerModel::chunk(int T, int last_layer) {
   for (int i = 0; i <= last_layer; i++) {
     attn(i, T);
     mlp(i, T);
+    if (draft_)  // (the drafter's context: the outputs of its target layers)
+      for (int f = 0; f < ddims::kCtxFeatures; f++)
+        if (ddims::kCtxLayers[f] == i)
+          rows_bf16(x_, T, M::kHidden, cap_ + size_t(f) * M::kHidden, int64_t(ddims::kCtxFeatures) * M::kHidden, s_);
   }
   add_pos(pos_dev_, T, s_);
 }
@@ -259,6 +297,7 @@ void GlimmerModel::run(const int32_t* ids, int T) {
   ensure_pages(seq_.pos + T);
   Q27_CUDA(cudaMemcpyAsync(ids_, ids, size_t(T) * 4, cudaMemcpyHostToDevice, s_));
   chunk(T);
+  if (draft_) draft_ctx(T, -T);
   seq_.pos += T;
   seq_.ids.insert(seq_.ids.end(), ids, ids + T);
   release_behind(seq_);

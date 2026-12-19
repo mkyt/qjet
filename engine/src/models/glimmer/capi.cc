@@ -29,15 +29,15 @@ double env_double(const char* name, double dflt) {
 extern "C" {
 
 // model_dir: the checkpoint directory; kv_type: the global layers' KvType code (0 BF16, 1 FP8, 2 NVFP4); draft_dir:
-// not yet supported (must be null / empty). From the environment: MAX_SEQS (1), STATE_HOST_CACHE (GiB, 0: no prefix
+// the DFlash2 drafter's checkpoint (null / empty: no speculative decoding). From the environment: MAX_SEQS (1), STATE_HOST_CACHE (GiB, 0: no prefix
 // cache), CHECKPOINT_INTERVAL (8192), KV_POOL_TOKENS (0: what the VRAM budget leaves), MAX_TOKENS_FIT.
 void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type, const char* draft_dir) {
   GlimmerModel* m = nullptr;
   guard([&] {
     Q27_CHECK(kv_type >= 0 && kv_type <= 2, "glimmer: KV type code 0..2");
-    Q27_CHECK(!draft_dir || !*draft_dir, "glimmer: no drafter support yet");
     GlimmerModel::Options o;
     o.model_dir = model_dir;
+    if (draft_dir) o.draft_dir = draft_dir;
     o.max_tokens = max_tokens > 0 ? max_tokens : 32768;
     o.prefill_chunk = prefill_chunk > 0 ? prefill_chunk : 2048;
     o.kv = KvType(kv_type);
@@ -131,10 +131,44 @@ int q27_bias_set(void* m, const int32_t* ids, const float* vals, int n, int eos_
   return guard([&] { G(m)->bias_set(ids, vals, n, eos_before); });
 }
 
-// No speculative steps yet: a single sequence's block is its one token, no batched steps.
-int q27_spec_block(void*) { return 1; }
-int q27_last_step_block(void*) { return 1; }
+// Speculative decoding (GlimmerModel::spec_*): one sequence's steps (no batched steps yet). uniform is unused (the
+// draws are keyed by the seed and the token's position).
+int q27_spec_block(void* m) { return G(m)->spec_block(); }
+int q27_last_step_block(void* m) { return G(m)->last_step_block(); }
 int q27_max_lanes(void*) { return 1; }
+
+int q27_spec_begin(void* m, const int32_t* ids, int n, float temperature, int top_k, float top_p, uint64_t seed,
+                   float uniform, int max_new, float min_p, float presence, float frequency, int logprobs,
+                   int32_t* out, int masked, int until, int biased, int ignore_eos) {
+  return guard([&] {
+    (void)uniform;
+    GlimmerModel::Sampling smp;
+    smp.temperature = temperature, smp.top_k = top_k, smp.top_p = top_p, smp.min_p = min_p;
+    smp.presence = presence, smp.frequency = frequency, smp.seed = seed, smp.logprobs = logprobs;
+    smp.masked = masked != 0, smp.biased = biased != 0;
+    *out = G(m)->spec_begin(ids, n, smp, max_new, until, ignore_eos != 0);
+  });
+}
+
+int q27_spec_draft(void* m, int32_t* chain) {
+  return guard([&] { G(m)->spec_draft(chain); });
+}
+
+// Grammar masks from the running (or a parked) sequence's next step on: its steps then decode one token each.
+int q27_spec_set_masked(void* m, int area) {
+  return guard([&] { G(m)->spec_set_masked(area); });
+}
+
+int q27_spec_step(void* m, int32_t* out) {
+  int n = -1;
+  if (int rc = guard([&] { n = G(m)->spec_step(out); }); rc != 0) return rc;
+  return n;
+}
+
+int q27_spec_step2(void* m, int32_t* out, int ahead) {
+  (void)ahead;  // (no step is launched ahead yet)
+  return q27_spec_step(m, out);
+}
 
 // Parking areas (MAX_SEQS - 1, GlimmerModel::seq_*) and the prefix cache (STATE_HOST_CACHE).
 int q27_park_slots(void* m) { return G(m)->park_slots(); }
@@ -196,7 +230,7 @@ int q27_configure(void* m) {
   return guard([&] { G(m)->configure(); });
 }
 
-int q27_has_draft(void*) { return 0; }
+int q27_has_draft(void* m) { return G(m)->has_draft() ? 1 : 0; }
 int q27_has_vision(void*) { return 0; }
 
 }  // extern "C"

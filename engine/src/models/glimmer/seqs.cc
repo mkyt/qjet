@@ -113,6 +113,25 @@ void GlimmerModel::window_copy(const std::vector<int32_t>& sp, int sp0, int n, c
   sync();  // (pageable page lists; the slot may be reused)
 }
 
+// A checkpoint's drafter ring (the last ring_bytes_ of its slot): the draft context of the positions before it, from
+// the drafter (area < 0) or parking area area's copy (K, then V, as ring_copy keeps it).
+void GlimmerModel::ring_slot(char* slot, bool to_slot, int area) {
+  if (!draft_) return;
+  const size_t half = ring_bytes_ / 2;
+  char* r = slot + slot_bytes_ - ring_bytes_;
+  if (area >= 0) {
+    Q27_CUDA(cudaMemcpyAsync(r, act_.at<char>(areas_[size_t(area)].ring), ring_bytes_, cudaMemcpyDeviceToHost, s_));
+    sync();
+    return;
+  }
+  char* k = static_cast<char*>(draft_->ring_k());
+  char* v = static_cast<char*>(draft_->ring_v());
+  const cudaMemcpyKind kind = to_slot ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
+  Q27_CUDA(cudaMemcpyAsync(to_slot ? r : k, to_slot ? k : r, half, kind, s_));
+  Q27_CUDA(cudaMemcpyAsync(to_slot ? r + half : v, to_slot ? v : r + half, half, kind, s_));
+  sync();  // (the slot may be reused)
+}
+
 // ---------------------------------------------------------------- parking
 
 void GlimmerModel::park_rows(int a) {
@@ -129,6 +148,7 @@ int GlimmerModel::seq_park() {
   std::swap(areas_[a].seq, seq_);
   areas_[a].used = true;
   park_rows(a);
+  ring_copy(a, 0);
   reset();
   return a;
 }
@@ -139,6 +159,7 @@ void GlimmerModel::seq_unpark(int a) {
   std::swap(areas_[a].seq, seq_);  // (the area gets the reset sequence: no pages)
   areas_[a].used = false;
   park_rows(a);
+  ring_copy(a, 1);
   upload_tables(0);
   set_pos_dev();
 }
@@ -149,6 +170,7 @@ void GlimmerModel::seq_swap(int a) {
   seq_.plan.clear();
   std::swap(areas_[a].seq, seq_);
   park_rows(a);
+  ring_copy(a, 2);
   upload_tables(0);
   set_pos_dev();
 }
@@ -162,7 +184,7 @@ void GlimmerModel::seq_drop(int a) {
 
 void GlimmerModel::seq_suspend(int a) {
   Q27_CHECK(a >= 0 && a < park_slots() && areas_[a].used, "seq_suspend: no such parked sequence");
-  save_checkpoint(areas_[a].seq);
+  save_checkpoint(areas_[a].seq, a);
   seq_drop(a);
 }
 
@@ -204,7 +226,7 @@ bool GlimmerModel::evict_checkpoint() {
   return true;
 }
 
-void GlimmerModel::save_checkpoint(const Seq& s) {
+void GlimmerModel::save_checkpoint(const Seq& s, int area) {
   if (!cache_on_ || s.pos <= 0) return;
   for (Ckpt& c : ckpts_)
     if (c.pos() == s.pos && std::equal(c.ids.begin(), c.ids.end(), s.ids.begin())) {
@@ -227,6 +249,7 @@ void GlimmerModel::save_checkpoint(const Seq& s) {
   c.nsp = (s.pos - 1) / kPageTokens - c.sp0 + 1;
   c.last_use = ++use_clock_;
   window_copy(s.sp, c.sp0, c.nsp, slot_mem_[size_t(slot)], true);
+  ring_slot(slot_mem_[size_t(slot)], true, area);
   ckpts_.push_back(std::move(c));
   cstats_.saved++;
 }
@@ -262,6 +285,7 @@ int GlimmerModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, int
       seq_.sp[lp] = p;
     }
     window_copy(seq_.sp, c.sp0, c.nsp, slot_mem_[size_t(c.slot)], false);
+    ring_slot(slot_mem_[size_t(c.slot)], false);
     for (size_t lp = 0; lp < c.gp.size(); lp++) gpool_.ref(c.gp[lp]), seq_.gp[lp] = c.gp[lp];
     seq_.ids = c.ids;
     seq_.pos = P;

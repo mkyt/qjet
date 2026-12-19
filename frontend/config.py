@@ -187,10 +187,11 @@ SCHEMA = [
     S("model.weights", "WEIGHTS", "str", "gdnfp4", "engine", "The weights: a weight variant of Qwen3.8-27B NVFP4 (gdnfp4, "
       "nvidia, quasar), ORG/NAME[@REVISION] of a checkpoint, a GGUF as llama.cpp names it (ORG/NAME[@REVISION]:QUANT "
       "or a .gguf file), or a model directory"),
-    S("model.spec", "SPEC", "choice", {"qwen3_5": None, QWEN4: "dflash2", GLIMMER: "none"}, "engine", "Speculative "
+    S("model.spec", "SPEC", "choice", {"qwen3_5": None, QWEN4: "dflash2", GLIMMER: None}, "engine", "Speculative "
       "decoding: dspine, dflash2 or none (Qwen4-35B-A3B: on, with the drafter of model.drafter, or none; Muse Glimmer: "
-      "none so far)",
-      choices=("dspine", "dflash2", "none"), auto="dspine (dflash2 when only DFlash2 is downloaded)"),
+      "on, with its DFlash 2 drafter, or none)",
+      choices=("dspine", "dflash2", "none"), auto="dspine (dflash2 when only DFlash2 is downloaded); Muse Glimmer: "
+      "dflash2 when its drafter is downloaded, else none"),
     S("model.drafter", "QWEN4_SPEC", "str", None, "engine", "Qwen4-35B-A3B: the drafter, loaded alone: dflash:D (D 1..7) "
       "or mtp:D", family=QWEN4, auto="dflash:7"),
     S("model.vision", "VISION", "choice", {"qwen3_5": "host", QWEN4: "host", GLIMMER: "off"}, "engine", "Image and video input: the vision tower in pinned host "

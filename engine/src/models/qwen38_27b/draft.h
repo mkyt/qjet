@@ -16,13 +16,50 @@
 
 #include "kernels.h"
 #include "memory.h"
+#ifdef Q27_DRAFT_GLIMMER  // (libglimmer builds these sources again with the dimensions of Glimmer's drafter)
+#include "glimmer.h"
+#else
 #include "qwen38_27b.h"
+#endif
 #include "safetensors.h"
 #include "spec.h"
 
 namespace q27 {
 
+#ifdef Q27_DRAFT_GLIMMER
+namespace dims {
+constexpr int kVocab = Glimmer30B::kVocab;
+}  // namespace dims
+#endif
+
 namespace ddims {
+#ifdef Q27_DRAFT_GLIMMER
+// Muse Glimmer 1.5 30B's DFlash2 (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant, glimmer.h GlimmerDFlash2):
+// NVFP4 linear layers in the checkpoint, blocks of 16 (anchor + 15), the target's layers 1 / 13 / 25 / 37 / 49.
+using GD = GlimmerDFlash2;
+constexpr int kHidden = GD::kHidden;
+constexpr int kHeads = GD::kHeads;
+constexpr int kKvHeads = GD::kKvHeads;
+constexpr int kHeadDim = GD::kHeadDim;
+constexpr int kInter = GD::kInter;
+constexpr int kLayers = GD::kLayers;
+constexpr int kBlock = GD::kBlock;
+constexpr int kDraft = kBlock - 1;
+constexpr int kWindow = GD::kWindow;
+constexpr int kRingPad = 16;
+constexpr int kGroups = kHidden / 16;
+constexpr int kTaps = 2;
+constexpr int kCoef = 2 * kTaps * kGroups;
+constexpr int kSelK = 16;
+constexpr int kSelRank = 256;
+constexpr int kMaskId = Glimmer30B::kMask;
+constexpr int kCtxFeatures = GD::kTargets;
+constexpr int kCtxLayers[kCtxFeatures] = {1, 13, 25, 37, 49};
+constexpr int kQkv = (kHeads + 2 * kKvHeads) * kHeadDim;
+constexpr int kMaxK = kCtxFeatures * kHidden;
+constexpr float kRopeTheta = GD::kRopeTheta;
+constexpr float kEps = GD::kEps;
+#else
 constexpr int kHidden = 5120;
 constexpr int kHeads = 32;
 constexpr int kKvHeads = 8;
@@ -48,6 +85,10 @@ constexpr int kQkv = (kHeads + 2 * kKvHeads) * kHeadDim;      // 6144
 constexpr int kMaxK = kCtxFeatures * kHidden;                 // widest GEMM input (fc)
 constexpr float kRopeTheta = 1e7f;
 constexpr float kEps = 1e-6f;
+#endif
+// Head rows the candidate GEMM covers (the skinny FP4 GEMM takes N in multiples of 128): Glimmer's 202048-id
+// vocabulary drops its last 64 ids (reserved special tokens, never drafted); the Qwen vocabulary is whole.
+constexpr int kHeadRows = dims::kVocab / 128 * 128;
 // DSpine
 constexpr int kMaxBlock = 16;  // trained block (anchor + 15); served blocks 2..16 (Q27_DRAFT_BLOCK)
 constexpr int kMaxDraft = kMaxBlock - 1;
@@ -149,6 +190,8 @@ class Draft {
   int32_t* lane_src() const { return src_lanes_; }
   int lanes() const { return lanes_; }
   void reset(cudaStream_t s);
+  // The block's input rows (fp32 [block][hidden]): propose with embed null reads them as the caller wrote them.
+  float* x_rows() const { return x_; }
   DraftQuant quant() const { return quant_; }
   DraftKind kind() const { return kind_; }
   bool dspine() const { return kind_ == DraftKind::kDSpine; }
@@ -210,6 +253,7 @@ class Draft {
     DLinear* dst;
     int row0;
     size_t w_off, sf_off, scale_off;  // pool offsets of the whole (fused) layer
+    bool nvfp4 = false;  // already NVFP4 in the checkpoint (modelopt: weight, weight_scale, weight_scale_2)
   };
   std::vector<Plain> plain_;
   std::vector<Lin> lin_;

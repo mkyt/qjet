@@ -26,11 +26,17 @@ void Draft::tensor(const std::string& name, const bf16** dst, int64_t rows, int6
 }
 
 void Draft::linear(DLinear& l, const std::vector<std::string>& parts, int K, bool keep_bf16) {
+  // A layer already NVFP4 in the checkpoint (Glimmer's drafter) keeps its values: packed rows, block scales
+  // swizzled, the tensor's global scale as every row's scale.
+  const bool nvfp4 = ckpt_->info(parts[0]).dtype == "U8";
+  Q27_CHECK(!nvfp4 || (!keep_bf16 && quant_ == DraftQuant::kFp4), parts[0] + ": an NVFP4 layer needs Q27_DRAFT_QUANT fp4");
   const DraftQuant q = keep_bf16 ? DraftQuant::kBf16 : quant_;
   int N = 0;
   for (auto& p : parts) {
     const auto& info = ckpt_->info(p);
-    Q27_CHECK(info.dtype == "BF16" && info.shape.size() == 2 && info.shape[1] == K, p + ": unexpected tensor");
+    Q27_CHECK(info.dtype == (nvfp4 ? "U8" : "BF16") && info.shape.size() == 2 && info.shape[1] * (nvfp4 ? 2 : 1) == K,
+              p + ": unexpected tensor");
+    Q27_CHECK(!nvfp4 || N % 128 == 0, p + ": NVFP4 parts must start at a multiple of 128 rows");
     N += int(info.shape[0]);
   }
   Q27_CHECK(N % 128 == 0 && K % 64 == 0, parts[0] + ": shape not supported by the skinny GEMMs");
@@ -49,7 +55,7 @@ void Draft::linear(DLinear& l, const std::vector<std::string>& parts, int K, boo
   }
   int row0 = 0;
   for (auto& p : parts) {
-    lin_.push_back({p, &l, row0, w_off, sf_off, scale_off});
+    lin_.push_back({p, &l, row0, w_off, sf_off, scale_off, nvfp4});
     row0 += int(ckpt_->info(p).shape[0]);
   }
   // The format of a kept-BF16 layer is recorded through its (absent) scales.
@@ -150,7 +156,12 @@ Draft::Draft(const std::string& dir, Pool& weights, Pool& act, Pool& host, int m
     codebook_off_ = hpool_.add("draft codebook", size_t(cb.nbytes));
   }
 
+#ifdef Q27_DRAFT_GLIMMER
+  // Q27_DRAFT_VOCAB lists Qwen token ids; the Glimmer drafter reads its own list (default: the full vocabulary).
+  if (const std::string vf = env_path("GLIMMER_DRAFT_VOCAB"); !vf.empty()) {
+#else
   if (const std::string vf = env_path("Q27_DRAFT_VOCAB"); !vf.empty()) {
+#endif
     std::ifstream in(fs_path(vf));
     Q27_CHECK(in.good(), std::string("cannot read the draft vocabulary ") + vf);
     for (int64_t id; in >> id;) {
@@ -286,7 +297,10 @@ void Draft::load(cudaStream_t s) {
     for (int64_t off = 0; off < n; off += kChunk) plan.push_back({ckpt_.get(), name, off, std::min(kChunk, n - off), nullptr});
   };
   for (auto& j : plain_) plan_tensor(j.name);
-  for (auto& j : lin_) plan_tensor(j.name);
+  for (auto& j : lin_) {
+    plan_tensor(j.name);
+    if (j.nvfp4) plan_tensor(j.name + "_scale");
+  }
   Prefetcher pf(std::move(plan));
   size_t ri = 0, total = 0;
   // Streams one tensor into device memory at dst through the prefetcher's pinned slots.
@@ -313,6 +327,21 @@ void Draft::load(cudaStream_t s) {
   for (auto& j : lin_) {
     const auto& info = ckpt_->info(j.name);
     const int n = int(info.shape[0]);
+    if (j.nvfp4) {
+      const int K = j.dst->K;
+      upload(j.name, static_cast<char*>(const_cast<void*>(j.dst->w)) + size_t(j.row0) * K / 2);
+      upload(j.name + "_scale", reinterpret_cast<char*>(tmp));
+      swizzle_sf(reinterpret_cast<const uint8_t*>(tmp), n, K / 16,
+                 const_cast<uint8_t*>(j.dst->sf) + sf_offset(j.row0, 0, K / 16), s);
+      float g = 0.f;
+      Q27_CHECK(ckpt_->info(j.name + "_scale_2").nbytes == 4, j.name + "_scale_2: expected one float");
+      ckpt_->read(j.name + "_scale_2", &g);
+      const std::vector<float> rows(size_t(n), g);
+      Q27_CUDA(cudaMemcpyAsync(const_cast<float*>(j.dst->scale) + j.row0, rows.data(), size_t(n) * 4,
+                               cudaMemcpyHostToDevice, s));
+      Q27_CUDA(cudaStreamSynchronize(s));  // (tmp and rows)
+      continue;
+    }
     if (!j.dst->scale) {  // BF16
       upload(j.name, static_cast<char*>(const_cast<void*>(j.dst->w)) + size_t(j.row0) * j.dst->K * 2);
       continue;
@@ -408,7 +437,7 @@ void Draft::propose(const int32_t* block_ids, const int32_t* pos, const bf16* em
   }
   constexpr int T = kBlock;
   const ActOut ao = act();
-  embed_gather(embed, block_ids, T, kHidden, x_, s);
+  if (embed) embed_gather(embed, block_ids, T, kHidden, x_, s);  // (null: the caller wrote x_rows())
   draft_norm(x_, layers_[0].in_norm, T, h_, ao, nullptr, s);
   for (int l = 0; l < kLayers; l++) {
     const auto& L = layers_[l];
@@ -433,7 +462,7 @@ void Draft::propose(const int32_t* block_ids, const int32_t* pos, const bf16* em
   }
   // Candidates from the target head on rows 1..7 (row 0 is the anchor).
   // With a draft vocabulary, only its rows (compact head; ids mapped back in the top-k).
-  const int V = vocab_.empty() ? dims::kVocab : int(vocab_.size());
+  const int V = vocab_.empty() ? kHeadRows : int(vocab_.size());
   quant_fp4(h_ + kHidden, kDraft, kHidden, lm_in_scale, aq, asf, s);
   skinny_fp4(kDraft, V, kHidden, aq, asf, vocab_.empty() ? lm_w : vocab_w_, vocab_.empty() ? lm_sf : vocab_sf_,
              AlphaSegments::one(lm_alpha), nullptr, 0.f, logits, ws, ws_bytes, s);
@@ -488,7 +517,7 @@ void Draft::propose_lanes(const DraftLanes& lanes, const int32_t* block_ids, con
                         last ? ActOut{int(DraftQuant::kBf16), act_q_, nullptr, nullptr} : ao, last ? hb_ : nullptr, s);
   }
   // Candidates of every block row (the anchor rows' are not used; the rows do not depend on each other).
-  const int V = vocab_.empty() ? dims::kVocab : int(vocab_.size());
+  const int V = vocab_.empty() ? kHeadRows : int(vocab_.size());
   quant_fp4(h_, T, kHidden, lm_in_scale, aq, asf, s);
   skinny_fp4(T, V, kHidden, aq, asf, vocab_.empty() ? lm_w : vocab_w_, vocab_.empty() ? lm_sf : vocab_sf_,
              AlphaSegments::one(lm_alpha), nullptr, 0.f, logits, ws, ws_bytes, s);
@@ -617,7 +646,7 @@ void Draft::propose_dspine(const LaneRows& lr, const DraftLanes& lanes, const in
   }
   // Candidates: the top 16 of the target head (one block: its drafted rows; batched: every row), as head rows.
   const bool voc = !vocab_.empty();
-  const int V = voc ? int(vocab_.size()) : dims::kVocab;
+  const int V = voc ? int(vocab_.size()) : kHeadRows;
   const uint8_t* hw = voc ? vocab_w_ : lm_w;
   const uint8_t* hsf = voc ? vocab_sf_ : lm_sf;
   const int nc = batched ? R : nd;

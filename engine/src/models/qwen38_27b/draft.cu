@@ -1481,7 +1481,7 @@ void draft_attention(const float* q, const float* kb, const float* vb, const bf1
     launch_pdl(attn_tc_kernel<false, kMaxBlock>, dim3(kKvHeads, kAttnSplits), dim3(kMaxBlock * 8), 0, s, q, kb, vb,
                ring_k, ring_v, pos, part, DraftLanes{}, window, causal);
   else if (draft_attn_tc() || window != kWindow || causal)
-    launch_pdl(attn_tc_kernel<false>, dim3(kKvHeads, kAttnSplits), dim3(64), 0, s, q, kb, vb, ring_k, ring_v, pos, part,
+    launch_pdl(attn_tc_kernel<false>, dim3(kKvHeads, kAttnSplits), dim3(kBlock * 8), 0, s, q, kb, vb, ring_k, ring_v, pos, part,
                DraftLanes{}, window, causal);
   else
     launch_pdl(attn_kernel<false>, dim3(kKvHeads, kAttnSplits), dim3(kBlock * 32), 0, s, q, kb, vb, ring_k, ring_v, pos,
@@ -1572,7 +1572,7 @@ void draft_attention_lanes(const DraftLanes& lanes, const float* q, const float*
     launch_pdl(attn_tc_kernel<true, kMaxBlock>, dim3(kKvHeads, kAttnSplits, lanes.n), dim3(kMaxBlock * 8), 0, s, q, kb,
                vb, lanes.ring_k[0], lanes.ring_v[0], lanes.pos, part, lanes, window, causal);
   else if (draft_attn_tc() || window != kWindow || causal)
-    launch_pdl(attn_tc_kernel<true>, dim3(kKvHeads, kAttnSplits, lanes.n), dim3(64), 0, s, q, kb, vb, lanes.ring_k[0],
+    launch_pdl(attn_tc_kernel<true>, dim3(kKvHeads, kAttnSplits, lanes.n), dim3(kBlock * 8), 0, s, q, kb, vb, lanes.ring_k[0],
                lanes.ring_v[0], lanes.pos, part, lanes, window, causal);
   else
     launch_pdl(attn_kernel<true>, dim3(kKvHeads, kAttnSplits, lanes.n), dim3(kBlock * 32), 0, s, q, kb, vb,
