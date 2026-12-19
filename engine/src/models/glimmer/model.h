@@ -102,6 +102,7 @@ class GlimmerModel {
   // pages, global pages only checkpoints hold, global pool pages, sliding pool pages, slots allocated.
   void cache_stats(int64_t* out) const;
   std::string memory_report() const;
+  void configure();  // re-reads the experiment switches (GLIMMER_GEMV)
   void device_memory(int64_t* out) const;  // free now, total, free at the start, budget
 
  private:
@@ -159,6 +160,7 @@ class GlimmerModel {
   Budget vram_;
   Pool dev_weights_{"weights"}, kv_{"kv"}, act_{"activations"};
   cudaStream_t s_ = nullptr;
+  bool gemv_on_ = true;  // W4A16 decode GEMVs (GLIMMER_GEMV=0: dequantize + BF16 GEMM, as prefill)
   int max_pages_ = 0;  // logical pages of a sequence
 
   // KV pools: page p of layer i holds K rows [64][kKvHeads] at kv_k_[i] + p * page bytes (V likewise); page 0 is the

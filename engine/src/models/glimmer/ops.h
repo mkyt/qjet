@@ -24,6 +24,11 @@ struct Fp4Rows {
 // out[r][k] = e2m1 * e4m3 of rows r0 .. r0 + n - 1 (exact in BF16; the global scale is the GEMM's alpha).
 void dequant_fp4_rows(const Fp4Rows& m, int r0, int n, bf16* out, cudaStream_t s);
 
+// The same product without the BF16 copy (decode): out[t][r] (rows ldo floats apart) = global * x[t] . row r, x [T][K]
+// BF16, T <= kGemvMaxRows.
+constexpr int kGemvMaxRows = 16;
+void gemv_fp4_bf16(const Fp4Rows& m, const bf16* x, int T, float* out, int ldo, cudaStream_t s);
+
 // x[t] = rms(bf16(dequant(embed[ids[t]]))) (weightless, eps), rounded to BF16, as fp32 [T][hidden].
 void embed_fp4(const Fp4Rows& table, const int32_t* ids, int T, float* x, cudaStream_t s);
 

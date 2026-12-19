@@ -362,6 +362,44 @@ __global__ void silu_quant_kernel(const G* gu, int T, float ag, float au, float 
 }
 
 
+// W4A16 GEMV (decode): out[t][r] = global * sum_k x[t][k] * w[r][k], a warp per weight row, each lane 32 values (two
+// scale blocks) per step; the T activation rows (BF16) are read from L1 / L2.
+template <int TM>
+__global__ void __launch_bounds__(256) gemv_fp4_kernel(const uint8_t* w, const uint8_t* sf, float global, int rows, int K,
+                                                       const bf16* x, int T, float* out, int ldo) {
+  const int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+  if (r >= rows) return;
+  const uint8_t* wr = w + int64_t(r) * K / 2;
+  const uint8_t* sr = sf + int64_t(r) * K / 16;
+  float acc[TM];
+#pragma unroll
+  for (int t = 0; t < TM; t++) acc[t] = 0.f;
+  for (int p = lane; p < K / 32; p += 32) {
+    const uint16_t s2 = *reinterpret_cast<const uint16_t*>(sr + 2 * p);
+    float v[32];
+    fp4x16(wr + 16 * p, e4m3_float(uint8_t(s2 & 0xffu)), v);
+    fp4x16(wr + 16 * p + 8, e4m3_float(uint8_t(s2 >> 8)), v + 16);
+#pragma unroll
+    for (int t = 0; t < TM; t++) {
+      if (t < T) {
+        float a[32];
+        load16(x + int64_t(t) * K + 32 * p, a);
+        load16(x + int64_t(t) * K + 32 * p + 16, a + 16);
+        float d = 0.f;
+#pragma unroll
+        for (int j = 0; j < 32; j++) d = fmaf(v[j], a[j], d);
+        acc[t] += d;
+      }
+    }
+  }
+#pragma unroll
+  for (int t = 0; t < TM; t++) {
+    float a = acc[t];
+    for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+    if (lane == 0 && t < T) out[int64_t(t) * ldo + r] = a * global;
+  }
+}
+
 // stage [plane][n][page_bytes] <-> page pages[j] of each plane (to_stage: from the pages).
 __global__ void copy_pages_kernel(char* const* planes, const int32_t* pages, size_t page_bytes, char* stage, int n,
                                   bool to_stage) {
@@ -388,6 +426,22 @@ void dequant_fp4_rows(const Fp4Rows& m, int r0, int n, bf16* out, cudaStream_t s
   if (n16 == 0) return;
   dequant_rows_kernel<<<unsigned((n16 + 255) / 256), 256, 0, s>>>(m.w + int64_t(r0) * m.K / 2,
                                                                   m.sf + int64_t(r0) * m.K / 16, m.K, n16, out);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void gemv_fp4_bf16(const Fp4Rows& m, const bf16* x, int T, float* out, int ldo, cudaStream_t s) {
+  Q27_CHECK(T >= 1 && T <= kGemvMaxRows && m.K % 32 == 0, "gemv_fp4_bf16: 1..16 rows, K a multiple of 32");
+  const dim3 grid(unsigned((m.rows + 7) / 8));
+  if (T == 1)
+    gemv_fp4_kernel<1><<<grid, 256, 0, s>>>(m.w, m.sf, m.global, m.rows, m.K, x, T, out, ldo);
+  else if (T <= 2)
+    gemv_fp4_kernel<2><<<grid, 256, 0, s>>>(m.w, m.sf, m.global, m.rows, m.K, x, T, out, ldo);
+  else if (T <= 4)
+    gemv_fp4_kernel<4><<<grid, 256, 0, s>>>(m.w, m.sf, m.global, m.rows, m.K, x, T, out, ldo);
+  else if (T <= 8)
+    gemv_fp4_kernel<8><<<grid, 256, 0, s>>>(m.w, m.sf, m.global, m.rows, m.K, x, T, out, ldo);
+  else
+    gemv_fp4_kernel<16><<<grid, 256, 0, s>>>(m.w, m.sf, m.global, m.rows, m.K, x, T, out, ldo);
   Q27_CUDA(cudaGetLastError());
 }
 

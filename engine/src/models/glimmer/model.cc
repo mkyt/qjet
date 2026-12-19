@@ -3,6 +3,7 @@
 #include "model.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 
@@ -33,6 +34,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   Q27_CHECK(opt_.max_seqs >= 1 && opt_.max_seqs <= kMaxLanes, "glimmer: MAX_SEQS 1..8");
   Q27_CHECK(opt_.checkpoint_interval >= kPageTokens, "glimmer: CHECKPOINT_INTERVAL of 64 tokens at least");
   opt_.max_tokens = int(round_up(opt_.max_tokens, kPageTokens));
+  configure();
   vram_ = make_budget();
   ckpt_ = std::make_unique<SafeTensors>(opt_.model_dir);
   w_.plan(*ckpt_, dev_weights_);
@@ -167,6 +169,11 @@ GlimmerModel::~GlimmerModel() {
   if (lp_) cudaFreeHost(lp_);
 }
 
+void GlimmerModel::configure() {
+  const char* e = getenv("GLIMMER_GEMV");  // (A/B: 0 = the dequantize + BF16 GEMM path in decode too)
+  gemv_on_ = !(e && *e == '0');
+}
+
 void GlimmerModel::sync() const { Q27_CUDA(cudaStreamSynchronize(s_)); }
 
 GKv GlimmerModel::kv_of(int i) const {
@@ -178,6 +185,10 @@ GKv GlimmerModel::kv_of(int i) const {
 }
 
 void GlimmerModel::w4a16(const Fp4Rows& m, const bf16* x, int T, float* out) {
+  if (T <= kGemvMaxRows && gemv_on_) {
+    gemv_fp4_bf16(m, x, T, out, m.rows, s_);
+    return;
+  }
   dequant_fp4_rows(m, 0, m.rows, w16_, s_);
   gemm_bf16(T, m.rows, m.K, x, w16_, m.global, nullptr, 0.f, out, s_);
 }
@@ -226,6 +237,11 @@ void GlimmerModel::chunk(int T, int last_layer) {
 void GlimmerModel::logits(const float* x_rows, int rows) {
   norm_bf16(x_rows, w_.final_norm, rows, M::kEps, false, xb_, s_);
   const Fp4Rows& h = w_.lm_head;
+  if (rows <= kGemvMaxRows && gemv_on_) {
+    gemv_fp4_bf16(h, xb_, rows, logits_, M::kVocab, s_);
+    softcap(logits_, int64_t(rows) * M::kVocab, w_.out_mult, s_);
+    return;
+  }
   for (int r0 = 0; r0 < M::kVocab; r0 += kHeadSlice) {
     const int n = std::min(kHeadSlice, M::kVocab - r0);
     dequant_fp4_rows(h, r0, n, w16_, s_);

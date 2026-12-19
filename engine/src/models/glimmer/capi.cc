@@ -191,6 +191,11 @@ int q27_forward_hidden(void* m, const int32_t* ids, int n, int layer, float* out
   return guard([&] { G(m)->forward_hidden(ids, n, layer, out); });
 }
 
+// Re-reads the experiment switches (GLIMMER_GEMV).
+int q27_configure(void* m) {
+  return guard([&] { G(m)->configure(); });
+}
+
 int q27_has_draft(void*) { return 0; }
 int q27_has_vision(void*) { return 0; }
 
