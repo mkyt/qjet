@@ -16,7 +16,7 @@ each gives alone.
 
 speed (--speed): ms per step and tokens per step with and without the masks (one prompt, greedy and sampled).
 
-    docker compose --profile dev run --rm dev python scripts/structured_test.py [--speed]
+    docker compose --profile dev run --rm dev python scripts/structured_test.py [--speed] [--weights glimmer --kv-dtype fp8]
 """
 
 import argparse
@@ -54,7 +54,8 @@ def main():
     ap.add_argument("--kv-dtype", default="nvfp4", choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"],
                     help="KV cache (default: the server's)")
     ap.add_argument("--draft", choices=["dspine", "dflash2"], help="draft model (default $SPEC, else dspine as the server)")
-    ap.add_argument("--weights", default="nvidia", help="weight profile: nvidia | gdnfp4 | quasar | a model directory")
+    ap.add_argument("--weights", default="nvidia",
+                    help="weight profile: nvidia | gdnfp4 | quasar | glimmer (Muse Glimmer, its DFlash 2) | a model directory")
     ap.add_argument("--speed", action="store_true", help="also time the steps with and without the masks")
     args = ap.parse_args()
     os.environ.setdefault("QJET_SKINNY_EXACT", "1")
@@ -63,7 +64,10 @@ def main():
     # Q27_DETERMINISTIC=1) sums its attention in another order than decode, which W4A4 carries to visibly different
     # distributions. Both on CUDA cores here.
     determ = os.environ.get("Q27_DETERMINISTIC", "0") not in ("", "0")
-    if int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1 or (not determ and (os.environ.get("Q27_SPEC_TREE") != "0" or os.environ.get("Q27_SPEC_EXTEND") != "0")):
+    # (Muse Glimmer: chains only, the same kernels in every step.)
+    if args.weights == "glimmer":
+        pass
+    elif int(os.environ.get("Q27_SPEC_PATHS", "1")) > 1 or (not determ and (os.environ.get("Q27_SPEC_TREE") != "0" or os.environ.get("Q27_SPEC_EXTEND") != "0")):
         os.environ.setdefault("QJET_ATTN_TC", "0")
 
     import llguidance
@@ -74,12 +78,25 @@ def main():
     from qwen27b.weights import TARGET, draft_snapshot, engine_target, snapshot
     from worker import write_mask, write_masks
 
-    tok = AutoTokenizer.from_pretrained(snapshot(*TARGET))
-    eng = Engine(engine_target(args.weights), max_tokens=4096, kv_dtype=args.kv_dtype, draft=draft_snapshot(args.draft))
-    eos = {tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("<|endoftext|>")}
-    think_end = tok.convert_tokens_to_ids("</think>")
-    lltok = llguidance.LLTokenizer(str(pathlib.Path(snapshot(*TARGET)) / "tokenizer.json"),
-                                   n_vocab=eng.mask_row(0)[1] * 8, eos_token=sorted(eos))
+    glimmer = args.weights == "glimmer"
+    if glimmer:  # (Muse Glimmer: the grammar is the answer message, `<|start|>assistant to=user<|message|>` + format)
+        from qwen27b.paths import GLIMMER_DFLASH2
+
+        mdir = engine_target("glimmer")
+        tok = AutoTokenizer.from_pretrained(mdir)
+        eng = Engine(mdir, max_tokens=4096, kv_dtype=args.kv_dtype, draft=snapshot(*GLIMMER_DFLASH2))
+        eos = set(json.loads((pathlib.Path(mdir) / "generation_config.json").read_text())["eos_token_id"])
+        marks = [tok.convert_tokens_to_ids(t) for t in ("<|start|>", "<|message|>", "<|eom|>")]
+        think_end = marks[2]  # (the reasoning message's end)
+        tok_json = pathlib.Path(mdir) / "tokenizer.json"
+    else:
+        tok = AutoTokenizer.from_pretrained(snapshot(*TARGET))
+        eng = Engine(engine_target(args.weights), max_tokens=4096, kv_dtype=args.kv_dtype,
+                     draft=draft_snapshot(args.draft))
+        eos = {tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("<|endoftext|>")}
+        think_end = tok.convert_tokens_to_ids("</think>")
+        tok_json = pathlib.Path(snapshot(*TARGET)) / "tokenizer.json"
+    lltok = llguidance.LLTokenizer(str(tok_json), n_vocab=eng.mask_row(0)[1] * 8, eos_token=sorted(eos))
     ok = True
 
     def report(good, what):
@@ -88,12 +105,22 @@ def main():
         print(f"{'ok  ' if good else 'FAIL'} {what}", flush=True)
 
     def chat(text, thinking=False):
+        if glimmer:  # (thinking off: the server's empty reasoning message; on: a short one)
+            ids = tok.apply_chat_template([{"role": "user", "content": text}], add_generation_prompt=True,
+                                          reasoning_effort="low")
+            ids = list(ids["input_ids"]) if not isinstance(ids, list) else list(ids)
+            return ids if thinking else ids + tok.encode(" to=self", add_special_tokens=False) + marks[1:]
         ids = tok.apply_chat_template([{"role": "user", "content": text}], add_generation_prompt=True,
                                       enable_thinking=thinking)
         return list(ids["input_ids"]) if not isinstance(ids, list) else ids
 
     def matcher(spec, lead_ws=False):
-        return llguidance.LLMatcher(lltok, structured.grammar(spec, lead_ws=lead_ws), log_level=0)
+        g = structured.grammar(spec, glimmer=(marks, False)) if glimmer else structured.grammar(spec, lead_ws=lead_ws)
+        return llguidance.LLMatcher(lltok, g, log_level=0)
+
+    def answer(out):
+        """The answer's tokens of an output (Glimmer: the message body after its header)."""
+        return out[out.index(marks[1]) + 1:] if glimmer and marks[1] in out else out
 
     def take(m, out, toks):
         """Appends a step's tokens up to EOS (True: EOS came) through matcher m (None: not masked yet)."""
@@ -157,7 +184,7 @@ def main():
     def valid(name, spec_, out, done, cut_ok=False):
         """Whether the output matches (its tokens went through the matcher already); cut_ok: an output max_tokens cut
         (not done) counts."""
-        text = tok.decode(out)
+        text = tok.decode(answer(out))
         if not done:
             return cut_ok, text + " [cut]"
         kind, v = spec_
@@ -197,7 +224,7 @@ def main():
             report(False, f"late (ahead {ahead}): the step with </think> went on past it")
             continue
         report(p == s and pd and sd, f"late (ahead {ahead}): spec {len(s)} tokens in {steps} steps, plain {len(p)}, "
-               + ("the same" if p == s else "differ") + f"; answer {tok.decode(s[s.index(think_end) + 1:])!r}"
+               + ("the same" if p == s else "differ") + f"; answer {tok.decode(answer(s[s.index(think_end) + 1:]))!r}"
                if think_end in s else "late: no </think>")
     args.gen = args_gen
 

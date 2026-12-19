@@ -114,19 +114,20 @@ class GlimmerModel {
   // spec_begin runs ids and returns the first token (as forward_sample); each spec_step returns the next tokens (the
   // accepted drafts and the target's own token after them, 1..16; the tokens are the ones forward_sample would draw:
   // every row is drawn by its position's key). until: a token that ends a step as its last one; max_new: the tokens
-  // to output at most (0: no limit). Steps with grammar masks, penalties, logit bias or logprobs decode one token.
+  // to output at most (0: no limit). Steps with penalties, logit bias or logprobs decode one token; a step with
+  // grammar masks is drafted by spec_draft first (the host then writes a mask row per verify row), else one token.
   bool has_draft() const { return bool(draft_); }
   int32_t spec_begin(const int32_t* ids, int n, const Sampling& smp, int max_new, int until, bool ignore_eos);
   int spec_step(int32_t* out);
-  void spec_draft(int32_t* chain);  // a masked step's verify tokens: the last token (no drafts)
+  void spec_draft(int32_t* chain);  // a masked step's first part: drafts it, its verify tokens (spec_step verifies)
   void spec_set_masked(int area);   // grammar masks from the sequence's next step on (-1: the running one)
   int spec_block() const { return draft_ ? kSpecBlock : 1; }
   int last_step_block() const { return last_block_; }
   // Batched steps: the decoding sequences lanes[0..n) (-1: the running one, else a parking area; each after its
   // spec_begin) run one step together, each verifying its own block (16 rows with the drafter; 1 for a sequence with
-  // grammar masks, penalties, logit bias or logprobs, or without the drafter), with the same tokens as spec_step of
-  // each alone. out [n][16]: lane z's tokens, counts[z] of them. A masked lane's mask row is mask_rows() row 16 z
-  // (spec_draft_lanes gives its verify token).
+  // penalties, logit bias or logprobs, or without the drafter), with the same tokens as spec_step of each alone.
+  // out [n][16]: lane z's tokens, counts[z] of them. A masked lane's mask rows are mask_rows() rows 16 z .. (one per
+  // verify row): spec_draft_lanes drafts the step first and gives the verify tokens (a masked lane without it: 1 row).
   int max_lanes() const { return opt_.max_seqs; }
   void spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts);
   void spec_draft_lanes(const int32_t* lanes, int n, int32_t* chain);
@@ -198,9 +199,21 @@ class GlimmerModel {
   // changed (max_pages_: none). Throws KvFull as ensure_pages.
   int add_pages(Seq& s, int end);
   Seq& lane_seq(int a) { return a < 0 ? seq_ : areas_[size_t(a)].seq; }
-  bool plain_step(const Sampling& smp) const {  // a step of one token (no drafts)
-    return !draft_ || smp.masked || smp.biased || smp.logprobs >= 0 || smp.presence != 0.f || smp.frequency != 0.f;
+  bool no_drafts(const Sampling& smp) const {  // a step of one token whatever happens (masked: spec_draft drafts)
+    return !draft_ || smp.biased || smp.logprobs >= 0 || smp.presence != 0.f || smp.frequency != 0.f;
   }
+  void draft_block();  // the drafter's block after seq_.last at seq_.pos: verify ids in vids_ (anchor, 15 drafts)
+  // A batched step's first part: the rows of each lane (masked lanes drafted only with drafted_masked), their pages,
+  // the upload and the drafts (lplan_).
+  void lanes_prepare(const int32_t* lanes, int n, bool drafted_masked);
+  const bf16* lane_ring(int a, bool v);  // the drafter's ring (K or V) of lane sequence a (-1: the running one)
+  struct LanePlan {
+    bool ready = false;  // (spec_draft_lanes prepared the step spec_step_lanes runs)
+    int n = 0;
+    int32_t lanes[kMaxLanes];
+    int D[kMaxLanes], T[kMaxLanes], first[kMaxLanes + 1];
+  } lplan_;
+  int drafted_pos_ = -1;  // spec_draft drafted the running sequence's step at this position (-1: none)
   void mlp_rows(int i, int r0, int T);  // the MLP of rows r0 .. r0 + T - 1 (T <= 64: the skinny kernels)
 
   Options opt_;

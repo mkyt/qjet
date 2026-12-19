@@ -719,8 +719,11 @@ QJET_PROFILE=muse-glimmer-30b docker compose up -d serve
 ```
 
 Of its 52 layers, 13 attend to the whole context (their KV is the paged pool the prefix cache shares, `KV_DTYPE`) and
-39 to the last 2,048 tokens (BF16, only that window per request), so the KV is about 13 KiB per token with BF16: the
-whole 262K context with 8 requests at once on a 32 GB card. A prefix-cache checkpoint keeps its global KV pages in the
+39 to the last 2,048 tokens (BF16, only that window per request), so the KV is about 6.5 KiB per token with FP8 (the
+default; 13 with BF16, 3.7 with NVFP4): the native 1,048,576-token context with 8 requests at once and the drafter on a
+32 GB card (a pool of 1.59M tokens the requests share). FP8 is the default for its accuracy (KL to the reference
+0.0367; BF16 0.0364, NVFP4 0.0400) at the same decode speed; BF16 does not hold 1M (262K it does). A needle test
+finds 24 of 24 needles at 119K, 477K and 931K tokens (the 931K prompt: 765 s). A prefix-cache checkpoint keeps its global KV pages in the
 pool and copies the sliding window (80 MiB) and the drafter's context (40 MiB) to pinned host memory
 (`STATE_HOST_CACHE`).
 Speculative decoding (`SPEC`, on when the drafter is downloaded) uses meta-models' DFlash 2 drafter
@@ -730,8 +733,10 @@ them in one forward of 16 rows; every row's token is drawn with its position's k
 without the drafter (greedy and sampled). One request, in-process, 256 tokens (RTX 5090 at 400 W): 2.9–6.9 tokens per
 step greedy and 2.4–5.2 at temperature 1.0 (Japanese prose, English story, Python, arithmetic, C++ with Japanese
 comments), 161–382 tokens/s greedy (a step of 16 rows: 18 ms). Without the drafter, one token per step: 77 tokens/s at a 1K context, 73 at 16K,
-68 at 60K (decode attention splits each row's keys over 64 blocks). Prefill: 7,800 tokens/s at a 1K context, 7,500 at 16K, 6,000 at 60K. Requests with grammar masks, logprobs, logit bias or
-penalties decode one token per step.
+68 at 60K (decode attention splits each row's keys over 64 blocks). Prefill: 7,800 tokens/s at a 1K context, 7,500 at 16K, 6,000 at 60K. A request with grammar masks
+is drafted first, then each verify row is masked by the grammar after the drafts before it (the same tokens as
+without the drafter; 91 / 117 tokens/s greedy / sampled on a JSON answer, 77 one token at a time). Requests with
+logprobs, logit bias or penalties decode one token per step.
 The chat API takes the model's message format: the reasoning (`reasoning_content`), text for the user, and tool calls
 (`<atem:function_calls>`, one per message, parallel calls as consecutive messages); `reasoning_effort` is `low`,
 `medium`, `high` or `xhigh` (the template's default). The template has no thinking switch: thinking off
@@ -743,7 +748,8 @@ next turn reuses the cached outputs. The sampling defaults are the checkpoint's 
 The requests decoding at once (`MAX_SEQS`, 8) run batched steps: one forward over every request's verify rows (each
 reads its own positions and pages), each row computed as in a step of its request alone, so the tokens are the same as
 one at a time (greedy and sampled). A drafted request verifies `GLIMMER_LANE_ROWS` rows (4; 16 in all at least: 8
-each with 2 requests); requests with grammar masks, penalties, logit bias or logprobs verify their last token alone.
+each with 2 requests), a masked one too (drafted before its masks are written); requests with penalties, logit bias
+or logprobs verify their last token alone.
 With the server (RTX 5090 at 400 W, 1,024 tokens per stream, `scripts/bench_concurrent.py`): 288 / 198 tokens/s with
 one request (reasoning / code), 672 / 595 in all with 4, 981 / 888 with 8.
 

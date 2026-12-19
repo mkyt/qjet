@@ -1,7 +1,8 @@
 // Batched steps of the Glimmer runner (GlimmerModel::spec_step_lanes): up to MAX_SEQS decoding sequences, the running
 // one and parked ones (their pages, penalty / bias rows and drafter rings stay where they are), run one step together.
-// Each lane verifies its own block: the anchor and the drafter's 15 drafts (16 rows), or the anchor alone (1 row) for a
-// lane with grammar masks, penalties, logit bias or logprobs, or without the drafter. The rows are packed (lane z in
+// Each lane verifies its own block: the anchor and the drafter's drafts (GLIMMER_LANE_ROWS rows), or the anchor alone
+// (1 row) for a lane with penalties, logit bias or logprobs, or without the drafter. A lane with grammar masks is
+// drafted when spec_draft_lanes prepares the step (the host then writes a mask row per verify row), else 1 row. The rows are packed (lane z in
 // rows lfirst[z] ..); a row's attention reads its lane's position and page tables (GKv's lane fields). Every row is
 // computed as in a step of its sequence alone (the W4A16 GEMV in chunks of 16 rows, the MLP's skinny kernels in
 // slices of 64, the lm_head in passes of whole lanes, per-row attention), so the tokens are the ones spec_step gives.
@@ -18,27 +19,31 @@ bool is_eos(int32_t t) { return t == Glimmer30B::kEos[0] || t == Glimmer30B::kEo
 }  // namespace
 
 void GlimmerModel::spec_draft_lanes(const int32_t* lanes, int n, int32_t* chain) {
-  Q27_CHECK(n >= 1 && n <= max_lanes(), "spec_draft_lanes: 1..MAX_SEQS lanes");
+  Q27_CHECK(lio_host_ && n >= 1 && n <= max_lanes(), "spec_draft_lanes: 1..MAX_SEQS lanes (MAX_SEQS > 1)");
+  lanes_prepare(lanes, n, true);
+  // The verify tokens: the anchors (the host's) and the drafts (in the device's vids).
+  Q27_CUDA(cudaMemcpyAsync(lio_host_->vids, lio_dev_->vids, size_t(lplan_.first[n]) * 4, cudaMemcpyDeviceToHost, s_));
+  sync();
   for (int z = 0; z < n; z++) {
-    Q27_CHECK(lanes[z] >= -1 && lanes[z] < park_slots() && (lanes[z] < 0 || areas_[size_t(lanes[z])].used),
-              "spec_draft_lanes: no such sequence");
-    const Seq& q = lane_seq(lanes[z]);
-    Q27_CHECK(q.last >= 0, "spec_draft_lanes: spec_begin first");
     for (int i = 0; i < kLaneSlot; i++) chain[kLaneSlot * z + i] = -1;
-    chain[kLaneSlot * z] = q.last;  // (a masked lane verifies its last token alone)
+    std::copy_n(lio_host_->vids + lplan_.first[z], lplan_.T[z], chain + kLaneSlot * z);
   }
+  lplan_.ready = true;
 }
 
-void GlimmerModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts) {
-  Q27_CHECK(lio_host_ && n >= 1 && n <= max_lanes(), "spec_step_lanes: 1..MAX_SEQS lanes (MAX_SEQS > 1)");
+void GlimmerModel::lanes_prepare(const int32_t* lanes, int n, bool drafted_masked) {
+  LanePlan& L = lplan_;
+  L.ready = false, L.n = n;
+  std::copy_n(lanes, n, L.lanes);
+  int* D = L.D;
+  int* T = L.T;
+  int* first = L.first;
   Seq* q[kMaxLanes];
-  int D[kMaxLanes], T[kMaxLanes], first[kMaxLanes + 1], dl[kMaxLanes];
-  bool running = false;
+  int dl[kMaxLanes];
   for (int z = 0; z < n; z++) {
     const int a = lanes[z];
     Q27_CHECK(a >= -1 && a < park_slots() && (a < 0 || areas_[size_t(a)].used), "spec_step_lanes: no such sequence");
     for (int j = 0; j < z; j++) Q27_CHECK(lanes[j] != a, "spec_step_lanes: a sequence twice");
-    running |= a < 0;
     q[z] = &lane_seq(a);
     Q27_CHECK(q[z]->last >= 0, "spec_step_lanes: spec_begin first");
     Q27_CHECK(q[z]->left > 0, "spec_step_lanes: max_new tokens already output, or an end-of-sequence id");
@@ -47,7 +52,8 @@ void GlimmerModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, in
     // (the verify rows of a drafted lane: GLIMMER_LANE_ROWS, at least 16 in all, at most 16 a lane; every row costs
     // the batched step; 0: one row, no drafts)
     const int cap = n == 1 ? kSpecBlock : lane_rows_ == 0 ? 1 : std::clamp(std::max(lane_rows_, kSpecBlock / n), 1, kSpecBlock);
-    D[z] = plain_step(q[z]->smp) ? 0 : std::max(0, std::min({cap - 1, opt_.max_tokens - P - 1, q[z]->left - 1}));
+    const bool one = no_drafts(q[z]->smp) || (q[z]->smp.masked && !drafted_masked);
+    D[z] = one ? 0 : std::max(0, std::min({cap - 1, opt_.max_tokens - P - 1, q[z]->left - 1}));
     T[z] = D[z] + 1;
   }
   first[0] = 0;
@@ -80,13 +86,10 @@ void GlimmerModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, in
     }
   }
   io.lfirst[n] = R;
+  lanes_kv_.ngroups = ng;
   Q27_CUDA(cudaMemcpyAsync(lio_dev_, lio_host_, lio_bytes_, cudaMemcpyHostToDevice, s_));
 
   // The drafts: the drafted lanes' blocks, draft_lanes_ at a time (the drafter's batch rows).
-  auto ring_of = [&](int z, bool v) -> const bf16* {
-    if (lanes[z] < 0) return static_cast<const bf16*>(v ? draft_->ring_v() : draft_->ring_k());
-    return reinterpret_cast<const bf16*>(act_.at<char>(areas_[size_t(lanes[z])].ring) + (v ? ring_bytes_ / 2 : 0));
-  };
   for (int c0 = 0; c0 < nd; c0 += draft_lanes_) {
     const int nc = std::min(draft_lanes_, nd - c0);
     DraftLanes dlz;
@@ -94,7 +97,7 @@ void GlimmerModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, in
     int rows[kMaxLanes];
     for (int k = 0; k < nc; k++) {
       const int z = dl[c0 + k];
-      dlz.ring_k[k] = ring_of(z, false), dlz.ring_v[k] = ring_of(z, true), rows[k] = kSpecBlock;
+      dlz.ring_k[k] = lane_ring(lanes[z], false), dlz.ring_v[k] = lane_ring(lanes[z], true), rows[k] = kSpecBlock;
     }
     dlz.pos = lio_dev_->dpos + c0;
     dlz.lr.set(nc, rows);
@@ -110,11 +113,32 @@ void GlimmerModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, in
                                cudaMemcpyDeviceToDevice, s_));
     }
   }
+}
+
+const bf16* GlimmerModel::lane_ring(int a, bool v) {
+  if (a < 0) return static_cast<const bf16*>(v ? draft_->ring_v() : draft_->ring_k());
+  return reinterpret_cast<const bf16*>(act_.at<char>(areas_[size_t(a)].ring) + (v ? ring_bytes_ / 2 : 0));
+}
+
+void GlimmerModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts) {
+  Q27_CHECK(lio_host_ && n >= 1 && n <= max_lanes(), "spec_step_lanes: 1..MAX_SEQS lanes (MAX_SEQS > 1)");
+  // (spec_draft_lanes prepared this step: the same lanes; else prepare it here, masked lanes with one row)
+  const bool ready = lplan_.ready && lplan_.n == n && std::equal(lanes, lanes + n, lplan_.lanes);
+  if (!ready) lanes_prepare(lanes, n, false);
+  lplan_.ready = false;
+  const int* D = lplan_.D;
+  const int* T = lplan_.T;
+  const int* first = lplan_.first;
+  const int R = first[n];
+  Seq* q[kMaxLanes];
+  bool running = false;
+  for (int z = 0; z < n; z++) q[z] = &lane_seq(lanes[z]), running |= lanes[z] < 0;
+  LaneIo& io = *lio_host_;
 
   // The verify forward of all rows, then the logits in passes of whole lanes (64 rows at most) and each lane's draws.
   Q27_CUDA(cudaMemcpyAsync(ids_, lio_dev_->vids, size_t(R) * 4, cudaMemcpyDeviceToDevice, s_));
   lanes_kv_.rlane = lio_dev_->rlane, lanes_kv_.lfirst = lio_dev_->lfirst, lanes_kv_.lgroup = lio_dev_->lgroup;
-  lanes_kv_.lane_stride = max_pages_, lanes_kv_.ngroups = ng;
+  lanes_kv_.lane_stride = max_pages_;  // (ngroups: lanes_prepare)
   lanes_fwd_ = true;
   try {
     chunk(R);
@@ -133,9 +157,9 @@ void GlimmerModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, in
           bias_logits(lg, M::kVocab, bl, lr, s_);
         }
         if (smp.masked) {
-          uint32_t* mrow = mask_dev_ + size_t(kSpecBlock) * z * kMaskWords;
-          Q27_CUDA(cudaMemcpyAsync(mrow, mask_host_ + size_t(kSpecBlock) * z * kMaskWords, size_t(kMaskWords) * 4,
-                                   cudaMemcpyHostToDevice, s_));
+          uint32_t* mrow = mask_dev_ + size_t(kSpecBlock) * z * kMaskWords;  // (a row per verify row)
+          Q27_CUDA(cudaMemcpyAsync(mrow, mask_host_ + size_t(kSpecBlock) * z * kMaskWords,
+                                   size_t(T[z]) * kMaskWords * 4, cudaMemcpyHostToDevice, s_));
           mask_logits(lg, M::kVocab, mrow, kMaskWords, lr, 1u, s_);
         }
         Penalty pen;  // (as the single steps: a plain lane's draw is counted, forward_sample's; a verify's is not)
@@ -203,7 +227,8 @@ void GlimmerModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, in
       const int nc = std::min(draft_lanes_, n - z0);
       DraftLanes dlz;
       dlz.n = nc, dlz.pos = lio_dev_->pos + z0;
-      for (int k = 0; k < nc; k++) dlz.ring_k[k] = ring_of(z0 + k, false), dlz.ring_v[k] = ring_of(z0 + k, true);
+      for (int k = 0; k < nc; k++)
+        dlz.ring_k[k] = lane_ring(lanes[z0 + k], false), dlz.ring_v[k] = lane_ring(lanes[z0 + k], true);
       dlz.lr.set(nc, T + z0);
       draft_->append_ctx_lanes(dlz, cap_ + size_t(first[z0]) * ddims::kCtxFeatures * M::kHidden, lkept_ + z0, lmap_,
                                skinny_ws_, kSkinnyWsBytes, s_);
