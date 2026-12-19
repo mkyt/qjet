@@ -630,9 +630,12 @@ __global__ void __launch_bounds__(256) gemv_tc_kernel(const uint8_t* w, const ui
       wr[i][h] = w + int64_t(r) * K / 2;
       sr[i][h] = sf + int64_t(r) * K / 16;
     }
-  for (int c = warp; c < K / 128; c += kTcSplit) {
+  // The next chunk's weights, scales and activations are loaded before this chunk's arithmetic (registers).
+  uint4 wn[RT][2];
+  uint32_t sn[RT][2];
+  uint32_t bn[NT][16];
+  auto load = [&](int c) {
     const int kb = c * 128 + 32 * q;
-    uint32_t b[NT][16];
 #pragma unroll
     for (int j = 0; j < NT; j++) {
       const int n = j * 8 + g;
@@ -641,23 +644,44 @@ __global__ void __launch_bounds__(256) gemv_tc_kernel(const uint8_t* w, const ui
 #pragma unroll
         for (int u = 0; u < 4; u++) {
           const uint4 v = src[u];
-          b[j][4 * u] = v.x, b[j][4 * u + 1] = v.y, b[j][4 * u + 2] = v.z, b[j][4 * u + 3] = v.w;
+          bn[j][4 * u] = v.x, bn[j][4 * u + 1] = v.y, bn[j][4 * u + 2] = v.z, bn[j][4 * u + 3] = v.w;
         }
       } else {
 #pragma unroll
-        for (int u = 0; u < 16; u++) b[j][u] = 0u;
+        for (int u = 0; u < 16; u++) bn[j][u] = 0u;
       }
     }
+#pragma unroll
+    for (int i = 0; i < RT; i++)
+#pragma unroll
+      for (int h = 0; h < 2; h++) {
+        wn[i][h] = *reinterpret_cast<const uint4*>(wr[i][h] + kb / 2);
+        sn[i][h] = *reinterpret_cast<const uint16_t*>(sr[i][h] + kb / 16);
+      }
+  };
+  const int nc = K / 128;
+  if (warp < nc) load(warp);
+  for (int c = warp; c < nc; c += kTcSplit) {
+    uint32_t b[NT][16];
+    uint4 wc[RT][2];
+    uint32_t sc[RT][2];
+#pragma unroll
+    for (int j = 0; j < NT; j++)
+#pragma unroll
+      for (int u = 0; u < 16; u++) b[j][u] = bn[j][u];
+#pragma unroll
+    for (int i = 0; i < RT; i++)
+#pragma unroll
+      for (int h = 0; h < 2; h++) wc[i][h] = wn[i][h], sc[i][h] = sn[i][h];
+    if (c + kTcSplit < nc) load(c + kTcSplit);
 #pragma unroll
     for (int i = 0; i < RT; i++) {
       uint32_t wv[2][4];
       float s[2][2];
 #pragma unroll
       for (int h = 0; h < 2; h++) {
-        const uint4 v = *reinterpret_cast<const uint4*>(wr[i][h] + kb / 2);
-        wv[h][0] = v.x, wv[h][1] = v.y, wv[h][2] = v.z, wv[h][3] = v.w;
-        const uint16_t s2 = *reinterpret_cast<const uint16_t*>(sr[i][h] + kb / 16);
-        s[h][0] = e4m3_float(uint8_t(s2 & 0xffu)), s[h][1] = e4m3_float(uint8_t(s2 >> 8));
+        wv[h][0] = wc[i][h].x, wv[h][1] = wc[i][h].y, wv[h][2] = wc[i][h].z, wv[h][3] = wc[i][h].w;
+        s[h][0] = e4m3_float(uint8_t(sc[i][h] & 0xffu)), s[h][1] = e4m3_float(uint8_t((sc[i][h] >> 8) & 0xffu));
       }
 #pragma unroll
       for (int m = 0; m < 8; m++) {
