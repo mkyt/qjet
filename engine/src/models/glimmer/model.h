@@ -208,6 +208,7 @@ class GlimmerModel {
   bool gemv_on_ = true;  // W4A16 decode GEMVs (GLIMMER_GEMV=0: dequantize + BF16 GEMM, as prefill)
   bool gemv_tc_ = true;  // (the W4A16 GEMVs on tensor cores; GLIMMER_GEMV=1: CUDA cores)
   bool attn_dec_on_ = true;  // split-K decode attention (GLIMMER_ATTN_DEC=0: the prefill kernel)
+  bool prefill_fa_ = true;  // prefill attention on tensor cores (GLIMMER_PREFILL_FA=0: the CUDA-core kernel)
   float* attn_ws_ = nullptr;  // its partials
   int max_pages_ = 0;  // logical pages of a sequence
 

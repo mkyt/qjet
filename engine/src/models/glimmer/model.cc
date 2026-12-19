@@ -66,7 +66,8 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
                o_y = add("y", size_t(R) * M::kHidden * 4), o_p = add("q|k|v|gate", size_t(R) * M::kQkvg * 4),
                o_q = add("q", size_t(R) * M::kHeads * M::kHeadDim * 4),
                o_gu = add("gate|up (decode)", size_t(64) * 2 * M::kInter * 4),
-               o_gub = add("gate|up bf16", size_t(R) * 2 * M::kInter * 2),
+               o_gub = add("gate|up bf16 (and the prefill attention's partials)",
+                           std::max(size_t(R) * 2 * M::kInter * 2, prefill_attention_ws_bytes(R))),
                o_logits = add("logits", size_t(kLogitRows) * M::kVocab * 4),
                o_head = add("lm_head slice", size_t(kLogitRows) * kHeadSlice * 4),
                o_xb = add("x bf16", size_t(R) * M::kHidden * 2),
@@ -232,6 +233,8 @@ GlimmerModel::~GlimmerModel() {
 void GlimmerModel::configure() {
   const char* ad = getenv("GLIMMER_ATTN_DEC");  // (A/B: 0 = the prefill attention in decode too)
   attn_dec_on_ = !(ad && *ad == '0');
+  const char* fa = getenv("GLIMMER_PREFILL_FA");  // (A/B: 0 = the CUDA-core prefill attention)
+  prefill_fa_ = !(fa && *fa == '0');
   const char* e = getenv("GLIMMER_GEMV");  // (A/B: 0 = the dequantize + BF16 GEMM path in decode too, 1 = CUDA cores)
   gemv_on_ = !(e && *e == '0');
   gemv_tc_ = !(e && *e == '1');
@@ -277,6 +280,9 @@ void GlimmerModel::attn(int i, int T) {
   if ((T <= kGemvMaxRows || lanes_fwd_) && attn_dec_on_)  // (decode, verify, batched: split over the keys)
     attention_dec(q_, gate, M::kQkvg, T, pos, global ? 0 : M::kWindow, kv, lanes_fwd_ ? lio_host_->lgroup : nullptr,
                   ob_, attn_ws_, s_);
+  else if (prefill_fa_)  // (prefill: tensor cores; the long tiles' partials in the MLP's gate|up buffer, free here)
+    prefill_attention(q_, gate, M::kQkvg, T, seq_.pos, global ? 0 : M::kWindow, kv, ob_, reinterpret_cast<float*>(gub_),
+                      s_);
   else
     attention(q_, gate, M::kQkvg, T, pos, global ? 0 : M::kWindow, kv, ob_, s_);
   w4a16(L.o, ob_, T, y_);

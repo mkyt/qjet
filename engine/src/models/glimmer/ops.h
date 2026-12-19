@@ -73,6 +73,12 @@ void qk_prep(const float* p, int ldp, int T, const int32_t* pos_dev, bool rope, 
 void attention(const float* q, const float* gate, int ldg, int T, const int32_t* pos_dev, int window, GKv kv, bf16* out,
                cudaStream_t s);
 
+// The same for prefill chunks on tensor cores (flash attention; pos0: the host's position of row 0). ws: at least
+// prefill_attention_ws_bytes(T) (the key splits' partials of the global layers' long tiles).
+void prefill_attention(const float* q, const float* gate, int ldg, int T, int pos0, int window, GKv kv, bf16* out,
+                       float* ws, cudaStream_t s);
+size_t prefill_attention_ws_bytes(int T);
+
 // The same for decode steps (T <= kGemvMaxRows) and batched steps, split over the keys: a row's result depends only on
 // its position (the same alone, in a verify block, batched). lgroup_host: a batched step's groups (host copy of
 // kv.lgroup). ws: attention_dec_ws_bytes().
