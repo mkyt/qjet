@@ -36,8 +36,12 @@ QWEN4 = ("unsloth/Qwen4-35B-A3B-GGUF", "85a51187d937d87d799be9a10fa30732ee31432c
 QWEN4_TESTED = f"{QWEN4[0]}@{QWEN4[1]}:UD-Q4_K_XL"
 QWEN4_MTP = (QWEN4[0], QWEN4[1], "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
 QWEN4_DFLASH2 = ("RadixArk/Qwen4-35B-A3B-Dflash2", "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7")
+# Muse Glimmer 1.5 30B (libglimmer, model_type muse_glimmer): Meta's NVFP4 checkpoint (ModelOpt MIXED_PRECISION) and
+# its DFlash 2 drafter (W4A16 NVFP4).
+GLIMMER = ("meta-models/Muse-Glimmer-1.5-30B-NVFP4", "10be8b0abc62ea899ac715f7d9ad29517b203604")
+GLIMMER_DFLASH2 = ("meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", "29586efd3008f8df8f0c6fd573ec283e3cd85e43")
 # Words in the repository names of the models served (the Windows fix of the links, unreadable_repos)
-MODEL_WORDS = ("qwen3.8-27b", "qwen4-35b-a3b")
+MODEL_WORDS = ("qwen3.8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b")
 
 
 # Development copy on the Linux file system (gitignored): the HF cache on /mnt/d loads at ~1.1 GB/s,
@@ -359,6 +363,8 @@ def engine_target(weights: str = "nvidia") -> pathlib.Path:
                 raise FileNotFoundError(f"{GDNFP4[0]}@{GDNFP4[1]} is not in {HF_HUB}: "
                                         "run scripts/download-weights.sh") from None
             return path
+    if weights == "glimmer":  # Muse Glimmer 1.5 30B (libglimmer)
+        return snapshot(*GLIMMER)
     if weights not in ("nvidia", "quasar"):
         repo = hf_repo(weights)
         return repo_snapshot(*repo) if repo else pathlib.Path(weights)

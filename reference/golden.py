@@ -36,9 +36,10 @@ SOURCES = {name: ROOT / f"bench/golden/sources/{name}.txt" for name in ("ja-pros
 def cmd_prompts(args):
     from transformers import AutoTokenizer
 
-    from qwen27b.weights import TARGET, snapshot
+    from qwen27b.weights import GLIMMER, TARGET, snapshot
 
-    tok = AutoTokenizer.from_pretrained(snapshot(*TARGET))
+    # (Muse Glimmer has its own vocabulary: its prompts are bench/golden/prompts-glimmer.jsonl, the same texts)
+    tok = AutoTokenizer.from_pretrained(snapshot(*(GLIMMER if args.model == "glimmer" else TARGET)))
     out = pathlib.Path(args.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w") as f:
@@ -66,6 +67,8 @@ def cmd_ref(args):
     from qwen27b.model import Qwen38Reference, SeqState
     from qwen27b.weights import BF16, QUASAR, TARGET, Checkpoint, snapshot
 
+    if args.model == "glimmer":
+        return cmd_ref_glimmer(args)
     if args.model == "gguf":
         from qwen27b.gguf import GGUFCheckpoint
         from qwen27b.paths import GGUF_Q4KXL, gguf_file
@@ -86,6 +89,31 @@ def cmd_ref(args):
                 h = ref.forward(torch.tensor(p["ids"]), SeqState(), all_logits=True, return_hidden=True)
                 for s in range(0, h.shape[0], 1024):  # all-position logits in slices
                     lp = torch.log_softmax(head(h[s:s + 1024]).double(), -1)
+                    v, i = lp.topk(TOPK, dim=-1)
+                    topk += [[[int(t), float(l)] for t, l in zip(ii, vv)] for ii, vv in zip(i.tolist(), v.tolist())]
+            f.write(json.dumps({"name": p["name"], "ids": p["ids"], "topk": topk}) + "\n")
+            f.flush()
+            print(p["name"], "next:", topk[-1][0], file=sys.stderr)
+
+
+def cmd_ref_glimmer(args):
+    """Muse Glimmer 1.5 30B (reference/glimmer): the logits are softcapped, as the model's."""
+    import torch
+
+    from glimmer.model import GlimmerReference, SeqState
+    from qwen27b.weights import GLIMMER, Checkpoint, snapshot
+
+    ref = GlimmerReference(Checkpoint(snapshot(*GLIMMER)), device=args.device, act_quant=not args.no_act_quant,
+                           kv=args.kv_dtype)
+    with open_text(args.out, "w") as f:
+        for p in read_jsonl(args.prompts):
+            if args.max_len and len(p["ids"]) > args.max_len:
+                continue
+            topk = []
+            with torch.no_grad():
+                h = ref.forward(torch.tensor(p["ids"]), SeqState(), all_logits=True, return_hidden=True)
+                for s in range(0, h.shape[0], 512):
+                    lp = torch.log_softmax(ref.logits(h[s:s + 512]).double(), -1)
                     v, i = lp.topk(TOPK, dim=-1)
                     topk += [[[int(t), float(l)] for t, l in zip(ii, vv)] for ii, vv in zip(i.tolist(), v.tolist())]
             f.write(json.dumps({"name": p["name"], "ids": p["ids"], "topk": topk}) + "\n")
@@ -187,6 +215,7 @@ def main():
     p = sub.add_parser("prompts")
     p.add_argument("--out", default="bench/golden/prompts.jsonl")
     p.add_argument("--lengths", type=lambda s: [int(x) for x in s.split(",")], default=[128, 512, 4096, 16384])
+    p.add_argument("--model", default="nvidia", choices=["nvidia", "glimmer"], help="whose tokenizer")
     p = sub.add_parser("ref")
     p.add_argument("--prompts", default="bench/golden/prompts.jsonl")
     p.add_argument("--out", required=True)
@@ -194,8 +223,9 @@ def main():
     p.add_argument("--max-len", type=int, default=0, help="skip longer prompts (CPU runs)")
     p.add_argument("--kv-dtype", default="bf16",
                    help="fp32 | bf16 | fp8 | nvfp4 | f16 | q8_0 | int8 | rk8v4 | K:V of fp8, nvfp4, i8g64, ri8g64, i4g32, ...")
-    p.add_argument("--model", default="nvidia", choices=["nvidia", "quasar", "bf16", "gguf"],
-                   help="checkpoint (quasar: allfp4 candidate, bf16: the original, gguf: unsloth UD-Q4_K_XL or --gguf)")
+    p.add_argument("--model", default="nvidia", choices=["nvidia", "quasar", "bf16", "gguf", "glimmer"],
+                   help="checkpoint (quasar: allfp4 candidate, bf16: the original, gguf: unsloth UD-Q4_K_XL or --gguf, "
+                        "glimmer: Muse Glimmer 1.5 30B NVFP4, --kv-dtype bf16 | nvfp4 | fp8 | fp32 for its global layers)")
     p.add_argument("--gguf", help="a GGUF file for --model gguf (default: the pinned UD-Q4_K_XL)")
     p.add_argument("--no-act-quant", action="store_true")
     p.add_argument("--lm-head-terms", type=int, default=2, choices=[1, 2],
@@ -208,7 +238,7 @@ def main():
     p.add_argument("--max-len", type=int, default=0, help="skip longer prompts")
     p.add_argument("--kv-dtype", default="bf16", choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"])
     p.add_argument("--model", default="nvidia",
-                   help="nvidia | quasar | a model directory (allfp4 candidates, scripts/quantize_proj.py)")
+                   help="nvidia | quasar | glimmer | a model directory (allfp4 candidates, scripts/quantize_proj.py)")
     p.add_argument("--prefill-chunk", type=int, default=2048)
     p.add_argument("--decode-tail", type=int, default=0, help="run the last N tokens one at a time (decode path)")
     p = sub.add_parser("server")

@@ -6,7 +6,8 @@ import pathlib
 import torch
 from safetensors import safe_open
 
-from .paths import (BF16, DFLASH2, DSPINE, GDNFP4, GDNFP4_DIR, HF_HUB, LOCAL_COPIES, QUASAR, TARGET,  # noqa: F401
+from .paths import (BF16, DFLASH2, DSPINE, GDNFP4, GDNFP4_DIR, GLIMMER, GLIMMER_DFLASH2, HF_HUB, LOCAL_COPIES,  # noqa: F401
+                    QUASAR, TARGET,
                     draft_snapshot, engine_target, snapshot)
 from .quant import QLinear, dequant_fp8, dequant_nvfp4
 
