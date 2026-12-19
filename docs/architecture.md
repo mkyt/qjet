@@ -543,7 +543,8 @@ Responses API (for Codex), and Anthropic messages and count_tokens (for Claude C
   `MAX_SEQS`, `MAX_TOKENS` or VRAM budget. What each leaves for the context comes from the engine's own memory
   planner: `q27_plan` runs the constructor's planning (the pools, `MAX_TOKENS_FIT`, the KV pool) for a given free
   and total device memory and stops before the first CUDA call, so the prediction is the startup log's numbers
-  exactly. A helper process runs the plans, since each sets the environment the engine reads.
+  exactly. A helper process per engine library (libq27, libglimmer; libqwen4 has no planner) runs the plans, since
+  each sets the environment the engine reads and a process loads one engine library.
 - Loading (`engine/src/common/prefetch.cc`): the loaders plan the byte ranges they read, `QJET_LOAD_THREADS` threads read
   them ahead into pinned slots (the embedding straight into its pinned table), and the loaders upload them in plan
   order as before. The prefix cache's pinned state slots (4 GiB) are allocated after startup, one by one while the

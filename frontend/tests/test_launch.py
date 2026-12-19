@@ -148,6 +148,26 @@ def test_plan_errors():
     assert "error" in p and "VRAM budget" in p["error"]
 
 
+def test_glimmer_plans():
+    # Muse Glimmer (libglimmer, its own planner process): the profile's settings (FP8 KV, 1M, 8 requests, DFlash 2)
+    # fit; BF16 KV does not hold 1M (the engine's error, or a lower context with MAX_TOKENS_FIT=1), NVFP4 holds a larger pool.
+    lib = pathlib.Path(os.environ.get("QJET_LIB", "/build/engine/libq27.so")).with_name("libglimmer.so")
+    if not lib.exists():
+        pytest.skip("no libglimmer.so")
+    g = {"weights": "glimmer", "kv_dtype": "fp8", "spec": "dflash2", "vision": "off", "max_seqs": 8,
+         "max_tokens": 1 << 20, "vram_budget_gib": None, "act_a4x2": "off"}
+    lc = launch.Launch({"prefill_chunk": 2048, "engine_python": str(ROOT / "engine/python")}, dict(g))
+    try:
+        if lc.weights_choices().get("glimmer") is not None:
+            pytest.skip("the glimmer weights are not downloaded")
+        fp8, bf16, nvfp4 = lc.plan_many([g, dict(g, kv_dtype="bf16"), dict(g, kv_dtype="nvfp4")], DEVICE)
+        assert fp8["fits"] and fp8["max_tokens"] == 1 << 20 and fp8["kv_tokens"] > 1 << 20, fp8
+        assert "not enough VRAM" in bf16.get("error", "") or bf16["max_tokens"] < 1 << 20  # (MAX_TOKENS_FIT=1: lowered)
+        assert nvfp4["kv_tokens"] > fp8["kv_tokens"]
+    finally:
+        lc.close()
+
+
 def test_tokenizer_fingerprint(tmp_path):
     # The ids decide: a tokenizer.json rewritten by another transformers (merges as strings, another pre-tokenizer
     # pattern, decoder flags; Huihui's abliterated checkpoint) is the same tokenizer, and so is one with another chat

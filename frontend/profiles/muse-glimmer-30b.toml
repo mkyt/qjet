@@ -1,6 +1,6 @@
-# Muse Glimmer 1.5 30B (meta-models' NVFP4 checkpoint) with its DFlash 2 drafter, the global layers' KV in BF16,
-# 8 requests at once (batched steps). The sampling defaults are the checkpoint's.
-description = "Muse Glimmer 1.5 30B NVFP4, DFlash 2, BF16 KV, 262K context, 8 requests at once"
+# Muse Glimmer 1.5 30B (meta-models' NVFP4 checkpoint) with its DFlash 2 drafter, the global layers' KV in FP8 (its
+# native 1,048,576-token context in VRAM), 8 requests at once (batched steps). The sampling defaults are the checkpoint's.
+description = "Muse Glimmer 1.5 30B NVFP4, DFlash 2, FP8 KV, 1M context, 8 requests at once"
 
 [model]
 weights = "glimmer"
@@ -8,8 +8,8 @@ spec = "dflash2"
 vision = "off"
 
 [engine]
-kv_dtype = "bf16"
-max_tokens = 262144
+kv_dtype = "fp8"
+max_tokens = 1048576
 max_seqs = 8
 
 [request_defaults]

@@ -38,6 +38,10 @@ class GlimmerModel {
     int kv_pool_tokens = 0;     // the global pool (KV_POOL_TOKENS; 0: what the VRAM budget leaves)
     bool fit_max_tokens = false;  // lower max_tokens to what the global pool holds instead of failing (MAX_TOKENS_FIT)
     std::string draft_dir;      // the DFlash2 drafter's checkpoint (empty: no speculative decoding)
+    // The memory plan only (q27_plan): every pool sized for a device with plan_free of plan_total bytes free, nothing
+    // allocated or loaded, no CUDA call.
+    bool plan_only = false;
+    size_t plan_free = 0, plan_total = 0;
   };
   explicit GlimmerModel(const Options& opt);
   ~GlimmerModel();

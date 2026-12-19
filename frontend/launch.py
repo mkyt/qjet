@@ -132,8 +132,13 @@ def max_seqs_cap(weights):
 
 def default_kv_dtype(weights):
     """KV_DTYPE when unset: nvfp4, Qwen4-35B-A3B fp8 (its quality gate: FP8 KV about f16's KL against llama.cpp,
-    NVFP4 +35%)."""
-    return "fp8" if is_qwen4(weights) else "bf16" if is_glimmer(weights) else "nvfp4"
+    NVFP4 +35%), Muse Glimmer fp8 for its global layers (KL to SGLang as BF16's, NVFP4 +10%; 1M tokens fit)."""
+    return "fp8" if is_qwen4(weights) or is_glimmer(weights) else "nvfp4"
+
+
+def default_max_tokens(weights):
+    """MAX_TOKENS when unset: Muse Glimmer its native 1,048,576 (FP8 KV fits it with 8 requests), else 262,144."""
+    return QWEN4_MAX_CONTEXT if is_glimmer(weights) else MAX_CONTEXT
 
 
 def default_spec_of(weights):
@@ -154,7 +159,7 @@ def env_settings():
             "vision": env("VISION") or ("off" if is_glimmer(env("WEIGHTS", "gdnfp4")) else "host"),
             "max_seqs": max(1, min(int(env("MAX_SEQS") or default_max_seqs(env("WEIGHTS", "gdnfp4"))),
                                    max_seqs_cap(env("WEIGHTS", "gdnfp4")))),
-            "max_tokens": int(env("MAX_TOKENS", MAX_CONTEXT)), "vram_budget_gib": float(budget) if budget else None,
+            "max_tokens": int(env("MAX_TOKENS") or default_max_tokens(env("WEIGHTS", "gdnfp4"))), "vram_budget_gib": float(budget) if budget else None,
             "act_a4x2": act_a4x2_setting(env("Q27_ACT_A4X2"))}
 
 
@@ -218,7 +223,7 @@ class Launch:
         self.model = family(settings["weights"])
         self.lock = threading.Lock()
         self.plans_cache = {}
-        self.planner = None
+        self.planners = {}  # family: (process, pipe), a helper process per engine library (one per process)
         self.extra_weights = () if settings["weights"] in WEIGHT_VARIANTS else (settings["weights"],)
         self.settings = self.at_start = self.validate(settings, check_budget=False)
 
@@ -329,7 +334,7 @@ class Launch:
         out, jobs = [None] * len(settings_list), {}
         with self.lock:
             for i, s in enumerate(settings_list):
-                if family(s["weights"]) != "qwen3_5":  # (libqwen4 and libglimmer have no memory planner)
+                if family(s["weights"]) == "qwen4_moe":  # (libqwen4 has no memory planner)
                     out[i] = {"error": "the model is sized when the engine loads (no planner)", "unplanned": True}
                     continue
                 try:
@@ -339,14 +344,18 @@ class Launch:
                     continue
                 job = {"model": cfg["model"], "draft": cfg["draft"], "max_tokens": s["max_tokens"],
                        "prefill_chunk": cfg["prefill_chunk"], "kv_dtype": s["kv_dtype"], "env": cfg["env"],
-                       "free": free, "total": total}
+                       "free": free, "total": total, "family": family(s["weights"])}
                 key = json.dumps(job, sort_keys=True)
                 if key in self.plans_cache:
                     out[i] = self.plans_cache[key]
                 else:
                     jobs.setdefault(key, (job, []))[1].append(i)
             if jobs:
-                results = self._run([job for job, _ in jobs.values()])
+                listed, results = list(jobs.values()), [None] * len(jobs)
+                for fam in {job["family"] for job, _ in listed}:
+                    idx = [k for k, (job, _) in enumerate(listed) if job["family"] == fam]
+                    for k, r in zip(idx, self._run([listed[k][0] for k in idx], fam)):
+                        results[k] = r
                 if len(self.plans_cache) > 4096:
                     self.plans_cache.clear()
                 for (key, (_, idx)), r in zip(jobs.items(), results):
@@ -378,27 +387,26 @@ class Launch:
                     weights=self.weights_choices(), at_start=self.at_start)
 
     def close(self):
-        """Stops the planner process (a profile switch makes a new Launch: the planner copied the old environment)."""
-        if self.planner is not None:
-            proc, conn = self.planner
-            self.planner = None
+        """Stops the planner processes (a profile switch makes a new Launch: a planner copied the old environment)."""
+        planners, self.planners = self.planners, {}
+        for proc, conn in planners.values():
             conn.close()
             proc.terminate()
             proc.join(timeout=5)
 
-    def _run(self, jobs):
-        if self.planner is None or not self.planner[0].is_alive():
+    def _run(self, jobs, fam):
+        if fam not in self.planners or not self.planners[fam][0].is_alive():
             ctx = mp.get_context("spawn")
             parent, child = ctx.Pipe()
             proc = ctx.Process(target=planner, args=(child, self.base["engine_python"]), daemon=True, name="q27-planner")
             proc.start()
             child.close()
-            self.planner = (proc, parent)
+            self.planners[fam] = (proc, parent)
         try:
-            self.planner[1].send(jobs)
-            return self.planner[1].recv()
+            self.planners[fam][1].send(jobs)
+            return self.planners[fam][1].recv()
         except (EOFError, OSError) as e:
-            self.planner = None
+            self.planners.pop(fam, None)
             return [{"error": f"the planner process failed: {e}"}] * len(jobs)
 
 

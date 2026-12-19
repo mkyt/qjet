@@ -35,7 +35,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   Q27_CHECK(opt_.checkpoint_interval >= kPageTokens, "glimmer: CHECKPOINT_INTERVAL of 64 tokens at least");
   opt_.max_tokens = int(round_up(opt_.max_tokens, kPageTokens));
   configure();
-  vram_ = make_budget();
+  vram_ = opt_.plan_only ? budget_for(opt_.plan_free, opt_.plan_total) : make_budget();
   ckpt_ = std::make_unique<SafeTensors>(opt_.model_dir);
   w_.plan(*ckpt_, dev_weights_);
   size_t o_lmsf = 0;
@@ -47,9 +47,6 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
     o_lmsf = dev_weights_.add("lm_head block scales, swizzled (the drafter's candidates)",
                               size_t(sf_bytes(M::kVocab, M::kHidden / 16)));
   }
-  dev_weights_.commit();
-  Q27_CUDA(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
-  w_.load(s_);
 
   // Activations, sampling and the bookkeeping buffers (the page tables for max_tokens; MAX_TOKENS_FIT only lowers
   // it).
@@ -108,6 +105,51 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
     ring_bytes_ = 2 * draft_->ring_layers_bytes();
     for (auto& a : areas_) a.ring = add("parked drafter ring", ring_bytes_);
   }
+
+  // The KV pools. Sliding: a window (+ the page being filled) per sequence and the pages of one prefill chunk.
+  // Global: KV_POOL_TOKENS, else what the budget leaves.
+  const int spages = opt_.max_seqs * (kWindowPages + 1) + (C + kPageTokens - 1) / kPageTokens + 2;
+  const size_t sbytes = size_t(spages) * spage_bytes_ * 2 * M::kSwaLayers;
+  const size_t gpp = gpage_bytes_ * 2 * M::kGlobalLayers;  // (one page of every global layer, K and V)
+  int gpages = 0;
+  if (opt_.kv_pool_tokens > 0) {
+    gpages = (opt_.kv_pool_tokens + kPageTokens - 1) / kPageTokens + 1;
+  } else {
+    const size_t used = dev_weights_.size() + act_.size() + sbytes + kReserve;
+    gpages = vram_.budget > used ? int(std::min<size_t>((vram_.budget - used) / gpp, size_t(1) << 30)) : 0;
+  }
+  if ((gpages - 1) * kPageTokens < opt_.max_tokens) {
+    const int L = std::max(0, gpages - 1) * kPageTokens / 1024 * 1024;
+    Q27_CHECK(opt_.fit_max_tokens && L >= std::max(1024, C),
+              "not enough VRAM: a context of " + std::to_string(opt_.max_tokens) + " tokens needs " +
+                  std::to_string(opt_.max_tokens / kPageTokens) + " KV pages of " + std::to_string(gpp >> 10) +
+                  " KiB, the budget leaves " + std::to_string(std::max(0, gpages - 1)) +
+                  " (MAX_TOKENS_FIT=1 lowers MAX_TOKENS)");
+    log("glimmer: max_tokens %d does not fit the KV pool: lowered to %d (MAX_TOKENS_FIT)", opt_.max_tokens, L);
+    opt_.max_tokens = L;
+  }
+  gpool_.init(gpages);
+  spool_.init(spages);
+  std::vector<std::pair<size_t, size_t>> kvo;
+  for (int i = 0; i < M::kLayers; i++) {
+    const bool g = M::is_global(i);
+    const size_t plane = g ? size_t(gpages) * gpage_bytes_ : size_t(spages) * spage_bytes_;
+    const std::string n = (g ? "global layer " : "sliding layer ") + std::to_string(i);
+    kvo.push_back({kv_.add(n + " K", plane), kv_.add(n + " V", plane)});
+  }
+
+  // The prefix cache: pinned slots of one sliding window each, allocated as needed.
+  cache_on_ = opt_.state_cache_gib > 0;
+  slot_bytes_ = size_t(2 * M::kSwaLayers) * kWindowPages * spage_bytes_ + ring_bytes_;  // (and the drafter's ring)
+  max_slots_ = cache_on_ ? std::max(1, int(opt_.state_cache_gib * kGiB / double(slot_bytes_))) : 0;
+
+  // Every pool is sized above; the plan stops here (nothing allocated or loaded: Options::plan_only).
+  if (opt_.plan_only) return;
+  check_and_log(vram_, {&dev_weights_, &kv_, &act_});
+  dev_weights_.commit();
+  Q27_CUDA(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
+  w_.load(s_);
+
   act_.commit();
   gpt_ = act_.at<int32_t>(o_gpt), spt_ = gpt_ + max_pages_;
   pos_dev_ = act_.at<int32_t>(o_pos), ids_ = act_.at<int32_t>(o_ids);
@@ -162,37 +204,6 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   memset(mask_host_, 0xFF, size_t(kMaskRows) * kMaskWords * 4);
   Q27_CUDA(cudaHostAlloc(&lp_, kMaxLanes * sizeof(Logprobs), cudaHostAllocDefault));
 
-  // The KV pools. Sliding: a window (+ the page being filled) per sequence and the pages of one prefill chunk.
-  // Global: KV_POOL_TOKENS, else what the budget leaves.
-  const int spages = opt_.max_seqs * (kWindowPages + 1) + (C + kPageTokens - 1) / kPageTokens + 2;
-  const size_t sbytes = size_t(spages) * spage_bytes_ * 2 * M::kSwaLayers;
-  const size_t gpp = gpage_bytes_ * 2 * M::kGlobalLayers;  // (one page of every global layer, K and V)
-  int gpages = 0;
-  if (opt_.kv_pool_tokens > 0) {
-    gpages = (opt_.kv_pool_tokens + kPageTokens - 1) / kPageTokens + 1;
-  } else {
-    const size_t used = dev_weights_.size() + act_.size() + sbytes + kReserve;
-    gpages = vram_.budget > used ? int(std::min<size_t>((vram_.budget - used) / gpp, size_t(1) << 30)) : 0;
-  }
-  if ((gpages - 1) * kPageTokens < opt_.max_tokens) {
-    const int L = std::max(0, gpages - 1) * kPageTokens / 1024 * 1024;
-    Q27_CHECK(opt_.fit_max_tokens && L >= std::max(1024, C),
-              "not enough VRAM: a context of " + std::to_string(opt_.max_tokens) + " tokens needs " +
-                  std::to_string(opt_.max_tokens / kPageTokens) + " KV pages of " + std::to_string(gpp >> 10) +
-                  " KiB, the budget leaves " + std::to_string(std::max(0, gpages - 1)) +
-                  " (MAX_TOKENS_FIT=1 lowers MAX_TOKENS)");
-    log("glimmer: max_tokens %d does not fit the KV pool: lowered to %d (MAX_TOKENS_FIT)", opt_.max_tokens, L);
-    opt_.max_tokens = L;
-  }
-  gpool_.init(gpages);
-  spool_.init(spages);
-  std::vector<std::pair<size_t, size_t>> kvo;
-  for (int i = 0; i < M::kLayers; i++) {
-    const bool g = M::is_global(i);
-    const size_t plane = g ? size_t(gpages) * gpage_bytes_ : size_t(spages) * spage_bytes_;
-    const std::string n = (g ? "global layer " : "sliding layer ") + std::to_string(i);
-    kvo.push_back({kv_.add(n + " K", plane), kv_.add(n + " V", plane)});
-  }
   kv_.commit();
   std::vector<char*> planes;
   for (int i = 0; i < M::kLayers; i++) {
@@ -200,12 +211,6 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
     if (!M::is_global(i)) planes.push_back(kv_k_.back()), planes.push_back(kv_v_.back());
   }
   Q27_CUDA(cudaMemcpyAsync(splanes_, planes.data(), planes.size() * sizeof(char*), cudaMemcpyHostToDevice, s_));
-  check_and_log(vram_, {&dev_weights_, &kv_, &act_});
-
-  // The prefix cache: pinned slots of one sliding window each, allocated as needed.
-  cache_on_ = opt_.state_cache_gib > 0;
-  slot_bytes_ = size_t(2 * M::kSwaLayers) * kWindowPages * spage_bytes_ + ring_bytes_;  // (and the drafter's ring)
-  max_slots_ = cache_on_ ? std::max(1, int(opt_.state_cache_gib * kGiB / double(slot_bytes_))) : 0;
   sync();
   seq_ = new_seq();
   for (auto& a : areas_) a.seq = new_seq();
@@ -438,10 +443,10 @@ std::string GlimmerModel::memory_report() const {
 }
 
 void GlimmerModel::device_memory(int64_t* out) const {
-  size_t fr = 0, tot = 0;
-  Q27_CUDA(cudaMemGetInfo(&fr, &tot));
+  size_t fr = vram_.free_at_start, tot = vram_.total;
+  if (!opt_.plan_only) Q27_CUDA(cudaMemGetInfo(&fr, &tot));
   out[0] = int64_t(fr), out[1] = int64_t(tot), out[2] = int64_t(vram_.free_at_start);
-  out[3] = int64_t(dev_weights_.size() + kv_.size() + act_.size());
+  out[3] = int64_t(vram_.budget);
 }
 
 }  // namespace q27

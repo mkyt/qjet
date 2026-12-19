@@ -202,10 +202,11 @@ SCHEMA = [
       GLIMMER: "muse-glimmer-1.5-30b"}, "engine",
       "The model's name in /v1/models (requests may use any name)"),
     # ---- profile: the engine and its memory
-    S("engine.kv_dtype", "KV_DTYPE", "choice", {"qwen3_5": "nvfp4", QWEN4: "fp8", GLIMMER: "bf16"}, "engine", "KV cache "
+    S("engine.kv_dtype", "KV_DTYPE", "choice", {"qwen3_5": "nvfp4", QWEN4: "fp8", GLIMMER: "fp8"}, "engine", "KV cache "
       "type (Qwen4-35B-A3B: bf16 is f16; Muse Glimmer: of its global layers, the sliding ones are bf16)", choices=KV_DTYPES),
-    S("engine.max_tokens", "MAX_TOKENS", "int", 262144, "engine", "Context limit of one request (Qwen3.8-27B at most "
-      "262,144; Qwen4-35B-A3B 1,048,576, past the VRAM with engine.kv_ram_gib)", lo=2048, hi=1048576),
+    S("engine.max_tokens", "MAX_TOKENS", "int", {"qwen3_5": 262144, QWEN4: 262144, GLIMMER: 1048576}, "engine",
+      "Context limit of one request (Qwen3.8-27B at most 262,144; Qwen4-35B-A3B 1,048,576, past the VRAM with "
+      "engine.kv_ram_gib; Muse Glimmer 1,048,576)", lo=2048, hi=1048576),
     S("engine.max_tokens_fit", "MAX_TOKENS_FIT", "bool", True, "engine", "Lower max_tokens to what the KV pool holds "
       "(false: do not start instead)"),
     S("engine.max_seqs", "MAX_SEQS", "int", {"qwen3_5": 8, QWEN4: 4, GLIMMER: 8}, "engine", "Requests the engine can run "

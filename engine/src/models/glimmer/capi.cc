@@ -24,6 +24,24 @@ double env_double(const char* name, double dflt) {
   return e && *e ? atof(e) : dflt;
 }
 
+GlimmerModel::Options options(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type,
+                             const char* draft_dir) {
+  Q27_CHECK(kv_type >= 0 && kv_type <= 2, "glimmer: KV type code 0..2");
+  GlimmerModel::Options o;
+  o.model_dir = model_dir;
+  if (draft_dir) o.draft_dir = draft_dir;
+  o.max_tokens = max_tokens > 0 ? max_tokens : 32768;
+  o.prefill_chunk = prefill_chunk > 0 ? prefill_chunk : 2048;
+  o.kv = KvType(kv_type);
+  o.max_seqs = std::clamp(int(env_double("MAX_SEQS", 1)), 1, kMaxLanes);
+  o.state_cache_gib = std::max(0.0, env_double("STATE_HOST_CACHE", 0));
+  o.checkpoint_interval = std::max(64, int(env_double("CHECKPOINT_INTERVAL", 8192)) / 64 * 64);
+  o.kv_pool_tokens = std::max(0, int(env_double("KV_POOL_TOKENS", 0)));
+  const char* fit = getenv("MAX_TOKENS_FIT");
+  o.fit_max_tokens = fit && *fit == '1';
+  return o;
+}
+
 }  // namespace
 
 extern "C" {
@@ -33,20 +51,19 @@ extern "C" {
 // cache), CHECKPOINT_INTERVAL (8192), KV_POOL_TOKENS (0: what the VRAM budget leaves), MAX_TOKENS_FIT.
 void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type, const char* draft_dir) {
   GlimmerModel* m = nullptr;
+  guard([&] { m = new GlimmerModel(options(model_dir, max_tokens, prefill_chunk, kv_type, draft_dir)); });
+  return m;
+}
+
+// The memory plan of q27_create(...) (with the same environment) on a device with `free` of `total` bytes free after
+// the CUDA context, without CUDA: nothing is allocated or loaded. q27_memory_report, q27_max_tokens, q27_cache_stats
+// and q27_device_memory answer; q27_destroy it.
+void* q27_plan(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type, const char* draft_dir,
+               int64_t free, int64_t total) {
+  GlimmerModel* m = nullptr;
   guard([&] {
-    Q27_CHECK(kv_type >= 0 && kv_type <= 2, "glimmer: KV type code 0..2");
-    GlimmerModel::Options o;
-    o.model_dir = model_dir;
-    if (draft_dir) o.draft_dir = draft_dir;
-    o.max_tokens = max_tokens > 0 ? max_tokens : 32768;
-    o.prefill_chunk = prefill_chunk > 0 ? prefill_chunk : 2048;
-    o.kv = KvType(kv_type);
-    o.max_seqs = std::clamp(int(env_double("MAX_SEQS", 1)), 1, kMaxLanes);
-    o.state_cache_gib = std::max(0.0, env_double("STATE_HOST_CACHE", 0));
-    o.checkpoint_interval = std::max(64, int(env_double("CHECKPOINT_INTERVAL", 8192)) / 64 * 64);
-    o.kv_pool_tokens = std::max(0, int(env_double("KV_POOL_TOKENS", 0)));
-    const char* fit = getenv("MAX_TOKENS_FIT");
-    o.fit_max_tokens = fit && *fit == '1';
+    GlimmerModel::Options o = options(model_dir, max_tokens, prefill_chunk, kv_type, draft_dir);
+    o.plan_only = true, o.plan_free = size_t(free), o.plan_total = size_t(total);
     m = new GlimmerModel(o);
   });
   return m;
