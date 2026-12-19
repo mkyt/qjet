@@ -269,7 +269,6 @@ __global__ void __launch_bounds__(128) gemv_kernel(const float* x, int64_t ldx, 
   }
 }
 
-constexpr int kLinWave = 2 * 170;  // CTAs (2 per SM)
 template <class W>
 void linear_launch(const float* x, int64_t ldx, const W* w, int T, int N, int K, float* y, float* ws, size_t ws_bytes,
                    cudaStream_t s, bool gemv) {
@@ -301,8 +300,9 @@ void linear_launch(const float* x, int64_t ldx, const W* w, int T, int N, int K,
   } else {
     Q27_CHECK(K % kLinBK == 0 && ldx % 4 == 0, "linear: K a multiple of 16, ldx of 4");
     const int ctas = blocks(N, kLinBN) * blocks(T, kLinBM);
+    const int wave = 2 * device_sms();  // CTAs (2 per SM)
     int splits = 1;  // up to ~2 waves of CTAs, splits of 256 or more
-    while (splits < 8 && ctas * splits * 2 <= kLinWave && K % (kLinBK * splits * 2) == 0 && K / (splits * 2) >= 256 &&
+    while (splits < 8 && ctas * splits * 2 <= wave && K % (kLinBK * splits * 2) == 0 && K / (splits * 2) >= 256 &&
            size_t(splits) * 2 * T * N * 4 <= ws_bytes)
       splits *= 2;
     launch_pdl(linear_kernel<W>, dim3(blocks(N, kLinBN), blocks(T, kLinBM), splits), dim3(256), 0, s, x, ldx, w, T, N,

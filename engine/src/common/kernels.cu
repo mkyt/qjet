@@ -748,10 +748,20 @@ __global__ void swap_bytes_kernel(uint4* a, uint4* b, size_t n) {
   }
 }
 
+int device_sms() {
+  static const int n = [] {
+    int dev = 0, sms = 0;
+    Q27_CUDA(cudaGetDevice(&dev));
+    Q27_CUDA(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    return sms;
+  }();
+  return n;
+}
+
 void swap_bytes(void* a, void* b, size_t bytes, cudaStream_t s) {
   Q27_CHECK(bytes % 16 == 0 && reinterpret_cast<uintptr_t>(a) % 16 == 0 && reinterpret_cast<uintptr_t>(b) % 16 == 0,
             "swap_bytes: unaligned");
-  swap_bytes_kernel<<<170 * 4, 256, 0, s>>>(static_cast<uint4*>(a), static_cast<uint4*>(b), bytes / 16);
+  swap_bytes_kernel<<<device_sms() * 4, 256, 0, s>>>(static_cast<uint4*>(a), static_cast<uint4*>(b), bytes / 16);
   Q27_CUDA(cudaGetLastError());
 }
 

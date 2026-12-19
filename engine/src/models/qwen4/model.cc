@@ -1620,7 +1620,9 @@ void Qwen4Model::alloc_buffers() {
   for (const auto& sh : shapes)
     if (const int sp = gg_splits(sh[0], sh[1]); sp > 1)
       skinny_ws_bytes_ = std::max(skinny_ws_bytes_, size_t(sp) * 64 * sh[0] * 4);
-  skinny_ws_bytes_ = std::max(skinny_ws_bytes_, size_t(12) << 20);  // (gemm_gg_split: ~170 CTAs of 128 x 128 partials)
+  // (gemm_gg_split: up to an SM count of 128 x 128 fp32 partials, about 10.6 MB on an RTX 5090; it runs unsplit when
+  // they do not fit)
+  skinny_ws_bytes_ = std::max({skinny_ws_bytes_, size_t(12) << 20, size_t(device_sms()) * 128 * 128 * 4});
   skinny_ws_ = dalloc(skinny_ws_bytes_);
 
   qkvz_ = dalloc_t<float>(size_t(C) * kGdnIn);

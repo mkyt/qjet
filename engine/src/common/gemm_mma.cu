@@ -569,12 +569,7 @@ void launch(const TmaDesc& ma, const TmaDesc& mb, const TmaDesc& md, const MmaPa
     Q27_CUDA(cudaFuncSetAttribute(gemm_mma_kernel<kStages, kOut, kIn>, cudaFuncAttributeMaxDynamicSharedMemorySize, smem));
     init = true;
   }
-  static int sms = [] {
-    int dev = 0, n = 0;
-    Q27_CUDA(cudaGetDevice(&dev));
-    Q27_CUDA(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev));
-    return n;
-  }();
+  const int sms = device_sms();
   const int tiles = (p.M + kBM - 1) / kBM * ((p.N + kBN - 1) / kBN * (kOut == kOutGlu ? 2 : 1));
   // (a grid of all tiles, 1 CTA per SM: +1.4-3.1%; as many tiles on every CTA, e.g. 154 x 5 for 768: the same)
   const int grid = std::min(tiles, sms);

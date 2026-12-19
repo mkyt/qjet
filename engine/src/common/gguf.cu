@@ -1447,9 +1447,8 @@ void moe_launch(K kernel, int slot, int A, int rows, int chunks, cudaStream_t s,
   Q27_CHECK(dyn + kRed <= kMax, "gg_moe: shared memory");
   if (it == set.end()) {
     Q27_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMax - kRed));
-    int dev = 0, sms = 0, occ = 0;
-    Q27_CUDA(cudaGetDevice(&dev));
-    Q27_CUDA(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+    const int sms = device_sms();
+    int occ = 0;
     Q27_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, kernel, nw * 32, dyn));
     set.emplace_back(reinterpret_cast<const void*>(kernel), sms * std::max(occ, 1));
     it = set.end() - 1;
@@ -1844,7 +1843,7 @@ static int vec_max() {
 
 int gg_splits(int N, int K) {
   const int tiles = (N + 63) / 64, chunks = K / kChunk;  // (64 rows: the CTAs of up to 16 tokens)
-  int splits = std::clamp((680 + tiles - 1) / tiles, 1, chunks);
+  int splits = std::clamp((4 * device_sms() + tiles - 1) / tiles, 1, chunks);  // (about 4 CTAs per SM)
   const int per = (chunks + splits - 1) / splits;
   return (chunks + per - 1) / per;
 }
@@ -2064,7 +2063,7 @@ void gg_moe_grouped(GgType type, int A, int experts, int N, int K, const int8_t*
 int gg_many_splits(int M, int N, int K) {
   const int ctas = ((N + kMRows - 1) / kMRows) * ((M + kMToks - 1) / kMToks), chunks = K / kChunk;
   int sp = 1;
-  while (ctas * sp * 2 <= 170 && chunks / (sp * 2) >= 4) sp *= 2;
+  while (ctas * sp * 2 <= device_sms() && chunks / (sp * 2) >= 4) sp *= 2;
   return sp;
 }
 

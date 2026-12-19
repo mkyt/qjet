@@ -537,7 +537,6 @@ __global__ void __launch_bounds__(kWarps * 32) skinny_kernel(Params p) {
   trace_point(3);
 }
 
-int g_sms = 0;
 
 // The split-K sum of a wide call (P7-4): thread i sums outputs 4 i .. 4 i + 3 (4 rows of one token) over
 // the splits in split order and applies the epilogue as the kG >= 4 path of skinny_kernel does (the same
@@ -595,7 +594,7 @@ void launch(int M, int N, int K, const uint8_t* a, const uint8_t* a_sf, const ui
   constexpr bool kFp4 = kFmt == Fmt::kFp4;
   const int kbytes = kFp4 ? K / 2 : kFmt == Fmt::kFp8 ? K : 2 * K;
   Q27_CHECK(kbytes % 32 == 0, "skinny gemm: K must be a multiple of the k-step");
-  if (!g_sms) Q27_CUDA(cudaDeviceGetAttribute(&g_sms, cudaDevAttrMultiProcessorCount, 0));
+  const int g_sms = device_sms();
   constexpr int kStages = Q27_SKINNY_STAGES;
   constexpr int kSmem = kWarps * kStages * kChunkBytes;
   constexpr int kSmem8 = kSmem + kStages * kActChunkBytes;  // kG = 8: the activations' ring as well

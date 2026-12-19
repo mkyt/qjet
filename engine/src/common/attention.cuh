@@ -1941,7 +1941,6 @@ __global__ void kv_commit_kernel(KvLayer* layers, const int32_t* page_table, con
   }
 }
 
-int g_attn_sms = 0;
 }  // namespace
 
 template <class M>
@@ -2156,7 +2155,7 @@ void attention_decode(const float* q, const float* qg, int ldq, int T, const int
                       cudaStream_t s, uint8_t* q8, float in_scale, const SpecTree* tree) {
   if (T == 0) return;
   Q27_CHECK(T <= kDecodeMaxT, "attention_decode: T must be <= 32");
-  if (!g_attn_sms) Q27_CUDA(cudaDeviceGetAttribute(&g_attn_sms, cudaDevAttrMultiProcessorCount, 0));
+  const int g_attn_sms = device_sms();
   // About 2 CTAs per SM; short contexts leave most splits empty (they exit at once).
   const int waves = qjet_env("QJET_ATTN_WAVES") ? atoi(qjet_env("QJET_ATTN_WAVES")) : 2;  // read per launch (configure)
   const int min_keys = qjet_env("QJET_ATTN_MIN_KEYS") ? atoi(qjet_env("QJET_ATTN_MIN_KEYS")) : 64;
@@ -2304,7 +2303,7 @@ void attention_decode_lanes(const float* q, const float* qg, int ldq, const SeqL
                             KvType kv_type, float* out, void* ws, size_t ws_bytes, cudaStream_t s, uint8_t* q8,
                             float in_scale) {
   Q27_CHECK(lanes.n >= 1 && lanes.n <= kMaxLanes && lanes.lr.n == lanes.n, "attention_decode_lanes: 1..8 lanes");
-  if (!g_attn_sms) Q27_CUDA(cudaDeviceGetAttribute(&g_attn_sms, cudaDevAttrMultiProcessorCount, 0));
+  const int g_attn_sms = device_sms();
   const int T = lanes.lr.max_rows();
   Q27_CHECK(T <= kT8MaxT, "attention_decode_lanes: at most 16 rows per lane");
   const int splits = std::min(kDecodeMaxSplits, qjet_env("QJET_ATTN_TC_SPLITS") ? atoi(qjet_env("QJET_ATTN_TC_SPLITS"))

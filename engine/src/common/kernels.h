@@ -233,6 +233,9 @@ void add_pos_dev(int32_t* pos, const int32_t* n, cudaStream_t s);
 // Exchanges two device buffers in place (16-byte aligned, bytes a multiple of 16): parking a sequence's
 // state while resuming another one (Model::seq_swap).
 void swap_bytes(void* a, void* b, size_t bytes, cudaStream_t s);
+// The SM count of the current device (read once per process): grid sizes and split counts in waves of CTAs. The
+// RTX 5090 has 170; other sm_120a GPUs differ (an RTX PRO 6000 Blackwell 188, an RTX 5080 84).
+int device_sms();
 // The MLP's gate | up weights are stored interleaved (Weights::fp4_glu): blocks of 64 rows, gate and up in turn,
 // so that a 128-row tile (and its 128-row scale atom) holds the gate and the up rows of the same 64 outputs
 // (the fused prefill GEMM gemm_fp4_glu_mma reads one scale atom per tile instead of two half-used ones).
