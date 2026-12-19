@@ -723,7 +723,8 @@ Of its 52 layers, 13 attend to the whole context (their KV is the paged pool the
 default; 13 with BF16, 3.7 with NVFP4): the native 1,048,576-token context with 8 requests at once and the drafter on a
 32 GB card (a pool of 1.59M tokens the requests share). FP8 is the default for its accuracy (KL to the reference
 0.0367; BF16 0.0364, NVFP4 0.0400) at the same decode speed; BF16 does not hold 1M (262K it does). A needle test
-finds 24 of 24 needles at 119K, 477K and 931K tokens (the 931K prompt: 765 s). A prefix-cache checkpoint keeps its global KV pages in the
+finds 24 of 24 needles at 119K, 477K and 931K tokens (the 931K prompt: 427 s with the FP8 attention below, 765 s
+without). A prefix-cache checkpoint keeps its global KV pages in the
 pool and copies the sliding window (80 MiB) and the drafter's context (40 MiB) to pinned host memory
 (`STATE_HOST_CACHE`).
 Speculative decoding (`SPEC`, on when the drafter is downloaded) uses meta-models' DFlash 2 drafter
