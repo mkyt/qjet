@@ -485,15 +485,24 @@ __global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q
 constexpr int kFQ = 64, kFH = 2, kFWarps = kFH * kFQ / 16, kFK = 32, kFSplitMin = 1024;
 constexpr int kFRow = 2 * kD;                // a BF16 row (bytes)
 constexpr int kFChunk = 2 * kFK * kFRow;     // a chunk's K then V in BF16
+// kT: 0 BF16 KV, 1 FP8 KV (converted to BF16), 2 NVFP4 KV (to BF16), 3 FP8 KV on FP8 MMAs (below).
 template <int kT>
-constexpr int kFRaw = kT == 0 ? kFRow : kT == 1 ? kD : kD / 2 + kD / 16;  // a cache row: BF16, E4M3, NVFP4 (72)
+constexpr int kFRaw = kT == 0 ? kFRow : kT == 2 ? kD / 2 + kD / 16 : kD;  // a cache row: BF16, NVFP4 (72), E4M3
 template <int kT>
 constexpr int kFStage = 2 * kFK * kFRaw<kT>;
+constexpr int kFVt = kD * kFK;  // V^T of a chunk in E4M3 (kT 3)
 template <int kT>
-constexpr int kFSmem = 2 * kFStage<kT> + (kT ? kFChunk : 0);
+constexpr int kFSmem = 2 * kFStage<kT> + (kT == 3 ? kFVt : kT ? kFChunk : 0);
 
 __host__ __device__ constexpr int pf_splits(int bend, int window) { return window == 0 && bend > kFSplitMin ? 2 : 1; }
 __device__ __forceinline__ uint32_t fswz(int row, int unit) { return row * kFRow + ((unit ^ (row & 7)) << 4); }
+// kT 3 (FP8 MMAs, as Qwen3.8-27B's attention_fa_kernel mode 2): the raw E4M3 rows XOR-swizzled by 16-byte unit (f8swz)
+// for ldmatrix; Q in E4M3 with a scale per row (applied to S); each chunk's V transposed in shared memory into V^T
+// (128 dims x 32 keys, segment (dim d, keys 16 hh ..) at f8vt) with the keys in the order a thread holds P in the S
+// accumulators (k 4j .. 4j + 3 = keys 2j, 2j + 1, 2j + 8, 2j + 9, and + 16), so P packs into the A fragment as it is;
+// the softmax in base 2, P as 256 p in E4M3; a chunk's P V from zero, added to the rescaled O in FP32.
+__device__ __forceinline__ uint32_t f8swz(int row, int unit) { return row * kD + ((unit ^ (row & 7)) << 4); }
+__device__ __forceinline__ uint32_t f8vt(int d, int hh) { return uint32_t((2 * d + hh) ^ ((d >> 2) & 7)) << 4; }
 __device__ __forceinline__ void cp_async8z(uint32_t smem, const void* g, bool ok) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(smem), "l"(g), "r"(ok ? 8 : 0));
 }
@@ -538,7 +547,7 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
         const int u = threadIdx.x + j * kFWarps * 32, r = u / (kRaw / 16), col = u % (kRaw / 16), key = c * kFK + r;
         const bool ok = key >= kbeg && key < kend;
         const int64_t slot = ok ? kv_slot(kv.pages, key, g) : 0;
-        const uint32_t off = kT == 0 ? fswz(r, col) : r * kRaw + col * 16;
+        const uint32_t off = kT == 0 ? fswz(r, col) : kT == 3 ? f8swz(r, col) : r * kRaw + col * 16;
         cp_async16z(st + off, kp + slot * kRaw + col * 16, ok);
         cp_async16z(st + kFK * kRaw + off, vp + slot * kRaw + col * 16, ok);
       }
@@ -552,8 +561,37 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
   // Q of this warp's 16 tokens as A fragments (rows = tokens, k = dims); rows outside the call are zeros.
   const int r0 = lane / 4, c2 = 2 * (lane % 4), lm = lane / 8, lr = lane % 8;
   const int ta = warp * 16 + r0, tb = ta + 8;
-  uint32_t qa[kD / 16][4];
-  {
+  constexpr bool kF8 = kT == 3;
+  uint32_t qa[kF8 ? kD / 32 : kD / 16][4];
+  float sq[2] = {1.f, 1.f};  // kT 3: the rows' Q scales (times the softmax scale and log2 e)
+  if constexpr (kF8) {
+    auto ld4 = [&](int t, int d) {
+      if (q0 + t < 0 || q0 + t >= T) return make_float4(0.f, 0.f, 0.f, 0.f);
+      return *reinterpret_cast<const float4*>(q + (int64_t(q0 + t) * M::kHeads + h) * kD + d);
+    };
+    float inv[2];
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      float mx = 0.f;
+#pragma unroll
+      for (int kk = 0; kk < kD / 16; kk++) {
+        const float4 v = ld4(r ? tb : ta, kk * 16 + 2 * c2);
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+      }
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+      inv[r] = mx > 0.f ? 448.f / mx : 0.f;
+      sq[r] = mx * (1.f / 448.f) * rsqrtf(float(kD)) * 1.4426950408889634f;
+    }
+#pragma unroll
+    for (int kk = 0; kk < kD / 32; kk++)
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        const int r = i % 2;
+        const float4 v = ld4(r ? tb : ta, kk * 32 + 16 * (i / 2) + 2 * c2);
+        qa[kk][i] = pack_e4m3x4(v.x * inv[r], v.y * inv[r], v.z * inv[r], v.w * inv[r]);
+      }
+  } else {
     auto ld = [&](int t, int d) {
       if (q0 + t < 0 || q0 + t >= T) return make_float2(0.f, 0.f);
       return *reinterpret_cast<const float2*>(q + (int64_t(q0 + t) * M::kHeads + h) * kD + d);
@@ -566,6 +604,7 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
       qa[kk][2] = pack_bf16(c.x, c.y), qa[kk][3] = pack_bf16(d.x, d.y);
     }
   }
+  const uint32_t vtbase = sbase + 2 * kStage;  // (kT 3)
   const float scale = rsqrtf(float(kD));
   const int pa = pos0 + q0 + ta, pb = pos0 + q0 + tb;  // the two rows' positions
   const int wfirst = pos0 + q0 + warp * 16;              // the warp's first row
@@ -621,22 +660,53 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
         st_shared4(d + fswz(r, 2 * col), b), st_shared4(d + fswz(r, 2 * col + 1), b + 4);
       }
     }
-    if constexpr (kT != 0) {
+    if constexpr (kF8) {
+      // V^T: thread = (4 dims 4 dg .. 4 dg + 3, key group j, half hh); 4 words of V -> 4 words of V^T.
+      const uint32_t vraw = ks + kFK * kD;
+      const int u = threadIdx.x, j = u & 3, dg = (u >> 2) & 31, hh = u >> 7;
+      static_assert(kFWarps * 32 == 256 && kD == 128, "V^T: one 4-dim group, key group and half per thread");
+      uint32_t w[4];
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        const int key = 16 * hh + 2 * j + (i & 1) + 8 * (i >> 1);
+        asm volatile("ld.shared.u32 %0, [%1];" : "=r"(w[i]) : "r"(vraw + f8swz(key, dg / 4) + 4 * (dg % 4)));
+      }
+      const uint32_t t0 = __byte_perm(w[0], w[1], 0x5140), t1 = __byte_perm(w[2], w[3], 0x5140);
+      const uint32_t t2 = __byte_perm(w[0], w[1], 0x7362), t3 = __byte_perm(w[2], w[3], 0x7362);
+      const uint32_t y[4] = {__byte_perm(t0, t1, 0x5410), __byte_perm(t0, t1, 0x7632), __byte_perm(t2, t3, 0x5410),
+                             __byte_perm(t2, t3, 0x7632)};
+#pragma unroll
+      for (int i = 0; i < 4; i++)
+        asm volatile("st.shared.u32 [%0], %1;" ::"r"(vtbase + f8vt(4 * dg + i, hh) + 4 * j), "r"(y[i]));
+      __syncthreads();
+    } else if constexpr (kT != 0) {
       __syncthreads();
       ks = cbase;
     }
     const uint32_t vs = ks + kFK * kFRow;
     if (wlive && c * kFK < whi && c * kFK + kFK - 1 >= wlo) {
       float sc[4][4] = {};
+      if constexpr (kF8) {
 #pragma unroll
-      for (int kk = 0; kk < kD / 16; kk++)
+        for (int kk = 0; kk < kD / 32; kk++)
 #pragma unroll
-        for (int p = 0; p < 2; p++) {
-          uint32_t b[4];
-          ldsm_x4(b, ks + fswz(16 * p + lr + 8 * (lm / 2), 2 * kk + lm % 2));
-          mma_bf16_16816(sc[2 * p], qa[kk], b);
-          mma_bf16_16816(sc[2 * p + 1], qa[kk], b + 2);
-        }
+          for (int p = 0; p < 2; p++) {
+            uint32_t b[4];
+            ldsm_x4(b, ks + f8swz(16 * p + lr + 8 * (lm / 2), 2 * kk + lm % 2));
+            mma_e4m3_16832(sc[2 * p], qa[kk], b);
+            mma_e4m3_16832(sc[2 * p + 1], qa[kk], b + 2);
+          }
+      } else {
+#pragma unroll
+        for (int kk = 0; kk < kD / 16; kk++)
+#pragma unroll
+          for (int p = 0; p < 2; p++) {
+            uint32_t b[4];
+            ldsm_x4(b, ks + fswz(16 * p + lr + 8 * (lm / 2), 2 * kk + lm % 2));
+            mma_bf16_16816(sc[2 * p], qa[kk], b);
+            mma_bf16_16816(sc[2 * p + 1], qa[kk], b + 2);
+          }
+      }
       float mx[2] = {-INFINITY, -INFINITY};
 #pragma unroll
       for (int nt = 0; nt < 4; nt++)
@@ -644,7 +714,7 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
         for (int e = 0; e < 4; e++) {
           const int key = c * kFK + nt * 8 + c2 + (e & 1), p = e < 2 ? pa : pb;
           const bool ok = key <= p && key >= kbeg && (window == 0 || key > p - window);
-          sc[nt][e] = ok ? sc[nt][e] * scale : -INFINITY;
+          sc[nt][e] = ok ? sc[nt][e] * (kF8 ? sq[e / 2] : scale) : -INFINITY;
           mx[e / 2] = fmaxf(mx[e / 2], sc[nt][e]);
         }
       float corr[2];
@@ -653,10 +723,42 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
         mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 1));
         mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 2));
         const float mn = fmaxf(m[r], mx[r]);
-        corr[r] = mn == -INFINITY ? 1.f : __expf(m[r] - mn);
+        corr[r] = mn == -INFINITY ? 1.f : kF8 ? ex2_approx(m[r] - mn) : __expf(m[r] - mn);
         m[r] = mn;
       }
       float ps[2] = {0.f, 0.f};
+      if constexpr (kF8) {
+        // P x 256 = 2^(s - m + 8) as one E4M3 A fragment over the 32 keys in V^T's order.
+        uint32_t pf[4];
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+          const float b = 8.f - (m[r] == -INFINITY ? 0.f : m[r]);
+          uint32_t hq[4];
+#pragma unroll
+          for (int nt = 0; nt < 4; nt++) hq[nt] = exp2_e4m3x2(sc[nt][2 * r] + b, sc[nt][2 * r + 1] + b);
+          pf[r] = hq[0] | hq[1] << 16;
+          pf[2 + r] = hq[2] | hq[3] << 16;
+          ps[r] = sum_e4m3x4(pf[r]) + sum_e4m3x4(pf[2 + r]);
+        }
+#pragma unroll
+        for (int r = 0; r < 2; r++) {
+          ps[r] += __shfl_xor_sync(0xffffffffu, ps[r], 1);
+          ps[r] += __shfl_xor_sync(0xffffffffu, ps[r], 2);
+          l[r] = l[r] * corr[r] + ps[r];
+        }
+#pragma unroll
+        for (int dp = 0; dp < kD / 16; dp++) {
+          float t[2][4] = {};
+          uint32_t b[4];
+          ldsm_x4(b, vtbase + f8vt(16 * dp + 8 * (lm / 2) + lr, lm % 2));
+          mma_e4m3_16832(t[0], pf, b);
+          mma_e4m3_16832(t[1], pf, b + 2);
+#pragma unroll
+          for (int x = 0; x < 2; x++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) o[2 * dp + x][e] = o[2 * dp + x][e] * corr[e / 2] + t[x][e];
+        }
+      } else {
       uint32_t pf[2][4];  // P as A fragments, keys 0-15 and 16-31
 #pragma unroll
       for (int nt = 0; nt < 4; nt++)
@@ -686,6 +788,7 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
           mma_bf16_16816(o[2 * dp], pf[j], b);
           mma_bf16_16816(o[2 * dp + 1], pf[j], b + 2);
         }
+      }
     }
     __syncthreads();  // every warp is done with the stage (and the converted chunk)
     if (c + 2 < cend) issue(c + 2);
@@ -703,7 +806,8 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
       for (int dt = 0; dt < kD / 8; dt++)
         *reinterpret_cast<float2*>(po + dt * 8 + c2) = make_float2(o[dt][2 * r], o[dt][2 * r + 1]);
       if (c2 == 0)
-        *reinterpret_cast<float2*>(part + int64_t(T) * M::kHeads * 2 * kD + (row * 2 + split) * 2) = make_float2(m[r], l[r]);
+        *reinterpret_cast<float2*>(part + int64_t(T) * M::kHeads * 2 * kD + (row * 2 + split) * 2) =
+            make_float2(kF8 ? m[r] * 0.6931471805599453f : m[r], l[r]);  // (kT 3: m in log2 units)
       continue;
     }
     const float inv = l[r] > 0.f ? 1.f / l[r] : 0.f;
@@ -1136,10 +1240,12 @@ static void prefill_launch(const float* q, const float* gate, int ldg, int T, in
 }
 
 void prefill_attention(const float* q, const float* gate, int ldg, int T, int pos0, int window, GKv kv, bf16* out,
-                       float* ws, cudaStream_t s) {
+                       float* ws, cudaStream_t s, bool fp8_mma) {
   if (T == 0) return;
   if (kv.type == KvType::BF16)
     prefill_launch<0>(q, gate, ldg, T, pos0, window, kv, out, ws, s);
+  else if (kv.type == KvType::FP8 && fp8_mma)
+    prefill_launch<3>(q, gate, ldg, T, pos0, window, kv, out, ws, s);
   else if (kv.type == KvType::FP8)
     prefill_launch<1>(q, gate, ldg, T, pos0, window, kv, out, ws, s);
   else

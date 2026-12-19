@@ -240,6 +240,8 @@ void GlimmerModel::configure() {
   attn_dec_on_ = !(ad && *ad == '0');
   const char* fa = getenv("GLIMMER_PREFILL_FA");  // (A/B: 0 = the CUDA-core prefill attention)
   prefill_fa_ = !(fa && *fa == '0');
+  const char* f8 = getenv("GLIMMER_ATTN_FP8");  // (FP8 KV: 0 = the keys converted to BF16 MMAs)
+  prefill_f8_ = !(f8 && *f8 == '0');
   const char* e = getenv("GLIMMER_GEMV");  // (A/B: 0 = the dequantize + BF16 GEMM path in decode too, 1 = CUDA cores)
   gemv_on_ = !(e && *e == '0');
   gemv_tc_ = !(e && *e == '1');
@@ -287,7 +289,7 @@ void GlimmerModel::attn(int i, int T) {
                   ob_, attn_ws_, s_);
   else if (prefill_fa_)  // (prefill: tensor cores; the long tiles' partials in the MLP's gate|up buffer, free here)
     prefill_attention(q_, gate, M::kQkvg, T, seq_.pos, global ? 0 : M::kWindow, kv, ob_, reinterpret_cast<float*>(gub_),
-                      s_);
+                      s_, prefill_f8_);
   else
     attention(q_, gate, M::kQkvg, T, pos, global ? 0 : M::kWindow, kv, ob_, s_);
   w4a16(L.o, ob_, T, y_);

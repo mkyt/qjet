@@ -733,7 +733,7 @@ them in one forward of 16 rows; every row's token is drawn with its position's k
 without the drafter (greedy and sampled). One request, in-process, 256 tokens (RTX 5090 at 400 W): 2.9–6.9 tokens per
 step greedy and 2.4–5.2 at temperature 1.0 (Japanese prose, English story, Python, arithmetic, C++ with Japanese
 comments), 161–382 tokens/s greedy (a step of 16 rows: 18 ms). Without the drafter, one token per step: 77 tokens/s at a 1K context, 73 at 16K,
-68 at 60K (decode attention splits each row's keys over 64 blocks). Prefill: 7,800 tokens/s at a 1K context, 7,500 at 16K, 6,000 at 60K. A request with grammar masks
+68 at 60K (decode attention splits each row's keys over 64 blocks). Prefill (FP8 KV, `GLIMMER_ATTN_FP8`): 7,800 tokens/s at a 1K context, 7,900 at 16K, 6,950 at 60K, 6,030 at 120K. A request with grammar masks
 is drafted first, then each verify row is masked by the grammar after the drafts before it (the same tokens as
 without the drafter; 91 / 117 tokens/s greedy / sampled on a JSON answer, 77 one token at a time). Requests with
 logprobs, logit bias or penalties decode one token per step.
@@ -907,6 +907,7 @@ All default to the faster setting. Except those marked static, they can be switc
 | `GLIMMER_GEMV=2` | `libglimmer.so`: decode, verify and batched forwards multiply the W4A16 weights (attention projections, `lm_head`) as NVFP4 directly on tensor cores (each output's arithmetic is the same whatever the rows beside it); `1`: the same on CUDA cores (a 16-row verify step 32 ms instead of 20); `0`: dequantize them to BF16 and run the GEMM, as prefill does |
 | `GLIMMER_ATTN_DEC=1` | `libglimmer.so`: decode, verify and batched forwards split each row's keys over 64 blocks (a fixed split by the row's own position, so a row's result does not depend on the rows beside it) and merge them; `0`, for testing: the prefill attention kernel (one block per 4 rows and KV head: 25.6 / 6.6 / 2.4 tokens/s at 1K / 16K / 60K against 76.7 / 73.2 / 67.5) |
 | `GLIMMER_PREFILL_FA=1` | `libglimmer.so`: prefill chunks run flash attention on tensor cores (BF16 MMAs; FP8 / NVFP4 KV converted to BF16 in shared memory, exact); `0`, for testing: the CUDA-core kernel (prefill at a 60K context: 1,166 tokens/s against 6,046; KL to SGLang 0.0380 against 0.0364) |
+| `GLIMMER_ATTN_FP8=1` | `libglimmer.so`, FP8 KV: the prefill attention's Q K^T and P V on FP8 MMAs (Q in E4M3 with a scale per row, the cache's keys and values as they are, P as E4M3); `0`: the keys converted to BF16 MMAs. Prefill at a 120K context 6,030 tokens/s against 4,710 (60K: 6,950 against 6,000); KL to SGLang 0.0373 against 0.0367 |
 | `GLIMMER_DRAFT_EMBED_NORM=0` | `libglimmer.so` with the drafter, for testing: `1` feeds the drafter's block the target's normed embedding rows instead of the raw ones. Raw: 3.5–7.7 tokens per step greedy on 5 prompts; normed 3.1–6.1 |
 | `GLIMMER_DRAFT_HEAD_SCALE=0.0625` | `libglimmer.so` with the drafter, for testing: the scale of the drafter's last hidden rows when they are quantized to NVFP4 for the candidate head (the target's `lm_head`) |
 | `GLIMMER_DRAFT_VOCAB=/path/ids.txt` | `libglimmer.so` with the drafter: a draft vocabulary (token ids one per line, a multiple of 128), as `Q27_DRAFT_VOCAB` for Qwen3.8-27B (which Glimmer ignores: its ids are Qwen's). Unset: the whole vocabulary but its last 64 reserved special tokens |

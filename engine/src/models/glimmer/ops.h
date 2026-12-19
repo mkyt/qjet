@@ -74,9 +74,10 @@ void attention(const float* q, const float* gate, int ldg, int T, const int32_t*
                cudaStream_t s);
 
 // The same for prefill chunks on tensor cores (flash attention; pos0: the host's position of row 0). ws: at least
-// prefill_attention_ws_bytes(T) (the key splits' partials of the global layers' long tiles).
+// prefill_attention_ws_bytes(T) (the key splits' partials of the global layers' long tiles). fp8_mma: FP8 KV on FP8
+// MMAs (Q in E4M3 per row, P in E4M3) instead of the keys converted to BF16.
 void prefill_attention(const float* q, const float* gate, int ldg, int T, int pos0, int window, GKv kv, bf16* out,
-                       float* ws, cudaStream_t s);
+                       float* ws, cudaStream_t s, bool fp8_mma = true);
 size_t prefill_attention_ws_bytes(int T);
 
 // The same for decode steps (T <= kGemvMaxRows) and batched steps, split over the keys: a row's result depends only on
