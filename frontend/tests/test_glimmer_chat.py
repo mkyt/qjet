@@ -5,7 +5,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from glimmer_chat import GLIMMER_MARKS, GlimmerParser, forced_call, parse_output  # noqa: E402
+from glimmer_chat import GLIMMER_MARKS, GlimmerParser, forced_call, parse_output, with_empty_reasoning  # noqa: E402
 
 TOOLS = [{"type": "function", "function": {"name": "get_weather", "parameters": {
     "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}}]
@@ -86,3 +86,22 @@ def test_forced_call():
     assert forced_call("auto", None) is None
     assert forced_call("required", None) == "<|start|>assistant to="
     assert forced_call("named", "a&b").endswith('<atem:invoke name="a&amp;b">\n')
+
+
+def test_with_empty_reasoning():
+    """Thinking off: each assistant turn of the history gets the empty reasoning the server generated it after."""
+    E = "<|start|>assistant to=self<|message|><|eom|>"
+    hist = ("<|start|>system<|message|>S<|eot|><|start|>user<|message|>Hi<|eot|>"
+            "<|start|>assistant to=user<|message|>Hello<|eot|><|start|>user<|message|>Weather?<|eot|>"
+            "<|start|>assistant to=commentary<|message|>Checking.<|eom|>"
+            "<|start|>assistant to=get_weather<|message|>call<|eot|><|start|>tool get_weather<|message|>sunny<|eot|>"
+            "<|start|>assistant to=self<|message|>think<|eom|><|start|>assistant to=user<|message|>Sunny.<|eot|>"
+            "<|start|>user<|message|>Thanks<|eot|><|start|>assistant")
+    want = ("<|start|>system<|message|>S<|eot|><|start|>user<|message|>Hi<|eot|>"
+            + E + "<|start|>assistant to=user<|message|>Hello<|eot|><|start|>user<|message|>Weather?<|eot|>"
+            + E + "<|start|>assistant to=commentary<|message|>Checking.<|eom|>"
+            "<|start|>assistant to=get_weather<|message|>call<|eot|><|start|>tool get_weather<|message|>sunny<|eot|>"
+            "<|start|>assistant to=self<|message|>think<|eom|><|start|>assistant to=user<|message|>Sunny.<|eot|>"
+            "<|start|>user<|message|>Thanks<|eot|><|start|>assistant")
+    assert with_empty_reasoning(hist) == want
+    assert with_empty_reasoning(want) == want

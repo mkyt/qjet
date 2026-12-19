@@ -53,6 +53,24 @@ def recipient_of(header):
     return m.group(1) if m else None
 
 
+def with_empty_reasoning(text):
+    """A rendered conversation (thinking off) with an empty reasoning message at the start of each assistant turn that
+    has none, as the server generated it (Server.no_reasoning): the history's ids then match the earlier outputs and the
+    prefix cache keeps them. A turn starts at an assistant message after a message of another role; the generation
+    prompt at the end (`<|start|>assistant`) is left to the server."""
+    head, empty = START + "assistant to=", START + "assistant to=self" + MESSAGE + EOM
+    out, i = [], 0
+    while (j := text.find(head, i)) >= 0:
+        prev = text.rfind(START, 0, j)
+        after_assistant = prev >= 0 and text.startswith(START + "assistant", prev)
+        if not after_assistant and not text.startswith(head + "self", j):
+            out.append(text[i:j] + empty)
+            i = j
+        out.append(text[i:j + len(head)])
+        i = j + len(head)
+    return "".join(out) + text[i:]
+
+
 def forced_call(mode, name):
     """The messages a tool_choice forces after the reasoning (None: none): a message to the tool with the start of
     its call (named), or a message header the model names a tool in (required)."""

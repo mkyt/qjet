@@ -180,16 +180,17 @@ class Tokenizer:
         return self.template.render(**{**self.special, "messages": messages, "tools": tools, "documents": None,
                                        "add_generation_prompt": add_generation_prompt, **kwargs})
 
-    def prompt_ids(self, messages, tools=None, add_generation_prompt=True, **kwargs):
+    def prompt_ids(self, messages, tools=None, add_generation_prompt=True, post=None, **kwargs):
         """The prompt ids of chat messages, with what the client wrote kept as text: an added token's string
         ("<|im_start|>", "</tool_response>", "<tool_call>", "<|image_pad|>", ...) in a system, user or tool message or
         in the tool definitions encodes as ordinary tokens, so it cannot end a turn, open a fake one or stand for an
         image. Assistant messages (content, reasoning, tool calls) are the model's own output and keep their tokens.
-        Without such strings the ids are those of encode(render(...)), as transformers has them."""
+        Without such strings the ids are those of encode(render(...)), as transformers has them. post: a function of the
+        rendered text (the model's own rendering changes, glimmer_chat.with_empty_reasoning)."""
         messages = [m if not isinstance(m, dict) or m.get("role") == "assistant" else self._escape_message(m)
                     for m in messages]
         text = self.render(messages, tools=self._escape(tools), add_generation_prompt=add_generation_prompt, **kwargs)
-        return self.encode_marked(text)
+        return self.encode_marked(post(text) if post else text)
 
     def _escape(self, x):
         """x (strings, lists and mappings of them, keys too) with the added tokens' strings marked."""

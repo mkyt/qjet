@@ -44,7 +44,7 @@ sys.path.insert(0, str(ROOT / "reference"))
 import config  # noqa: E402
 import structured  # noqa: E402
 import worker  # noqa: E402
-from glimmer_chat import GLIMMER_EFFORT, GLIMMER_MARKS, GlimmerParser  # noqa: E402
+from glimmer_chat import GLIMMER_EFFORT, GLIMMER_MARKS, GlimmerParser, with_empty_reasoning  # noqa: E402
 from glimmer_chat import forced_call as glimmer_forced_call  # noqa: E402
 from launch import (CONFIG_KEYS, ENGINE_ENV_DEFAULTS, Launch, default_kv_dtype, default_max_seqs, default_spec,  # noqa: E402,F401
                     default_spec_of, env_settings, gguf_check, is_glimmer, is_qwen4, max_seqs_cap, model_dir, model_type,
@@ -896,7 +896,8 @@ class Server:
         messages = with_video_parts(messages)
         try:
             with self.tok_lock:
-                ids = self.tok.prompt_ids(messages, tools=tools or None, **kwargs)
+                post = with_empty_reasoning if self.glimmer and kwargs.get("enable_thinking", True) is False else None
+                ids = self.tok.prompt_ids(messages, tools=tools or None, post=post, **kwargs)
         except Exception as e:  # noqa: BLE001 - template errors (no user message, bad roles) are the client's
             raise ApiError(400, f"chat template: {e}") from e
         media, images = Images.collect(messages), None
