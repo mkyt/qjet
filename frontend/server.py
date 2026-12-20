@@ -2045,6 +2045,23 @@ def model_setup(cli=None):
                                  model_name=name, note=note, derived=derived)
 
 
+def setup_from_copy(args, environ, error, from_copy):
+    """The settings files name weights the server cannot serve (not downloaded yet, deleted): the model of the last
+    settings that applied (reconcile.py's copy), whose change then waits for the files; else exit with the error."""
+    good = None if from_copy else reconcile.last_good(config.user_path())
+    if good is None:
+        sys.exit(str(error))
+    try:
+        resolved = config.Config(environ=environ.own, path=good).resolve()  # (not the failed settings' variables)
+        environ.apply(resolved)
+        m = model_setup(args)
+    except (config.ConfigError, SetupError):
+        sys.exit(str(error))
+    log(f"settings: {error}; starting with the last settings that applied ({good})")
+    m.resolved = resolved
+    return m
+
+
 RESTART_EXIT = 75  # (Windows: the exit code that asks the launcher to start the server again, for new settings)
 SCHEDULER_KEYS = {"scheduler.admit_kv": "admit_kv", "scheduler.kv_reserve_tokens": "kv_reserve",
                   "scheduler.min_seq_tps": "min_seq_tps"}
@@ -2091,6 +2108,18 @@ def follow_settings(srv, http_server, args, from_copy):
         # (the environment the server started with: the variables the files set would win over the new files)
         os.execve(sys.executable, [sys.executable] + sys.argv, dict(srv.environ.own))
 
+    def servable(new):
+        """Why a server restart for new settings would not start (weights that are not downloaded), else None; the
+        change then waits instead of restarting into last-good again and again. Another models folder: not checked."""
+        if (new.values.get("server.hf_home") or None) != (srv.resolved.values.get("server.hf_home") or None):
+            return None
+        weights = new.values.get("model.weights") or "gdnfp4"
+        try:
+            model_dir(weights)
+        except (FileNotFoundError, ValueError) as e:
+            return f"model.weights={weights}: {e}"
+        return None
+
     def status():
         r = srv.resolved
         return {"state": engine.state(), "unloaded": engine.on_demand == "unloaded", "model": MODEL_NAME,
@@ -2102,7 +2131,7 @@ def follow_settings(srv, http_server, args, from_copy):
 
     rec = reconcile.Reconciler(config.user_path(), srv.environ, {
         "resolved": lambda: srv.resolved, "apply_now": apply_now, "switch": switch, "idle": idle,
-        "restart_server": restart_server, "status": status, "log": log_both}, from_copy=from_copy)
+        "restart_server": restart_server, "servable": servable, "status": status, "log": log_both}, from_copy=from_copy)
     if not from_copy:
         try:
             reconcile.snapshot(config.user_path(), srv.resolved.profile)
@@ -2151,7 +2180,8 @@ def main():
     try:
         m = model_setup(args)
     except SetupError as e:
-        sys.exit(str(e))
+        m = setup_from_copy(args, environ, e, from_copy)
+        resolved, from_copy = m.resolved, True
     MODEL_NAME = m.model_name
     launch = m.launch
     HUB.start()

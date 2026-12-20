@@ -225,7 +225,10 @@ is not read). What a change takes depends on the setting (the "Applies" column o
 - **A file with an error** (a TOML syntax error, an unknown key, a value out of range, a profile that does not exist)
   is not applied: the server goes on with the settings it has, and says which file and key.
 - **Settings whose files are missing** (weights or a draft model not downloaded) wait: the server goes on with the
-  settings it has, says why, and tries again every 15 seconds, so they apply when a download ends.
+  settings it has, says why, and tries again every 15 seconds, so they apply when a download ends. A server restart
+  that the same change needs waits with it. At its start, the server takes the last settings that applied
+  (`state/last-good/`) when the weights of the files are missing, and the files' settings wait the same way; with no
+  such copy it stops and names the weights.
 - A variable of the environment wins over the file (`.env` with Docker): a change of the file is then not applied, and
   `GET /admin/config` says which variable wins.
 - `state/` next to `qjet.toml` holds `qjet.state.json` (the server's state, the applied settings and any error, for

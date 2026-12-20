@@ -94,6 +94,7 @@ class Reconciler:
       be served: the change then waits)
     - idle(): no request runs
     - restart_server(): starts the server process again (does not return)
+    - servable(resolved), optional: why a server restart with the settings would not start, else None (it waits)
     - status(): the server's own state for the state file ({engine, model, host, port, ...})
     - log(text, level): the server's log"""
 
@@ -164,6 +165,9 @@ class Reconciler:
                                   "running requests finish", "info")
                 self.pending = kind
                 return
+            if kind == "server" and (why := self.h.get("servable", lambda _: None)(new)):
+                self.wait(digest, changes, why)
+                return
             if kind == "server":
                 self.pending = None
                 self.done(digest, new, changes, "the server restarts with")
@@ -173,13 +177,15 @@ class Reconciler:
             try:
                 self.h["switch"](new)
             except Exception as e:  # noqa: BLE001  (the reason is shown; the change waits)
-                why = str(e)
-                if not self.waiting or self.waiting[1] != why:
-                    self.h["log"](f"settings wait (the server goes on with what it has): {why}", "warn")
-                self.waiting, self.pending, self.applied = (sorted(changes), why), None, digest  # (tried again: RETRY_S)
+                self.wait(digest, changes, str(e))
                 return
             self.h["apply_now"](new, list(changes))  # (the "now" settings of the same change)
             self.done(digest, new, changes, "the engine restarted with")
+
+    def wait(self, digest, changes, why):
+        if not self.waiting or self.waiting[1] != why:
+            self.h["log"](f"settings wait (the server goes on with what it has): {why}", "warn")
+        self.waiting, self.pending, self.applied = (sorted(changes), why), None, digest  # (tried again: RETRY_S)
 
     def done(self, digest, new, changes, what):
         self.applied, self.waiting, self.pending = digest, None, None

@@ -119,3 +119,17 @@ def test_last_good_copy(tmp_path):
     assert good is not None and 'profile = "qwen3.8-27b-custom"' in good.read_text()
     assert (good.parent / "profiles" / "qwen3.8-27b-custom.toml").is_file()
     assert config.Config(environ={}, path=good).resolve().values["engine.max_seqs"] == 2
+
+
+def test_a_server_restart_waits_for_files(tmp_path):
+    """A change that restarts the server with weights that are not downloaded waits (the new process would start
+    from the last-good copy and restart again, forever)."""
+    path, fake, rec = setup(tmp_path)
+    why = ["model.weights=x: not downloaded"]
+    rec.h["servable"] = lambda new: why[0]
+    config.write_settings(path, {"server": {"port": 8011}})
+    settle(rec, 10)
+    assert rec.waiting and rec.waiting[1] == why[0] and fake.calls == []
+    why[0] = None
+    rec.poll(now=12 + reconcile.RETRY_S)
+    assert fake.calls == [("restart", "restarting")]
