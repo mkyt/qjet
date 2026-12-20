@@ -667,7 +667,7 @@ async function loadLaunch(resetForm) {
   try {
     const r = await fetch("/admin/engine");
     const d = await r.json();
-    L.saved = d.settings; L.running = d.running; L.weights = d.weights || {}; L.eng = d.state; L.idle = d.idle_unload_s; L.keep = d.keep_env || {};
+    L.saved = d.settings; L.running = d.running; L.weights = d.weights || {}; L.eng = d.state; L.idle = d.idle_unload_s;
     L.profile = d.profile; L.profiles = d.profiles || []; L.file = d.file; L.watch = d.settings_state || null; L.keys = d.config_keys || {};
     if (resetForm || !L.form) L.form = { ...d.settings };
   } catch (e) { L.err = String(e); }

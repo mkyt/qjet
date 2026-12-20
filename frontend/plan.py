@@ -1,5 +1,5 @@
 """What POST /admin/engine/plan answers, without a server: for a Hugging Face cache the running server does not use, or
-with no server running (the tray app's settings window). HF_HOME says the cache, and the variables the settings as the
+with no server running (the configurator). HF_HOME says the cache, and the variables the settings as the
 server would start with them. QJET_PLAN_REQUEST has the same JSON as the POST ({"settings": {...}}), and optionally
 "device": [free, total] bytes (default: NVML, as the server with no engine). Prints the answer, with "draft" (whether the
 draft of the requested spec, else SPEC (DSpine by default), is in the cache; for Qwen4-35B-A3B, a drafter of its own),

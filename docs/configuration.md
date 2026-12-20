@@ -234,11 +234,11 @@ is not read). What a change takes depends on the setting (the "Applies" column o
 | | Docker (`serve`, `serve.sh`, `serve.cmd`) | Windows package: `start.cmd` | Windows package: tray app |
 | --- | --- | --- | --- |
 | The file | `config/qjet.toml` and `config/profiles/`, and `.env` next to `compose.yaml` (its variables win) | `qjet.toml` and `profiles\` next to the program | the same files |
-| Changing the file | An editor, `frontend/config.py set` | An editor | **Settings** in the tray menu ([below](#settings-window)), or an editor |
+| Changing the file | The configurator (`python frontend/configurator.py --open`), the stats page, an editor, `frontend/config.py set` | The configurator (`python\python.exe app\frontend\configurator.py --open`), an editor | **Settings** in the tray menu ([the configurator](#configurator)), or an editor |
 | Order | The defaults, `qjet.toml`, then the shell's variables and `.env` | The defaults, the package's (`app\package.toml`), `qjet.toml`, then the environment | the same as `start.cmd` |
 | Address and port | `HOST`, `PORT` in `.env`: the address published on the host | `server.host`, `server.port` | the same as `start.cmd` |
 | Where the weights are | `./hf` (a symlink moves them; `HF_HOME` is `/hf` in the container) | `server.hf_home`, by default `huggingface\` in the folder | the same as `start.cmd` |
-| Getting the weights | Before the start: `scripts/download-weights.sh` | The profile's, downloaded at each start if missing | the same as `start.cmd`, with the progress in the tray |
+| Getting the weights | The configurator, or `scripts/download-weights.sh` | The profile's, downloaded at each start if missing | The configurator (**Settings** or **Models** in the tray menu) |
 | `engine_autostart` default | true: loads at the start | true: loads at the start | **false: loads at the first request** |
 | `idle_unload_s` default | 0: stays loaded | 0: stays loaded | **1800: unloads after 30 minutes** |
 
@@ -560,15 +560,14 @@ the running requests. Changes of `/admin/concurrency` last until the engine rest
   (each part optional; `null` removes a value): writes the settings files as the page does (`config.py set` does the
   same from a shell). The answer lists what was written and what it takes (`effect`: `now`, `engine` or `server`).
 - `GET /admin/engine`: the state, `profile`, `running` (the running engine's settings), `settings` (the next start's),
-  `at_start` (those the service started with), `keep_env` (the variables of what differs from them), `config_keys`,
+  `at_start` (those the service started with), `config_keys` (their keys in the settings files),
   `weights` (null for each weight variant that can be loaded, else why not) and `device` (the free and total memory the
   plans assume).
 - `POST /admin/engine/plan` with `{"settings": {...}}` (changes to the next start's settings): `plan` (`max_tokens`,
   `kv_tokens`, `budget`, `device` and `pools` in bytes, `fits`, or `error`), `variants` (the plans with each
   setting's other values), `weights` and `at_start`. `frontend/plan.py` answers the same without a server.
 - `POST /admin/engine` with `{"action": "start" | "stop" | "restart"}`: the engine process, with the settings it has
-  (requests in flight fail with 503). The Windows tray app's settings window still sends `"profile"` or `"settings"`
-  with it, which change the running server without the file; this goes away with that window.
+  (requests in flight fail with 503). Settings and profiles change through the files (`POST /admin/settings`).
 
 ## Chat page
 
@@ -797,12 +796,13 @@ you can write to, not Program Files. The exception is the start at logon, a valu
 ### Settings
 
 The settings are those of [Settings files and profiles](#settings-files-and-profiles), in `qjet.toml` next to the
-program: copy `qjet.example.toml` to `qjet.toml`, or use the tray app's settings window. The running server follows
+program: the tray app's configurator writes it (the first run asks for the models folder and the model), or copy
+`qjet.example.toml` to `qjet.toml`. The running server follows
 the file ([How settings work](#how-settings-work)); the log says which settings the environment overrides. The stats
-page writes its changes into the file too. The tray app's settings window writes it when you click **Apply**, only what you chose
-or typed there (also a value equal to the default, which then stays when a later version changes the default): the
-server's settings under `[server]`, the others into the chosen profile if it is one of yours (a shipped one is copied
-to `profiles\NAME-custom.toml` first, which becomes the chosen profile). Comments and other lines stay.
+page writes its changes into the file too. Both write only what you changed (also a value equal to the default, which
+then stays when a later version changes the default): the server's settings under `[server]`, the others into the
+chosen profile if it is one of yours (a shipped one is copied to `profiles\NAME-custom.toml` first, which becomes the
+chosen profile). Comments and other lines stay.
 
 Under `qjet.toml` are the package's defaults, `app\package.toml`: the profile `qwen3.8-27b`, `server.host`
 `127.0.0.1`, `server.hf_home` `huggingface`, and for the tray app (`QJET_LAUNCHER=tray`, which it sets)
@@ -837,9 +837,12 @@ about 110, or `server.hf_home` elsewhere.
 
 ### Tray app
 
-`qjet-tray.exe` does the same as `start.cmd` without a console: it runs `scripts/download_weights.py`, then the
-server, in a job object, so that the server and the engine end with the app, even if the app is killed. A second start
-of the app does nothing. If another server answers on the port, the app reports it and does not start one.
+`qjet-tray.exe` runs the server without a console, in a job object, so that the server and the engine end with the
+app, even if the app is killed. A second start of the app does nothing. If another server answers on the port, the
+app reports it and does not start one. It does not download weights and keeps no settings of its own: its
+**Settings...** and **Models...** open the [configurator](#configurator). The first start (no `qjet.toml` yet) opens
+the configurator's first run instead of starting the server, and starts the server when the configurator has
+written `qjet.toml`. When the server stops to start again with new settings (exit code 75), the app starts it again.
 
 Its defaults differ from `start.cmd`: `engine_autostart = false` and `idle_unload_s = 1800`, so the service is up from the
 start but holds VRAM only between the first request and 30 minutes after the last one ([Unloading when idle](#unloading-when-idle)).
@@ -848,40 +851,26 @@ The output goes to the log (the menu's **Show log**, which also works when the s
 logon** is the value `qjet` under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; the app corrects its
 path if the folder moved.
 
-### Settings window
+### Configurator
 
-**Settings** in the tray menu edits `qjet.toml`, without a browser (through `app\frontend\config.py`):
+`frontend/configurator.py` is a page for the settings and the models, separate from the server, so it works while the
+server is stopped or failing. The tray app opens it in an Edge app window; elsewhere `python frontend/configurator.py
+--open` opens it in the browser (Linux too). It listens on `127.0.0.1` on a free port, and the address it opens carries
+a token that every request must send, so other pages in the browser cannot use it. It writes only `qjet.toml` and
+`profiles\`, and only when they are still as it read them; the server then applies the change
+([How settings work](#how-settings-work)).
 
-| Group | Settings | Apply |
-| --- | --- | --- |
-| Server | `HOST`, `PORT`, `HF_HOME` | Restarts the server, which downloads the weights if the new `HF_HOME` does not have them |
-| Engine | **Profile** | Switches the engine to it if it is loaded (also to another model), else the next load uses it; restarts the server if its weights are not downloaded. Choosing one shows its settings, which the rows below then change |
-| Engine | `WEIGHTS`, `KV_DTYPE`, `SPEC`, `VISION`, `MAX_SEQS`, `MAX_TOKENS`, `VRAM_BUDGET_GIB`, `Q27_ACT_A4X2` (Quality mode) | Reloads the engine if it is loaded (weights of another model or tokenizer: restarts the server); otherwise the next load uses them |
-| When it holds the VRAM | `ENGINE_IDLE_UNLOAD_S` | Applies at once |
-| When it holds the VRAM | `ENGINE_AUTOSTART`, `MIN_KV_TOKENS` | Restarts the server |
-
-- The window says what **Apply** will do before you click it, and asks first if that fails requests in flight or empties
-  the prefix cache. The values are saved even if the server then refuses them (for example, too little VRAM free now).
-- Each engine choice shows the longest context and the KV pool it would leave, from the same planner as the stats page;
-  the line below the choices sums up the settings as chosen. Without a server for that folder, `frontend/plan.py` gives
-  the same answer (no GPU, nothing allocated).
-- **Browse...** chooses the **Weights folder** in Explorer's dialog: the folder with `hub\` in it (choosing `hub\` itself
-  counts as the folder above). **Weights** lists the checkpoints of the model there, also those of other repositories
-  ([Other checkpoints](#other-checkpoints)), and follows the folder at once, before you apply it, with the estimates of
-  that folder's weights. If the chosen weights or the draft are not there, the window says so (the draft's absence
-  also means no estimate until `SPEC` is `none`) and asks first, as the server would download them.
-- To share one cache with WSL, set `HF_HOME` to it on the Windows drive. `huggingface_hub` or `hf download` under WSL with
-  a 9p mount of the drive leaves links (LX symlinks) that Windows programs cannot read; the window names those
-  checkpoints, and **Fix the links** replaces the links of this model's checkpoints with hard links to the same files
-  (`python\python.exe app\scripts\download_weights.py --fix-links`, with `HF_HOME` set), following a file that links on
-  to another one under `HF_HOME\hub`, such as a store the repositories share. Both systems then read them as
-  plain files, and nothing is copied or downloaded. It needs the links' files on an NTFS volume. A virtiofs mount
-  (`virtiofs=true` in `.wslconfig`) and `scripts/download_weights.py` leave nothing to fix.
-- All of them can be changed with the server stopped or failed, to repair a wrong port or folder.
-- If the stats page changed something that `qjet.toml` does not have, the window lists it, and **Use these** copies it
-  into the window.
-- Any other setting: **Open qjet.toml** (made from `qjet.example.toml` if there is none). The window reads the file
-  when it opens.
+- **Get started** (the first run): the folder for the models (folders that already have some come first; WSL links that
+  Windows cannot read are named, with the `--fix-links` command), the model (the ones in the folder are marked; the
+  download size and an estimate of the context it leaves), its settings (context, requests at once, images, quality,
+  and the model's own settings), other checkpoints (in the folder, a list known to work, and a search of Hugging Face
+  that checks a checkpoint's headers only), the download (it goes on if the window closes), then the address, port
+  and API key, and **Start**.
+- **Settings**: the preset in use or another one, the same choices, the server's settings, and every setting with where
+  its value comes from. **Apply** says first what it takes (at once, an engine restart, a server restart). A change
+  that needs files (another checkpoint, a draft model, the vision tower) downloads them first, and the server keeps
+  its settings meanwhile.
+- **Models**: every model's checkpoints, which are in the folder, and their downloads.
 
 ### Updating
 

@@ -67,7 +67,7 @@ def test_env_changes_name_what_changed_since_the_start():
 
 def test_act_a4x2_setting():
     """The quality mode (Q27_ACT_A4X2) as the engine reads the variable (a number or the setting's name, which the
-    engine is given and keep_env lists)."""
+    engine is given)."""
     for v, s in (("", "off"), (None, "off"), ("0", "off"), ("2", "decode"), ("1", "all"), (" 3 ", "all"), ("decode", "decode"),
                  ("off", "off"), ("all", "all")):
         assert launch.act_a4x2_setting(v) == s

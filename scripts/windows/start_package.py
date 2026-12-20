@@ -54,7 +54,11 @@ def main():
         port = resolved["server.port"]
         if resolved["server.open_ui"]:
             webbrowser.open(f"http://127.0.0.1:{port}/ui")
-        return subprocess.call([python, str(ROOT / "app/frontend/server.py")], env=env, cwd=ROOT)
+        while True:  # (75: the server stopped to start again with new settings, frontend/server.py RESTART_EXIT)
+            code = subprocess.call([python, str(ROOT / "app/frontend/server.py")], env=env, cwd=ROOT)
+            if code != 75:
+                return code
+            print("starting the server again for its new settings", flush=True)
     except KeyboardInterrupt:
         return 0
 

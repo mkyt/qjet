@@ -436,8 +436,9 @@ attached to the [releases](https://github.com/mkyt/qjet/releases);
 the tray app `qjet-tray.exe`, `start.cmd` and `update.cmd`. It needs no VC++ redistributable, CUDA toolkit or administrator rights.
 
 Unzip it anywhere and run `qjet-tray.exe`: an icon appears in the notification area, its color and tooltip show
-the state, and its menu starts and stops the server, changes its settings, opens the stats page and the log, and sets
-the start at logon. The
+the state, and its menu starts and stops the server, opens the configurator (the settings, the models and their
+downloads), the stats page and the log, and sets the start at logon. The first start opens the configurator, which
+asks where to keep the models and which model to use, downloads it, and starts the server. The
 server then takes no VRAM until the first request and frees it after 30 minutes without one
 ([docs/configuration.md](docs/configuration.md#tray-app)). The program is not signed, so Windows may warn about it at the
 first start. To check the download, compare the zip's SHA-256 with the release's, or check its signed

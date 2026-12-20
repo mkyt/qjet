@@ -59,7 +59,8 @@ async function boot() {
   if (S.st.error) return update();
   if (S.st.first_run) return show("setup");
   S.folder = S.st.server?.hf_home;
-  show("settings");
+  const asked = (location.hash.match(/[#&]view=(\w+)/) || [])[1];  // (the tray app's "Models..." opens #t=...&view=models)
+  show(VIEWS[asked] ? asked : "settings");
   await loadPreset(null);
   pollDownloads();
 }

@@ -1,4 +1,4 @@
-"""What the tray app's settings window shows for a folder: paths.unreadable_repos, download_weights.py --fix-links."""
+"""What the configurator shows for a folder: paths.unreadable_repos, download_weights.py --fix-links."""
 
 import pathlib
 import sys

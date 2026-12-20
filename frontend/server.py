@@ -3,9 +3,8 @@ SGLang environments (same port, model name, parsers and request options).
 
 Endpoints: POST /v1/chat/completions, /v1/completions, /v1/responses (Codex), /v1/messages,
 /v1/messages/count_tokens, /tokenize, /detokenize; GET /v1/models, /health, /metrics; GET / POST
-/admin/concurrency (the admission settings, P7-14); GET / POST /admin/engine (stop, start or restart the engine,
-with other start settings: launch.py), POST /admin/engine/plan (what start settings leave for the context); POST /admin/engine/idle (the unload when idle, until a restart:
-the tray app's); GET /admin/config, POST /admin/settings (the settings files: the server follows them, reconcile.py);
+/admin/concurrency (the admission settings, P7-14); GET / POST /admin/engine (stop, start or restart the engine;
+its settings: launch.py), POST /admin/engine/plan (what start settings leave for the context); GET /admin/config, POST /admin/settings (the settings files: the server follows them, reconcile.py);
 GET /ui (live stats in the browser: GPU, VRAM, requests, log;
 /ui/stream is its event stream, /ui/state one snapshot as JSON; stats.py); GET /chat (a simple chat page on
 /v1/chat/completions). Streaming everywhere (SSE), reasoning (`<think>`, returned as
@@ -1371,7 +1370,7 @@ class Handler(BaseHTTPRequestHandler):
                   "/v1/messages": self.messages, "/v1/messages/count_tokens": self.count_tokens,
                   "/tokenize": self.tokenize, "/detokenize": self.detokenize, "/admin/concurrency": self.concurrency,
                   "/admin/engine": self.engine_control, "/admin/engine/plan": self.engine_plan,
-                  "/admin/engine/idle": self.engine_idle, "/admin/settings": self.settings_write}
+                  "/admin/settings": self.settings_write}
         fn = routes.get(path)
         if fn is None:
             return self._error(404, "not found", "not_found")
@@ -1751,10 +1750,7 @@ class Handler(BaseHTTPRequestHandler):
         eng, launch = self.srv.engine, self.srv.launch
         (device, source) = HUB.plan_device()
         running = eng.cfg.get("settings") if eng.state() != "stopped" else None
-        keep = launch.env_changes()
-        if eng.idle_unload != eng.idle_unload_at_start:
-            keep["ENGINE_IDLE_UNLOAD_S"] = f"{eng.idle_unload:g}"
-        return {"state": eng.state(), "unloaded": eng.on_demand == "unloaded", "idle_unload_s": eng.idle_unload, "keep_env": keep,
+        return {"state": eng.state(), "unloaded": eng.on_demand == "unloaded", "idle_unload_s": eng.idle_unload,
                 "profile": self.srv.resolved.profile if self.srv.resolved else None,
                 **self.profile_info(),
                 "at_start": launch.at_start, "config_keys": CONFIG_KEYS,
@@ -1820,70 +1816,19 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(503, "the device's memory is unknown (no NVML and no engine started yet)", "overloaded_error")
         self._json(200, self.srv.launch.plan_answer(settings, device, source))
 
-    def engine_idle(self, body):
-        """{"idle_unload_s": seconds} (0: off): applies at once, until the server restarts. Needs Content-Type:
-        application/json, like engine_control."""
-        if self.headers.get_content_type() != "application/json":
-            raise ApiError(415, "send the setting as JSON (Content-Type: application/json)")
-        v = body.get("idle_unload_s")
-        if isinstance(v, bool) or not isinstance(v, (int, float)) or not 0 <= v < float("inf"):
-            raise ApiError(400, "idle_unload_s: seconds, 0 or more (0: off)")
-        self.srv.engine.set_idle_unload(float(v))
-        HUB.add_log("admin", None, f"unload when idle: {f'after {v:g} s without a request' if v else 'off'}")
-        self._json(200, self.srv.engine.idle_state())
-
     def engine_control(self, body):
-        """{"action": "start" | "stop" | "restart" | "save", "settings": {...}}: the engine process (stop frees its VRAM;
-        requests in flight fail with 503). Start and restart take changes to the start settings (launch.py), kept for
-        later starts; save only keeps them for the next load, while the engine is stopped or unloaded, without asking
-        whether they fit the VRAM free now (the load does). Needs Content-Type: application/json, so that a web page
-        cannot send it with a plain form."""
+        """{"action": "start" | "stop" | "restart"}: the engine process with the settings it has (stop frees its VRAM;
+        requests in flight fail with 503). Settings change through the files (POST /admin/settings, reconcile.py).
+        Needs Content-Type: application/json, so that a web page cannot send it with a plain form."""
         if self.headers.get_content_type() != "application/json":
             raise ApiError(415, "send the action as JSON (Content-Type: application/json)")
-        action, settings, profile = body.get("action"), body.get("settings"), body.get("profile")
-        if action not in ("start", "stop", "restart", "save"):
-            raise ApiError(400, "action: start, stop, restart or save")
-        if action == "save" and settings is None and profile is None:
-            raise ApiError(400, "settings or profile: what to save")
-        eng = self.srv.engine
-        if profile is not None:
-            if action == "stop" or not isinstance(profile, str) or not profile:
-                raise ApiError(400, "profile: the name of a profile, with start, restart or save")
-            if action in ("start", "save") and eng.state() != "stopped":
-                raise ApiError(409, "the engine is running: restart it to change its profile")
-            if settings is not None:  # (checked against the new profile's model before anything changes)
-                raise ApiError(400, "profile and settings: one at a time (switch the profile, then change its settings)")
-            state = self.srv.switch_profile(profile, action)
-            return self._json(200, {"state": state, "profile": profile, "settings": self.srv.launch.settings})
-        launch = self.srv.launch
-        note = ""
-        if settings is not None:
-            if action == "stop" or not isinstance(settings, dict):
-                raise ApiError(400, "settings: an object, with start or restart")
-            if action in ("start", "save") and eng.state() != "stopped":
-                raise ApiError(409, "the engine is running: restart it to change its settings")
-            device, _ = HUB.plan_device()
-            s = launch.validate(settings, device=device, check_budget=action != "save")
-            if device is not None and action != "save":
-                plan = launch.plan_many([s], device)[0]
-                if plan.get("unplanned"):
-                    pass  # (sized when it loads: MAX_TOKENS_FIT lowers the context, or the load is refused)
-                elif "error" in plan or not plan["fits"]:
-                    raise ApiError(400, f"these settings do not fit: {plan.get('error') or 'the device pools exceed the budget'}")
-            try:
-                cfg = launch.config(s)
-            except FileNotFoundError as e:
-                raise ApiError(400, str(e)) from e
-            # (the admission settings of /admin/concurrency stay; the target number of requests with the same MAX_SEQS)
-            keep = ("admit_kv", "kv_reserve", "min_seq_tps") + (("target_seqs",) if s["max_seqs"] == eng.cfg["max_seqs"] else ())
-            self.srv.use_template_of(s["weights"])
-            launch.settings, eng.cfg = s, dict(cfg, **{k: eng.cfg[k] for k in keep if k in eng.cfg})
-            note = " with " + ", ".join(f"{k}={v}" for k, v in s.items())
-        if action == "save":
-            HUB.add_log("admin", None, f"settings for the next load:{note.removeprefix(' with')}")
-            return self._json(200, {"state": eng.state(), "settings": launch.settings})
-        HUB.add_log("admin", None, f"engine {action} requested{note}", level="warn" if action != "start" else "info")
-        self._json(200, {"state": eng.control(action), "settings": launch.settings})
+        action = body.get("action")
+        if action not in ("start", "stop", "restart"):
+            raise ApiError(400, "action: start, stop or restart")
+        if "settings" in body or "profile" in body:
+            raise ApiError(400, "settings and profiles change in the settings file: POST /admin/settings")
+        HUB.add_log("admin", None, f"engine {action} requested", level="warn" if action != "start" else "info")
+        self._json(200, {"state": self.srv.engine.control(action), "settings": self.srv.launch.settings})
 
     def tokenize(self, body):
         if "messages" in body:
@@ -2100,6 +2045,7 @@ def model_setup(cli=None):
                                  model_name=name, note=note, derived=derived)
 
 
+RESTART_EXIT = 75  # (Windows: the exit code that asks the launcher to start the server again, for new settings)
 SCHEDULER_KEYS = {"scheduler.admit_kv": "admit_kv", "scheduler.kv_reserve_tokens": "kv_reserve",
                   "scheduler.min_seq_tps": "min_seq_tps"}
 SCHEDULER_DEFAULTS = {"admit_kv": True, "kv_reserve": 4096, "min_seq_tps": 0.0}  # (model_setup's)
@@ -2139,6 +2085,9 @@ def follow_settings(srv, http_server, args, from_copy):
         engine.stopping = True
         engine.stop()
         http_server.server_close()
+        if os.name == "nt":  # (execve is a new process there: the tray app and start.cmd start the server again)
+            sys.stdout.flush()
+            os._exit(RESTART_EXIT)
         # (the environment the server started with: the variables the files set would win over the new files)
         os.execve(sys.executable, [sys.executable] + sys.argv, dict(srv.environ.own))
 
