@@ -8,18 +8,20 @@
 **Qwen on one RTX 5090.** QJet is an inference engine for one NVIDIA RTX 5090 (32 GB, SM120) and nothing else,
 written from scratch in C++ / CUDA with a small Python server in front. It serves OpenAI- and Anthropic-compatible
 APIs with images and videos, so coding agents such as Claude Code and Codex can use it as their backend. It runs
-three models, chosen with one setting, `WEIGHTS`:
+these models, chosen with one setting, `WEIGHTS`:
 
 | Model | `WEIGHTS` | Download | Context | Decode, one request: code / JSON / prose (tok/s) | Prefill of a 152K-token prompt (time to first token) |
 | --- | --- | ---: | --- | ---: | ---: |
 | [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), NVFP4 (default) | `gdnfp4` | 23 GB | 262,144 tokens, KV cache for 601,856 | 407 / 742 / 250 | 6,852 (22.2 s) |
 | Qwen3.8-27B, GGUF | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` (or another quantization) | 22.7 GB | 262,144 tokens, KV cache for 521,600 | 380 / 552 / 213 | 3,203 (47.4 s) |
 | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | 37.9 GB | 262,144 tokens with 4 requests at once; **1,048,576** with the KV cache in host RAM | 669 / 729 / 411 | 14,097 (10.8 s) |
+| [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), NVFP4 | `glimmer` | 19.3 GB | **1,048,576** tokens in VRAM, KV cache for 1,477,248 | 260 / 435 / 150 | 5,514 (25.6 s; 141K tokens of its tokenizer) |
 
-All three serve up to eight requests at once (four by default for Qwen4-35B-A3B), speculative decoding (each model's
+All of them serve up to eight requests at once (four by default for Qwen4-35B-A3B), speculative decoding (each model's
 draft is downloaded with it), a prefix cache for agents' growing conversations, images, videos, tool calls,
 structured output and the full 262K context, with the same API and the same settings; Qwen4-35B-A3B also its native
-**1M-token context** on the one card, its KV cache going on into host RAM ([below](#a-1m-token-context-qwen4-35b-a3b)).
+**1M-token context** on the one card, its KV cache going on into host RAM ([below](#a-1m-token-context-qwen4-35b-a3b)),
+and Muse Glimmer 1.5 30B its 1M-token context with the KV cache in VRAM ([below](#muse-glimmer-15-30b)).
 
 - **Qwen3.8-27B in NVFP4** (`gdnfp4`, the default) is the fastest way to run the 27B model:
   [juzbox/Qwen3.8-27B-NVFP4-GDN](https://huggingface.co/juzbox/Qwen3.8-27B-NVFP4-GDN), NVIDIA's NVFP4 checkpoint with
@@ -33,6 +35,9 @@ structured output and the full 262K context, with the same API and the same sett
   Its 11.5 GB n-gram embedding table is read from the SSD as tokens need it (`QWEN4_PLE_IO=ram` pins it in host RAM
   instead, with 32 GB of RAM: decode 2–3% faster on Windows, 5–9% under WSL2); it is a little weaker
   than Qwen3.8-27B at parallel tool calls and Japanese ([Quality](docs/benchmarks.md#qwen4-35b-a3b-quality)).
+- **Muse Glimmer 1.5 30B** (meta-models' NVFP4 checkpoint) keeps the KV cache of only 13 of its 52 layers for the
+  whole context, so 1,048,576 tokens fit in VRAM; it is the best of the four at tool calls (BFCL 93.6%) and decodes
+  more slowly than Qwen3.8-27B.
 
 It is not a general engine: the kernels, the memory plan and the scheduler are written for these models on this one
 GPU, and each model has its own engine library over the shared kernels. That buys two things:
@@ -206,6 +211,40 @@ The full measurements, each engine's settings and the caveats (NInfer's memory s
 design and [docs/decisions.md](docs/decisions.md) lists the measured reasons behind each choice, including the
 options that were tried and dropped. Task IDs in code comments (such as `P7-8`) refer to entries there.
 
+## Muse Glimmer 1.5 30B
+
+[Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) runs from meta-models' NVFP4
+checkpoint with an engine of its own (`libglimmer.so`): 52 dense layers, of which 39 attend to a sliding window of 2,048
+tokens and 13 to the whole context, a sigmoid gate on attention, NVFP4 MLPs and a vision tower of 50 layers.
+
+| On one RTX 5090 at 400 W, through the server | Muse Glimmer 1.5 30B | Qwen3.8-27B (`gdnfp4`) |
+| --- | ---: | ---: |
+| Decode, one request: code / JSON / prose (tok/s) | 260 / 435 / 150 | **407 / 742 / 250** |
+| Concurrent requests, total: 1 / 4 / 8 (tok/s) | 277 / 596 / 852 | **318 / 872–899 / 1,339–1,399** |
+| Time to first token for the 152K-token document (141K of its tokens) | 25.6 s | **22.2 s** |
+| Context of one request, KV cache in VRAM | **1,048,576 tokens** | 262,144 tokens |
+| BFCL v3, all 1,000 | **93.6%** | 90.1% (GGUF `UD-Q4_K_XL`) |
+
+Measured on 2026-12-20 (on `68676b2`, its defaults; Qwen3.8-27B: the 2026-11-23 runs above), the same scripts and
+settings ([benchmarks](docs/benchmarks.md#muse-glimmer-15-30b)).
+
+- **Weights.** 15.7 GB on the GPU as the checkpoint stores them: NVFP4 weights and activations in the MLPs (FP4 tensor
+  cores), NVFP4 weights with BF16 activations in attention.
+- **A 1M-token context in VRAM.** Only the 13 global layers keep the whole context (FP8: 6.5 KiB per token), the others
+  their window: with eight requests, the vision tower and the drafter, the pool holds 1.48M tokens. A 931K-token
+  prompt is answered after 427 s, all 24 needles found at 119K, 477K and 931K tokens.
+- **Speculative decoding** with its [DFlash 2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
+  (15 tokens a step) and the lookup extension, batched across requests; every token is the one plain decoding of the
+  request alone gives (`scripts/glimmer_test.py`).
+- **Images and videos** as the checkpoint's processor prepares them (Lanczos resize, 2 frames per second, each pair of
+  frames after its time), checked against SGLang's Muse Glimmer branch: the same prompts to the token.
+- **Its chat format**: reasoning, answers and tool calls go to different recipients; the server turns them into
+  `reasoning_content`, `content` and `tool_calls` (and the Anthropic and Responses forms), with `reasoning_effort`
+  low / medium / high / xhigh.
+- **Quality.** Next-token distributions against SGLang on the same checkpoint: KL 0.0367 (a PyTorch reference differs
+  from SGLang by 0.031). GSM8K 95.3%, BFCL 93.6%, Japanese on par with Qwen3.8-27B
+  ([Quality](docs/benchmarks.md#muse-glimmer-quality)).
+
 ## Requirements
 
 - An RTX 5090 (other GPUs are not supported: the kernels use SM120 block-scaled MMAs and are tuned for its 32 GB).
@@ -215,7 +254,8 @@ options that were tried and dropped. Task IDs in code comments (such as `P7-8`) 
 - Host RAM: at least 16 GB for Qwen3.8-27B (the engine pins about 8 GB: the embedding table, the prefix cache, the
   vision tower); 16 GB for Qwen4-35B-A3B (its n-gram table stays on the SSD, about 0.7 GB of RAM;
   `QWEN4_PLE_IO=ram` pins 11.5 GB more, `QWEN4_EXPERTS_RAM_GIB` pins what it moves out of VRAM, and a 1M context
-  pins about 12 GB more for its KV cache, `QWEN4_KV_RAM_GIB`: 32 GB in all).
+  pins about 12 GB more for its KV cache, `QWEN4_KV_RAM_GIB`: 32 GB in all); 16 GB for Muse Glimmer 1.5 30B (the
+  vision tower and the prefix cache pin about 6 GB).
 - Disk: the weights of the models you use (23 GB for the default, [Models and downloads](#models-and-downloads)); 280 MB
   for the serving image (an 80 MB download) or 60 MB for the Windows package (the development image, for the tests
   and benchmarks, is 20 GB).
@@ -263,6 +303,7 @@ Windows package: `profile` in `qjet.toml`, or **Settings** in the tray menu):
 | Qwen3.8-27B, NVFP4 | `gdnfp4` (the default) | the gdnfp4 checkpoint (19.5 GB) and the DSpine draft (4.1 GB) | 23 GB |
 | Qwen3.8-27B, GGUF | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` | the one GGUF file (17.7 GB), `mmproj-BF16.gguf` (the vision tower, 0.9 GB) and the DSpine draft | 22.7 GB |
 | Qwen4-35B-A3B, GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | the two GGUF files (24.7 GB and the 11.5 GB n-gram table), `mmproj-BF16.gguf` and RadixArk's DFlash 2 drafter (0.8 GB) | 37.9 GB |
+| Muse Glimmer 1.5 30B, NVFP4 | `glimmer` | meta-models' NVFP4 checkpoint (17.4 GB) and its DFlash 2 drafter (1.9 GB) | 19.3 GB |
 
 ```bash
 scripts/download-weights.sh --profile qwen4-35b     # its weights and drafter into ./hf
@@ -388,7 +429,7 @@ The same engine and server also run on Windows itself, without WSL2 or Docker, a
 is bit-identical to Linux on the golden set. The package, `qjet-<version>-windows-x64.zip` (60 MB,
 attached to the [releases](https://github.com/mkyt/qjet/releases);
 `scripts/windows/package.ps1` builds it from a checkout), holds the engine libraries `q27.dll` (Qwen3.8-27B) and
-`qwen4.dll` (Qwen4-35B-A3B), the embeddable Python from python.org with the server's packages, and
+`qwen4.dll` (Qwen4-35B-A3B) and `glimmer.dll` (Muse Glimmer 1.5 30B; from the release after v0.12.1), the embeddable Python from python.org with the server's packages, and
 the tray app `qjet-tray.exe`, `start.cmd` and `update.cmd`. It needs no VC++ redistributable, CUDA toolkit or administrator rights.
 
 Unzip it anywhere and run `qjet-tray.exe`: an icon appears in the notification area, its color and tooltip show
@@ -399,7 +440,7 @@ server then takes no VRAM until the first request and frees it after 30 minutes 
 first start. To check the download, compare the zip's SHA-256 with the release's, or check its signed
 build provenance with the [GitHub CLI](https://cli.github.com/): `gh attestation verify
 qjet-v0.12.1-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
-`app\engine\build\q27.dll` and `qwen4.dll` in it).
+`app\engine\build\q27.dll`, `qwen4.dll` and `glimmer.dll` in it).
 
 Or run `start.cmd`, which keeps the server in a console window and loads the engine at once. The first start downloads
 the weights (23 GB for the default, into the folder; an interrupted download resumes), then the server listens on
@@ -558,6 +599,8 @@ Against the BF16 original the default configuration is at KL 0.043 (0.0071 with 
 GSM8K, BFCL v3, long-context needle retrieval and a Japanese set are in [docs/benchmarks.md](docs/benchmarks.md).
 Qwen4-35B-A3B is checked against llama.cpp on the same GGUF (next-token distributions of the prefill and of decoding)
 and against a reference of each part written from the model's definition ([Quality](docs/benchmarks.md#qwen4-35b-a3b-quality)).
+Muse Glimmer 1.5 30B is checked against SGLang's Muse Glimmer branch on the same checkpoint and against a PyTorch
+reference of the model and of its vision tower (`reference/glimmer/`; [Quality](docs/benchmarks.md#muse-glimmer-quality)).
 
 ```bash
 scripts/download-weights.sh --dev           # also NVIDIA's checkpoint, used by the reference model and the tests

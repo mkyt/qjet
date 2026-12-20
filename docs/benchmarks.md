@@ -382,6 +382,84 @@ uv run scripts/bench_agentic.py --label prefill-s0 --seed 0 --scenarios longctx 
 
 The runs are [results/](results/) `20261208-*-qwen4-*.json`.
 
+## Muse Glimmer 1.5 30B
+
+`WEIGHTS=glimmer` (meta-models' NVFP4 checkpoint, `QJET_PROFILE=muse-glimmer-30b`) with its defaults: the global
+layers' KV cache in FP8, its DFlash 2 drafter with the lookup extension, `MAX_SEQS=8`, `MAX_TOKENS=1048576`,
+`VISION=host`. Measured on 2026-12-20 on `68676b2` (the dev image, CUDA 13.3), the same GPU, power limit, host and
+scripts as above. The Qwen3.8-27B column repeats the 2026-11-23 runs of `gdnfp4` with DSpine. Glimmer's tokenizer
+makes the long documents shorter: the documents of 19.5K / 73K / 152K Qwen tokens are 18.2K / 67.9K / 141K.
+
+### Speed
+
+| Through the server | Muse Glimmer 1.5 30B | Qwen3.8-27B (`gdnfp4`) |
+| --- | ---: | ---: |
+| Decode, one request: code / JSON / prose (tok/s, median of 3) | 260 / 435 / 150 | 407 / 742 / 250 |
+| ... range | 208–278 / 397–442 / 145–153 | 400–422 / 721–749 / 248–254 |
+| Concurrent, sum at C=1 / 4 / 8 (tok/s; reasoning prompt, 4,096 tokens each, 2 runs) | 277 / 596 / 852 | 318 / 872–899 / 1,339–1,399 |
+| Concurrent, wall at C=8 (tok/s) | 823 | |
+| Prefill of 18.2K / 67.9K / 141K tokens (tok/s, cold) | 7,170 / 6,385 / 5,514 | |
+| Time to first token, the same documents (19.5K / 73K / 152K Qwen tokens) | 2.54 / 10.6 / 25.6 s | 1.67 / 7.99 / 22.2 s |
+
+The concurrent runs sample at the model's defaults (temperature 1.0, top_p 0.95, top_k 64). The model is dense
+(15.7 GB of NVFP4 weights on the card); the drafter proposes 15 tokens a step and a step verifies 16 rows (more with
+the lookup extension when the answer copies the context).
+
+### Agent sessions and long documents
+
+- **agent**: one session: time to the first token of a later turn 0.74 s (p50), decode 213 tok/s (p50), 99.98% of the
+  reusable prompt tokens from the prefix cache. Four at once: 1.39 s, 79 tok/s each, 99.98%.
+- **longctx**: a follow-up question on the same document: 18.2K tokens 0.08 s (first question 2.54 s), 67.9K 0.15 s
+  (10.6 s), 141K 0.73 s (25.6 s).
+
+### KV cache capacity
+
+Only the 13 global layers keep the whole context (FP8 K and V, 2 heads of 128: 6.5 KiB per token); the 39
+sliding-window layers keep their last 2,048 tokens. With `MAX_SEQS=8`, the vision tower in host memory and the
+drafter, the pool holds 1,477,248 tokens (9.16 GiB): the full 1,048,576-token context of one request, or eight
+requests sharing about 1.48M tokens. `KV_DTYPE=bf16` does not fit 1M; `nvfp4` costs KL (0.0400 against 0.0367).
+
+### A 1M-token context
+
+`scripts/needle_test.py` (8 access codes spread through filler code, `temperature` 0) at 119K, 477K and 931K tokens:
+24 of 24 codes. The 931K-token prompt takes 427 s to the first token (about 2,180 tok/s: the global layers' attention
+reads the whole context). A 921K-token prompt also runs at the end of the soak test below, after 1,000 other requests,
+in 415 s.
+
+### Muse Glimmer quality
+
+The engine is compared with SGLang's Muse Glimmer branch (`lmsysorg/sglang:dev-cu13-muse-glimmer-15`) on the same
+checkpoint: next-token distributions over the 23,040 prefill positions of the golden prompts, KL 0.0367 (BF16 KV
+0.0364) where a PyTorch reference of the model differs from SGLang by 0.031; with images and videos, the same prompt
+ids to the token and the same greedy text up to near-ties. Tasks through the server, thinking off, greedy:
+
+| Task | Muse Glimmer 1.5 30B | Qwen3.8-27B, GGUF `UD-Q4_K_XL` | Qwen4-35B-A3B |
+| --- | ---: | ---: | ---: |
+| GSM8K (300 fixed questions) | 95.3% | 95.7% | 95.3% |
+| BFCL v3 simple / multiple / parallel / parallel_multiple | 97.5 / 96.5 / 89.5 / 87.0% | 97.0 / 96.5 / 78.5 / 81.5% | 90.2 / 90.5 / 63.5 / 73.0% |
+| BFCL v3, all 1,000 | 93.6% | 90.1% | 81.5% |
+| Japanese: JSQuAD EM / F1, ja-en / en-ja chrF, XL-Sum ROUGE-L | 88.7 / 96.3, 60.0 / 39.2, 29.7 | 89.3 / 96.7, 59.3 / 37.2, 28.6 | |
+| Synthetic images, 70 questions (`scripts/vision_quality.py`) | 69 | 67 | |
+
+A 30-minute soak test with eight workers (`scripts/soak_test.py`: agents, cancellations, documents of up to 148K
+tokens, images) ran 1,047 requests without a failure; a later 6-minute run after the fixes of `507f5d1` gave the same
+greedy answer before and after. The speculative steps, parking, checkpoints and batched lanes give the same tokens as
+plain decoding of each request alone (`scripts/glimmer_test.py`).
+
+### Reproduce
+
+```bash
+scripts/download-weights.sh --weights glimmer
+QJET_PROFILE=muse-glimmer-30b docker compose up -d serve
+uv run scripts/bench_agentic.py --label decode --scenarios decode --decode-reps 3
+uv run scripts/bench_concurrent.py --label concurrent --prompts reason --concurrency 1,4,8 --max-tokens 4096 --reps 2 \
+  --extra-body '{"temperature":1.0,"top_p":0.95,"top_k":64,"presence_penalty":0}'
+uv run scripts/bench_agentic.py --label agent --scenarios agent,longctx
+uv run scripts/bench_agentic.py --label prefill-s0 --seed 0 --scenarios longctx --longctx-tokens 32000,120000,250000
+```
+
+The runs are [results/](results/) `20261220-*-glimmer-*.json`.
+
 ## Power limit and energy
 
 The same scripts at 400 W and at the card's default 575 W, on the same day (2026-10-27) and the same code (`1b1b430`),
