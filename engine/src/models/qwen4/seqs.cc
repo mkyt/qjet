@@ -181,11 +181,31 @@ void Qwen4Model::area_free(Area& A, bool pages) {
   A.kind = kFree;
 }
 
-bool Qwen4Model::evict_one(bool pages, bool drop) {
+bool Qwen4Model::evict_one(bool pages, bool drop, bool body_only) {
+  std::vector<uint16_t> cref;
+  if (pages) {
+    cref.assign(page_refs_.size(), 0);
+    for (const Ckpt& c : ckpts_)
+      for (int p : c.h.pt) cref[p]++;
+  }
+  // Evicting for KV pages skips checkpoints whose pages are all held by active/parked sequences:
+  // dropping them would free zero pages. With body_only (before spilling to host RAM / lending experts),
+  // also keep active shared prefixes whose only unshared pages are the copied tail (MTP / partial last page).
+  auto holds_only = [&](const Ckpt& c) {
+    size_t n = c.h.pt.size();
+    if (body_only) {
+      int shared = c.h.pos / qw4::kPageTokens;
+      if (mtp_ && c.h.mtp_rows > 0) shared = std::min(shared, c.h.mtp_cell / qw4::kPageTokens);
+      n = std::min(n, size_t(std::max(0, shared)));
+    }
+    return std::any_of(c.h.pt.begin(), c.h.pt.begin() + n, [&](int p) { return cref[p] == page_refs_[p]; });
+  };
   auto lru = [&](bool on_device) {
     auto best = ckpts_.end();
     for (auto it = ckpts_.begin(); it != ckpts_.end(); ++it)
-      if ((!on_device || it->hp.empty()) && (best == ckpts_.end() || it->last_use < best->last_use)) best = it;
+      if ((!on_device || (it->hp.empty() && holds_only(*it))) &&
+          (best == ckpts_.end() || it->last_use < best->last_use))
+        best = it;
     return best;
   };
   auto it = lru(pages);

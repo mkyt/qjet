@@ -213,3 +213,18 @@ def test_malformed_request_fails_alone():
         sch.submit(rid, req)
         assert sch.conn.sent[-1][:2] == ("error", rid) and sch.conn.sent[-1][-1] == 400
     assert not sch.waiting
+
+
+def test_prefill_pick_ages_waiting_requests():
+    sch = scheduler(FakeEngine(free=10_000))
+    sch.credit, sch.batch = 0.0, False
+    now = worker.time.time()
+    long_old = seq(1, 14_000)
+    short_new = seq(2, 6_500)
+    # When both just arrived, the shorter prompt goes first.
+    long_old.arrival, short_new.arrival = now, now
+    sch.alive = [long_old, short_new]
+    assert sch.pick() == ("prefill", short_new)
+    # After waiting enough for aging to overcome the 7.5K difference, the older prompt goes first.
+    long_old.arrival = now - 5.0
+    assert sch.pick() == ("prefill", long_old)
