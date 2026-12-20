@@ -4,7 +4,9 @@ SGLang environments (same port, model name, parsers and request options).
 Endpoints: POST /v1/chat/completions, /v1/completions, /v1/responses (Codex), /v1/messages,
 /v1/messages/count_tokens, /tokenize, /detokenize; GET /v1/models, /health, /metrics; GET / POST
 /admin/concurrency (the admission settings, P7-14); GET / POST /admin/engine (stop, start or restart the engine,
-with other start settings: launch.py), POST /admin/engine/plan (what start settings leave for the context); POST /admin/engine/idle (the unload when idle); GET /ui (live stats in the browser: GPU, VRAM, requests, log;
+with other start settings: launch.py), POST /admin/engine/plan (what start settings leave for the context); POST /admin/engine/idle (the unload when idle, until a restart:
+the tray app's); GET /admin/config, POST /admin/settings (the settings files: the server follows them, reconcile.py);
+GET /ui (live stats in the browser: GPU, VRAM, requests, log;
 /ui/stream is its event stream, /ui/state one snapshot as JSON; stats.py); GET /chat (a simple chat page on
 /v1/chat/completions). Streaming everywhere (SSE), reasoning (`<think>`, returned as
 `reasoning_content` / `reasoning`, or Anthropic thinking blocks), tool calls (qwen3_coder XML, streamed call by
@@ -20,6 +22,7 @@ Requests are cancelled when the client disconnects or a stop string matches.
 
 import argparse
 import base64
+import hmac
 import json
 import math
 import multiprocessing as mp
@@ -33,6 +36,7 @@ import sys
 import threading
 import time
 import traceback
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -42,6 +46,7 @@ sys.path.insert(0, str(ROOT / "engine/python"))
 sys.path.insert(0, str(ROOT / "reference"))
 
 import config  # noqa: E402
+import reconcile  # noqa: E402
 import structured  # noqa: E402
 import worker  # noqa: E402
 from glimmer_chat import GLIMMER_EFFORT, GLIMMER_MARKS, GlimmerParser, with_empty_reasoning  # noqa: E402
@@ -63,6 +68,9 @@ DEFAULTS = {s.name: s.default_for("qwen3_5") for s in config.SCHEMA if s.section
 SPEC_MARGIN = 16  # a verify block writes up to 16 positions past the committed length (DSpine; DFlash2 8)
 KEEPALIVE_S = 10.0
 DUMP_DIR = os.environ.get("API_DUMP_DIR")  # debug: write every POST body there
+# server.api_key (QJET_API_KEY): every request but /health (and the built-in pages' HTML) must send it; None: no key.
+API_KEY = os.environ.get("QJET_API_KEY") or None
+OPEN_PATHS = ("/health", "/ui", "/chat")  # (the pages ask for the key and send it as the qjet_key cookie)
 UI_PAGE = ROOT / "frontend/ui/index.html"
 CHAT_PAGE = ROOT / "frontend/ui/chat.html"  # (the built-in chat page: GET /chat)
 GENERATE = ("/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages")
@@ -802,6 +810,7 @@ class Server:
         self.defaults = dict(DEFAULTS)  # the profile's [request_defaults] (config.Resolved.request_defaults)
         self.environ = self.resolved = None  # (main: config.Environ, config.Resolved)
         self.derived = []                    # variables set_engine_env added for the current settings
+        self.settings_watch = None           # reconcile.Reconciler (main): the settings files followed
         self.model_gen = 0                   # +1 at each profile switch (EngineClient.submit)
         self.local = threading.local()       # the HTTP thread's request: model_gen when it started
         self.switch_lock = threading.Lock()
@@ -1150,6 +1159,29 @@ def stops_of(value):
     return [value] if isinstance(value, str) else [s for s in value if isinstance(s, str)]
 
 
+def key_of(headers):
+    """The API key a request sends: Authorization: Bearer KEY (OpenAI clients, ANTHROPIC_AUTH_TOKEN), x-api-key: KEY
+    (Anthropic clients) or the qjet_key cookie (the built-in pages: EventSource cannot send headers)."""
+    auth = headers.get("Authorization") or ""
+    if auth[:7].lower() == "bearer ":
+        return auth[7:].strip()
+    if headers.get("x-api-key"):
+        return headers.get("x-api-key").strip()
+    for part in (headers.get("Cookie") or "").split(";"):
+        name, _, value = part.strip().partition("=")
+        if name == "qjet_key":
+            return urllib.parse.unquote(value)
+    return None
+
+
+def key_allowed(headers, path):
+    """Whether a request may run under server.api_key (always when no key is set)."""
+    if not API_KEY or path in OPEN_PATHS:
+        return True
+    sent = key_of(headers)
+    return sent is not None and hmac.compare_digest(sent.encode(), API_KEY.encode())
+
+
 def origin_allowed(headers):
     """Whether a POST may run: browsers send Origin with every cross-origin POST, and a form or text/plain POST of
     another site's page is sent without a CORS preflight, so it would run (stop the engine, change settings, start
@@ -1227,8 +1259,15 @@ class Handler(BaseHTTPRequestHandler):
         m = body.get("model")
         return m if isinstance(m, str) and m else MODEL_NAME
 
+    def _unauthorized(self):
+        self.close_connection = True  # (a POST's body is not read)
+        self._error(401, "a valid API key is required (server.api_key): send it as Authorization: Bearer KEY or "
+                         "x-api-key: KEY", "authentication_error")
+
     def do_GET(self):
         path = self.path.split("?")[0].rstrip("/")
+        if not key_allowed(self.headers, path or "/"):
+            return self._unauthorized()
         if path == "/health":
             if self.srv.engine.on_demand:  # (the service is up: a request loads the engine and waits for it)
                 refused = self.srv.engine.refused
@@ -1306,6 +1345,8 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self):
+        if not key_allowed(self.headers, self.path.split("?")[0].rstrip("/")):
+            return self._unauthorized()
         if not origin_allowed(self.headers):
             self.close_connection = True  # (the body is not read)
             return self._error(403, "cross-origin request: a web page of another site cannot use this server "
@@ -1330,7 +1371,7 @@ class Handler(BaseHTTPRequestHandler):
                   "/v1/messages": self.messages, "/v1/messages/count_tokens": self.count_tokens,
                   "/tokenize": self.tokenize, "/detokenize": self.detokenize, "/admin/concurrency": self.concurrency,
                   "/admin/engine": self.engine_control, "/admin/engine/plan": self.engine_plan,
-                  "/admin/engine/idle": self.engine_idle, "/admin/config": self.config_keep}
+                  "/admin/engine/idle": self.engine_idle, "/admin/settings": self.settings_write}
         fn = routes.get(path)
         if fn is None:
             return self._error(404, "not found", "not_found")
@@ -1716,79 +1757,46 @@ class Handler(BaseHTTPRequestHandler):
         return {"state": eng.state(), "unloaded": eng.on_demand == "unloaded", "idle_unload_s": eng.idle_unload, "keep_env": keep,
                 "profile": self.srv.resolved.profile if self.srv.resolved else None,
                 **self.profile_info(),
-                "at_start": launch.at_start,
+                "at_start": launch.at_start, "config_keys": CONFIG_KEYS,
                 "refused": eng.refused[1] if eng.refused else None,
                 "running": running, "settings": launch.settings,
                 "weights": launch.weights_choices(), "device": {"free": device[0], "total": device[1], "source": source}
                 if device else None}
 
-    def keep_plan(self):
-        """What keeping the stats page's changes writes into the settings files: (profile, [(key, value)], notes). The
-        start settings changed since the engine's profile was loaded go into that profile if it is one of the user's,
-        else into a copy of it (("copy", the profile copied) first: a shipped profile is not changed; without a
-        profile, a copy of the model's shipped one), the profile is chosen in the file, and a changed idle unload is
-        a global setting."""
-        srv, eng = self.srv, self.srv.engine
-        launch, resolved = srv.launch, srv.resolved
-        try:
-            cfg = config.Config(environ=srv.environ.own)
-        except config.ConfigError as e:
-            raise ApiError(400, f"the settings file: {e}") from None
-        profile, writes, notes = resolved.profile, [], []
-        changes = {CONFIG_KEYS[k]: launch.settings[k] for k in launch.KEYS if launch.settings[k] != launch.at_start[k]}
-        if changes and cfg.own_name(profile) != profile:
-            writes.append(("copy", profile or config.base_profile(resolved.values["model.weights"])))
-            profile = cfg.own_name(profile)
-        writes += sorted(changes.items())
-        if profile and profile != cfg.user.get("profile"):
-            writes.append(("profile", profile))
-        if eng.idle_unload != eng.idle_unload_at_start:
-            writes.append(("server.idle_unload_s", eng.idle_unload))
-        own = srv.environ.own
-        for key, _ in writes:
-            s = config.BY_KEY.get(key)
-            if s and s.env and own.get(s.env):
-                notes.append(f"{s.env}={own[s.env]} in the environment wins over {key} of the file")
-        return profile, writes, notes
-
-    def config_keep(self, body):
-        """POST /admin/config {"action": "keep"}: writes keep_plan() into the settings file (its comments stay)."""
+    def settings_write(self, body):
+        """POST /admin/settings {profile, values: {key: value or null}, server: {name: value or null}, base}: writes
+        the settings files (config.write_settings, as the configurator does; a shipped profile is copied first). The
+        server then applies them as any change of the files (reconcile.py: at once, or a restart when the running
+        requests finish). Needs Content-Type: application/json."""
         if self.headers.get_content_type() != "application/json":
-            raise ApiError(415, "send the action as JSON (Content-Type: application/json)")
-        if body.get("action") != "keep":
-            raise ApiError(400, "action: keep")
-        srv = self.srv
-        with srv.switch_lock:
-            profile, writes, notes = self.keep_plan()
-            if not writes:
-                return self._json(200, {"file": str(config.user_path()), "written": [], "notes": notes})
-            path = config.user_path()
-            try:
-                for key, value in writes:
-                    if key == "copy":
-                        config.copy_profile(path, value, profile)
-                    else:
-                        config.set_value(path, key, value, profile)
-                srv.resolved = config.Config(environ=srv.environ.own).resolve(profile)
-            except (config.ConfigError, OSError) as e:
-                raise ApiError(400, f"{path}: {e}") from None
-            srv.launch.at_start = dict(srv.launch.settings)
-            srv.engine.idle_unload_at_start = srv.engine.idle_unload
-        HUB.add_log("admin", None, f"kept in {path}: " + ", ".join(f"{k}={v}" for k, v in writes))
-        self._json(200, {"file": str(path), "profile": profile, "written": [[k, v] for k, v in writes], "notes": notes})
+            raise ApiError(415, "send the settings as JSON (Content-Type: application/json)")
+        path = config.user_path(self.srv.environ.own)
+        if body.get("values") and not body.get("profile") and self.srv.resolved:  # (no profile: a copy of the model's)
+            body = dict(body, profile=config.base_profile(self.srv.resolved.values["model.weights"]))
+        try:
+            out = config.write_settings(path, body)
+        except (config.ConfigError, OSError) as e:
+            raise ApiError(400, f"{path}: {e}") from None
+        notes = []
+        for key in (body.get("values") or {}):
+            s = config.BY_KEY.get(key)
+            if s and s.env and self.srv.environ.own.get(s.env):
+                notes.append(f"{s.env} in the environment wins over {key} of the file")
+        HUB.add_log("admin", None, f"written to {path}: " + ", ".join(out["written"] or ["nothing"]))
+        self._json(200, dict(out, file=str(path), notes=notes))
 
     def profile_info(self):
-        """For the stats page: the profiles, the settings file, and what keeping the changes would write."""
+        """For the stats page: the profiles, the settings file, and the state of following it (reconcile.py)."""
         if self.srv.resolved is None:
             return {}
         try:
             listed = [{k: e.get(k) for k in ("name", "description", "source", "family", "error")}
                       for e in config.Config(environ=self.srv.environ.own).profiles()]
-            profile, writes, notes = self.keep_plan()
-            keep = {"profile": profile, "writes": [[k, v] for k, v in writes], "notes": notes}
-        except (config.ConfigError, ApiError) as e:
-            listed, keep = [], {"error": str(e)}
-        return {"profiles": listed, "file": str(config.user_path()), "keep": keep}
+        except config.ConfigError:
+            listed = []
+        watch = self.srv.settings_watch
+        return {"profiles": listed, "file": str(config.user_path()),
+                "settings_state": watch.state()["settings"] if watch else None}
 
     def config_settings(self):
         """GET /admin/config: the profiles, and the settings the server started with and where each came from."""
@@ -1796,7 +1804,9 @@ class Handler(BaseHTTPRequestHandler):
             listed = config.Config(environ=self.srv.environ.own if self.srv.environ else None).profiles()
         except config.ConfigError as e:
             listed = {"error": str(e)}
+        watch = self.srv.settings_watch
         return {"file": str(config.user_path()), "profiles": listed,
+                "settings_state": watch.state()["settings"] if watch else None,
                 **(self.srv.resolved.as_json() if self.srv.resolved else {})}
 
     def engine_plan(self, body):
@@ -2003,14 +2013,22 @@ START_TIME = time.time()
 
 def load_config():
     """Applies the global settings and the profile (config.py) to this process's environment, before anything reads
-    it; returns (the config.Environ, the resolved settings). Exits on a bad file."""
+    it; returns (the config.Environ, the resolved settings, whether they are the last-good copy's). A file with an
+    error: the copy of the settings that last applied (reconcile.py), else exit."""
     environ = config.Environ()
     try:
-        resolved = config.Config().resolve()
+        resolved, from_copy = config.Config().resolve(), False
     except config.ConfigError as e:
-        sys.exit(f"settings: {e}")
+        good = reconcile.last_good(config.user_path())
+        if good is None:
+            sys.exit(f"settings: {e}")
+        try:
+            resolved, from_copy = config.Config(path=good).resolve(), True
+        except config.ConfigError:
+            sys.exit(f"settings: {e}")
+        log(f"settings: {e}; starting with the last settings that applied ({good})")
     environ.apply(resolved)
-    return environ, resolved
+    return environ, resolved, from_copy
 
 
 class SetupError(Exception):
@@ -2082,10 +2100,75 @@ def model_setup(cli=None):
                                  model_name=name, note=note, derived=derived)
 
 
+SCHEDULER_KEYS = {"scheduler.admit_kv": "admit_kv", "scheduler.kv_reserve_tokens": "kv_reserve",
+                  "scheduler.min_seq_tps": "min_seq_tps"}
+SCHEDULER_DEFAULTS = {"admit_kv": True, "kv_reserve": 4096, "min_seq_tps": 0.0}  # (model_setup's)
+
+
+def follow_settings(srv, http_server, args, from_copy):
+    """Applies changes of the settings files while the server runs (reconcile.py)."""
+    global API_KEY
+    engine = srv.engine
+
+    def apply_now(new, keys):
+        global API_KEY
+        srv.environ.apply(new)
+        API_KEY = new.values.get("server.api_key") or None
+        idle = float(new.values.get("server.idle_unload_s") or 0)
+        if idle != engine.idle_unload:
+            engine.set_idle_unload(idle)
+            engine.idle_unload_at_start = idle
+        sched = {SCHEDULER_KEYS[k]: new.values.get(k) for k in SCHEDULER_KEYS if k in keys}
+        sched = {k: SCHEDULER_DEFAULTS[k] if v is None else v for k, v in sched.items()}
+        if sched:
+            if engine.ready.is_set():
+                engine.configure(sched)
+            engine.cfg.update(sched)
+        srv.defaults = dict(DEFAULTS, **{k: v for k, v in new.request_defaults().items() if v is not None})
+        srv.resolved = new
+
+    def switch(new):
+        srv.switch_profile(new.profile, "save" if engine.state() == "stopped" else "restart")
+
+    def idle():
+        with engine.lock:
+            return not engine.handles
+
+    def restart_server():
+        log("restarting the server for its new settings")
+        engine.stopping = True
+        engine.stop()
+        http_server.server_close()
+        # (the environment the server started with: the variables the files set would win over the new files)
+        os.execve(sys.executable, [sys.executable] + sys.argv, dict(srv.environ.own))
+
+    def status():
+        r = srv.resolved
+        return {"state": engine.state(), "unloaded": engine.on_demand == "unloaded", "model": MODEL_NAME,
+                "profile": r.profile if r else None, "host": args.host, "port": args.port, "api_key": bool(API_KEY)}
+
+    def log_both(text, level):
+        log(text)
+        HUB.add_log("admin", None, text, level=level)
+
+    rec = reconcile.Reconciler(config.user_path(), srv.environ, {
+        "resolved": lambda: srv.resolved, "apply_now": apply_now, "switch": switch, "idle": idle,
+        "restart_server": restart_server, "status": status, "log": log_both}, from_copy=from_copy)
+    if not from_copy:
+        try:
+            reconcile.snapshot(config.user_path(), srv.resolved.profile)
+        except OSError as e:
+            log(f"settings: the copy in {reconcile.state_dir(config.user_path())} failed: {e}")
+    srv.settings_watch = rec
+    rec.write_state(force=True)
+    rec.start()
+
+
 def main():
-    global DUMP_DIR, MODEL_NAME
-    environ, resolved = load_config()
+    global DUMP_DIR, MODEL_NAME, API_KEY
+    environ, resolved, from_copy = load_config()
     DUMP_DIR = os.environ.get("API_DUMP_DIR")
+    API_KEY = os.environ.get("QJET_API_KEY") or None
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     env = os.environ.get
     ap.add_argument("--host", default=env("HOST", "0.0.0.0"))
@@ -2143,7 +2226,8 @@ def main():
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
-    log(f"serving {MODEL_NAME} on {args.host}:{args.port} (the engine {'is loading' if engine.wanted else 'is not loaded'})")
+    follow_settings(Handler.srv, server, args, from_copy)
+    log(f"serving {MODEL_NAME} on {args.host}:{args.port}{' with an API key' if API_KEY else ''} (the engine {'is loading' if engine.wanted else 'is not loaded'})")
     server.serve_forever()
     engine.stop()
 

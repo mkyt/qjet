@@ -41,6 +41,7 @@ Command line (the tray app and start.cmd use it too; --json for machines):
 
 import argparse
 import difflib
+import hashlib
 import json
 import os
 import pathlib
@@ -524,9 +525,9 @@ SECRET_KEYS = ("server.api_key",)
 
 
 def masked(key, value):
-    """A secret setting's value as shown (its last 4 characters), any other as it is."""
+    """A secret setting's value as shown (its last 4 characters; nothing of a short one), any other as it is."""
     if key in SECRET_KEYS and value:
-        return "..." + str(value)[-4:]
+        return "..." + str(value)[-4:] if len(str(value)) >= 16 else "(set)"
     return value
 
 
@@ -614,6 +615,77 @@ class Environ:
         if paths is not None and self.environ is os.environ:
             paths.HF_HUB = pathlib.Path(os.environ.get("HF_HOME", pathlib.Path.home() / ".cache/huggingface")) / "hub"
         return self.applied
+
+
+# ------------------------------------------------------------ writing the settings (the configurator, the stats page)
+
+
+def files_hash(path, profile):
+    """A hash of qjet.toml and the preset's file of the user's (what the page read), to notice a change by hand."""
+    h = hashlib.sha256()
+    for p in (pathlib.Path(path), profile_path(path, profile) if profile else None):
+        if p is not None:
+            try:
+                h.update(p.read_bytes())
+            except OSError:
+                h.update(b"-")
+    return h.hexdigest()[:16]
+
+
+def effect(keys):
+    """What applying a change of these settings takes: "now", "engine" (the engine restarts) or "server" (the server
+    restarts). "profile" (another profile chosen) restarts the engine. The server's reconcile.py and the screens that
+    say what Apply does use this one function."""
+    order = {"now": 0, "engine": 1, "server": 2}
+    worst = "now"
+    for k in keys:
+        s = BY_KEY.get(k)
+        a = s.apply if s else "engine" if k == "profile" else "now"
+        if order[a] > order[worst]:
+            worst = a
+    return worst
+
+
+def write_settings(path, request):
+    """Writes {profile, values: {key: value or null}, server: {name: value or null}, save_as, base}: the server's
+    settings into [server], `profile` chosen, the preset's values into it (a shipped preset is copied first, to
+    save_as or NAME-custom). Returns {profile, written, effect, hash}."""
+    path = pathlib.Path(path)
+    profile = request.get("profile")
+    if request.get("base") and request["base"] != files_hash(path, profile):
+        raise ConfigError("the settings files changed since they were read: read them again to see the change")
+    values = {k: v for k, v in (request.get("values") or {}).items()}
+    server = {f"server.{k}" if not k.startswith("server.") else k: v for k, v in (request.get("server") or {}).items()}
+    for key, value in {**values, **server}.items():  # (all checked before anything is written)
+        s = BY_KEY.get(key)
+        if s is None:
+            raise ConfigError(f"unknown setting {key!r}")
+        if value is not None:
+            s.check(value, key)
+    written = []
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# QJet's settings (docs/configuration.md). The configurator writes the values it changes.\n",
+                        encoding="utf-8")
+    cfg = Config(environ={}, path=path)  # (the files only: the environment does not choose what is written)
+    if values and profile:
+        if profile not in cfg.users:
+            new = request.get("save_as") or cfg.own_name(profile)
+            copy_profile(path, profile, new)
+            written.append(f"copy of {profile} as {new}")
+            profile = new
+    if profile and profile != Config(environ={}, path=path).user.get("profile"):
+        set_value(path, "profile", profile)
+        written.append("profile")
+    for key, value in server.items():
+        set_value(path, key, value)
+        written.append(key)
+    for key, value in values.items():
+        set_value(path, key, value, profile)
+        written.append(key)
+    keys = list(values) + list(server) + (["profile"] if "profile" in written else [])
+    return {"profile": profile, "written": written, "effect": effect(keys),
+            "hash": files_hash(path, profile)}
 
 
 def apply_environ(environ=None):

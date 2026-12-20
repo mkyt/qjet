@@ -155,7 +155,7 @@ label.chk { display: inline-flex; align-items: center; gap: 4px; color: var(--in
     <div class="row" style="justify-content:space-between;margin-bottom:10px">
       <div><h2 style="margin:0">Start settings</h2>
         <div class="muted" style="font-size:12px">Under each choice: the longest context of one request · the KV pool all requests share, if only that setting changes. <span style="display:inline-flex;align-items:center;gap:4px"><i class="dot" style="background:var(--good);width:6px;height:6px"></i>running engine</span></div></div>
-      <div class="row"><button class="plain" id="l-reset">Reset</button><button class="plain" id="l-save" type="button" title="Uses these settings for the next load, without loading the engine. They last until the server restarts (or keep them in the settings file, below)">Save for the next load</button><button class="primary" id="l-go">Start</button><button class="plain" id="l-close" aria-label="Close the start settings">Close</button></div>
+      <div class="row"><button class="plain" id="l-reset">Reset</button><button class="primary" id="l-go">Start</button><button class="plain" id="l-close" aria-label="Close the start settings">Close</button></div>
     </div>
     <div class="opts" id="opts"></div>
     <div class="plan-sum" id="plan-sum"></div>
@@ -217,6 +217,20 @@ label.chk { display: inline-flex; align-items: center; gap: 4px; color: var(--in
   </section>
 </main>
 <div class="tip" id="tip"></div>
+<script>
+// server.api_key: the key comes in the address ("#key=...", as the tray opens this page) or is asked for once, and is
+// kept as the qjet_key cookie (sent with every request of this page, EventSource included). Same in ui/*.html.
+(function apiKey() {
+  const set = (key) => { document.cookie = "qjet_key=" + encodeURIComponent(key) + "; path=/; SameSite=Strict; max-age=31536000"; };
+  const m = location.hash.match(/[#&]key=([^&]+)/);
+  if (m) { set(decodeURIComponent(m[1])); history.replaceState(null, "", location.pathname + location.search); }
+  fetch(location.pathname.replace(/[^/]*$/, "") + "v1/models", { cache: "no-store" }).then((r) => {
+    if (r.status !== 401) return;
+    const key = prompt("This server requires an API key (server.api_key). Key:");
+    if (key) { set(key.trim()); location.reload(); }
+  }).catch(() => {});
+})();
+</script>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -611,12 +625,12 @@ function drawHeader() {
 function drawAll() { drawHeader(); drawGo(); drawTiles(); drawCharts(); drawVram(); drawSessions(); }
 
 async function engineAction(a) {
-  const n = state.tick?.seqs?.length || 0, changes = launchChanges();
-  if (a !== "start" && !confirm(`${a === "stop" ? "Stop" : "Restart"} the engine` + (a === "restart" && changes.length ? ` with ${changes.join(", ")}` : "") + "?" +
+  const n = state.tick?.seqs?.length || 0;
+  if (a !== "start" && !confirm(`${a === "stop" ? "Stop" : "Restart"} the engine?` +
       (n ? ` ${n} request${n > 1 ? "s" : ""} in flight will fail.` : "") + " The prefix cache is dropped.")) return;
   state.busy = true; drawHeader(); drawLaunch();
   try {
-    const body = { action: a, ...(a !== "stop" && L.form ? { settings: L.form } : {}) };
+    const body = { action: a };
     const r = await fetch("/admin/engine", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
     if (!r.ok) alert(`engine ${a}: ${(await r.json()).error?.message || r.status}`);
   } catch (e) { alert(`engine ${a}: ${e}`); }
@@ -643,8 +657,8 @@ const OPTS = [
 const fmtVal = (k, v) => k === "vram_budget_gib" ? (v == null ? "auto" : `${v} GiB`) :
   k === "max_tokens" ? (v % 1024 ? v.toLocaleString() : `${v / 1024}K`) + (v === 262144 ? " (262,144)" : "") : String(v);
 const planNote = (p) => !p ? "…" : p.unplanned ? "sized at load" : p.error ? "does not fit" : `${fmtTok(p.max_tokens)} · pool ${fmtTok(p.kv_tokens)}`;
-function launchChanges() {  // (from the running engine, or the settings the next load uses)
-  const from = L.running || L.saved;
+function launchChanges() {  // (from the settings the next load uses: the file's)
+  const from = L.saved;
   if (!L.form || !from) return [];
   return Object.keys(L.form).filter((k) => L.form[k] !== from[k]).map((k) => `${k} ${fmtVal(k, from[k])} → ${fmtVal(k, L.form[k])}`);
 }
@@ -654,7 +668,7 @@ async function loadLaunch(resetForm) {
     const r = await fetch("/admin/engine");
     const d = await r.json();
     L.saved = d.settings; L.running = d.running; L.weights = d.weights || {}; L.eng = d.state; L.idle = d.idle_unload_s; L.keep = d.keep_env || {};
-    L.profile = d.profile; L.profiles = d.profiles || []; L.file = d.file; L.keepPlan = d.keep || null;
+    L.profile = d.profile; L.profiles = d.profiles || []; L.file = d.file; L.watch = d.settings_state || null; L.keys = d.config_keys || {};
     if (resetForm || !L.form) L.form = { ...d.settings };
   } catch (e) { L.err = String(e); }
   replan();
@@ -675,21 +689,25 @@ function replan() {
 }
 function setForm(k, v) { L.form = { ...L.form, [k]: v }; replan(); }
 
-// Profiles (config.py): a switch restarts the engine on the profile's settings, also of another model; with the engine
-// stopped it only becomes the next load's.
-async function switchProfile(name) {
-  if (name === L.profile) return;
-  const eng = state.tick?.engine || L.eng, running = !!eng && eng !== "stopped", n = state.tick?.seqs?.length || 0;
-  if (running && !confirm(`Restart the engine on the profile ${name}?` + (n ? ` ${n} request${n > 1 ? "s" : ""} in flight will fail.` : "") +
-      " The prefix cache is dropped.")) return;
+// Settings are written into the settings file (POST /admin/settings); the server applies them as any change of the
+// file: at once, or by restarting the engine when the running requests finish (reconcile.py).
+async function writeSettings(body, what) {
   state.busy = true; drawHeader(); drawLaunch();
   try {
-    const r = await fetch("/admin/engine", { method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: running ? "restart" : "save", profile: name }) });
-    if (!r.ok) alert(`profile ${name}: ${(await r.json()).error?.message || r.status}`);
-  } catch (e) { alert(`profile ${name}: ${e}`); }
+    const r = await fetch("/admin/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const d = await r.json();
+    if (!r.ok) alert(`${what}: ${d.error?.message || r.status}`);
+    else L.wrote = { ...d, at: Date.now() };
+  } catch (e) { alert(`${what}: ${e}`); }
   state.busy = false; drawHeader();
   await loadLaunch(true);
+}
+async function switchProfile(name) {
+  if (name === L.profile) return;
+  const n = state.tick?.seqs?.length || 0;
+  if (!confirm(`Choose the profile ${name} in ${L.file}? The engine restarts on it` +
+      (n ? ` when the ${n} running request${n > 1 ? "s" : ""} finish` : "") + "; the prefix cache is dropped.")) return;
+  await writeSettings({ profile: name }, `profile ${name}`);
 }
 function profileRow() {
   const row = el("div", { class: "choices" });
@@ -704,17 +722,6 @@ function profileRow() {
   if (!L.profile) row.append(el("span", { class: "muted", style: "font-size:12px;align-self:center" }, "none chosen: the built-in defaults and the variables"));
   return row;
 }
-async function keepSettings() {
-  state.busy = true; drawGo();
-  try {
-    const r = await fetch("/admin/config", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "keep" }) });
-    const d = await r.json();
-    if (!r.ok) alert(`keep: ${d.error?.message || r.status}`);
-  } catch (e) { alert(`keep: ${e}`); }
-  state.busy = false;
-  await loadLaunch(false);
-}
-
 // A Hugging Face repository's weights ("org/name" or "org/name@commit"): the name, then the org and the commit.
 function repoName(v) {
   // ORG/NAME[@REVISION] of a checkpoint, ORG/NAME[@REVISION]:QUANT of a GGUF (the quantization first), a .gguf file
@@ -743,17 +750,12 @@ const vramTaken = () => L.plan?.device?.source === "nvml" && /not enough VRAM/.t
 setInterval(() => { if (!$("launch").hidden && vramTaken()) replan(); }, 5000);
 // The time without a request before an unload: not a start setting, it changes without touching the engine.
 async function setIdle(seconds) {
-  try {
-    const r = await fetch("/admin/engine/idle", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ idle_unload_s: seconds }) });
-    const d = await r.json();
-    if (!r.ok) alert(`unload when idle: ${d.error?.message || r.status}`);
-  } catch (e) { alert(`unload when idle: ${e}`); }
-  await loadLaunch(false);
+  await writeSettings({ server: { idle_unload_s: seconds } }, "unload when idle");
 }
 function idleRow() {
   const row = el("div", { class: "choices" }), values = [0, 300, 1800, 3600];
   for (const v of values) {
-    const b = el("button", { class: "opt", "aria-pressed": String(L.idle === v), type: "button", title: "Lasts until the server restarts" },
+    const b = el("button", { class: "opt", "aria-pressed": String(L.idle === v), type: "button", title: "Written to the settings file; applies at once" },
       el("b", {}, v ? fmtDur(v) : "off"));
     b.addEventListener("click", () => setIdle(v));
     row.append(b);
@@ -809,42 +811,32 @@ function drawLaunch() {
       (dev.source === "engine" ? "(the running engine's, before its pools)" : "(now, less an engine's CUDA context: estimated)")));
   }
   const changes = launchChanges();
-  if (changes.length) sum.append(el("div", {}, el("span", { class: "muted" }, L.running ? "Changes from the running engine: " : "Changes from the saved settings: "), changes.join(" · ")));
-  const kp = L.keepPlan;
-  if (kp?.error) sum.append(el("div", { class: "bad" }, `The settings file: ${kp.error}`));
-  else if (kp?.writes?.length) {
-    const line = ([k, v]) => k === "copy" ? `a profile of yours, ${kp.profile}, copied from ${v}` :
-      (k === "profile" || k.startsWith("server.") ? k : `profiles/${kp.profile}.toml: ${k}`) + " = " + (v == null ? "(removed)" : JSON.stringify(v));
-    const btn = el("button", { class: "plain", type: "button" }, "Keep in the settings file");
-    btn.disabled = state.busy;
-    btn.addEventListener("click", keepSettings);
-    sum.append(el("div", {}, el("div", { class: "muted" }, `Changes here last until the server restarts. Keep them in ${L.file}:`),
-      el("div", { style: "font-family:monospace;white-space:pre-wrap" }, kp.writes.map(line).join("\n")),
-      ...(kp.notes || []).map((n) => el("div", { class: "bad" }, n)), btn));
-  }
+  if (changes.length) sum.append(el("div", {}, el("span", { class: "muted" }, "Changes from the settings file: "), changes.join(" · ")));
+  const w = L.watch;
+  if (w?.error) sum.append(el("div", { class: "bad" }, `${L.file} has an error, so it is not applied (the server goes on with the settings it has): ${w.error}`));
+  if (w?.waiting) sum.append(el("div", { class: "bad" }, `Waiting to apply ${w.waiting.keys.join(", ")}: ${w.waiting.why}`));
+  if (w?.pending) sum.append(el("div", { class: "muted" }, `The ${w.pending} restarts with the new settings when the running requests finish.`));
+  if (L.wrote && Date.now() - L.wrote.at < 60000) sum.append(el("div", { class: "muted" },
+    `Written to ${L.wrote.file}: ${L.wrote.written.join(", ") || "nothing changed"}` + (L.wrote.profile && L.wrote.profile !== L.profile ? ` (profile ${L.wrote.profile})` : "") +
+    `. ${{ now: "It applies at once.", engine: "The engine restarts with it when the running requests finish.", server: "The server restarts with it when the running requests finish." }[L.wrote.effect]}`,
+    ...(L.wrote.notes || []).map((n) => el("div", { class: "bad" }, n))));
   drawGo();
 }
 function drawGo() {
   drawHeader();
   const p = L.plan?.plan, eng = state.tick?.engine || L.eng, changes = launchChanges(), running = !!eng && eng !== "stopped";
   const go = $("l-go");
-  go.textContent = running ? (changes.length ? "Restart with these settings" : "Restart") : "Start with these settings";
+  go.textContent = changes.length ? "Save to the settings file" : running ? "Restart" : "Start";
+  go.title = changes.length ? `Writes the changes into ${L.file} (a shipped profile is copied first); the engine restarts with them when the running requests finish` : "";
   go.disabled = state.busy || !p || (!p.unplanned && (!!p.error || !p.fits)) || ["stopping", "loading"].includes(eng);
-  go.onclick = () => engineAction(running ? "restart" : "start");
-  const save = $("l-save");
-  save.hidden = running;
-  save.disabled = state.busy || !changes.length;
+  go.onclick = () => changes.length ? saveForm() : engineAction(running ? "restart" : "start");
 }
-$("l-save").addEventListener("click", async () => {
-  state.busy = true; drawGo();
-  try {
-    const r = await fetch("/admin/engine", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "save", settings: L.form }) });
-    if (!r.ok) alert(`save: ${(await r.json()).error?.message || r.status}`);
-  } catch (e) { alert(`save: ${e}`); }
-  state.busy = false;
-  await loadLaunch(false);
-});
-$("l-reset").addEventListener("click", () => { L.form = { ...(L.running || L.saved) }; replan(); });
+async function saveForm() {  // (the start settings that differ from the saved ones, under their keys of the file)
+  const from = L.saved, values = {};
+  for (const k of Object.keys(L.form)) if (L.form[k] !== from[k] && L.keys[k]) values[L.keys[k]] = L.form[k];
+  await writeSettings({ profile: L.profile, values }, "save");
+}
+$("l-reset").addEventListener("click", () => { L.form = { ...L.saved }; replan(); });
 function showLaunch(open) {
   $("launch").hidden = !open;
   $("cfg").setAttribute("aria-expanded", String(open));

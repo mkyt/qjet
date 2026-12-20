@@ -34,8 +34,8 @@ profile is shared as its file ([Sharing a profile](#sharing-a-profile)).
   `qwen3.8-27b`, the same settings).
 - **Order**, the later winning: the built-in default (some depend on the model: the next tables; the Windows package
   adds its own, [below](#windows-package)) → the global settings → the profile → a variable
-  of the environment that is set and not empty (`.env` with Docker) → the stats page and the admin API, until a restart → for
-  `[request_defaults]`, the request's own value. A table such as `chat_template_kwargs` merges key by key; when a
+  of the environment that is set and not empty (`.env` with Docker) → for `[request_defaults]`, the request's own
+  value. A table such as `chat_template_kwargs` merges key by key; when a
   request sets its reasoning (`reasoning_effort`, Anthropic `thinking`, `chat_template_kwargs.enable_thinking`),
   the profile's reasoning settings do not apply to it.
 - `GET /admin/config` lists the profiles and each setting in effect with where it came from;
@@ -43,7 +43,9 @@ profile is shared as its file ([Sharing a profile](#sharing-a-profile)).
   variables a profile sets, `set KEY VALUE [--profile NAME]` writes one into the file or a profile of yours (keeping their comments),
   `copy NAME NEW` makes a profile of yours from another, and `export` and `import` share one
   ([below](#sharing-a-profile)).
-- Unknown keys and bad values stop the server with the key named. A profile's `[env]` table passes other variables
+- Unknown keys and bad values are not applied: the server goes on with the settings it has and names the file and the
+  key (in the log, `GET /admin/config`, the stats page and `state/qjet.state.json`). At its start it uses the copy of the
+  last settings that applied (`state/last-good/`), or stops with the key named when there is none. A profile's `[env]` table passes other variables
   (such as the [development switches](#development-switches)) to the server and the engine; variables of the
   environment win over it, including those `compose.yaml` sets with a value.
 - With Docker, `HOST`, `PORT` and the weights folder stay in `.env` and `./hf`: compose publishes the port and mounts
@@ -208,8 +210,26 @@ The tables of a profile's file (`[model]` and so on; the top level has `descript
 
 ## How settings work
 
-**Keep a setting in one file; try one on the stats page.** A value in the file applies from the next start of the
-server. A change on the stats page or through the admin API applies to the running server and is gone when it restarts.
+**The settings live in the files; the server follows them.** The configurator, the stats page, the tray app, an editor
+and `config.py set` all change `qjet.toml` or a profile's file, and the running server applies the change by itself
+(it reads the files every second, and takes a change when they have stayed the same for a second, so a half-saved file
+is not read). What a change takes depends on the setting (the "Applies" column of the tables above):
+
+- **At once**: the API key, the unload when idle, the scheduler's admission settings and the request defaults.
+- **The engine restarts**: another profile, and the engine's settings (weights, KV cache, context, requests at once,
+  the draft model, ...). The server waits until no request runs, then restarts the engine with the new settings: the
+  weights load again and the prefix cache is emptied.
+- **The server restarts**: the global settings that the HTTP server or the process reads at its start (address, port,
+  the models folder, ...). The server waits until no request runs, then starts itself again (the same process id), on
+  the new address or port.
+- **A file with an error** (a TOML syntax error, an unknown key, a value out of range, a profile that does not exist)
+  is not applied: the server goes on with the settings it has, and says which file and key.
+- **Settings whose files are missing** (weights or a draft model not downloaded) wait: the server goes on with the
+  settings it has, says why, and tries again every 15 seconds, so they apply when a download ends.
+- A variable of the environment wins over the file (`.env` with Docker): a change of the file is then not applied, and
+  `GET /admin/config` says which variable wins.
+- `state/` next to `qjet.toml` holds `qjet.state.json` (the server's state, the applied settings and any error, for
+  the tray app and the configurator) and `last-good/`, a copy of the settings that last applied.
 
 | | Docker (`serve`, `serve.sh`, `serve.cmd`) | Windows package: `start.cmd` | Windows package: tray app |
 | --- | --- | --- | --- |
@@ -222,25 +242,14 @@ server. A change on the stats page or through the admin API applies to the runni
 | `engine_autostart` default | true: loads at the start | true: loads at the start | **false: loads at the first request** |
 | `idle_unload_s` default | 0: stays loaded | 0: stays loaded | **1800: unloads after 30 minutes** |
 
-What it takes for a setting to change depends on who reads it, and when:
-
-| Takes effect | Settings | Change it for now | Keep it |
-| --- | --- | --- | --- |
-| At once | `ENGINE_IDLE_UNLOAD_S` | Stats page, `POST /admin/engine/idle` | The file |
-| At once | `MIN_SEQ_TPS`, `ADMIT_KV`, `KV_RESERVE_TOKENS` | `POST /admin/concurrency` | The file |
-| At once | `target_seqs` | `POST /admin/concurrency` | Cannot be kept: there is no variable (`MAX_SEQS` is the upper limit that can) |
-| When the engine restarts | `WEIGHTS`, `KV_DTYPE`, `SPEC`, `VISION`, `MAX_SEQS`, `MAX_TOKENS`, `VRAM_BUDGET_GIB`, `Q27_ACT_A4X2` | Stats page ([Start settings](#start-settings)), `POST /admin/engine` | The file. The page lists the lines to add, for these and for `ENGINE_IDLE_UNLOAD_S` |
-| When the engine restarts | The profile, and with it every setting of a profile (also another model) | `POST /admin/engine` with `profile` | The file (`profile = "NAME"`) |
-| When the server restarts | The global settings, such as `HOST`, `PORT`, `HF_HOME`, `ENGINE_AUTOSTART`, and a variable's change | Not possible | The file |
-
-- Restarting the engine reloads the weights, fails the requests in flight and empties the prefix cache. Restarting the
-  server does the same if the engine is loaded, and also closes the stats page's connection for a moment.
+- The engine's Start, Stop and Restart (the stats page, `POST /admin/engine`) do not change settings. A restart from
+  there fails the requests in flight; a restart for new settings waits for them.
 - A profile switch restarts the engine on the profile's settings, also of another model or tokenizer: the server
   takes the new model's tokenizer, chat template and request defaults at the same time. The start settings of the
   stats page change the weights only to those of the same model and tokenizer; for others, switch the profile.
-- With Docker, restart the server with `docker compose up -d serve` (or `scripts/serve.sh up`): it recreates the
-  container when a value changed. `docker compose restart` keeps the old values. With `start.cmd`, close it and run it
-  again. The tray app's settings window does what its changes need when you apply them.
+- With Docker, a change of `.env` or `compose.yaml` still needs `docker compose up -d serve` (or `scripts/serve.sh up`):
+  the container's variables are fixed when it is created. Changes of `config/qjet.toml` and `config/profiles/` apply
+  by themselves.
 - Only variables listed in the `serve` service of `compose.yaml` reach the container. That is all of this page except
   `HOST` and `PORT` (published by compose, above), the Windows package's, and most of
   [Development switches](#development-switches): add those in `compose.override.yaml`.
@@ -263,10 +272,20 @@ your network, set `HOST` to `0.0.0.0`:
 
 Use `0.0.0.0` rather than the PC's own address: the tray app and `scripts/serve.sh` check the server on `127.0.0.1`.
 
-**Security:** there is no authentication. Anyone who can reach the port can use the model, and can stop the engine and
-change its settings through the admin API and the stats page. It can also make the server fetch image and video URLs
-from the server's network (including addresses only that machine can reach). Do this only on a network you trust, and
-do not forward the port to the internet.
+**Security:** without an API key there is no authentication. Anyone who can reach the port can use the model, and can
+stop the engine and change its settings through the admin API and the stats page. It can also make the server fetch
+image and video URLs from the server's network (including addresses only that machine can reach). Set an API key
+(`api_key` under `[server]`, or `QJET_API_KEY`) when other machines can connect:
+
+- Every request except `/health` must send it: `Authorization: Bearer KEY` (OpenAI clients, Codex, Anthropic's
+  `ANTHROPIC_AUTH_TOKEN`) or `x-api-key: KEY` (Anthropic's `ANTHROPIC_API_KEY`). Requests from this PC need it too.
+  Without it the answer is 401 in the API's own error format.
+- The stats page (`/ui`) and the chat page (`/chat`) ask for it once and keep it in the browser as the `qjet_key`
+  cookie (`SameSite=Strict`). A link can pass it after `#key=` (the part after `#` is not sent to the server).
+- The key is shown masked in the logs, the stats page and `config.py vars`.
+
+The traffic is plain HTTP, so the key and the conversations can be read on the network. Use the server only on a
+network you trust (or behind a reverse proxy with TLS), and do not forward the port to the internet.
 
 POST requests that a browser sends from a page of another site (an `Origin` header other than the server's own) get
 403, so a web page you visit cannot use the server through your browser, even when it listens only on `127.0.0.1`.
@@ -475,8 +494,8 @@ a request and does not keep the engine loaded.
 - The stats page tells these states apart (`engine unloaded`: the first request loads it; `engine stopped`: requests get
   503 until a start), shows the time left before an unload and why a load was refused, and changes the time under
   **Unload when idle** in the start settings. From a script:
-  `curl -s -X POST localhost:8000/admin/engine/idle -H 'Content-Type: application/json' -d '{"idle_unload_s": 600}'`
-  (0: off). It applies at once, the time running from then, and lasts until the service restarts.
+  `curl -s -X POST localhost:8000/admin/settings -H 'Content-Type: application/json' -d '{"server": {"idle_unload_s": 600}}'`
+  (0: off) writes it into the settings file, and it applies at once, the time running from then.
 
 ### Too little VRAM
 
@@ -508,8 +527,10 @@ work, unload the engine (the stats page, `POST /admin/engine`, or `ENGINE_IDLE_U
 
 The page's header shows the running engine's start settings (with the engine stopped, the next start's); clicking
 them opens "Start settings". Its first row is the **profile** ([Settings files and profiles](#settings-files-and-profiles)):
-choosing another one restarts the engine on it, also on another model (with the engine stopped, it becomes the next
-load's). The other rows choose what the next start or restart of the engine uses, in place of these variables:
+choosing another one writes it into the settings file, and the server restarts the engine on it when the running
+requests finish, also on another model ([How settings work](#how-settings-work)). The other rows are the profile's
+engine settings; **Save to the settings file** writes the changed ones into the profile (a shipped profile is copied
+first, to `profiles/NAME-custom.toml`, which becomes the one in use):
 
 | Setting | Variable | Values |
 | --- | --- | --- |
@@ -531,33 +552,23 @@ CUDA context (about 1.2 GiB on WSL2, measured at each start). Qwen3.8-27B and Mu
 Qwen4-35B-A3B has no planner (its choices say "sized at load": `MAX_TOKENS_FIT` lowers the context when it loads, or
 the load is refused).
 
-The settings stay for later starts and restarts (also after a crash) until the service restarts, which starts from
-the settings file and the variables again. To keep them, **Keep in the settings file** writes the changes into the
-profile if it is one of yours (else into a copy of it, `profiles/NAME-custom.toml`; without a profile, a copy
-`custom` of the model's shipped one), chooses that profile in the file, and keeps a changed unload when idle
-(`idle_unload_s`); the page lists the lines first, and says when a variable of the environment would win over one.
-The same from a script: `GET /admin/engine` has `profile`, `profiles`, `file` and `keep` (what keeping would write),
-and `POST /admin/config` with `{"action": "keep"}` writes it. The variables that would keep the changes instead are
-still in `keep_env`. Changes of `/admin/concurrency` stay too (`target_seqs` only while `max_seqs` is the same).
-The same from a script:
+The page also shows when the settings file has an error, when settings wait for files, and when a restart waits for
+the running requests. Changes of `/admin/concurrency` last until the engine restarts (`target_seqs` only while
+`max_seqs` is the same). From a script:
 
+- `POST /admin/settings` with `{"profile": "NAME", "values": {"engine.kv_dtype": "fp8"}, "server": {"idle_unload_s": 600}}`
+  (each part optional; `null` removes a value): writes the settings files as the page does (`config.py set` does the
+  same from a shell). The answer lists what was written and what it takes (`effect`: `now`, `engine` or `server`).
 - `GET /admin/engine`: the state, `profile`, `running` (the running engine's settings), `settings` (the next start's),
-  `at_start` (those the service started with), `keep_env`,
+  `at_start` (those the service started with), `keep_env` (the variables of what differs from them), `config_keys`,
   `weights` (null for each weight variant that can be loaded, else why not) and `device` (the free and total memory the
   plans assume).
 - `POST /admin/engine/plan` with `{"settings": {...}}` (changes to the next start's settings): `plan` (`max_tokens`,
   `kv_tokens`, `budget`, `device` and `pools` in bytes, `fits`, or `error`), `variants` (the plans with each
   setting's other values), `weights` and `at_start`. `frontend/plan.py` answers the same without a server.
-- `POST /admin/engine` with `{"action": "start" | "restart", "profile": "NAME"}`: switches to the profile (shipped, or
-  of the settings file, read again) and starts the engine on it; requests in flight fail with 503, and so does a
-  request prepared for the previous model. HTTP 400 when the profile cannot be served (unknown, its weights not
-  downloaded), and the running engine stays. `"action": "save"` with a profile only makes it the next load's, while
-  the engine is stopped. The switch lasts until the server restarts; `profile` in the file keeps it.
-- `POST /admin/engine` with `{"action": "start" | "restart", "settings": {...}}`: starts with those changes, if they
-  fit (HTTP 400 otherwise; 409 for `start` while the engine runs). With `"action": "save"` (the page's **Save for the
-  next load**) they only stay for the next load, while the engine is stopped or unloaded (409 otherwise): it does not
-  load, and whether they fit is decided when it does. Example:
-  `curl -s -X POST localhost:8000/admin/engine -H 'Content-Type: application/json' -d '{"action": "restart", "settings": {"kv_dtype": "fp8", "max_seqs": 4}}'`.
+- `POST /admin/engine` with `{"action": "start" | "stop" | "restart"}`: the engine process, with the settings it has
+  (requests in flight fail with 503). The Windows tray app's settings window still sends `"profile"` or `"settings"`
+  with it, which change the running server without the file; this goes away with that window.
 
 ## Chat page
 
@@ -786,10 +797,9 @@ you can write to, not Program Files. The exception is the start at logon, a valu
 ### Settings
 
 The settings are those of [Settings files and profiles](#settings-files-and-profiles), in `qjet.toml` next to the
-program: copy `qjet.example.toml` to `qjet.toml`, or use the tray app's settings window. Both the tray app and
-`start.cmd` read it when the server starts; the log says which settings the environment overrides. The stats page does
-not write the file: what you change there lasts until the server restarts, and the page writes it into the file with
-**Keep in the settings file**. The tray app's settings window writes it when you click **Apply**, only what you chose
+program: copy `qjet.example.toml` to `qjet.toml`, or use the tray app's settings window. The running server follows
+the file ([How settings work](#how-settings-work)); the log says which settings the environment overrides. The stats
+page writes its changes into the file too. The tray app's settings window writes it when you click **Apply**, only what you chose
 or typed there (also a value equal to the default, which then stays when a later version changes the default): the
 server's settings under `[server]`, the others into the chosen profile if it is one of yours (a shipped one is copied
 to `profiles\NAME-custom.toml` first, which becomes the chosen profile). Comments and other lines stay.

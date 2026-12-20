@@ -181,6 +181,20 @@ details.think .tb { white-space: pre-wrap; font-size: 13px; overflow-wrap: anywh
   </div>
 </div>
 <script>
+// server.api_key: the key comes in the address ("#key=...", as the tray opens this page) or is asked for once, and is
+// kept as the qjet_key cookie (sent with every request of this page, EventSource included). Same in ui/*.html.
+(function apiKey() {
+  const set = (key) => { document.cookie = "qjet_key=" + encodeURIComponent(key) + "; path=/; SameSite=Strict; max-age=31536000"; };
+  const m = location.hash.match(/[#&]key=([^&]+)/);
+  if (m) { set(decodeURIComponent(m[1])); history.replaceState(null, "", location.pathname + location.search); }
+  fetch(location.pathname.replace(/[^/]*$/, "") + "v1/models", { cache: "no-store" }).then((r) => {
+    if (r.status !== 401) return;
+    const key = prompt("This server requires an API key (server.api_key). Key:");
+    if (key) { set(key.trim()); location.reload(); }
+  }).catch(() => {});
+})();
+</script>
+<script>
 "use strict";
 const $ = (id) => document.getElementById(id);
 const KEY = "q27chat.v1", PREF = "q27chat.prefs";

@@ -72,6 +72,7 @@ def test_effect():
     assert configurator.effect(["request_defaults.temperature"]) == "now"
     assert configurator.effect(["engine.kv_dtype", "server.idle_unload_s"]) == "engine"
     assert configurator.effect(["server.port", "engine.kv_dtype"]) == "server"
+    assert configurator.effect(["profile"]) == "engine"
 
 
 def test_scan_an_empty_folder(tmp_path):

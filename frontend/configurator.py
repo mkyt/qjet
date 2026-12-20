@@ -29,7 +29,6 @@ The page asks (all JSON; GET without a body, POST with one):
 
 import argparse
 import contextlib
-import hashlib
 import http.server
 import json
 import os
@@ -370,68 +369,8 @@ class Downloads:
 # ------------------------------------------------------------ writing the settings
 
 
-def files_hash(path, profile):
-    """A hash of qjet.toml and the preset's file of the user's (what the page read), to notice a change by hand."""
-    h = hashlib.sha256()
-    for p in (pathlib.Path(path), config.profile_path(path, profile) if profile else None):
-        if p is not None:
-            try:
-                h.update(p.read_bytes())
-            except OSError:
-                h.update(b"-")
-    return h.hexdigest()[:16]
-
-
-def effect(keys):
-    """What applying these settings takes: "now", "engine" (the engine restarts) or "server"."""
-    order = {"now": 0, "engine": 1, "server": 2}
-    worst = "now"
-    for k in keys:
-        s = config.BY_KEY.get(k)
-        if s and order[s.apply] > order[worst]:
-            worst = s.apply
-    return worst
-
-
-def save(path, request):
-    """Writes {profile, values: {key: value or null}, server: {name: value or null}, save_as, base}: the server's
-    settings into [server], `profile` chosen, the preset's values into it (a shipped preset is copied first, to
-    save_as or NAME-custom). Returns {profile, written, effect, hash}."""
-    path = pathlib.Path(path)
-    profile = request.get("profile")
-    if request.get("base") and request["base"] != files_hash(path, profile):
-        raise config.ConfigError("the settings files changed since this page read them: reload to see the change")
-    values = {k: v for k, v in (request.get("values") or {}).items()}
-    server = {f"server.{k}" if not k.startswith("server.") else k: v for k, v in (request.get("server") or {}).items()}
-    for key, value in {**values, **server}.items():  # (all checked before anything is written)
-        s = config.BY_KEY.get(key)
-        if s is None:
-            raise config.ConfigError(f"unknown setting {key!r}")
-        if value is not None:
-            s.check(value, key)
-    written = []
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("# QJet's settings (docs/configuration.md). The configurator writes the values it changes.\n",
-                        encoding="utf-8")
-    cfg = config.Config(environ={}, path=path)
-    if values and profile:
-        if profile not in cfg.users:
-            new = request.get("save_as") or cfg.own_name(profile)
-            config.copy_profile(path, profile, new)
-            written.append(f"copy of {profile} as {new}")
-            profile = new
-    if profile and profile != config.Config(environ={}, path=path).user.get("profile"):
-        config.set_value(path, "profile", profile)
-        written.append("profile")
-    for key, value in server.items():
-        config.set_value(path, key, value)
-        written.append(key)
-    for key, value in values.items():
-        config.set_value(path, key, value, profile)
-        written.append(key)
-    return {"profile": profile, "written": written, "effect": effect(list(values) + list(server)),
-            "hash": files_hash(path, profile)}
+# (the settings are written by config.write_settings: the stats page writes them the same way)
+files_hash, effect, save = config.files_hash, config.effect, config.write_settings
 
 
 # ------------------------------------------------------------ the HTTP server
