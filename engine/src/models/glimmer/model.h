@@ -189,8 +189,9 @@ class GlimmerModel {
   };
 
   void chunk(int T, int last_layer = M::kLayers - 1);  // ids_ [T] at seq_.pos through the layers into x_
-  void attn(int i, int T);
-  void mlp(int i, int T);
+  bool attn(int i, int T, bool normed);
+  bool mlp(int i, int T, bool quantized, const bf16* next_norm);
+  bool post_ff(int i, int T, const bf16* next_norm);
   void w4a16(const glimmer::Fp4Rows& m, const bf16* x, int T, float* out);
   // A batched step's forward: lanes_kv_ set (the rows' lanes, groups, positions and tables), the decode kernels for
   // every row count (each row computed as in a step alone).
@@ -395,6 +396,7 @@ class GlimmerModel {
   int draft_lanes_ = 1;          // lanes of 16 rows a drafter call takes (its batch row budget)
   int lane_rows_ = 4;            // a drafted lane's verify rows in a batched step, 16 in all at least (GLIMMER_LANE_ROWS)
   bool draft_embed_norm_ = false;  // (A/B: GLIMMER_DRAFT_EMBED_NORM=1 feeds the normed embedding)
+  bool fuse_norm_ = true;  // (A/B: GLIMMER_FUSE_NORM=0 runs the post norms and the next norms as separate kernels)
 };
 
 }  // namespace q27

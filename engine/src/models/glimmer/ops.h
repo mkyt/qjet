@@ -46,6 +46,13 @@ void norm_bf16(const float* x, const bf16* w, int T, float eps, bool offset, bf1
 // x[t] += bf16(y[t] / rms(y[t]) * (1 + w)) (the post-attention / post-feedforward norms, eps kPostEps).
 void post_norm_add(float* x, const float* y, const bf16* w, int T, cudaStream_t s);
 
+// post_norm_add(x, y, wp), then norm_bf16(x, wn, eps, offset, out) / norm_quant_fp4(x, wn, input_scale, q, sf) of
+// the new x, in one launch (bit for bit the same).
+void post_add_norm_bf16(float* x, const float* y, const bf16* wp, const bf16* wn, int T, float eps, bool offset, bf16* out,
+                        cudaStream_t s);
+void post_add_norm_quant(float* x, const float* y, const bf16* wp, const bf16* wn, int T, float input_scale, uint8_t* q,
+                         uint8_t* sf, cudaStream_t s);
+
 // A layer's KV cache: pages of kPageTokens tokens x kKvHeads rows (bf16 / e4m3 values of kHeadDim, or NVFP4 rows
 // of kHeadDim / 2 code bytes + kHeadDim / 16 scales), K and V in separate planes; the page table maps a position's
 // page (pos / kPageTokens) to its physical page.
@@ -89,6 +96,7 @@ size_t prefill_attention_ws_bytes(int T);
 // its position (the same alone, in a verify block, batched). lgroup_host: a batched step's groups (host copy of
 // kv.lgroup). ws: attention_dec_ws_bytes().
 size_t attention_dec_ws_bytes();
+void set_dec_tc(bool on);  // (GLIMMER_DEC_TC=0: the decode attention on CUDA cores)
 void attention_dec(const float* q, const float* gate, int ldg, int T, const int32_t* pos_dev, int window, GKv kv,
                    const int32_t* lgroup_host, bf16* out, float* ws, cudaStream_t s);
 

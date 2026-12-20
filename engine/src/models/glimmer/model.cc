@@ -219,6 +219,8 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
     draft_->load(s_);
     Q27_CUDA(cudaMemsetAsync(lm_sfz_, 0, size_t(sf_bytes(M::kVocab, M::kHidden / 16)), s_));
     swizzle_sf(w_.lm_head.sf, M::kVocab, M::kHidden / 16, lm_sfz_, s_);
+    // (GLIMMER_DRAFT_VOCAB: the candidates' compact head, the vocabulary's rows of the head with swizzled scales)
+    draft_->build_vocab_head(w_.lm_head.w, lm_sfz_, s_);
     Q27_CUDA(cudaMemsetAsync(rng_, 0, 16, s_));
     draft_->reset(s_);
     Q27_CUDA(cudaHostAlloc(&io_, kIoInts * 4, cudaHostAllocDefault));
@@ -286,6 +288,10 @@ void GlimmerModel::configure() {
   const char* sg = getenv("GLIMMER_SPEC_GRAPH");
   graphs_on_ = !(sg && *sg == '0');
   clear_graphs();  // (captured with the settings above)
+  const char* tc = getenv("GLIMMER_DEC_TC");  // (0: the decode attention on CUDA cores, the earlier numerics)
+  set_dec_tc(!(tc && *tc == '0'));
+  const char* fn = getenv("GLIMMER_FUSE_NORM");  // (A/B: 0 = the post norms and the next norms as separate kernels)
+  fuse_norm_ = !(fn && *fn == '0');
   const char* en = getenv("GLIMMER_DRAFT_EMBED_NORM");
   draft_embed_norm_ = en && *en == '1';
 }
@@ -315,10 +321,12 @@ void GlimmerModel::w4a16(const Fp4Rows& m, const bf16* x, int T, float* out) {
   gemm_bf16(T, m.rows, m.K, x, w16_, m.global, nullptr, 0.f, out, s_);
 }
 
-void GlimmerModel::attn(int i, int T) {
+// normed: xb_ already holds the input norm (fused into the previous layer's last kernel). Returns whether aq_ / asf_
+// hold the MLP's quantized input (the pre-feedforward norm fused into the post-attention add).
+bool GlimmerModel::attn(int i, int T, bool normed) {
   const auto& L = w_.layers[i];
   const bool global = M::is_global(i);
-  norm_bf16(x_, L.in_norm, T, M::kEps, true, xb_, s_);
+  if (!normed) norm_bf16(x_, L.in_norm, T, M::kEps, true, xb_, s_);
   w4a16(L.qkvg, xb_, T, p_);
   const GKv kv = kv_of(i);
   const int32_t* pos = lanes_fwd_ ? lio_dev_->pos : pos_dev_;
@@ -333,7 +341,12 @@ void GlimmerModel::attn(int i, int T) {
   else
     attention(q_, gate, M::kQkvg, T, pos, global ? 0 : M::kWindow, kv, ob_, s_);
   w4a16(L.o, ob_, T, y_);
+  if (fuse_norm_ && !lanes_fwd_) {  // (a batched step quantizes the MLP input in slices of 64 rows)
+    post_add_norm_quant(x_, y_, L.post_attn_norm, L.pre_ff_norm, T, L.gate.in_scale, aq_, asf_, s_);
+    return true;
+  }
   post_norm_add(x_, y_, L.post_attn_norm, T, s_);
+  return false;
 }
 
 void GlimmerModel::mlp_rows(int i, int r0, int T) {
@@ -347,15 +360,16 @@ void GlimmerModel::mlp_rows(int i, int r0, int T) {
              y_ + size_t(r0) * M::kHidden, skinny_ws_, kSkinnyWsBytes, s_);
 }
 
-void GlimmerModel::mlp(int i, int T) {
+// quantized: aq_ / asf_ already hold the input (attn's return). next_norm: the next layer's input norm, fused into the
+// post-feedforward add (xb_), or null. Returns whether xb_ holds it.
+bool GlimmerModel::mlp(int i, int T, bool quantized, const bf16* next_norm) {
   const auto& L = w_.layers[i];
   if (lanes_fwd_) {  // (a batched step: slices of 64 rows on the decode kernels, each row as in a step alone)
     for (int r0 = 0; r0 < T; r0 += 64) mlp_rows(i, r0, std::min(64, T - r0));
-    post_norm_add(x_, y_, L.post_ff_norm, T, s_);
-    return;
+    return post_ff(i, T, next_norm);
   }
   // (the NVFP4 activations are quantized from BF16-rounded values, as the BF16 activations of the vendor's engines)
-  norm_quant_fp4(x_, L.pre_ff_norm, T, L.gate.in_scale, aq_, asf_, s_);
+  if (!quantized) norm_quant_fp4(x_, L.pre_ff_norm, T, L.gate.in_scale, aq_, asf_, s_);
   const float ag = L.gate.alpha.alpha[0], au = L.up.alpha.alpha[0];
   if (T > 64) {
     gemm_fp4_bf16(T, 2 * M::kInter, M::kHidden, aq_, asf_, L.gate_up.w, L.gate_up.sf, 1.f, gub_, s_);
@@ -368,15 +382,26 @@ void GlimmerModel::mlp(int i, int T) {
     skinny_fp4(T, M::kHidden, M::kInter, mq_, msf_, L.down.w, L.down.sf, L.down.alpha, nullptr, 0.f, y_, skinny_ws_,
                kSkinnyWsBytes, s_);
   }
+  return post_ff(i, T, next_norm);
+}
+
+bool GlimmerModel::post_ff(int i, int T, const bf16* next_norm) {
+  const auto& L = w_.layers[i];
+  if (fuse_norm_ && next_norm) {
+    post_add_norm_bf16(x_, y_, L.post_ff_norm, next_norm, T, M::kEps, true, xb_, s_);
+    return true;
+  }
   post_norm_add(x_, y_, L.post_ff_norm, T, s_);
+  return false;
 }
 
 void GlimmerModel::chunk(int T, int last_layer) {
   embed_fp4(w_.embed, ids_, T, x_, s_);
   if (mm_chunk_) put_image_rows(x_, mm_rows_, T, mm_, s_);
+  bool normed = false;
   for (int i = 0; i <= last_layer; i++) {
-    attn(i, T);
-    mlp(i, T);
+    const bool quantized = attn(i, T, normed);
+    normed = mlp(i, T, quantized, i < last_layer ? w_.layers[i + 1].in_norm : nullptr);
     if (draft_)  // (the drafter's context: the outputs of its target layers)
       for (int f = 0; f < ddims::kCtxFeatures; f++)
         if (ddims::kCtxLayers[f] == i)

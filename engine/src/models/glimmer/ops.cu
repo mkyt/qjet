@@ -14,6 +14,7 @@ namespace q27 {
 namespace glimmer {
 namespace {
 
+
 constexpr int kRowThreads = M::kHidden / 16;  // 416: a thread per 16 elements of a hidden row
 
 __device__ float block_sum(float v) {
@@ -167,6 +168,51 @@ __device__ __forceinline__ void kv_load16(const void* plane, KvType type, int64_
   } else {
     load8_fp4<M>(reinterpret_cast<const uint8_t*>(row), d0, x);
     load8_fp4<M>(reinterpret_cast<const uint8_t*>(row), d0 + 8, x + 8);
+  }
+}
+
+// A row's 16 dims d0 .. d0 + 15 as stored (kv_raw_load), then as floats (kv_raw_cvt; kv_load16's values): a load issued
+// ahead of its use. BF16: a, b; FP8: a; NVFP4: the 8 code bytes in a.x, a.y and the scale byte in a.z.
+struct KvRaw {
+  uint4 a, b;
+};
+__device__ __forceinline__ void kv_raw_load(const void* plane, KvType type, int64_t slot, int d0, KvRaw& r) {
+  const char* row = static_cast<const char*>(plane) + slot * kv_row_bytes(type);
+  if (type == KvType::BF16) {
+    const uint4* p = reinterpret_cast<const uint4*>(row + 2 * d0);
+    r.a = p[0], r.b = p[1];
+  } else if (type == KvType::FP8) {
+    r.a = *reinterpret_cast<const uint4*>(row + d0);
+  } else {
+    const uint2 c = *reinterpret_cast<const uint2*>(row + d0 / 2);
+    r.a.x = c.x, r.a.y = c.y, r.a.z = uint8_t(row[M::kHeadDim / 2 + d0 / 16]);
+  }
+}
+__device__ __forceinline__ void kv_raw_cvt(KvType type, const KvRaw& r, float* x) {
+  if (type == KvType::BF16) {
+    const uint32_t w[8] = {r.a.x, r.a.y, r.a.z, r.a.w, r.b.x, r.b.y, r.b.z, r.b.w};
+#pragma unroll
+    for (int k = 0; k < 8; k++) {
+      const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[k]));
+      x[2 * k] = f.x, x[2 * k + 1] = f.y;
+    }
+  } else if (type == KvType::FP8) {
+    const uint8_t* b = reinterpret_cast<const uint8_t*>(&r.a);
+#pragma unroll
+    for (int i = 0; i < 16; i++) x[i] = e4m3_float(b[i]);
+  } else {
+    const float sf = float(__half(__nv_cvt_fp8_to_halfraw(__nv_fp8_storage_t(uint8_t(r.a.z)), __NV_E4M3)));
+#pragma unroll
+    for (int hh = 0; hh < 2; hh++) {
+      const uint32_t w = hh ? r.a.y : r.a.x;
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        uint32_t h;
+        asm("{\n .reg .b8 t;\n cvt.u8.u32 t, %1;\n cvt.rn.f16x2.e2m1x2 %0, t;\n}" : "=r"(h) : "r"((w >> (8 * i)) & 0xffu));
+        const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h));
+        x[8 * hh + 2 * i] = f.x * sf, x[8 * hh + 2 * i + 1] = f.y * sf;
+      }
+    }
   }
 }
 
@@ -338,9 +384,13 @@ __global__ void __launch_bounds__(kAThreads) attention_kernel(const float* q, co
 // absolute positions, as attention_kernel does, each row masking the keys outside its own part. Partials: acc (not
 // normalized), m, l per (row of the pass, head, split); attention_combine merges the splits in order.
 constexpr int kDecSplits = 64;
+constexpr int kDPart = kD + 4;  // a partial: acc [kD], m, l (rows 16-byte aligned)
 constexpr int kDecPassRows = 32;  // rows per pass (the partials' workspace)
 constexpr int kDKPad = kD + 4;    // (key rows read as float4)
-constexpr size_t kDSmem = (size_t(kARows) * kQPad + size_t(kAK) * kDKPad + size_t(kAK) * kD + size_t(kARows) * kPPad) * 4;
+template <int kQ>
+constexpr size_t dec_smem() {
+  return (size_t(kQ) * M::kGqa * (kQPad + kPPad) + size_t(kAK) * kDKPad + size_t(kAK) * kD) * 4;
+}
 
 __device__ __forceinline__ void dec_range(int p, int window, int s, int& ks, int& ke) {
   const int kmin = window > 0 ? max(0, p - window + 1) : 0, nk = p - kmin + 1;
@@ -348,25 +398,35 @@ __device__ __forceinline__ void dec_range(int p, int window, int s, int& ks, int
   ks = kmin + s * kps, ke = min(ks + kps, p + 1);
 }
 
-__global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q, int T, const int32_t* pos_dev,
-                                                                  int window, GKv kv, int g0, int prow0, float* parts) {
+template <int kQ>
+__global__ void __launch_bounds__(kQ * M::kGqa * 4) attention_dec_kernel(const float* q, int T, const int32_t* pos_dev,
+                                                                        int window, GKv kv, int g0, int prow0, float* parts) {
+  constexpr int kRows = kQ * M::kGqa, kThr = kRows * 4, kC = kAK * 8 / kThr;  // (kC: K / V chunks a thread stages)
   extern __shared__ float sm[];
   float* sQ = sm;
-  float* sK = sQ + kARows * kQPad;
+  float* sK = sQ + kRows * kQPad;
   float* sV = sK + kAK * kDKPad;
   float* sP = sV + kAK * kD;
   const int g = blockIdx.x, split = blockIdx.z, tid = threadIdx.x;
-  int t0 = (g0 + blockIdx.y) * kAQ, nq = min(kAQ, T - t0), pos0 = *pos_dev;
+  int t0 = (g0 + blockIdx.y) * kQ, nq = min(kQ, T - t0), pos0 = *pos_dev;
   const int32_t* pages = kv.pages;
   if (kv.rlane) {
     t0 = kv.lgroup[g0 + blockIdx.y];
     const int z = kv.rlane[t0];
-    nq = min(kAQ, kv.lfirst[z + 1] - t0), pos0 = pos_dev[z] - kv.lfirst[z], pages += int64_t(z) * kv.lane_stride;
+    nq = min(kQ, kv.lfirst[z + 1] - t0), pos0 = pos_dev[z] - kv.lfirst[z], pages += int64_t(z) * kv.lane_stride;
   }
   // (a tree verify: row t is at its node's depth, its keys past tree0 the cells of its path's nodes; a tile holding
   // tree keys runs once per row of the group, the others masked, which leaves their state as it was, bit for bit)
   const int tree0 = pos0;
-  auto rpos = [&](int j) { return kv.tree ? tree0 + kv.tree->depth[t0 + j] : pos0 + t0 + j; };
+  int dep[kQ];  // (the group's rows' depths, loaded together)
+#pragma unroll
+  for (int j = 0; j < kQ; j++) dep[j] = kv.tree && j < nq ? kv.tree->depth[t0 + j] : 0;
+  auto rpos = [&](int j) {
+    int dj = dep[0];
+#pragma unroll
+    for (int i = 1; i < kQ; i++) dj = j == i ? dep[i] : dj;
+    return kv.tree ? tree0 + dj : pos0 + t0 + j;
+  };
   const int r = tid / 4, part = tid % 4;
   const int tq = r / M::kGqa;
   const bool live = tq < nq, live_warp = (tid / 32) * 8 / M::kGqa < nq;  // (a warp's 8 rows: one token)
@@ -390,34 +450,55 @@ __global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q
   if (lo > hi) {  // (no keys in this split for any of the rows: an empty partial)
     if (live && part == 0) {
       float* pp = parts + ((int64_t(t0 + tq - prow0) * M::kHeads + g * M::kGqa + r % M::kGqa) * kDecSplits + split) *
-                              (kD + 2);
+                              kDPart;
       pp[kD] = -INFINITY, pp[kD + 1] = 0.f;
     }
     return;
   }
-  for (int i = tid; i < kARows * kD; i += kAThreads) {
-    const int r = i / kD, d = i % kD, tq = r / M::kGqa, h = g * M::kGqa + r % M::kGqa;
-    sQ[r * kQPad + d] = tq < nq ? q[(int64_t(t0 + tq) * M::kHeads + h) * kD + d] : 0.f;
+#pragma unroll
+  for (int i = tid; i < kRows * kD / 4; i += kThr) {  // (float4: all of a thread's loads in flight at once)
+    const int r = i / (kD / 4), d = 4 * (i % (kD / 4)), tq = r / M::kGqa, h = g * M::kGqa + r % M::kGqa;
+    *reinterpret_cast<float4*>(sQ + r * kQPad + d) =
+        tq < nq ? *reinterpret_cast<const float4*>(q + (int64_t(t0 + tq) * M::kHeads + h) * kD + d)
+                : make_float4(0.f, 0.f, 0.f, 0.f);
   }
   const float scale = rsqrtf(float(kD));
   float m = -INFINITY, l = 0.f, acc[32];
 #pragma unroll
   for (int i = 0; i < 32; i++) acc[i] = 0.f;
-  const int lk = tid / 8, ld = (tid % 8) * 16;
-  for (int k0 = lo / kAK * kAK; k0 <= hi; k0 += kAK) {
-    const int subs = kv.tree && k0 + kAK > tree0 ? nq : 0;  // (a tile with tree keys: once per row)
-    for (int sub = 0; sub < max(subs, 1); sub++) {
-    __syncthreads();
-    {
-      const int kpos = k0 + lk;
-      float kx[16], vx[16];
+  // The passes: the tiles of 32 keys from lo, a tile holding tree keys once per row of the group (sub). A pass's K / V
+  // cells are read one pass ahead into registers (raw), so that their loads (path, page table, cells) overlap the
+  // arithmetic of the pass before; the arithmetic is unchanged.
+  auto subs_of = [&](int k0) { return kv.tree && k0 + kAK > tree0 ? nq : 0; };
+  // (thread tid stages key (tid + kThr c) / 8, dims 16 ((tid + kThr c) % 8) .., c < kC)
+  KvRaw rk[kC], rv[kC];
+  bool rin[kC];
+  auto fetch = [&](int k0, int sub) {
+    const int tr = subs_of(k0) ? t0 + sub : -1;
+#pragma unroll
+    for (int c = 0; c < kC; c++) {
+      const int idx = tid + kThr * c, kpos = k0 + idx / 8;
       // (a tree row's keys past tree0: its path's cells, up to its own depth)
-      const int tr = subs ? t0 + sub : -1;
-      const bool in = kpos >= lo && kpos <= hi && (tr < 0 || kpos < tree0 || kpos - tree0 <= kv.tree->depth[tr]);
-      if (in) {
+      rin[c] = kpos >= lo && kpos <= hi && (tr < 0 || kpos < tree0 || kpos - tree0 <= kv.tree->depth[tr]);
+      if (rin[c]) {
         const int64_t slot = kv_slot(pages, tr >= 0 && kpos >= tree0 ? tree0 + kv.tree->path[tr][kpos - tree0] : kpos, g);
-        kv_load16(kv.k, kv.type, slot, ld, kx);
-        kv_load16(kv.v, kv.type, slot, ld, vx);
+        kv_raw_load(kv.k, kv.type, slot, (idx % 8) * 16, rk[c]);
+        kv_raw_load(kv.v, kv.type, slot, (idx % 8) * 16, rv[c]);
+      }
+    }
+  };
+  int k0 = lo / kAK * kAK, sub = 0;
+  fetch(k0, sub);
+  while (k0 <= hi) {
+    const int ck0 = k0, csub = sub, subs = subs_of(k0);
+    __syncthreads();
+#pragma unroll
+    for (int c = 0; c < kC; c++) {
+      const int idx = tid + kThr * c, lk = idx / 8, ld = (idx % 8) * 16;
+      float kx[16], vx[16];
+      if (rin[c]) {
+        kv_raw_cvt(kv.type, rk[c], kx);
+        kv_raw_cvt(kv.type, rv[c], vx);
       } else {
 #pragma unroll
         for (int i = 0; i < 16; i++) kx[i] = vx[i] = 0.f;
@@ -426,7 +507,9 @@ __global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q
       for (int i = 0; i < 16; i++) sK[lk * kDKPad + ld + i] = kx[i], sV[lk * kD + ld + i] = vx[i];
     }
     __syncthreads();
-    if (!live_warp || (subs && (tid / 32) * 8 / M::kGqa != sub)) continue;  // (padding rows, or rows masked in this pass: nothing to add)
+    if (++sub >= max(subs, 1)) sub = 0, k0 += kAK;
+    if (k0 <= hi) fetch(k0, sub);
+    if (!live_warp || (subs && (tid / 32) * 8 / M::kGqa != csub)) continue;  // (padding rows, or rows masked in this pass: nothing to add)
     float sc[8], dot[8];
     float tmax = -INFINITY;
 #pragma unroll
@@ -448,8 +531,8 @@ __global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q
     }
 #pragma unroll
     for (int e = 0; e < 8; e++) {
-      const int kpos = k0 + part + 4 * e;
-      const bool ok = live && kpos >= ks && kpos < ke && (!subs || tq == sub);
+      const int kpos = ck0 + part + 4 * e;
+      const bool ok = live && kpos >= ks && kpos < ke && (!subs || tq == csub);
       sc[e] = ok ? dot[e] * scale : -INFINITY;
       tmax = fmaxf(tmax, sc[e]);
     }
@@ -480,13 +563,13 @@ __global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q
         acc[4 * i] += pj * v.x, acc[4 * i + 1] += pj * v.y, acc[4 * i + 2] += pj * v.z, acc[4 * i + 3] += pj * v.w;
       }
     }
-      }
   }
   if (!live) return;
   const int h = g * M::kGqa + r % M::kGqa, pr = t0 + tq - prow0;
-  float* pp = parts + ((int64_t(pr) * M::kHeads + h) * kDecSplits + split) * (kD + 2);
+  float* pp = parts + ((int64_t(pr) * M::kHeads + h) * kDecSplits + split) * kDPart;
 #pragma unroll
-  for (int i = 0; i < 32; i++) pp[16 * (i / 4) + 4 * part + i % 4] = acc[i];  // (rows kD + 2 apart: not float4)
+  for (int c = 0; c < 8; c++)  // (acc[4 c .. 4 c + 3]: dims 16 c + 4 part ..)
+    *reinterpret_cast<float4*>(pp + 16 * c + 4 * part) = make_float4(acc[4 * c], acc[4 * c + 1], acc[4 * c + 2], acc[4 * c + 3]);
   if (part == 0) pp[kD] = m, pp[kD + 1] = l;
 }
 
@@ -841,6 +924,225 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
   }
 }
 
+// ---------------------------------------------------------------- decode attention (tensor cores)
+//
+// attention_dec on mma (the default; GLIMMER_DEC_TC=0: attention_dec_kernel): CTA = (KV head g, group of up to kQ
+// rows of one sequence, split s), a warp per row with the row's 16 query heads of g as the MMA's 16 rows. The same
+// splits (dec_range) and 32-key tiles at absolute positions as attention_dec_kernel, the keys staged once for the
+// group's rows. S = Q K^T with Q rounded to BF16 and the keys converted to BF16 (exact), the softmax in FP32,
+// O += P V with P rounded to BF16, as prefill_attn_kernel. A tree row gathers its keys past tree0 from the staged tree
+// cells by its path (ldmatrix takes a row address per lane), so a row's partials depend only on its position and its
+// keys: the same alone, in a verify block, a tree or a batched step. On CUDA cores the 256 query rows of a 16-row
+// verify made the attention compute bound (64K context: 12 ms a step against 0.25 ms of KV reads).
+constexpr int kTcCells = kTreeMax;  // tree cells staged (a verify's rows)
+constexpr size_t kDecTcSmem = size_t(2 * kAK + 2 * kTcCells) * kFRow;
+
+template <int kQ>
+__global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* q, int T, const int32_t* pos_dev,
+                                                                   int window, GKv kv, int g0, int prow0, float* parts) {
+  constexpr int kThr = kQ * 32, kSeg = kAK * 8, kC = (kSeg + kThr - 1) / kThr;  // (16-dim segments of a tile's keys)
+  extern __shared__ __align__(128) uint8_t tsm[];
+  const uint32_t sK = uint32_t(__cvta_generic_to_shared(tsm)), sV = sK + kAK * kFRow;
+  const uint32_t tK = sV + kAK * kFRow, tV = tK + kTcCells * kFRow;
+  const int g = blockIdx.x, split = blockIdx.z, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
+  int t0 = (g0 + blockIdx.y) * kQ, nq = min(kQ, T - t0), pos0 = *pos_dev;
+  const int32_t* pages = kv.pages;
+  if (kv.rlane) {
+    t0 = kv.lgroup[g0 + blockIdx.y];
+    const int z = kv.rlane[t0];
+    nq = min(kQ, kv.lfirst[z + 1] - t0), pos0 = pos_dev[z] - kv.lfirst[z], pages += int64_t(z) * kv.lane_stride;
+  }
+  const SpecTree* tree = kv.tree;
+  const int tree0 = pos0;
+  const bool live = warp < nq;
+  const int t = t0 + min(warp, nq - 1);
+  const int dep = tree ? tree->depth[t] : 0, p = tree ? tree0 + dep : pos0 + t;
+  int ks, ke;  // this row's keys of the split
+  dec_range(p, window, split, ks, ke);
+  int lo, hi;  // the group's keys: the union of its rows' parts
+  if (tree) {
+    lo = INT_MAX, hi = -1;
+    for (int j = 0; j < nq; j++) {
+      int a, b;
+      dec_range(tree0 + tree->depth[t0 + j], window, split, a, b);
+      if (a < b) lo = min(lo, a), hi = max(hi, b - 1);
+    }
+  } else {
+    int a, b;
+    dec_range(pos0 + t0, window, split, lo, a);
+    dec_range(pos0 + t0 + nq - 1, window, split, b, hi);
+    lo = min(lo, b), hi = max(a, hi) - 1;
+  }
+  const int r0 = lane / 4, c2 = 2 * (lane % 4), lm = lane / 8, lr = lane % 8;
+  if (lo > hi) {  // (no keys in this split for any of the rows: empty partials)
+    if (live && lane < M::kGqa) {
+      float* pp = parts + ((int64_t(t - prow0) * M::kHeads + g * M::kGqa + lane) * kDecSplits + split) * kDPart;
+      pp[kD] = -INFINITY, pp[kD + 1] = 0.f;
+    }
+    return;
+  }
+  auto stage = [&](uint32_t base, int row, int seg, const float* x) {
+    uint32_t b[8];
+#pragma unroll
+    for (int i = 0; i < 8; i++) b[i] = pack_bf16(x[2 * i], x[2 * i + 1]);
+    st_shared4(base + fswz(row, 2 * seg), b), st_shared4(base + fswz(row, 2 * seg + 1), b + 4);
+  };
+  if (tree && hi >= tree0) {  // the tree's cells (node j at tree0 + j)
+    const int cells = min(T, kTcCells);
+    for (int idx = tid; idx < cells * 8; idx += kThr) {
+      const int cell = idx / 8, seg = idx % 8;
+      const int64_t slot = kv_slot(pages, tree0 + cell, g);
+      KvRaw rk, rv;
+      kv_raw_load(kv.k, kv.type, slot, seg * 16, rk);
+      kv_raw_load(kv.v, kv.type, slot, seg * 16, rv);
+      float x[16];
+      kv_raw_cvt(kv.type, rk, x);
+      stage(tK, cell, seg, x);
+      kv_raw_cvt(kv.type, rv, x);
+      stage(tV, cell, seg, x);
+    }
+  }
+  // Q of the row's 16 heads as A fragments (rows = heads, k = dims).
+  uint32_t qa[kD / 16][4];
+  {
+    const float* qr = q + (int64_t(t) * M::kHeads + g * M::kGqa) * kD;
+#pragma unroll
+    for (int kk = 0; kk < kD / 16; kk++) {
+      const float2 a = *reinterpret_cast<const float2*>(qr + r0 * kD + kk * 16 + c2);
+      const float2 b = *reinterpret_cast<const float2*>(qr + (r0 + 8) * kD + kk * 16 + c2);
+      const float2 c = *reinterpret_cast<const float2*>(qr + r0 * kD + kk * 16 + c2 + 8);
+      const float2 d = *reinterpret_cast<const float2*>(qr + (r0 + 8) * kD + kk * 16 + c2 + 8);
+      qa[kk][0] = pack_bf16(a.x, a.y), qa[kk][1] = pack_bf16(b.x, b.y);
+      qa[kk][2] = pack_bf16(c.x, c.y), qa[kk][3] = pack_bf16(d.x, d.y);
+    }
+  }
+  // The tile's keys at their positions (keys past tree0: from the tree cells), loaded a tile ahead.
+  KvRaw rk[kC], rv[kC];
+  bool rin[kC];
+  auto fetch = [&](int c) {
+#pragma unroll
+    for (int cc = 0; cc < kC; cc++) {
+      const int idx = tid + kThr * cc, key = c * kAK + idx / 8;
+      rin[cc] = idx < kSeg && key >= lo && key <= hi && !(tree && key >= tree0);
+      if (rin[cc]) {
+        const int64_t slot = kv_slot(pages, key, g);
+        kv_raw_load(kv.k, kv.type, slot, (idx % 8) * 16, rk[cc]);
+        kv_raw_load(kv.v, kv.type, slot, (idx % 8) * 16, rv[cc]);
+      }
+    }
+  };
+  const float scale = rsqrtf(float(kD));
+  float o[kD / 8][4];
+#pragma unroll
+  for (int i = 0; i < kD / 8; i++) o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+  const int c0 = lo / kAK, c1 = hi / kAK;
+  fetch(c0);
+  for (int c = c0; c <= c1; c++) {
+    __syncthreads();  // (every warp is done with the previous tile)
+#pragma unroll
+    for (int cc = 0; cc < kC; cc++) {
+      const int idx = tid + kThr * cc;
+      if (idx >= kSeg) continue;
+      float x[16];
+      if (rin[cc]) {
+        kv_raw_cvt(kv.type, rk[cc], x);
+      } else {
+#pragma unroll
+        for (int i = 0; i < 16; i++) x[i] = 0.f;
+      }
+      stage(sK, idx / 8, idx % 8, x);
+      if (rin[cc]) kv_raw_cvt(kv.type, rv[cc], x);
+      stage(sV, idx / 8, idx % 8, x);
+    }
+    __syncthreads();
+    if (c < c1) fetch(c + 1);
+    if (!live || c * kAK + kAK <= ks || c * kAK >= ke) continue;
+    // A key's row: kl of the tile at its position, or the tree cell of its path (past the row's depth: masked).
+    auto kaddr = [&](uint32_t base, uint32_t tbase, int kl, int unit) {
+      const int pos = c * kAK + kl;
+      int row = kl;
+      uint32_t b = base;
+      if (tree && pos >= tree0) {
+        const int d = pos - tree0;
+        row = d <= dep ? tree->path[t][d] : 0, b = tbase;
+      }
+      return b + fswz(row, unit);
+    };
+    float sc[4][4] = {};
+#pragma unroll
+    for (int p2 = 0; p2 < 2; p2++) {
+      const int kl = 16 * p2 + lr + 8 * (lm / 2);
+#pragma unroll
+      for (int kk = 0; kk < kD / 16; kk++) {
+        uint32_t b[4];
+        ldsm_x4(b, kaddr(sK, tK, kl, 2 * kk + lm % 2));
+        mma_bf16_16816(sc[2 * p2], qa[kk], b);
+        mma_bf16_16816(sc[2 * p2 + 1], qa[kk], b + 2);
+      }
+    }
+    float mx[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+    for (int nt = 0; nt < 4; nt++)
+#pragma unroll
+      for (int e = 0; e < 4; e++) {
+        const int key = c * kAK + nt * 8 + c2 + (e & 1);
+        sc[nt][e] = key >= ks && key < ke ? sc[nt][e] * scale : -INFINITY;
+        mx[e / 2] = fmaxf(mx[e / 2], sc[nt][e]);
+      }
+    float corr[2];
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 1));
+      mx[r] = fmaxf(mx[r], __shfl_xor_sync(0xffffffffu, mx[r], 2));
+      const float mn = fmaxf(m[r], mx[r]);
+      corr[r] = mn == -INFINITY ? 1.f : __expf(m[r] - mn);
+      m[r] = mn;
+    }
+    float ps[2] = {0.f, 0.f};
+    uint32_t pf[2][4];  // P as A fragments, keys 0-15 and 16-31
+#pragma unroll
+    for (int nt = 0; nt < 4; nt++)
+#pragma unroll
+      for (int r = 0; r < 2; r++) {
+        const float p0 = m[r] == -INFINITY ? 0.f : __expf(sc[nt][2 * r] - m[r]);
+        const float p1 = m[r] == -INFINITY ? 0.f : __expf(sc[nt][2 * r + 1] - m[r]);
+        const uint32_t pb2 = pack_bf16(p0, p1);
+        const float2 pr = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&pb2));
+        ps[r] += pr.x + pr.y;
+        pf[nt / 2][(nt % 2) * 2 + r] = pb2;
+      }
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      ps[r] += __shfl_xor_sync(0xffffffffu, ps[r], 1);
+      ps[r] += __shfl_xor_sync(0xffffffffu, ps[r], 2);
+      l[r] = l[r] * corr[r] + ps[r];
+    }
+#pragma unroll
+    for (int dt = 0; dt < kD / 8; dt++) o[dt][0] *= corr[0], o[dt][1] *= corr[0], o[dt][2] *= corr[1], o[dt][3] *= corr[1];
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+      const int kl = 16 * j + lr + 8 * (lm % 2);
+#pragma unroll
+      for (int dp = 0; dp < kD / 16; dp++) {
+        uint32_t b[4];
+        ldsm_x4_trans(b, kaddr(sV, tV, kl, 2 * dp + lm / 2));
+        mma_bf16_16816(o[2 * dp], pf[j], b);
+        mma_bf16_16816(o[2 * dp + 1], pf[j], b + 2);
+      }
+    }
+  }
+  if (!live) return;
+#pragma unroll
+  for (int r = 0; r < 2; r++) {
+    float* pp = parts + ((int64_t(t - prow0) * M::kHeads + g * M::kGqa + r0 + 8 * r) * kDecSplits + split) * kDPart;
+#pragma unroll
+    for (int dt = 0; dt < kD / 8; dt++)
+      *reinterpret_cast<float2*>(pp + dt * 8 + c2) = make_float2(o[dt][2 * r], o[dt][2 * r + 1]);
+    if (lane % 4 == 0) pp[kD] = m[r], pp[kD + 1] = l[r];
+  }
+}
+
 // Block per token, a thread per (head, 4 dims) of 8 heads: merge the two key splits of the rows whose tile was split,
 // normalize, apply sigmoid(gate).
 __global__ void __launch_bounds__(256) prefill_combine_kernel(const float* gate, int ldg, int T, int pos0,
@@ -872,18 +1174,18 @@ __global__ void __launch_bounds__(256) prefill_combine_kernel(const float* gate,
 // out[t][h] = sum_s acc_s exp(m_s - M) / sum_s l_s exp(m_s - M) * sigmoid(gate), the splits in order (a split with no
 // keys: m -inf, l 0).
 __global__ void __launch_bounds__(kD) attention_combine_kernel(const float* part, const float* gate, int ldg,
-                                                               int prow0, bf16* out) {
+                                                               int prow0, int splits, bf16* out) {
   const int pr = blockIdx.x / M::kHeads, h = blockIdx.x % M::kHeads, d = threadIdx.x, t = prow0 + pr;
-  const float* pp = part + (int64_t(pr) * M::kHeads + h) * kDecSplits * (kD + 2);
+  const float* pp = part + (int64_t(pr) * M::kHeads + h) * kDecSplits * kDPart;
   float mx = -INFINITY;
-  for (int s = 0; s < kDecSplits; s++) mx = fmaxf(mx, pp[s * (kD + 2) + kD]);
+  for (int s = 0; s < splits; s++) mx = fmaxf(mx, pp[s * kDPart + kD]);
   float L = 0.f, a = 0.f;
-  for (int s = 0; s < kDecSplits; s++) {
-    const float ms = pp[s * (kD + 2) + kD];
+  for (int s = 0; s < splits; s++) {
+    const float ms = pp[s * kDPart + kD];
     if (ms == -INFINITY) continue;
     const float w = expf(ms - mx);
-    L += pp[s * (kD + 2) + kD + 1] * w;
-    a += pp[s * (kD + 2) + d] * w;
+    L += pp[s * kDPart + kD + 1] * w;
+    a += pp[s * kDPart + d] * w;
   }
   const float g = gate[int64_t(t) * ldg + h * kD + d];
   out[(int64_t(t) * M::kHeads + h) * kD + d] = __float2bfloat16(a * (L > 0.f ? 1.f / L : 0.f) * (1.f / (1.f + expf(-g))));
@@ -916,6 +1218,48 @@ __global__ void norm_quant_kernel(const float* x, const bf16* w, float input_sca
 #pragma unroll
   for (int j = 0; j < 16; j++) v[j] = bf16r(v[j] * r * (1.f + __bfloat162float(w[kb * 16 + j])));
   quant16(v, input_scale, t, kb, M::kHidden, q, sf);
+}
+
+// x += post_norm(y) as post_norm_add, then the next norm of the new x as norm_bf16 (out) or norm_quant (q, sf): the same
+// arithmetic as the two kernels in a row (bit for bit), one launch and x read once.
+template <bool kQuant>
+__global__ void post_add_norm_kernel(float* x, const float* y, const bf16* wp, const bf16* wn, float eps, bool offset,
+                                     float input_scale, bf16* out, uint8_t* q, uint8_t* sf) {
+  const int t = blockIdx.x, kb = threadIdx.x;
+  // (every load first: y, x and both norms' weights in flight together)
+  float v[16], xv[16], wpv[16], wnv[16];
+  float* o = x + int64_t(t) * M::kHidden + kb * 16;
+  load16(y + int64_t(t) * M::kHidden + kb * 16, v);
+  load16(o, xv);
+  load16(wp + kb * 16, wpv);
+  load16(wn + kb * 16, wnv);
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 16; j++) ss += v[j] * v[j];
+  const float r = rsqrtf(block_sum(ss) / M::kHidden + M::kPostEps);
+#pragma unroll
+  for (int j = 0; j < 16; j++) xv[j] += bf16r(v[j] * r * (1.f + wpv[j]));
+#pragma unroll
+  for (int j = 0; j < 4; j++) reinterpret_cast<float4*>(o)[j] = make_float4(xv[4 * j], xv[4 * j + 1], xv[4 * j + 2], xv[4 * j + 3]);
+  float s2 = 0.f;
+#pragma unroll
+  for (int j = 0; j < 16; j++) s2 += xv[j] * xv[j];
+  const float r2 = rsqrtf(block_sum(s2) / M::kHidden + eps);
+  if constexpr (kQuant) {
+#pragma unroll
+    for (int j = 0; j < 16; j++) v[j] = bf16r(xv[j] * r2 * (1.f + wnv[j]));
+    quant16(v, input_scale, t, kb, M::kHidden, q, sf);
+  } else {
+    uint32_t pk[8];
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      const __nv_bfloat162 b2 = __floats2bfloat162_rn(xv[2 * j] * r2 * (offset ? 1.f + wnv[2 * j] : wnv[2 * j]),
+                                                      xv[2 * j + 1] * r2 * (offset ? 1.f + wnv[2 * j + 1] : wnv[2 * j + 1]));
+      pk[j] = *reinterpret_cast<const uint32_t*>(&b2);
+    }
+    uint4* ob = reinterpret_cast<uint4*>(out + int64_t(t) * M::kHidden + kb * 16);
+    ob[0] = make_uint4(pk[0], pk[1], pk[2], pk[3]), ob[1] = make_uint4(pk[4], pk[5], pk[6], pk[7]);
+  }
 }
 
 __device__ __forceinline__ float as_float(float x) { return x; }
@@ -1114,7 +1458,6 @@ __global__ void __launch_bounds__(256) gemv_tc_kernel(const uint8_t* w, const ui
   }
 }
 
-
 // stage [plane][n][page_bytes] <-> page pages[j] of each plane (to_stage: from the pages).
 __global__ void copy_pages_kernel(char* const* planes, const int32_t* pages, size_t page_bytes, char* stage, int n,
                                   bool to_stage) {
@@ -1273,27 +1616,50 @@ void prefill_attention(const float* q, const float* gate, int ldg, int T, int po
   Q27_CUDA(cudaGetLastError());
 }
 
-size_t attention_dec_ws_bytes() { return size_t(kDecPassRows) * M::kHeads * kDecSplits * (kD + 2) * 4; }
+namespace {
+bool dec_tc_ = true;  // (GLIMMER_DEC_TC=0: the decode attention on CUDA cores)
+}
+void set_dec_tc(bool on) { dec_tc_ = on; }
+
+size_t attention_dec_ws_bytes() { return size_t(kDecPassRows) * M::kHeads * kDecSplits * kDPart * 4; }
 
 void attention_dec(const float* q, const float* gate, int ldg, int T, const int32_t* pos_dev, int window, GKv kv,
                    const int32_t* lgroup_host, bf16* out, float* ws, cudaStream_t s) {
   if (T == 0) return;
   static bool attr = false;
   if (!attr) {
-    Q27_CUDA(cudaFuncSetAttribute(attention_dec_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kDSmem)));
+    Q27_CUDA(cudaFuncSetAttribute(attention_dec_kernel<kAQ>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  int(dec_smem<kAQ>())));
+    Q27_CUDA(cudaFuncSetAttribute(attention_dec_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  int(dec_smem<1>())));
     attr = true;
   }
+  // Tensor cores: groups of kAQ rows (a single row: a CTA of kAQ warps, the others only staging keys; 1 or 16 rows a
+  // CTA were slower). CUDA cores: one row a CTA for several rows of one sequence (no padding rows, a tree's rows
+  // without their passes of each other's tree keys: the same partials), one row with 256 threads staging its keys.
+  // A batched step: the groups of kAQ rows its upload names.
+  const int gq = dec_tc_ || kv.rlane || T == 1 ? kAQ : 1;
+  // A sliding layer's keys fill window / 64 splits at most (64 keys a split up to 64 x 64 keys): the splits past them
+  // are always empty, so they are not launched (the same partials, bit for bit).
+  const int splits = window > 0 ? std::min(kDecSplits, (window + 63) / 64) : kDecSplits;
   // Passes of whole groups, kDecPassRows rows at most (the groups of a batched step: lgroup_host).
-  const int groups = kv.rlane ? kv.ngroups : (T + kAQ - 1) / kAQ;
-  auto first = [&](int gi) { return gi >= groups ? T : kv.rlane ? lgroup_host[gi] : gi * kAQ; };
+  const int groups = kv.rlane ? kv.ngroups : (T + gq - 1) / gq;
+  auto first = [&](int gi) { return gi >= groups ? T : kv.rlane ? lgroup_host[gi] : gi * gq; };
   for (int g0 = 0; g0 < groups;) {
     int g1 = g0 + 1;
     while (g1 < groups && first(g1 + 1) - first(g0) <= kDecPassRows) g1++;
     const int prow0 = first(g0), rows = first(g1) - prow0;
-    attention_dec_kernel<<<dim3(M::kKvHeads, g1 - g0, kDecSplits), kAThreads, kDSmem, s>>>(q, T, pos_dev, window, kv,
-                                                                                         g0, prow0, ws);
+    if (dec_tc_)
+      attention_dec_tc_kernel<kAQ><<<dim3(M::kKvHeads, g1 - g0, splits), kAQ * 32, kDecTcSmem, s>>>(
+          q, T, pos_dev, window, kv, g0, prow0, ws);
+    else if (gq == 1)
+      attention_dec_kernel<1><<<dim3(M::kKvHeads, g1 - g0, splits), M::kGqa * 4, dec_smem<1>(), s>>>(q, T, pos_dev,
+                                                                                                window, kv, g0, prow0, ws);
+    else
+      attention_dec_kernel<kAQ><<<dim3(M::kKvHeads, g1 - g0, splits), kAQ * M::kGqa * 4, dec_smem<kAQ>(), s>>>(
+          q, T, pos_dev, window, kv, g0, prow0, ws);
     Q27_CUDA(cudaGetLastError());
-    attention_combine_kernel<<<rows * M::kHeads, kD, 0, s>>>(ws, gate, ldg, prow0, out);
+    attention_combine_kernel<<<rows * M::kHeads, kD, 0, s>>>(ws, gate, ldg, prow0, splits, out);
     Q27_CUDA(cudaGetLastError());
     g0 = g1;
   }
@@ -1347,6 +1713,20 @@ __global__ void tree_keys_kernel(const SpecTree* tree, const uint64_t* seed, con
 
 void tree_keys(const SpecTree* tree, const uint64_t* seed, const int32_t* pos, int T, uint64_t* keys, cudaStream_t s) {
   tree_keys_kernel<<<1, 32, 0, s>>>(tree, seed, pos, T, keys);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void post_add_norm_bf16(float* x, const float* y, const bf16* wp, const bf16* wn, int T, float eps, bool offset, bf16* out,
+                        cudaStream_t s) {
+  if (T == 0) return;
+  post_add_norm_kernel<false><<<T, kRowThreads, 0, s>>>(x, y, wp, wn, eps, offset, 0.f, out, nullptr, nullptr);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void post_add_norm_quant(float* x, const float* y, const bf16* wp, const bf16* wn, int T, float input_scale, uint8_t* q,
+                         uint8_t* sf, cudaStream_t s) {
+  if (T == 0) return;
+  post_add_norm_kernel<true><<<T, kRowThreads, 0, s>>>(x, y, wp, wn, M::kEps, true, input_scale, nullptr, q, sf);
   Q27_CUDA(cudaGetLastError());
 }
 

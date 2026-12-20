@@ -11,6 +11,9 @@ verify stays lossless; such a position just rejects).
     #    repository's documents, which the corpus leaves out)
     docker compose --profile dev run --rm dev-cpu python tools/draft_vocab.py build bench/draft-vocab/counts.json \\
         --corpus bench/draft-vocab/corpus.json --k 65536 --out bench/draft-vocab/vocab-64k.txt
+
+--model glimmer (each step) does the same for Muse Glimmer 1.5 30B (its tokenizer, engine and drafter; the files
+bench/draft-vocab/glimmer-*.json and glimmer-vocab-*.txt, read through GLIMMER_DRAFT_VOCAB).
 """
 
 import argparse
@@ -106,22 +109,35 @@ def load_tasks(rng):
     return tasks
 
 
+def model_paths(model):
+    """(target directory, drafter directory) of --model."""
+    if model == "glimmer":
+        from qwen27b.paths import GLIMMER_DFLASH2, engine_target, snapshot
+
+        return engine_target("glimmer"), snapshot(*GLIMMER_DFLASH2)
+    from qwen27b.weights import DFLASH2, TARGET, snapshot
+
+    return snapshot(*TARGET), snapshot(*DFLASH2)
+
+
 def collect(args):
     from transformers import AutoTokenizer
 
     from q27lib import Engine
-    from qwen27b.weights import DFLASH2, TARGET, snapshot
 
     rng = random.Random(0)
     tasks = load_tasks(rng)
-    tok = AutoTokenizer.from_pretrained(snapshot(*TARGET))
-    eng = Engine(snapshot(*TARGET), max_tokens=8192, draft=snapshot(*DFLASH2))
+    target, drafter = model_paths(args.model)
+    tok = AutoTokenizer.from_pretrained(target)
+    eng = Engine(target, max_tokens=8192, draft=drafter)
     gen, prompt = collections.Counter(), collections.Counter()
-    eos = {248046, 248044}
+    eos = (set(json.loads((pathlib.Path(target) / "generation_config.json").read_text())["eos_token_id"])
+           if args.model == "glimmer" else {248046, 248044})
     t0 = time.perf_counter()
     for i, (text, thinking) in enumerate(tasks):
-        ids = tok.apply_chat_template([{"role": "user", "content": text}], add_generation_prompt=True,
-                                      enable_thinking=thinking)
+        # (Glimmer: no thinking switch in its template; the reasoning effort instead)
+        kw = {"reasoning_effort": "high" if thinking else "low"} if args.model == "glimmer" else {"enable_thinking": thinking}
+        ids = tok.apply_chat_template([{"role": "user", "content": text}], add_generation_prompt=True, **kw)
         ids = list(ids["input_ids"]) if not isinstance(ids, list) else ids
         prompt.update(ids)
         eng.reset()
@@ -155,9 +171,7 @@ CODE_DIRS = [  # (directory, suffixes): source code in the dev image and the ext
 def corpus(args):
     from transformers import AutoTokenizer
 
-    from qwen27b.weights import TARGET, snapshot
-
-    tok = AutoTokenizer.from_pretrained(snapshot(*TARGET))
+    tok = AutoTokenizer.from_pretrained(model_paths(args.model)[0])
     counts = collections.Counter()
     sizes = {}
 
@@ -237,7 +251,7 @@ def build(args):
     pathlib.Path(args.out).write_text("\n".join(map(str, chosen)) + "\n")
     print(f"wrote {args.out}")
     vs = set(chosen)
-    for line in open(ROOT / "bench/golden/prompts.jsonl"):
+    for line in open(ROOT / ("bench/golden/prompts-glimmer.jsonl" if args.model == "glimmer" else "bench/golden/prompts.jsonl")):
         g = json.loads(line)
         if g["name"].endswith(("-4096", "-16384")):
             ids = g["ids"]
@@ -251,7 +265,8 @@ def main():
     c = sub.add_parser("collect")
     c.add_argument("--out", default=str(ROOT / "bench/draft-vocab/counts.json"))
     c.add_argument("--max-new", type=int, default=512)
-    cp = sub.add_parser("corpus")
+    for q in (c, cp := sub.add_parser("corpus")):
+        q.add_argument("--model", choices=["qwen27b", "glimmer"], default="qwen27b")
     cp.add_argument("--out", default=str(ROOT / "bench/draft-vocab/corpus.json"))
     b = sub.add_parser("build")
     b.add_argument("counts")
@@ -260,6 +275,7 @@ def main():
     b.add_argument("--k", type=int, default=65536)
     b.add_argument("--prompt-weight", type=float, default=0.5)
     b.add_argument("--out", required=True)
+    b.add_argument("--model", choices=["qwen27b", "glimmer"], default="qwen27b")
     args = ap.parse_args()
     {"collect": collect, "corpus": corpus, "build": build}[args.cmd](args)
 
