@@ -84,7 +84,7 @@ class GlimmerModel {
   bool has_vision() const { return vision_; }
   void mm_set(const int32_t* spans, int n);
   void mm_place(int i, int n, int row);
-  void mm_encode(int i, const glimmer::VisionFrame* frames, int n = 1);
+  void mm_encode(int i, const glimmer::VisionFrame* frames, int n = 1, int pool = 1);  // (pool 2: a video's pairs)
   void mm_embeds(int i, bf16* out);
   void mm_put(int i, const bf16* in);
 

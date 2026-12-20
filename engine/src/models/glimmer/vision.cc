@@ -37,7 +37,7 @@ void GlimmerModel::mm_place(int i, int n, int row) {
   }
 }
 
-void GlimmerModel::mm_encode(int i, const VisionFrame* frames, int n) {
+void GlimmerModel::mm_encode(int i, const VisionFrame* frames, int n, int pool) {
   const std::vector<MmSpan>& spans = seq_.spans;
   Q27_CHECK(vision_ && n > 0 && i >= 0 && i + n <= int(spans.size()), "mm_encode: no such image");
   const MmSpan& sp = spans[size_t(i)];
@@ -46,7 +46,7 @@ void GlimmerModel::mm_encode(int i, const VisionFrame* frames, int n) {
     Q27_CHECK(spans[size_t(i + k)].gh == sp.gh && spans[size_t(i + k)].gw == sp.gw, "mm_encode: images of different grids");
     Q27_CHECK(spans[size_t(i + k)].row == sp.row + k * sp.len(), "mm_encode: images in rows apart (mm_place)");
   }
-  const int gh = sp.gh * gv::kMerge, gw = sp.gw * gv::kMerge;
+  const int gh = sp.gh * gv::kMerge * pool, gw = sp.gw * gv::kMerge * pool;  // (the patch grid)
   const int64_t pixels_each = int64_t(gh) * gw * gv::kPatch * gv::kPatch;
   Q27_CHECK(pixels_each <= image_max_pixels_, "image larger than IMAGE_MAX_PIXELS");
   const int per = int(std::min<int64_t>(n, image_max_pixels_ / pixels_each));
@@ -54,7 +54,7 @@ void GlimmerModel::mm_encode(int i, const VisionFrame* frames, int n) {
   for (int k = 0; k < n; k += per) {
     const int m = std::min(per, n - k);
     vision_encode(w_.vision, frames + k, m, gh, gw, mm_ + size_t(spans[size_t(i + k)].row) * M::kHidden, vis_ws_,
-                  vis_ws_bytes_, s_);
+                  vis_ws_bytes_, s_, pool);
   }
   sync();
 }

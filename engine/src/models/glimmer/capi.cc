@@ -287,7 +287,7 @@ int q27_mm_encode_frames(void* m, int i, int n, const uint8_t* const* frames, co
       f[size_t(k)].rgb = frames[2 * k], f[size_t(k)].rgb2 = frames[2 * k + 1];
       for (int c = 0; c < 3; c++) f[size_t(k)].mean[c] = norm[c], f[size_t(k)].std[c] = norm[3 + c];
     }
-    G(m)->mm_encode(i, f.data(), n);
+    G(m)->mm_encode(i, f.data(), n, glimmer::gv::kVideoPool);  // (pairs of a video's frames)
   });
 }
 int q27_mm_embeds(void* m, int i, bf16* out) {

@@ -66,11 +66,19 @@ int q27_video_memory(const uint8_t* data, int64_t n, int out_w, int out_h, int s
 // size; PIL's bicubic), as RGB [h][w][3] uint8 into out (host), one after another. sessions: parallel decoders
 // (0: one per NVDEC engine). stats [5] = frames presented, pictures decoded, sessions, setup ms, total ms.
 // -4: the decode failed and took the CUDA context with it; only a new process can use the GPU again.
+int q27_video_frames_resample(const uint8_t* data, int64_t n, const int32_t* want, int n_want, int out_w, int out_h,
+                              int sessions, int resample, uint8_t* out, double* stats);
 int q27_video_frames(const uint8_t* data, int64_t n, const int32_t* want, int n_want, int out_w, int out_h, int sessions,
                      uint8_t* out, double* stats) {
+  return q27_video_frames_resample(data, n, want, n_want, out_w, out_h, sessions, 0, out, stats);
+}
+
+// q27_video_frames with resample 0 (PIL's bicubic, Qwen's processors) or 1 (Lanczos, Muse Glimmer's).
+int q27_video_frames_resample(const uint8_t* data, int64_t n, const int32_t* want, int n_want, int out_w, int out_h,
+                              int sessions, int resample, uint8_t* out, double* stats) {
   const int rc = guard([&] {
     const VideoDecodeStats st = video_frames(data, size_t(n), std::vector<int>(want, want + n_want), out_w, out_h, out,
-                                             sessions);
+                                             sessions, resample);
     const double v[5] = {double(st.presented), double(st.decoded), double(st.sessions), st.setup_ms, st.total_ms};
     std::memcpy(stats, v, sizeof v);
   });

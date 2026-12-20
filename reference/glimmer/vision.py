@@ -104,8 +104,10 @@ class GlimmerVision:
         return f.cos().to(self.dt), f.sin().to(self.dt)
 
     @torch.no_grad()
-    def tower(self, pv, n, gh, gw):
-        """The tower's output after ln_post, folded: [n * gh * gw / 4][6144] BF16 (pv: n frames' pixel_values)."""
+    def tower(self, pv, n, gh, gw, pool=1):
+        """The tower's output after ln_post, folded: [n * gh * gw / 4][6144] BF16 (pv: n frames' pixel_values). pool 2
+        (a video): ln_post's rows averaged over 2 x 2 patches (FP32 mean, rounded) before the fold, as SGLang's and
+        vLLM's _pool_video_features (the checkpoint's video_compression_ratio 4; transformers does not pool)."""
         pi = gh * gw
         x = F.linear(pv.to(self.device, self.dt), self._w(f"{T}.patch_embedder.patch_embedding"))
         x = x + self._pos_embed(gh, gw).repeat(n, 1).to(self.dt)
@@ -142,19 +144,22 @@ class GlimmerVision:
             x = x + self._linear(p + ".mlp.fc2", h)
         x = x[torch.argsort(order).to(self.device)]
         x = self._ln(f"{T}.ln_post", x)
+        if pool > 1:
+            x = x.view(n, gh // pool, pool, gw // pool, pool, HIDDEN).float().mean((2, 4)).to(self.dt).reshape(-1, HIDDEN)
+            gh, gw, pi = gh // pool, gw // pool, pi // (pool * pool)
         # fold 2x2 blocks: element c * 4 + k of block patch k
         perm = torch.arange(pi).view(gh // MERGE, MERGE, gw // MERGE, MERGE).permute(0, 2, 1, 3).reshape(-1)
         perm = torch.cat([perm + f * pi for f in range(n)]).to(self.device)
         return x[perm].view(-1, MERGE * MERGE, HIDDEN).permute(0, 2, 1).reshape(-1, HIDDEN * MERGE * MERGE)
 
     @torch.no_grad()
-    def encode(self, frames, rgb2=None):
-        """The language model's embedding rows [n * gh * gw / 4][6656] BF16 of frames (resized images of one size,
-        [28 gh][28 gw][3] uint8 each; rgb2: their second frames, videos)."""
+    def encode(self, frames, rgb2=None, pool=1):
+        """The language model's embedding rows [n * gh * gw / 4 / pool^2][6656] BF16 of frames (resized images of one
+        size, [28 gh][28 gw][3] uint8 each; rgb2: their second frames, videos, with pool 2)."""
         h, w = frames[0].shape[:2]
         gh, gw = h // PATCH, w // PATCH
         pv = torch.cat([patches(f, rgb2=None if rgb2 is None else rgb2[i]) for i, f in enumerate(frames)])
-        y = self.tower(pv, len(frames), gh, gw)
+        y = self.tower(pv, len(frames), gh, gw, pool)
         y = F.gelu(F.linear(y, self._w("model.vision_adapter.fc1")))
         y = F.gelu(F.linear(y, self._w("model.vision_adapter.fc2")))
         y = F.linear(y, self._w("model.vision_projection")).float()

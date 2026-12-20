@@ -302,6 +302,20 @@ def test_gpu_resize_is_pil(gpu, size):
         assert Image.frombytes("RGB", (w, h), a).resize((ow, oh), Image.BICUBIC).tobytes() == b
 
 
+@pytest.mark.parametrize("size", [(1280, 720, 616, 336), (640, 360, 1176, 672), (96, 64, 112, 56)])
+def test_gpu_lanczos_is_pil(gpu, size):
+    """Muse Glimmer's frames: PIL's Lanczos (plan.resample 1), the same bytes."""
+    from PIL import Image
+
+    w, h, ow, oh = size
+    raw = encode(12, 10, w, h)
+    idx = [0, 5, 6, 11]
+    full = videoproc.frames(raw, _plan(idx, (w, h)))
+    small = videoproc.frames(raw, videoproc.Plan(tuple(idx), (ow, oh), (2, oh // 16, ow // 16), (0.0, 1.0), 1))
+    for a, b in zip(full, small):
+        assert Image.frombytes("RGB", (w, h), a).resize((ow, oh), Image.LANCZOS).tobytes() == b
+
+
 def test_options_of():
     assert videoproc.options_of(None) is None and videoproc.options_of({"other": 1, "size": {}}) is None
     assert videoproc.options_of({"fps": 1, "max_frames": 64}) == {"fps": 1.0, "max_frames": 64}

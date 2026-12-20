@@ -689,12 +689,23 @@ double bicubic(double x) {
   return 0.0;
 }
 
-// PIL's precompute_coeffs + normalize_coeffs_8bpc for in_size -> out_size: bounds [out][2], weights [out][ksize].
-int coefficients(int in_size, int out_size, std::vector<int>& bounds, std::vector<int>& kk) {
+// PIL's lanczos_filter: sinc(x) sinc(x / 3) on [-3, 3).
+double lanczos(double x) {
+  auto sinc = [](double v) {
+    if (v == 0.0) return 1.0;
+    v *= 3.14159265358979323846;
+    return std::sin(v) / v;
+  };
+  return -3.0 <= x && x < 3.0 ? sinc(x) * sinc(x / 3.0) : 0.0;
+}
+
+// PIL's precompute_coeffs + normalize_coeffs_8bpc for in_size -> out_size: bounds [out][2], weights [out][ksize]
+// (resample 0: BICUBIC, support 2; 1: LANCZOS, support 3).
+int coefficients(int in_size, int out_size, std::vector<int>& bounds, std::vector<int>& kk, int resample) {
   double filterscale = double(float(in_size) - 0.f) / out_size;
   const double scale = filterscale;
   if (filterscale < 1.0) filterscale = 1.0;
-  const double support = 2.0 * filterscale;
+  const double support = (resample == 1 ? 3.0 : 2.0) * filterscale;
   const int ksize = int(std::ceil(support)) * 2 + 1;
   std::vector<double> pre(size_t(out_size) * ksize, 0.0);
   bounds.assign(size_t(out_size) * 2, 0);
@@ -709,7 +720,8 @@ int coefficients(int in_size, int out_size, std::vector<int>& bounds, std::vecto
     xmax -= xmin;
     double* k = &pre[size_t(xx) * ksize];
     for (int x = 0; x < xmax; x++) {
-      const double w = bicubic((x + xmin - center + 0.5) * inv);
+      const double u = (x + xmin - center + 0.5) * inv;
+      const double w = resample == 1 ? lanczos(u) : bicubic(u);
       k[x] = w;
       ww += w;
     }
@@ -741,12 +753,12 @@ struct Resize {
   int *bh = nullptr, *kh = nullptr, *bv = nullptr, *kv = nullptr;
   cudaStream_t xs;  // (allocations)
 
-  Resize(int w_, int h_, int ow_, int oh_, cudaStream_t s)
+  Resize(int w_, int h_, int ow_, int oh_, cudaStream_t s, int resample)
       : w(w_), h(h_), ow(ow_), oh(oh_), need_h(ow_ != w_), need_v(oh_ != h_), xs(s) {
     std::vector<int> b, k;
-    ksize_h = coefficients(w, ow, b, k);
+    ksize_h = coefficients(w, ow, b, k, resample);
     bh = upload(b, xs), kh = upload(k, xs);
-    ksize_v = coefficients(h, oh, b, k);
+    ksize_v = coefficients(h, oh, b, k, resample);
     y_first = b[0];
     const int y_last = b[size_t(oh) * 2 - 2] + b[size_t(oh) * 2 - 1];
     rows = h;
@@ -782,7 +794,8 @@ void video_frame_rgb(const VideoFrame& f, uint8_t* out, cudaStream_t s) {
 }
 
 VideoDecodeStats video_frames(const uint8_t* data, size_t n, const std::vector<int>& want, int out_w, int out_h,
-                              uint8_t* out, int sessions) {
+                              uint8_t* out, int sessions, int resample) {
+  Q27_CHECK(resample == 0 || resample == 1, "video_frames: resample 0 (bicubic) or 1 (lanczos)");
   const VideoTrack track = video_demux(data, n);
   Q27_CUDA(cudaSetDevice(0));
   wake_gpu();
@@ -817,7 +830,7 @@ VideoDecodeStats video_frames(const uint8_t* data, size_t n, const std::vector<i
           const int uw = k_turn % 2 ? fh : fw, uh = k_turn % 2 ? fw : fh;  // (upright)
           const int ow = out_w ? out_w : uw, oh = out_h ? out_h : uh;
           rw = k_turn % 2 ? oh : ow, rh = k_turn % 2 ? ow : oh;
-          rs = std::make_unique<Resize>(fw, fh, rw, rh, xs);
+          rs = std::make_unique<Resize>(fw, fh, rw, rh, xs, resample);
           frame = size_t(ow) * oh * 3;
         }
         if (f.width != fw || f.height != fh) throw VideoError("the video's frames change size");

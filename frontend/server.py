@@ -108,8 +108,9 @@ def pads_of(tok):
     """The ids of the image pad, the video pad and the image's start and end marks in the tokenizer's vocabulary
     (Qwen's <|image_pad|> ..., else Muse Glimmer's <|patch|>, <|video|>, <|image_start|>, <|image_end|>)."""
     names = ("<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>")
-    if tok.token_id(names[0]) is None:
-        names = ("<|patch|>", "<|video|>", "<|image_start|>", "<|image_end|>")
+    if tok.token_id(names[0]) is None:  # (and its video's start, separator between pairs, end)
+        names = ("<|patch|>", "<|video|>", "<|image_start|>", "<|image_end|>", "<|vid_start|>", "<|vid_frame_separator|>",
+                 "<|vid_end|>")
     return tuple(tok.token_id(t) for t in names)
 
 
@@ -134,9 +135,9 @@ class Images:
     @property
     def video(self):
         if self._video is None:
-            from videoproc import VideoProcessor
+            from videoproc import processor
 
-            self._video = VideoProcessor(self.path)
+            self._video = processor(self.path)
         return self._video
 
     @staticmethod
@@ -198,7 +199,7 @@ class Images:
 
         from qwen27b.image_tokens import image_token_ids
 
-        image_pad, video_pad, vstart, vend = pads
+        image_pad, video_pad, vstart, vend, *vid = pads
         loaded = [(kind, *self.load(u, kind)) for kind, u in media]
         out, spans, srcs, videos, k = [], [], [], [], 0
         for t in ids:
@@ -221,8 +222,6 @@ class Images:
                 if self.glimmer:
                     out.append(vend)
                 continue
-            if self.glimmer:
-                raise ApiError(400, "Muse Glimmer takes images (videos are not supported yet)")
             try:
                 plan = self.video.plan(*size, frame_pixels=self.max_pixels, options=video_options)
             except ValueError as e:
@@ -230,6 +229,19 @@ class Images:
             pairs, gh, gw = plan.grid
             n = gh * gw // 4
             digest = hashlib.sha256(raw).digest()
+            if self.glimmer:  # (<|vid_start|>, per pair its time and tokens, a separator; <|vid_end|> after the last)
+                pool = self.video.pool
+                n = n // (pool * pool)
+                out.append(vid[0])
+                for g in range(pairs):
+                    out.extend(encode(f"Time: {plan.times[g]:.1f}s"))
+                    spans.append((len(out), gh // (2 * pool), gw // (2 * pool)))
+                    srcs.append(("video", len(videos), g, self.video.norm))
+                    pair = plan.indices[2 * g:2 * g + 2]
+                    out.extend(image_token_ids(digest + repr((plan.grid, plan.size, g, pair)).encode(), n))
+                    out.append(vid[1] if g < pairs - 1 else vid[2])
+                videos.append((raw, plan))
+                continue
             for g in range(pairs):
                 out.extend(encode(f"<{plan.times[g]:.1f} seconds>"))
                 out.append(vstart)
@@ -925,7 +937,7 @@ class Server:
             try:
                 from videoproc import options_of
 
-                opts = None if proc.glimmer else options_of(video, proc.video.max_frames)  # (Glimmer: no videos yet)
+                opts = options_of(video, proc.video.max_frames)
             except ValueError as e:
                 raise ApiError(400, str(e)) from e
             ids, spans, srcs, videos = proc.prepare(ids, media, self.pads, self.encode, opts)

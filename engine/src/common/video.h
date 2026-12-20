@@ -92,10 +92,11 @@ VideoMemory video_memory(const uint8_t* data, size_t n, int out_w, int out_h, in
 void video_frame_rgb(const VideoFrame& f, uint8_t* out, cudaStream_t s);
 
 // Frames want[] of a video resized to out_w x out_h (0: their own size) as RGB [h][w][3] uint8 into host
-// memory out, one after another: PIL's bicubic resize (Image.resize, the same bytes) of video_frame_rgb. A rotated
+// memory out, one after another: PIL's bicubic (resample 0) or Lanczos (1) resize (Image.resize, the same bytes) of
+// video_frame_rgb. A rotated
 // video's frames come upright (out_w x out_h is the upright size): resized to the turned size, then turned.
 // The frames past the stream's end stay as they are (stats.presented tells). sessions as video_decode.
 VideoDecodeStats video_frames(const uint8_t* data, size_t n, const std::vector<int>& want, int out_w, int out_h,
-                              uint8_t* out, int sessions = 0);
+                              uint8_t* out, int sessions = 0, int resample = 0);
 
 }  // namespace q27

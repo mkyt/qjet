@@ -74,7 +74,7 @@ DETAILS = {
         "per-row scales on the GPU, widened per layer (0.43 GiB; embedding error about 3x that of `bf16`, answers "
         "can change). `bf16`: BF16 weights on the GPU (fastest, 0.86 GiB). `off`: requests with images get HTTP 400 "
         "(the engine library's default). Activations and the weight staging (90 MiB) share the prefill's buffers. "
-        "Muse Glimmer 1.5 30B: images only; `host` keeps its tower's MXFP8 / NVFP4 matrices (1.6 GB) in pinned host "
+        "Muse Glimmer 1.5 30B: `host` keeps its tower's MXFP8 / NVFP4 matrices (1.6 GB) in pinned host "
         "memory, copied a layer ahead and widened to BF16 on the GPU, `fp8` and `bf16` keep the same matrices in "
         "VRAM: the same output and speed (a 1036x1036 image, 1,369 tokens: 175 ms); its workspace (0.58 GiB) is its "
         "own"),
@@ -171,10 +171,12 @@ DETAILS = {
         "`size.longest_edge`), besides the time stamps of its pairs. A pair of frames takes at most 768 tokens all "
         "the same, so a video of up to 16 pairs (16 s at 2 frames per second) keeps its size; longer ones get larger "
         "frames. A request's `mm_processor_kwargs.size.longest_edge` replaces it for that request ([Long "
-        "videos](#long-videos))"),
+        "videos](#long-videos)). Muse Glimmer: not used (a pair takes at most 256 tokens, the video at most "
+        "`VIDEO_MAX_FRAMES` frames)"),
     "engine.video_max_frames": (
         "Frames sampled from a video at most (2 per second until then), and the most a request's `num_frames` / "
-        "`min_frames` / `max_frames` may ask for"),
+        "`min_frames` / `max_frames` may ask for (Muse Glimmer: the checkpoint's 600, 300 pairs of at most 256 "
+        "tokens)"),
     "engine.idx_dtype": (
         "the sparse attention's indexer keys in the KV cache: `fp8` (raw keys E4M3, the pooled keys of 4 tokens "
         "BF16; 192 bytes per token and layer, the server's default), `bf16` (both BF16, 320 bytes) or `fp32` (640 "

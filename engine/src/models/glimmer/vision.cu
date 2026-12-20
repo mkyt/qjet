@@ -229,15 +229,33 @@ __global__ void gelu_kernel(const float* t, const bf16* bias, int64_t n, int N, 
 }
 
 // Merged rows m0 .. m0 + rows - 1 (frame-major, raster over gh / 2 x gw / 2): element c * 4 + k = ln[the row of block
-// patch k = 2 dy + dx][c].
+// patch k = 2 dy + dx][c] (inv: patch -> row; nullptr: the rows are the patches in raster order).
 __global__ void fold_kernel(const bf16* ln, const int32_t* inv, int m0, int pi, int gw, bf16* out) {
   const int m = m0 + blockIdx.x, mi = pi / 4, f = m / mi, mm = m % mi, bw = gw / 2;
   const int mh = mm / bw, mw = mm % bw;
   int rows[4];
 #pragma unroll
-  for (int k = 0; k < 4; k++) rows[k] = inv[f * pi + (2 * mh + k / 2) * gw + 2 * mw + k % 2];
+  for (int k = 0; k < 4; k++) {
+    const int p = f * pi + (2 * mh + k / 2) * gw + 2 * mw + k % 2;
+    rows[k] = inv ? inv[p] : p;
+  }
   bf16* o = out + int64_t(blockIdx.x) * kMergedDim;
   for (int e = threadIdx.x; e < kMergedDim; e += blockDim.x) o[e] = ln[int64_t(rows[e % 4]) * kHidden + e / 4];
+}
+
+// A video's pooled rows (frame-major, raster over gh / 2 x gw / 2): out[r][c] = bf16(mean of the 2 x 2 patches'
+// ln[row][c] in FP32). One block per pooled row.
+__global__ void pool_kernel(const bf16* ln, const int32_t* inv, int pi, int gh, int gw, bf16* out) {
+  const int r = blockIdx.x, qi = pi / 4, f = r / qi, q = r % qi, ph = q / (gw / 2), pw = q % (gw / 2);
+  int rows[4];
+#pragma unroll
+  for (int k = 0; k < 4; k++) rows[k] = inv[f * pi + (2 * ph + k / 2) * gw + 2 * pw + k % 2];
+  for (int c = threadIdx.x; c < kHidden; c += blockDim.x) {
+    float v = 0.f;
+#pragma unroll
+    for (int k = 0; k < 4; k++) v += __bfloat162float(ln[int64_t(rows[k]) * kHidden + c]);
+    out[int64_t(r) * kHidden + c] = __float2bfloat16(v * 0.25f);
+  }
 }
 
 // out row = bf16(v / sqrt(mean(v^2) + 1e-5)), v = bf16(t row) (the projection's BF16 output; the RMSNorm without
@@ -506,8 +524,10 @@ size_t vision_ws_bytes(int max_patches, bool host, size_t max_span) {
 }
 
 void vision_encode(const VisionWeights& W, const VisionFrame* frames, int n, int gh, int gw, bf16* out, void* base,
-                   size_t ws_bytes, cudaStream_t s) {
-  Q27_CHECK(gh > 0 && gw > 0 && gh % kMerge == 0 && gw % kMerge == 0, "vision: the patch grid must be even");
+                   size_t ws_bytes, cudaStream_t s, int pool) {
+  Q27_CHECK(pool == 1 || pool == kVideoPool, "vision: pool 1 or 2");
+  Q27_CHECK(gh > 0 && gw > 0 && gh % (kMerge * pool) == 0 && gw % (kMerge * pool) == 0,
+            "vision: the patch grid must be a multiple of 2 (a video's: of 4)");
   Q27_CHECK(n > 0 && int64_t(n) * gh * gw < (int64_t(1) << 30), "vision: bad frame count");
   const int pi = gh * gw, P = n * pi;
   const Ws w = carve(base, P, W.host ? W.max_span : 0);
@@ -582,9 +602,17 @@ void vision_encode(const VisionWeights& W, const VisionFrame* frames, int n, int
 
   // ln_post, the 2x2 blocks folded (into heads), the adapter, the projection and its norm.
   layernorm_kernel<<<P, 256, 0, s>>>(w.x, W.ln_post_w, W.ln_post_b, w.ln, false);
-  const int M = P / 4;
+  // (a video: the 2 x 2 means in raster order in w.o, folded over the pooled grid)
+  const bf16* src = w.ln;
+  const int32_t* src_inv = d_inv;
+  int fpi = pi, fgw = gw;
+  if (pool > 1) {
+    pool_kernel<<<P / 4, 256, 0, s>>>(w.ln, d_inv, pi, gh, gw, w.o);
+    src = w.o, src_inv = nullptr, fpi = pi / 4, fgw = gw / 2;
+  }
+  const int M = n * fpi / 4;
   bf16* folded = w.heads;
-  for (int m0 = 0; m0 < M; m0 += 4096) fold_kernel<<<std::min(4096, M - m0), 256, 0, s>>>(w.ln, d_inv, m0, pi, gw,
+  for (int m0 = 0; m0 < M; m0 += 4096) fold_kernel<<<std::min(4096, M - m0), 256, 0, s>>>(src, src_inv, m0, fpi, fgw,
                                                                                           folded + int64_t(m0) * kMergedDim);
   for (int m0 = 0; m0 < M; m0 += kRows) {
     const int m = std::min(kRows, M - m0);

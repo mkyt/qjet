@@ -35,6 +35,7 @@ class Plan:
     size: tuple
     grid: tuple
     times: tuple
+    resample: int = 0  # (the resize: 0 PIL's bicubic, Qwen's; 1 Lanczos, Muse Glimmer's)
 
 
 def smart_resize(num_frames, height, width, temporal_factor, factor, min_pixels, max_pixels):
@@ -162,6 +163,69 @@ class VideoProcessor:
         return Plan(tuple(indices), (rw, rh), (len(indices) // t, rh // self.patch, rw // self.patch), times)
 
 
+class GlimmerVideoProcessor:
+    """Muse Glimmer's processor_config.json "video_processor", as vLLM's and SGLang's Muse Glimmer processors: frames
+    sampled at `fps` (2; at most num_frames, 600), an even count, each resized (Lanczos) to the patch grid closest to
+    its aspect ratio with at most max_video_frame_tokens (256) tokens of 56 x 56 pixels: the tower's output of a pair
+    is averaged over 2 x 2 patches (the vision config's video_compression_ratio 4) before the 2 x 2 fold. A pair's
+    time is that of its first frame. The server writes `<|vid_start|>`, per pair `Time: {t:.1f}s` and its tokens, then
+    `<|vid_frame_separator|>` (`<|vid_end|>` after the last)."""
+
+    def __init__(self, path):
+        d = pathlib.Path(path)
+        root = json.loads((d / "processor_config.json").read_text(encoding="utf-8"))
+        c = root["video_processor"]
+        self.patch, self.merge, self.temporal = c["patch_size"], c["merge_size"], c["temporal_patch_size"]
+        self.fps, self.max_frames = c.get("fps", 2.0), c.get("num_frames", 600)
+        self.frame_tokens = c.get("max_video_frame_tokens", 256)
+        ratio = c.get("video_compression_ratio", 1)
+        cfg = d / "config.json"
+        if cfg.is_file():  # (the model's own: SGLang and vLLM read the vision config's first)
+            ratio = json.loads(cfg.read_text(encoding="utf-8")).get("vision_config", {}).get("video_compression_ratio", ratio)
+        self.pool = math.isqrt(int(ratio))
+        if self.pool * self.pool != int(ratio):
+            raise ValueError(f"video_compression_ratio must be a square, got {ratio}")
+        if frames := os.environ.get("VIDEO_MAX_FRAMES"):
+            self.max_frames = _positive("VIDEO_MAX_FRAMES", frames)
+        rescale = c.get("rescale_factor", 1 / 255)
+        mean = [_f32(_f32(v) * _f32(1.0 / rescale)) for v in c.get("image_mean", [0.5] * 3)]
+        std = [_f32(_f32(v) * _f32(1.0 / rescale)) for v in c.get("image_std", [0.5] * 3)]
+        self.norm = tuple(mean + std)
+
+    @property
+    def max_tokens(self):
+        """The tokens of a video at most, its pairs' time stamps aside."""
+        return self.max_frames // self.temporal * self.frame_tokens
+
+    def plan(self, total, fps, width, height, frame_pixels=None, options=None):
+        """The Plan of a video (VideoProcessor.plan; options: "fps" or "num_frames", and "max_frames"). grid: (pairs,
+        patch rows, patch columns), multiples of merge * pool; the tokens of a pair are gh * gw / (merge * pool)^2."""
+        from imageproc import glimmer_size
+
+        o = options or {}
+        t = self.temporal
+        if "num_frames" in o:
+            n = o["num_frames"]
+        else:
+            n = int(total * o.get("fps", self.fps) / fps)
+        n = min(max(t, n), o.get("max_frames", self.max_frames), total)
+        n = max(t, n // t * t)
+        step = (total - 1) / (n - 1)
+        indices = [int(i * step) for i in range(n - 1)] + [total - 1]  # (torch.linspace(0, total - 1, n).long())
+        factor = self.patch * self.merge * self.pool
+        rh, rw = glimmer_size(height, width, factor, self.frame_tokens)
+        times = tuple(indices[k] / fps for k in range(0, n, t))
+        return Plan(tuple(indices), (rw, rh), (n // t, rh // self.patch, rw // self.patch), times, 1)
+
+
+def processor(path):
+    """The video processor of a model directory: Muse Glimmer's (processor_config.json) or Qwen's."""
+    f = pathlib.Path(path) / "processor_config.json"
+    if f.is_file() and json.loads(f.read_text(encoding="utf-8")).get("processor_class") == "MuseGlimmerProcessor":
+        return GlimmerVideoProcessor(path)
+    return VideoProcessor(path)
+
+
 MAX_FRAMES = 768  # (the most frames a request may ask for by default: the processor's own max_frames)
 MAX_REQUEST_PIXELS = 1 << 40  # (size.longest_edge of a request at most; IMAGE_TOKENS bounds the tokens)
 
@@ -220,7 +284,7 @@ def tail(plan, g):
     if g == 0:
         return plan
     t = len(plan.indices) // plan.grid[0]
-    return Plan(plan.indices[t * g:], plan.size, (plan.grid[0] - g, *plan.grid[1:]), plan.times[g:])
+    return Plan(plan.indices[t * g:], plan.size, (plan.grid[0] - g, *plan.grid[1:]), plan.times[g:], plan.resample)
 
 
 def frames(raw, plan, sessions=0):
@@ -234,8 +298,8 @@ def frames(raw, plan, sessions=0):
     frame = w * h * 3
     buf = ctypes.create_string_buffer(len(want) * frame)
     st = (ctypes.c_double * 5)()
-    _check(lib().q27_video_frames(raw, len(raw), (ctypes.c_int32 * len(want))(*want), len(want), w, h, sessions, buf, st),
-           "q27_video_frames")
+    _check(lib().q27_video_frames_resample(raw, len(raw), (ctypes.c_int32 * len(want))(*want), len(want), w, h, sessions,
+                                           plan.resample, buf, st), "q27_video_frames")
     shown = int(st[0])
     got = [i for i in want if i < shown]
     if not got:

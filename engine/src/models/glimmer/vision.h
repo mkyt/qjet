@@ -35,6 +35,7 @@ constexpr int kPosSide = 32;
 constexpr int kWindow = 32;  // window attention: 32 x 32 patches
 constexpr int kAdapter = 4096;
 constexpr int kOut = 6656;  // the language model's hidden size
+constexpr int kVideoPool = 2;  // a video's tower output: 2 x 2 patches averaged before the fold (video_compression_ratio 4)
 constexpr bool is_full(int i) { return i % 4 == 3 || i == kLayers - 1; }
 }  // namespace gv
 
@@ -75,10 +76,12 @@ struct VisionFrame {
   float mean[3] = {}, std[3] = {};
 };
 
-// Encodes n frames of one gh x gw grid (both even) in one pass: out [n][gh * gw / 4][6656] BF16 (device memory or a
-// UVA pointer to pinned host memory). Synchronous with respect to the frames' host memory.
+// Encodes n frames of one gh x gw patch grid (multiples of 2 * pool) in one pass: out [n][gh * gw / (4 pool^2)][6656]
+// BF16 (device memory or a UVA pointer to pinned host memory). pool 2 (a video's pairs of frames): ln_post's rows
+// averaged over 2 x 2 patches (in FP32, rounded to BF16) before the fold, as SGLang's and vLLM's _pool_video_features.
+// Synchronous with respect to the frames' host memory.
 void vision_encode(const VisionWeights& w, const VisionFrame* frames, int n, int gh, int gw, bf16* out, void* ws,
-                   size_t ws_bytes, cudaStream_t s);
+                   size_t ws_bytes, cudaStream_t s, int pool = 1);
 
 // x[t] = float(table[rows[t]]) for the rows t < T with rows[t] >= 0 (the image rows of a prompt chunk; x [T][6656]).
 void put_image_rows(float* x, const int32_t* rows, int T, const bf16* table, cudaStream_t s);
