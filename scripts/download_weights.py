@@ -68,6 +68,20 @@ from qwen27b import ggufmeta, paths  # noqa: E402
 HF = "https://huggingface.co"
 CHUNK = 8 << 20
 RETRIES = 8  # per file, on network errors (each resumes from the .incomplete file), 5 s doubling up to 2 min apart
+JSON = False  # --json: one JSON object per line (the configurator reads them), instead of text
+
+
+def say(text, event="note", **fields):
+    """A line of the output: the text, or with --json an object {"event": ..., "text": ..., fields}."""
+    print(json.dumps({"event": event, "text": text, **fields}) if JSON else text, flush=True)
+
+
+def fail(text):
+    """Stop with an error: the text on stderr and exit code 1, or with --json an "error" event and exit code 1."""
+    if JSON:
+        say(text, "error")
+        sys.exit(1)
+    sys.exit(text)
 VARIANT_PINS = {"gdnfp4": [paths.GDNFP4], "nvidia": [paths.TARGET], "quasar": [paths.QUASAR, paths.TARGET]}
 # What the server reads besides the weights (frontend/tokenizer.py, launch.py); a chat template in
 # chat_template.jinja or tokenizer_config.json.
@@ -182,10 +196,11 @@ class Progress:
         with self.lock:
             self.done += n
             now = time.time()
-            if now - self.last >= 5:
+            if now - self.last >= (1 if JSON else 5):
                 self.last = now
                 rate = self.done / max(now - self.t0, 1e-6) / 1e6
-                print(f"  {self.done / 1e9:.1f} / {self.total / 1e9:.1f} GB ({rate:.0f} MB/s)", flush=True)
+                say(f"  {self.done / 1e9:.1f} / {self.total / 1e9:.1f} GB ({rate:.0f} MB/s)", "progress", done=self.done,
+                    total=self.total, rate=rate * 1e6)
 
 
 def fetch(repo, rev, path, size, sha, dst, progress):
@@ -225,7 +240,7 @@ def fetch_retrying(repo, rev, path, size, sha, dst, progress):
             if attempt == RETRIES:
                 raise
             wait = min(120, 5 << attempt)
-            print(f"  {path}: {e}; retrying in {wait} s", flush=True)
+            say(f"  {path}: {e}; retrying in {wait} s", "retry")
             time.sleep(wait)
 
 
@@ -325,7 +340,11 @@ def main():
                     help="move a branch (main) already downloaded to its newest commit; without it the commit "
                          "downloaded before stays, so a start never downloads again when the repository changes")
     ap.add_argument("--fix-links", action="store_true", help="on Windows: the model's LX symlinks as hard links to their blobs")
+    ap.add_argument("--json", action="store_true", help="one JSON object per line: events repo, plan, start, progress, "
+                    "retry, note, done, error (the configurator)")
     args = ap.parse_args()
+    global JSON
+    JSON = args.json
 
     if args.fix_links:
         print(json.dumps(fix_links()))
@@ -364,18 +383,18 @@ def main():
             add((spec[1], spec[2] or "main", "gguf-main" if main else "gguf", spec[3]))
         elif spec:  # (a local .gguf file)
             if not spec[1].is_file():
-                sys.exit(f"{opt}: {w}: no such file")
+                fail(f"{opt}: {w}: no such file")
             try:
                 needs(ggufmeta.model_type(ggufmeta.header(spec[1])[0]), main)
             except (OSError, ValueError, KeyError) as e:
-                sys.exit(f"{opt}: {w}: {e}")
+                fail(f"{opt}: {w}: {e}")
         elif repo := paths.hf_repo(w):
             add((repo[0], repo[1] or "main", "check-main" if main else "check", None))
         else:
-            sys.exit(f"{opt}: a weight variant ({', '.join(VARIANT_PINS)}), ORG/NAME[@REVISION] or ORG/NAME[@REVISION]:QUANT, "
+            fail(f"{opt}: a weight variant ({', '.join(VARIANT_PINS)}), ORG/NAME[@REVISION] or ORG/NAME[@REVISION]:QUANT, "
                      f"not {w!r}")
 
-    todo, total = [], 0
+    todo, total, planned = [], 0, 0
     for repo, rev, check, only in pins:  # (needs() adds to pins while this runs)
         main = bool(check) and check.endswith("-main")
         check = check and check.removesuffix("-main")
@@ -391,8 +410,8 @@ def main():
             try:
                 snap = paths.repo_snapshot(repo, rev)
             except FileNotFoundError:
-                sys.exit(f"{repo}: cannot reach {HF} ({e})")
-            print(f"{repo}: cannot reach {HF} ({e}); using {snap}", flush=True)
+                fail(f"{repo}: cannot reach {HF} ({e})")
+            say(f"{repo}: cannot reach {HF} ({e}); using {snap}", "offline", repo=repo)
             continue
         names = [p for p, _, _ in listing]
         snap = base / "snapshots" / commit
@@ -406,7 +425,7 @@ def main():
                 only = ggufmeta.pick(names, only)
                 kv, tensors = gguf_header(repo, commit, only, snap / only)
             except (OSError, ValueError, KeyError, struct.error) as e:
-                sys.exit(f"{repo}@{commit[:7]}: {e}")
+                fail(f"{repo}@{commit[:7]}: {e}")
             model = ggufmeta.model_type(kv)
             wanted = ggufmeta.parts(only)
             pinned_mtp = mtp and model == "qwen4_moe" and repo == paths.QWEN4_MTP[0]
@@ -416,7 +435,7 @@ def main():
             needs(model, main)
             missing_names = [p for p in wanted if p not in names]
             if missing_names:
-                sys.exit(f"{repo}@{commit[:7]}: {', '.join(missing_names)} not in the repository")
+                fail(f"{repo}@{commit[:7]}: {', '.join(missing_names)} not in the repository")
             listing = [f for f in listing if f[0] in wanted]
             if not args.no_check:
                 why = check_gguf(kv, tensors)
@@ -424,53 +443,59 @@ def main():
                     table = wanted[1]
                     why = ggufmeta.check_table(gguf_header(repo, commit, table, snap / table)[1])
                 if why:
-                    sys.exit(f"{repo}@{commit[:7]}/{only} cannot be served: {why}")
+                    fail(f"{repo}@{commit[:7]}/{only} cannot be served: {why}")
                 gguf_ok = True
         missing = [(p, s, h) for p, s, h in listing if not ((snap / p).is_file() and (snap / p).stat().st_size == s)]
         links = [p for p, _, _ in missing if os.path.lexists(snap / p) and not (snap / p).exists()]
         if links and os.name == "nt":  # (huggingface_hub under WSL: links Windows cannot follow; the files are there)
-            sys.exit(f"{repo}@{commit[:7]}: {', '.join(links)} are links Windows cannot read; "
+            fail(f"{repo}@{commit[:7]}: {', '.join(links)} are links Windows cannot read; "
                      "scripts/download_weights.py --fix-links makes them readable without downloading them again")
         if gguf_ok and missing:
-            print(f"{repo}@{commit[:7]}/{only}: the server takes it ({ggufmeta.MODEL_NAMES.get(model, model)})", flush=True)
+            say(f"{repo}@{commit[:7]}/{only}: the server takes it ({ggufmeta.MODEL_NAMES.get(model, model)})", "check", repo=repo, ok=True, model=model)
         elif check == "check" and missing and not args.no_check:
             why = check_remote(repo, commit, listing)
             if why and not why.startswith("skipped"):
-                sys.exit(f"{repo}@{commit[:7]} cannot be served: {why}")
-            print(f"{repo}@{commit[:7]}: " + (why or "the engine accepts it"), flush=True)
+                fail(f"{repo}@{commit[:7]} cannot be served: {why}")
+            say(f"{repo}@{commit[:7]}: " + (why or "the engine accepts it"), "check", repo=repo, ok=True)
+        need = sum(s - ((snap / (p + ".incomplete")).stat().st_size if (snap / (p + ".incomplete")).exists() else 0)
+                   for p, s, _ in missing)
+        say(f"{repo}@{commit[:7]}: {len(missing)} of {len(listing)} files to download ({need / 1e9:.2f} GB)", "repo", repo=repo,
+            commit=commit, main=main, files=[[p, s] for p, s, _ in missing], bytes=need,
+            size=sum(s for _, s, _ in listing))
         if args.dry_run:
-            print(f"{repo}@{commit[:7]}: would download {len(missing)} files ({sum(s for _, s, _ in missing) / 1e9:.2f} GB): "
-                  + ", ".join(p for p, _, _ in missing), flush=True)
+            planned += need
+            say(f"{repo}@{commit[:7]}: would download " + (", ".join(p for p, _, _ in missing) or "nothing"), "would")
             continue
         if rev != commit:  # (the branch or tag, for paths.repo_snapshot)
             (base / "refs").mkdir(parents=True, exist_ok=True)
             (base / "refs" / rev).write_text(commit, encoding="utf-8")
-        print(f"{repo}@{commit[:7]}: {len(missing)} files to download -> {snap}", flush=True)
+        say(f"{repo}@{commit[:7]}: {len(missing)} files to download -> {snap}")
         for p, s, h in missing:
             (snap / p).parent.mkdir(parents=True, exist_ok=True)
             todo.append((repo, commit, p, s, h, snap / p))
             part = snap / (p + ".incomplete")
             total += s - (part.stat().st_size if part.exists() else 0)
-    if args.dry_run:
-        print("dry run: nothing downloaded")
-        return
-    if not todo:
-        print("all checkpoints are present")
-        return
     place = paths.HF_HUB.absolute()
     while not place.exists():  # (the first start: the drive it will be on)
         place = place.parent
     free = shutil.disk_usage(place).free
+    if args.dry_run:
+        say(f"dry run: nothing downloaded ({planned / 1e9:.1f} GB to download, {free / 1e9:.1f} GB free)", "plan",
+            bytes=planned, free=free)
+        return
+    if not todo:
+        say("all checkpoints are present", "done", bytes=0)
+        return
     if free < total + (1 << 30):
-        sys.exit(f"not enough disk space: {total / 1e9:.1f} GB to download, {free / 1e9:.1f} GB free")
-    print(f"downloading {total / 1e9:.1f} GB", flush=True)
+        fail(f"not enough disk space: {total / 1e9:.1f} GB to download, {free / 1e9:.1f} GB free")
+    say(f"downloading {total / 1e9:.1f} GB", "start", bytes=total, free=free)
     progress = Progress(total)
     with cf.ThreadPoolExecutor(args.jobs) as ex:
         futures = [ex.submit(fetch_retrying, *t, progress) for t in todo]
         errors = [f.exception() for f in futures if f.exception()]
     if errors:
-        sys.exit("download failed: " + "; ".join(map(str, errors)))
-    print(f"done in {time.time() - progress.t0:.0f} s", flush=True)
+        fail("download failed: " + "; ".join(map(str, errors)))
+    say(f"done in {time.time() - progress.t0:.0f} s", "done", bytes=total, seconds=time.time() - progress.t0)
 
 
 if __name__ == "__main__":

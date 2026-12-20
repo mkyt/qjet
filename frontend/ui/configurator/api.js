@@ -1,0 +1,36 @@
+// The configurator's HTTP API (frontend/configurator.py). Every request carries the token the page was opened with
+// (in the URL after "#t="), so no other page in the browser can use the API.
+
+export const TOKEN = (location.hash.match(/[#&]t=([^&]+)/) || [])[1] || "";
+
+async function call(path, body) {
+  const r = await fetch(path, {
+    method: body === undefined ? "GET" : "POST",
+    headers: {"X-QJet-Token": TOKEN, "Content-Type": "application/json"},
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  const data = await r.json().catch(() => ({error: `HTTP ${r.status}`}));
+  if (!r.ok) throw new Error(data.error || `HTTP ${r.status}`);
+  return data;
+}
+
+const q = params => new URLSearchParams(Object.entries(params).filter(([, v]) => v != null && v !== "")).toString();
+
+// GET
+export const state = () => call("/api/state");
+export const folders = path => call("/api/folders?" + q({path}));
+export const models = folder => call("/api/models?" + q({folder}));
+export const settings = profile => call("/api/settings?" + q({profile}));
+export const downloads = () => call("/api/downloads").then(r => r.downloads);
+export const addresses = () => call("/api/addresses").then(r => r.addresses);
+export const search = (base, text) => call("/api/search?" + q({base, q: text}));
+
+// POST. `values` are a preset's settings by key ({"engine.max_tokens": 131072}); null means "the default".
+export const plan = (profile, values, folder) => call("/api/plan", {profile, values, folder});
+export const files = (profile, values, folder) => call("/api/files", {profile, values, folder});
+export const check = (weights, folder) => call("/api/check", {weights, folder});
+export const download = (label, profile, values, folder) => call("/api/download", {label, profile, values, folder}).then(r => r.id);
+export const stopDownload = id => call("/api/download/stop", {id});
+export const save = request => call("/api/save", request);
+export const port = (host, number) => call("/api/port", {host, port: number}).then(r => r.state);
+export const newKey = () => call("/api/key", {}).then(r => r.key);

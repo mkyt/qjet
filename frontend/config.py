@@ -171,6 +171,8 @@ SCHEMA = [
       "(Docker: ./hf, a symlink moves it)", auto="the Hugging Face default; Windows package: huggingface in its folder"),
     S("server.trusted_origins", "TRUSTED_ORIGINS", "list", None, "server", "Web origins whose pages may POST from a "
       "browser, besides the server's own (`*`: any)"),
+    S("server.api_key", "QJET_API_KEY", "str", None, "now", "API key every request but /health must send (`Authorization: "
+      "Bearer KEY` or `x-api-key: KEY`); unset: no key"),
     S("server.engine_autostart", "ENGINE_AUTOSTART", "bool", True, "server", "Load the engine at the start (false: at "
       "the first request, or from /ui)", auto="true; the tray app: false"),
     S("server.idle_unload_s", "ENGINE_IDLE_UNLOAD_S", "float", 0.0, "now", "Seconds without a request after which the "
@@ -497,8 +499,8 @@ class Config:
             if s.env and s.key != "profile" and (text := self.env_value(s.env)) is not None:
                 envset[s.key] = text
                 if sources.get(s.key, "default") not in ("default", "package") and s.from_env(text) != values[s.key]:
-                    shadowed.append(f"{s.key}: {s.env}={text} of the environment over {toml_value(values[s.key])} of "
-                                    f"the {sources[s.key]}")
+                    shadowed.append(f"{s.key}: {s.env}={masked(s.key, text)} of the environment over "
+                                    f"{masked(s.key, toml_value(values[s.key]))} of the {sources[s.key]}")
                 values[s.key], sources[s.key] = s.from_env(text), "environment"
         home = values.get("server.hf_home")
         if home and sources["server.hf_home"] != "environment" and not os.path.isabs(os.path.expanduser(home)):
@@ -516,6 +518,16 @@ class Config:
                                                        "global" if self.user.get("profile") else
                                                        "package" if name else "default")
         return Resolved(name, fam, values, sources, raw, envset, notes)
+
+
+SECRET_KEYS = ("server.api_key",)
+
+
+def masked(key, value):
+    """A secret setting's value as shown (its last 4 characters), any other as it is."""
+    if key in SECRET_KEYS and value:
+        return "..." + str(value)[-4:]
+    return value
 
 
 class Resolved:
@@ -546,8 +558,8 @@ class Resolved:
 
     def as_json(self):
         return {"profile": self.profile, "family": self.family, "notes": self.notes,
-                "settings": [{"key": s.key, "value": self.values[s.key], "source": self.sources[s.key], "env": s.env,
-                              "apply": s.apply} for s in SCHEMA],
+                "settings": [{"key": s.key, "value": masked(s.key, self.values[s.key]), "source": self.sources[s.key],
+                              "env": s.env, "apply": s.apply} for s in SCHEMA],
                 "env": self.raw_env}
 
 
@@ -837,7 +849,7 @@ def vars_answer(cfg, profile=None):
         if s.env:
             src = r.sources[s.key]
             value = r.values[s.key] if s.key != "profile" else r.profile
-            out[s.env] = {"value": s.to_env(value), "source": src, "global": is_global(s),
+            out[s.env] = {"value": masked(s.key, s.to_env(value)), "source": src, "global": is_global(s),
                           "in_file": src == "global" or src.startswith("profile ")}
     return {"file": str(cfg.path), "profile": r.profile, "chosen": cfg.profile_name(), "family": r.family,
             "notes": r.notes, "profiles": cfg.profiles(), "vars": out}

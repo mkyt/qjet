@@ -1,0 +1,140 @@
+"""The configurator's server (configurator.py): writing the settings as the page asks, the guard against a change made
+by hand meanwhile, the token and the origin, and what a folder of weights holds."""
+
+import http.server
+import json
+import pathlib
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "frontend"))
+sys.path.insert(0, str(ROOT / "reference"))
+
+import config  # noqa: E402
+import configurator  # noqa: E402
+
+
+def test_first_run_writes_the_file(tmp_path):
+    path = tmp_path / "qjet.toml"
+    out = configurator.save(path, {"profile": "qwen4-35b", "server": {"host": "0.0.0.0", "port": 8001,
+                                                                      "hf_home": str(tmp_path / "hf"), "api_key": "k-1"}})
+    cfg = config.Config(environ={}, path=path)
+    r = cfg.resolve()
+    assert r.profile == "qwen4-35b" and r["server.port"] == 8001 and r["server.api_key"] == "k-1"
+    assert out["effect"] == "server" and out["profile"] == "qwen4-35b"
+
+
+def test_a_shipped_preset_is_copied(tmp_path):
+    path = tmp_path / "qjet.toml"
+    out = configurator.save(path, {"profile": "qwen4-35b", "values": {"engine.max_tokens": 131072},
+                                   "save_as": "qwen4-35b-mine"})
+    assert out["profile"] == "qwen4-35b-mine" and out["effect"] == "engine"
+    cfg = config.Config(environ={}, path=path)
+    assert cfg.profile_name() == "qwen4-35b-mine" and cfg.resolve()["engine.max_tokens"] == 131072
+    # (then the user's own preset is changed in place)
+    configurator.save(path, {"profile": "qwen4-35b-mine", "values": {"engine.max_seqs": 2}})
+    assert config.Config(environ={}, path=path).resolve()["engine.max_seqs"] == 2
+
+
+def test_a_change_by_hand_is_not_overwritten(tmp_path):
+    path = tmp_path / "qjet.toml"
+    configurator.save(path, {"profile": "qwen3.8-27b"})
+    base = configurator.files_hash(path, "qwen3.8-27b")
+    path.write_text(path.read_text() + "\n[server]\nport = 8002\n")
+    with pytest.raises(config.ConfigError, match="changed since"):
+        configurator.save(path, {"profile": "qwen3.8-27b", "server": {"port": 8003}, "base": base})
+    assert config.Config(environ={}, path=path).resolve()["server.port"] == 8002
+
+
+def test_bad_values_write_nothing(tmp_path):
+    path = tmp_path / "qjet.toml"
+    with pytest.raises(config.ConfigError):
+        configurator.save(path, {"profile": "qwen3.8-27b", "values": {"engine.max_seqs": 99}})
+    assert not (tmp_path / "profiles").exists()
+
+
+def test_settings_env(tmp_path):
+    env = configurator.settings_env(tmp_path / "q.toml", "qwen4-35b", {"model.drafter": "mtp:3", "model.vision": "off",
+                                                                     "server.port": 1}, tmp_path / "hf")
+    assert env["QJET_PROFILE"] == "qwen4-35b" and env["QWEN4_SPEC"] == "mtp:3" and env["VISION"] == "off"
+    assert env["HF_HOME"] == str(tmp_path / "hf") and "PORT" not in env or env.get("PORT") != "1"
+
+
+def test_effect():
+    assert configurator.effect(["request_defaults.temperature"]) == "now"
+    assert configurator.effect(["engine.kv_dtype", "server.idle_unload_s"]) == "engine"
+    assert configurator.effect(["server.port", "engine.kv_dtype"]) == "server"
+
+
+def test_scan_an_empty_folder(tmp_path):
+    out = configurator.scan(tmp_path / "nothing")
+    assert out["exists"] is False and out["models"] == [] and out["free"] is not None
+
+
+def test_token_and_origin(tmp_path):
+    app = configurator.App(tmp_path / "qjet.toml")
+    configurator.Handler.app = app
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), configurator.Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        def call(path, token=None, origin=None, body=None):
+            req = urllib.request.Request(base + path, data=json.dumps(body).encode() if body is not None else None)
+            if token:
+                req.add_header("X-QJet-Token", token)
+            if origin:
+                req.add_header("Origin", origin)
+            try:
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    return r.status, r.read()
+            except urllib.error.HTTPError as e:
+                return e.code, e.read()
+
+        assert call("/")[0] == 200  # (the page itself has no secrets)
+        assert call("/api/key", body={})[0] == 403
+        assert call("/api/key", token="wrong", body={})[0] == 403
+        assert call("/api/key", token=app.token, origin="http://evil.example", body={})[0] == 403
+        code, data = call("/api/key", token=app.token, origin=base, body={})
+        assert code == 200 and json.loads(data)["key"].startswith("qjet-")
+        code, data = call("/api/state", token=app.token)
+        assert code == 200 and json.loads(data)["first_run"] is True
+    finally:
+        srv.shutdown()
+
+
+def test_page_files():
+    """Every file the page loads is shipped (imports and links resolve inside UI_DIR), nothing comes from the web,
+    and only the page's files are served."""
+    ui = configurator.UI_DIR
+    index = (ui / "index.html").read_text()
+    wanted = [(ui, ref) for ref in re.findall(r'(?:src|href)="([^"]+)"', index)]
+    for js in ui.rglob("*.js"):
+        text = js.read_text()
+        # (import statements: the vendored files are minified, so "import" need not start a line there)
+        wanted += [(js.parent, ref) for ref in re.findall(r'(?:^|;)\s*import\b[^;"\']*?(?:from\s*)?["\']([^"\']+)["\']', text, re.M)]
+        assert "import(" not in text.replace("importNode(", ""), js  # (no dynamic imports to check)
+    assert len(wanted) > 20
+    for base, ref in wanted:
+        assert not ref.startswith(("http:", "https:", "//")), ref
+        target = (base / ref).resolve()
+        assert target.is_file() and target.is_relative_to(ui), f"{base}: {ref}"
+    assert configurator.ui_file("/") == (ui / "index.html").resolve()
+    assert configurator.ui_file("/views/setup.js") is not None
+    for bad in ("/../configurator.py", "/%2e%2e/configurator.py", "/vendor/lit-html/LICENSE", "/missing.js", "/views"):
+        assert configurator.ui_file(bad) is None, bad
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="node is not installed")
+def test_page_logic():
+    """The page's settings logic (frontend/ui/configurator/logic.js): configurator_logic.test.mjs with node."""
+    test = pathlib.Path(__file__).with_name("configurator_logic.test.mjs")
+    r = subprocess.run(["node", "--test", str(test)], capture_output=True, text=True, timeout=60)
+    assert r.returncode == 0, r.stdout + r.stderr

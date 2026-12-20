@@ -1,0 +1,26 @@
+# Muse Glimmer 1.5 30B: what the configurator shows of the model (frontend/catalog.py).
+family = "muse_glimmer"
+name = "Muse Glimmer 1.5 30B"
+summary = ["1M context in VRAM", "8 requests at once, images and video", "Fastest long prompts"]
+base_repos = ["meta-models/Muse-Glimmer-1.5-30B"]
+default_profile = "muse-glimmer-30b"
+max_tokens = 1048576
+max_seqs = [1, 8]
+kv_dtypes = ["fp8", "nvfp4", "bf16"]
+specs = ["dflash2", "none"]
+host_ram = false
+quality_mode = false
+
+[files]
+dflash2 = 1.9
+
+[[checkpoints]]
+weights = "glimmer"
+label = "NVFP4 (meta-models)"
+repo = "meta-models/Muse-Glimmer-1.5-30B-NVFP4"
+format = "nvfp4"
+size_gb = 17.4
+decode = "339 / 591 / 231 tok/s (code / JSON / prose)"
+measured = true
+default = true
+profile = "muse-glimmer-30b"

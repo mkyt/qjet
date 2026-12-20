@@ -1,0 +1,50 @@
+"""The configurator's catalog (catalog.py): every setting has a way to be shown, and the models' files agree with the
+schema, the shipped profiles and the code's limits."""
+
+import pathlib
+import sys
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "frontend"))
+sys.path.insert(0, str(ROOT / "reference"))
+
+import catalog  # noqa: E402
+import config  # noqa: E402
+import launch  # noqa: E402
+
+
+def test_every_setting_has_ui():
+    assert set(catalog.UI) == set(config.BY_KEY)
+    for key in catalog.UI:
+        ui = catalog.setting_ui(key)
+        assert ui["group"] in catalog.GROUPS and ui["level"] in catalog.LEVELS, key
+        for other in (ui["requires"] or {}):
+            assert other in config.BY_KEY, (key, other)
+
+
+def test_models_match_the_code():
+    models = catalog.models()
+    assert list(models) == list(config.FAMILIES)
+    caps = {"qwen3_5": (launch.MAX_CONTEXT, launch.MAX_SEQS), "qwen4_moe": (launch.QWEN4_MAX_CONTEXT, launch.QWEN4_MAX_SEQS),
+            "muse_glimmer": (launch.QWEN4_MAX_CONTEXT, launch.MAX_SEQS)}
+    shipped = {p.stem for p in config.PROFILE_DIR.glob("*.toml")}
+    for fam, m in models.items():
+        assert (m["max_tokens"], m["max_seqs"][1]) == caps[fam], fam
+        assert set(m["kv_dtypes"]) <= set(config.KV_DTYPES), fam
+        assert set(m["specs"]) <= set(config.BY_KEY["model.spec"].choices), fam
+        assert m["default_profile"] in shipped, fam
+        assert config.FAMILY_NAMES[fam] == m["name"]
+        defaults = [c for c in m["checkpoints"] if c.get("default")]
+        assert len(defaults) == 1, fam
+        for c in m["checkpoints"]:
+            assert c.get("profile") is None or c["profile"] in shipped, c
+            assert c["format"] in ("nvfp4", "gguf"), c
+        assert sum(1 for x in models.values() if x.get("recommended")) == 1
+
+
+def test_schema_json_for_a_model():
+    rows = {r["key"]: r for r in catalog.schema_json("qwen4_moe")}
+    assert "engine.kv_ram_gib" in rows and "engine.act_a4x2" not in rows
+    assert rows["engine.max_seqs"]["default"] == 4 and rows["engine.max_seqs"]["level"] == "basic"
+    rows = {r["key"]: r for r in catalog.schema_json("qwen3_5")}
+    assert "engine.kv_ram_gib" not in rows and rows["engine.act_a4x2"]["group"] == "quality"

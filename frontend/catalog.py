@@ -1,0 +1,128 @@
+"""What the configurator knows of the models and the settings: a file per model in frontend/models/ (its limits, the
+choices it takes, the checkpoints known to work, with what was measured) and, for every setting of config.SCHEMA, how a
+screen shows it (UI). Screens are built from these, not written per model: a new model is a file here and its rows in
+the schema. The tests check both against the code (test_catalog.py).
+
+A model's file:
+  family, name, summary (lines for its card), base_repos (Hugging Face repositories its derivatives name as their base
+  model), default_profile (the shipped profile a choice of the model starts from), recommended, max_tokens,
+  vram_max_tokens (the longest context without host RAM, when lower), max_seqs = [low, high], kv_dtypes, specs,
+  drafters (model.drafter values), host_ram (whether host RAM can take KV or weights), quality_mode (engine.act_a4x2),
+  [files] (GB another choice downloads: dspine, dflash2, mtp, mmproj) and [[checkpoints]]: weights (the WEIGHTS value),
+  label, repo, format (nvfp4, gguf), size_gb, quality, decode, measured (QJet measured it), default, profile.
+"""
+
+import pathlib
+import tomllib
+
+import config
+
+MODELS_DIR = pathlib.Path(__file__).resolve().parent / "models"
+
+# How a screen shows each setting: label, group, level (basic: the first screen; advanced: a model's settings; dev:
+# only in the list of all settings), unit, and requires (the setting means something only when another has a value:
+# {key: value} or {key: "!value"}, "!" for "not", ">0" for a positive number).
+UI = {
+    "profile": ("Preset", "model", "basic", None, None),
+    "server.host": ("Address to listen on", "server", "basic", None, None),
+    "server.port": ("Port", "server", "basic", None, None),
+    "server.hf_home": ("Models folder", "server", "basic", None, None),
+    "server.api_key": ("API key", "server", "basic", None, None),
+    "server.trusted_origins": ("Trusted web origins", "server", "dev", None, None),
+    "server.engine_autostart": ("Load the model at the start", "server", "advanced", None, None),
+    "server.idle_unload_s": ("Free the VRAM after idle", "server", "basic", "s", None),
+    "server.stats_sample_s": ("GPU sampling interval", "server", "dev", "s", None),
+    "server.api_dump_dir": ("Write requests to a folder", "server", "dev", None, None),
+    "server.wddm_margin_gib": ("VRAM kept for the display", "server", "advanced", "GiB", None),
+    "server.ram_reserve_gib": ("Host RAM kept free", "server", "advanced", "GiB", None),
+    "server.load_threads": ("Threads reading the weights", "server", "dev", None, None),
+    "server.open_ui": ("Open the stats page at the start", "server", "dev", None, None),
+    "model.weights": ("Weights", "model", "basic", None, None),
+    "model.spec": ("Speculative decoding", "speculative", "advanced", None, None),
+    "model.drafter": ("Drafter", "speculative", "advanced", None, None),
+    "model.vision": ("Images and video", "multimodal", "basic", None, None),
+    "model.mmproj": ("Vision tower file (GGUF)", "multimodal", "dev", None, None),
+    "model.served_model_name": ("Model name in the API", "model", "advanced", None, None),
+    "engine.kv_dtype": ("KV cache type", "memory", "advanced", None, None),
+    "engine.max_tokens": ("Context per request", "memory", "basic", "tokens", None),
+    "engine.max_tokens_fit": ("Lower the context to what fits", "memory", "dev", None, None),
+    "engine.max_seqs": ("Requests at once", "memory", "basic", None, None),
+    "engine.vram_budget_gib": ("VRAM budget", "memory", "advanced", "GiB", None),
+    "engine.min_kv_tokens": ("Smallest KV pool to start", "memory", "advanced", "tokens", None),
+    "engine.kv_pool_tokens": ("KV pool size", "memory", "dev", "tokens", None),
+    "engine.prefill_chunk": ("Prefill chunk", "memory", "dev", "tokens", None),
+    "engine.state_host_cache": ("Prefix cache in host RAM", "memory", "advanced", "GiB", None),
+    "engine.checkpoint_interval": ("Prefix cache checkpoint interval", "memory", "dev", "tokens", None),
+    "engine.act_a4x2": ("Quality mode", "quality", "advanced", None, None),
+    "engine.deterministic": ("Bit-identical output", "quality", "advanced", None, None),
+    "engine.image_max_pixels": ("Largest image", "multimodal", "advanced", "pixels", {"model.vision": "!off"}),
+    "engine.image_tokens": ("Image table rows", "multimodal", "dev", "tokens", {"model.vision": "!off"}),
+    "engine.video_max_tokens": ("Tokens of a video at most", "multimodal", "advanced", "tokens", {"model.vision": "!off"}),
+    "engine.video_max_frames": ("Frames of a video at most", "multimodal", "advanced", None, {"model.vision": "!off"}),
+    "engine.idx_dtype": ("Sparse attention index keys", "memory", "advanced", None, None),
+    "engine.ple_io": ("n-gram table read from", "memory", "advanced", None, None),
+    "engine.experts_ram_gib": ("Experts in host RAM", "offload", "advanced", "GiB", None),
+    "engine.experts_adapt": ("Move experts as the routing changes", "offload", "dev", None, {"engine.experts_ram_gib": ">0"}),
+    "engine.experts_stage": ("Expert staging threshold", "offload", "dev", None, {"engine.experts_ram_gib": ">0"}),
+    "engine.experts_lend_gib": ("VRAM experts the KV may borrow", "offload", "advanced", "GiB", None),
+    "engine.kv_ram_gib": ("KV cache in host RAM", "offload", "advanced", "GiB", None),
+    "engine.kv_stage_mib": ("Prefill staging range", "offload", "dev", "MiB", {"engine.kv_ram_gib": ">0"}),
+    "engine.ckpt_kv_ram_gib": ("Prefix cache KV in host RAM", "offload", "advanced", "GiB", None),
+    "scheduler.admit_kv": ("Start a request only when its KV fits", "scheduler", "advanced", None, None),
+    "scheduler.kv_reserve_tokens": ("Output tokens kept free per request", "scheduler", "advanced", "tokens", None),
+    "scheduler.min_seq_tps": ("Slowest speed per request", "scheduler", "advanced", "tok/s", None),
+    "scheduler.decode_share": ("Decoding during a long prefill", "scheduler", "dev", None, None),
+    "scheduler.sched_quantum_ms": ("Decode turn", "scheduler", "dev", "ms", None),
+    "scheduler.batch_decode": ("Batched decoding", "scheduler", "dev", None, None),
+    "request_defaults.temperature": ("Temperature", "sampling", "advanced", None, None),
+    "request_defaults.top_p": ("top_p", "sampling", "advanced", None, None),
+    "request_defaults.top_k": ("top_k", "sampling", "advanced", None, None),
+    "request_defaults.min_p": ("min_p", "sampling", "advanced", None, None),
+    "request_defaults.presence_penalty": ("Presence penalty", "sampling", "advanced", None, None),
+    "request_defaults.frequency_penalty": ("Frequency penalty", "sampling", "advanced", None, None),
+    "request_defaults.max_tokens": ("Output tokens by default", "sampling", "advanced", "tokens", None),
+    "request_defaults.reasoning_effort": ("Reasoning by default", "sampling", "advanced", None, None),
+    "request_defaults.chat_template_kwargs": ("Chat template options", "sampling", "dev", None, None),
+}
+GROUPS = ("server", "model", "memory", "offload", "speculative", "multimodal", "quality", "scheduler", "sampling")
+LEVELS = ("basic", "advanced", "dev")
+
+
+def models():
+    """{family: the model's file as a dict}, in the order of config.FAMILIES."""
+    out = {}
+    for path in sorted(MODELS_DIR.glob("*.toml")):
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+        out[data["family"]] = data
+    return {f: out[f] for f in config.FAMILIES if f in out} | {f: d for f, d in out.items() if f not in config.FAMILIES}
+
+
+def known_checkpoints():
+    """{weights: (family, checkpoint)} of every model's checkpoints known to work."""
+    return {c["weights"]: (fam, c) for fam, m in models().items() for c in m.get("checkpoints", [])}
+
+
+def setting_ui(key):
+    """How a screen shows a setting: {label, group, level, unit, requires}."""
+    label, group, level, unit, requires = UI[key]
+    return {"label": label, "group": group, "level": level, "unit": unit, "requires": requires}
+
+
+def applies(key, family):
+    """Whether a setting means something for a model (config.Setting.family: one family or all)."""
+    s = config.BY_KEY[key]
+    return s.family in (None, family)
+
+
+def schema_json(family=None):
+    """The settings as the configurator's page builds its rows from: the schema's facts and the UI's, only those of
+    `family` when given."""
+    rows = []
+    for s in config.SCHEMA:
+        if family and not applies(s.key, family):
+            continue
+        rows.append({"key": s.key, "env": s.env, "kind": s.kind, "choices": list(s.choices) if s.choices else None,
+                     "lo": s.lo, "hi": s.hi, "apply": s.apply, "family": s.family, "global": config.is_global(s),
+                     "default": s.default_for(family) if family else s.default, "doc": s.doc, **setting_ui(s.key)})
+    return rows

@@ -1,0 +1,71 @@
+# Qwen3.8-27B: what the configurator shows of the model (frontend/catalog.py). The engine's limits stay in the code;
+# the tests check that these agree with them.
+family = "qwen3_5"
+name = "Qwen3.8-27B"
+summary = ["Coding agents, tools, images, video", "262K context, 8 requests at once"]
+base_repos = ["Qwen/Qwen3.8-27B"]      # Hugging Face's model tree: derivatives are found from these
+default_profile = "qwen3.8-27b"
+recommended = true
+max_tokens = 262144
+max_seqs = [1, 8]
+kv_dtypes = ["nvfp4", "fp8k_nvfp4v", "fp8", "bf16"]
+specs = ["dspine", "dflash2", "none"]
+host_ram = false                       # no KV or weights in host RAM (besides the prefix cache and the vision tower)
+quality_mode = true                    # engine.act_a4x2
+
+[files]                                # what else a choice downloads (GB)
+dspine = 4.1
+mmproj = 0.9                           # GGUF weights only (an NVFP4 checkpoint has its vision tower)
+
+[[checkpoints]]
+weights = "gdnfp4"
+label = "NVFP4 (gdnfp4)"
+repo = "juzbox/Qwen3.8-27B-NVFP4-GDN"
+format = "nvfp4"
+size_gb = 19.5
+quality = "golden KL 0.043 to BF16"
+decode = "407 / 742 / 250 tok/s (code / JSON / prose)"
+measured = true
+default = true
+
+[[checkpoints]]
+weights = "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL"
+label = "GGUF UD-Q4_K_XL (unsloth)"
+repo = "unsloth/Qwen3.8-27B-GGUF"
+format = "gguf"
+size_gb = 17.7
+quality = "golden KL 0.0071 to BF16"
+decode = "380 / 552 / 213 tok/s; long prompts 0.47x"
+measured = true
+profile = "qwen3.8-27b-gguf"
+
+[[checkpoints]]
+weights = "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M"
+label = "GGUF UD-Q4_K_M (unsloth)"
+repo = "unsloth/Qwen3.8-27B-GGUF"
+format = "gguf"
+quality = "KL 0.0103 (13 prompts, KV bf16)"
+measured = true
+
+[[checkpoints]]
+weights = "unsloth/Qwen3.8-27B-GGUF:UD-IQ3_XXS"
+label = "GGUF UD-IQ3_XXS (unsloth)"
+repo = "unsloth/Qwen3.8-27B-GGUF"
+format = "gguf"
+quality = "KL 0.090 (13 prompts, KV bf16): smallest, lowest quality"
+measured = true
+
+[[checkpoints]]
+weights = "nvidia"
+label = "NVIDIA's NVFP4"
+repo = "nvidia/Qwen3.8-27B-NVFP4"
+format = "nvfp4"
+measured = true
+
+[[checkpoints]]
+weights = "quasar"
+label = "QUASAR QAT NVFP4"
+repo = "QUASAR-QAT/Qwen3.8-27B-QUASAR-NVFP4"
+format = "nvfp4"
+quality = "drops parallel tool calls"
+measured = true

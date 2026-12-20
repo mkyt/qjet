@@ -1,0 +1,30 @@
+# Qwen4-35B-A3B: what the configurator shows of the model (frontend/catalog.py).
+family = "qwen4_moe"
+name = "Qwen4-35B-A3B"
+summary = ["Fastest decode (MoE, 3B active)", "262K x 4, or 1M using host RAM", "Images and video"]
+base_repos = ["Qwen/Qwen4-35B-A3B"]
+default_profile = "qwen4-35b"
+max_tokens = 1048576                   # past 262,144 only with KV in host RAM (engine.kv_ram_gib)
+vram_max_tokens = 262144
+max_seqs = [1, 32]
+kv_dtypes = ["fp8", "nvfp4", "fp8k_nvfp4v", "bf16"]
+specs = ["dflash2", "none"]
+drafters = ["dflash:7", "mtp:3", "none"]   # model.drafter
+host_ram = true                        # engine.experts_ram_gib, engine.kv_ram_gib
+quality_mode = false
+
+[files]
+dflash2 = 0.8
+mtp = 2.0
+mmproj = 0.9
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL"
+label = "GGUF UD-Q4_K_XL (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 36.2                         # the model file and the 11.5 GB n-gram table
+decode = "669 / 729 / 411 tok/s (code / JSON / prose)"
+measured = true
+default = true
+profile = "qwen4-35b"

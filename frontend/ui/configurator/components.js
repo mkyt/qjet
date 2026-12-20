@@ -1,0 +1,112 @@
+// Small parts every view uses. Each returns a lit-html template; values put in a template are escaped by lit-html.
+
+import {html, nothing} from "./vendor/lit-html/lit-html.js";
+import {live} from "./vendor/lit-html/directives/live.js";
+import {gb, gib, grouped, duration, rate as mbps, oneLine} from "./format.js";
+import {parse} from "./logic.js";
+
+export const pill = (kind, text) => html`<span class="pill ${kind || ""}">${text}</span>`;
+export const banner = (kind, body) => html`<div class="banner ${kind || ""}">${body}</div>`;
+export const loading = text => html`<span class="spin muted small">${text}</span>`;
+
+// A segmented control: options [{value, label, disabled (a reason)}].
+export function seg(options, current, pick) {
+  return html`<span class="seg">${options.map(o => html`
+    <button class=${o.value === current ? "on" : ""} ?disabled=${!!o.disabled} title=${o.disabled || nothing}
+            @click=${() => pick(o.value)}>${o.label}</button>`)}</span>`;
+}
+
+// A radio option in a list: a box with a dot.
+export const option = (selected, pick, body) => html`
+  <div class="opt ${selected ? "sel" : ""}" @click=${pick}><div class="radio"></div><div class="grow">${body}</div></div>`;
+
+export const details = (open, toggle, summary, note, body) => html`
+  <details ?open=${open} @toggle=${e => toggle(e.target.open)}>
+    <summary>${summary}${note ? html` <span class="muted small note">— ${note}</span>` : nothing}</summary>
+    <div class="in">${body}</div></details>`;
+
+// A label and its control, in a two-column grid (.set).
+export const field = (label, control, source) => html`
+  <span class="lab">${label}${source ? html`<span class="src">${source}</span>` : nothing}</span><span>${control}</span>`;
+
+// A setting's control from its row (the schema and catalog.py's UI): change(value or null).
+export function control(row, value, change) {
+  const set = e => change(parse(row, e.target.value));
+  const v = value ?? "";
+  if (row.kind === "bool") {
+    return html`<select @change=${set} .value=${live(v === "" ? "" : String(v))}>
+      <option value="">default (${row.default ? "yes" : "no"})</option><option value="true">yes</option><option value="false">no</option></select>`;
+  }
+  if (row.choices) {
+    const extra = v !== "" && !row.choices.includes(String(v)) ? [String(v)] : [];
+    return html`<select @change=${set} .value=${live(String(v))}>
+      <option value="">default${row.default != null ? ` (${row.default})` : ""}</option>
+      ${[...row.choices, ...extra].map(c => html`<option>${c}</option>`)}</select>`;
+  }
+  if (row.kind === "int" || row.kind === "float") {
+    return html`<input type="number" class="num" .value=${live(String(v))} placeholder=${row.default ?? "auto"}
+      min=${row.lo ?? nothing} max=${row.hi ?? nothing} step=${row.kind === "int" ? 1 : "any"} @change=${set}>
+      ${row.unit ? html`<span class="why">${row.unit}</span>` : nothing}`;
+  }
+  if (row.kind === "table" || row.kind === "list") {
+    return html`<span class="muted small">${JSON.stringify(value ?? null)} (edit the settings file)</span>`;
+  }
+  return html`<input type="text" class="wide" .value=${live(String(v))} placeholder=${row.default ?? ""} @change=${set}>`;
+}
+
+// Settings in groups: rows [{key, label, group, ...}], values by key, source(key) the text under a label.
+export function settingGroups(rows, values, source, change) {
+  const groups = new Map();
+  for (const r of rows) {
+    if (!groups.has(r.group)) groups.set(r.group, []);
+    groups.get(r.group).push(r);
+  }
+  return [...groups].map(([group, rs]) => html`<h4>${group}</h4><div class="set">${rs.map(r =>
+    field(r.label, control(r, values[r.key], v => change(r.key, v)), source(r.key)))}</div>`);
+}
+
+// What the settings need to download: /api/files, or {loading}.
+export function needs(files, lineRate) {
+  if (!files) return nothing;
+  if (files.loading) return loading("Checking the files these settings need");
+  if (files.error) return html`${pill("bad", "cannot check")} <span class="small">${oneLine(files.error)}</span>`;
+  if (!files.bytes) return html`${pill("ok", "in this folder")} <span class="small">nothing to download</span>`;
+  const short = files.free != null && files.free < files.bytes + 2 ** 30;
+  return html`${pill(short ? "bad" : "info", `${gb(files.bytes)} to download`)}
+    <span class="small">about ${duration(files.bytes / (lineRate || 15e6))}${files.free != null ? `, ${gb(files.free)} free` : ""}${short ? " — not enough space" : ""}</span>`;
+}
+
+// The estimate of plan.py (nothing loaded): /api/plan, or {loading}.
+export function estimate(answer) {
+  if (!answer) return nothing;
+  if (answer.loading) return html`<div class="est">${loading("Estimating")}</div>`;
+  const p = answer.plan || {};
+  const error = answer.error || p.error;
+  if (error) {
+    return html`<div class="est"><b>Estimate</b> <span class="muted">${p.unplanned ? "this model is sized when it loads" : oneLine(error)}</span></div>`;
+  }
+  const dev = answer.device || {};
+  return html`<div class="est"><b>Estimate</b> <span class="muted">(nothing is loaded)</span>
+    <div class="kv">
+      <div>Longest context<b>${grouped(p.max_tokens)}</b></div>
+      <div>KV cache<b>${grouped(p.kv_tokens)} tokens</b></div>
+      <div>VRAM free now<b>${gib(dev.free)}</b></div>
+      <div>Fits<b>${p.fits === false ? "no" : "yes"}</b></div>
+    </div></div>`;
+}
+
+// A download in progress: /api/downloads' job.
+export function progress(job) {
+  const pct = job.total ? Math.min(100, (100 * job.done) / job.total) : 0;
+  return html`<div class="progress"><i style="width:${pct.toFixed(1)}%"></i></div>
+    <div class="row small spread"><span><b>${gb(job.done)}</b> / ${gb(job.total)}</span>
+      <span>${mbps(job.rate)}${job.eta ? ` · ${duration(job.eta)} left` : ""}</span></div>`;
+}
+
+export function hardware(h, lineRate) {
+  h = h || {};
+  return html`<div class="hw">
+    <span>GPU <b>${h.gpu || "not found"}</b>${h.vram_total ? `, ${gib(h.vram_total)}` : ""}</span>
+    <span>RAM <b>${h.ram_total ? gib(h.ram_total) : "?"}</b></span>
+    ${lineRate ? html`<span>Line ≈ <b>${mbps(lineRate)}</b></span>` : nothing}</div>`;
+}

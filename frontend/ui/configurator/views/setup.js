@@ -1,0 +1,179 @@
+// The first run: where to keep the models -> which model (and its settings) -> download -> ready (address, port,
+// API key) -> Start. Nothing is written until Start; nothing is downloaded until step 3.
+
+import {html, nothing} from "../vendor/lit-html/lit-html.js";
+import {live} from "../vendor/lit-html/directives/live.js";
+import {S, ui, update} from "../store.js";
+import * as api from "../api.js";
+import {pill, banner, loading, option, details, hardware, needs, estimate, progress, settingGroups} from "../components.js";
+import {gb} from "../format.js";
+import {defaultCheckpoint, requiresMet} from "../logic.js";
+import {model, weights, pending, chooseFamily, loadModels, setValue, startDownload, job} from "../actions.js";
+import {wantBlock} from "./want.js";
+import {others} from "./others.js";
+import {ready, enterReady} from "./ready.js";
+
+const STEPS = ["Where to keep models", "Model", "Download", "Ready"];
+
+export async function startSetup() {
+  ui({step: 1, host: "127.0.0.1", port: 8000, key: null});
+  const r = await api.folders();
+  S.folders = r.folders.sort((a, b) => b.models.length - a.models.length);
+  update({folder: S.folders[0]?.path});
+}
+
+// ------------------------------------------------------------ 1. the folder
+
+function folderOption(f) {
+  const n = f.models.length;
+  return option(f.path === S.folder, () => update({folder: f.path}), html`
+    <b class="mono">${f.path}</b>
+    ${n ? pill("ok", `has ${n} model${n > 1 ? "s" : ""}`) : pill("", f.exists ? "no models" : "new")}
+    <span class="muted small">${f.free != null ? `${gb(f.free)} free` : ""}</span>
+    ${n ? html`<div class="row tags">${f.models.map(m => pill("", m.label))}</div>` : nothing}
+    ${f.links.length ? html`<div class="small">${pill("warn", "WSL links")} ${f.links.join(", ")}: Windows cannot read them. Run
+      <code>python\\python.exe app\\scripts\\download_weights.py --fix-links</code> with HF_HOME set to this folder.</div>` : nothing}`);
+}
+
+async function addFolder() {
+  const path = (S.ui.otherFolder || "").trim();
+  if (!path) return;
+  const f = (await api.folders(path)).folders[0];
+  update({folders: [f, ...S.folders.filter(x => x.path !== f.path)], folder: f.path});
+}
+
+function stepFolder() {
+  if (!S.folders) return html`${hardware(S.st?.hardware, S.rate)}<p>${loading("Looking for folders with models")}</p>`;
+  return html`${hardware(S.st?.hardware, S.rate)}
+    <h3>Where do you want to keep the models?</h3>
+    <p class="muted small">Models are large (17–38 GB each). Folders that already have some come first.</p>
+    ${S.folders.map(folderOption)}
+    <div class="row"><input type="text" class="grow" placeholder="Another folder (it is made if missing)"
+      .value=${live(S.ui.otherFolder || "")} @input=${e => { S.ui.otherFolder = e.target.value; }}>
+      <button class="btn" @click=${addFolder}>Use this folder</button></div>`;
+}
+
+// ------------------------------------------------------------ 2. the model
+
+function card(m) {
+  const c = defaultCheckpoint(m);
+  return html`<div class="card ${m.family === S.family ? "sel" : ""} ${c.present ? "have" : ""}" @click=${() => chooseFamily(m.family)}>
+    ${m.recommended ? html`<span class="tag">${pill("pri", "Recommended")}</span>` : nothing}
+    <b class="t">${m.name}</b><span class="muted">${c.label}</span>
+    <ul>${(m.summary || []).map(s => html`<li>${s}</li>`)}</ul>
+    <div class="size">${c.present ? html`${pill("ok", "weights in this folder")}` : c.size_gb ? `weights ${c.size_gb} GB` : ""}</div></div>`;
+}
+
+function modelSettings() {
+  if (!S.settings) return loading("Reading");
+  const values = {...S.settings.values, ...S.values};
+  const rows = S.settings.rows.filter(r => !r.global && r.level === "advanced" && !["sampling", "server"].includes(r.group) && requiresMet(r, values));
+  return settingGroups(rows, values, key => (key in S.values ? "changed here" : ""), setValue);
+}
+
+function stepModel() {
+  if (!S.models) return html`<p>${loading("Reading the models")}</p>`;
+  const m = model();
+  return html`<h3>Which model do you want to use?</h3>
+    <p class="muted small">You can add others later from <b>Models</b>, without stopping this one.</p>
+    <div class="cards">${S.models.models.map(card)}</div>
+    ${m ? html`
+      <div class="row chosen"><b>${m.name}</b> · <span class="mono small">${weights()}</span> ${needs(S.files, S.rate)}</div>
+      ${details(S.ui.customOpen, open => { S.ui.customOpen = open; }, "Customize", "context, requests, images, and this model's settings", html`
+        ${wantBlock(m)}${estimate(S.plan)}
+        ${details(S.ui.modelSettingsOpen, open => { S.ui.modelSettingsOpen = open; }, `${m.name} settings`, null, modelSettings())}
+        <p class="small muted tight">Changes are saved as your preset <b>${saveAs()}</b>.</p>`)}
+      ${others(m)}` : nothing}`;
+}
+
+const saveAs = () => S.settings?.own_name || `${S.profile}-custom`;
+
+// ------------------------------------------------------------ 3. the download
+
+function stepDownload() {
+  const j = job(S.ui.job);
+  if (!j) return html`<p>${loading("Starting the download")}</p>`;
+  return html`<h3>Downloading ${model().name}</h3>
+    ${progress(j)}
+    <p class="small muted">${j.message}</p>
+    ${j.state === "failed" ? banner("bad", html`The download stopped: ${j.message}. Resume continues where it stopped.`) : nothing}
+    ${j.state === "stopped" ? banner("warn", "Paused. Resume continues where it stopped.") : nothing}
+    <p class="small muted">Every file is checked (SHA-256). You can close this window: the download goes on, and opening the window again shows it.</p>`;
+}
+
+async function download() {
+  ui({step: 3, job: null});
+  const id = await startDownload(model().name, S.profile, S.values);
+  ui({job: id});
+  watch(id);
+}
+
+function watch(id) {
+  const j = job(id);
+  if (j && j.state === "done" && S.ui.step === 3) return enterReady();
+  if (!j || j.state === "running") setTimeout(() => watch(id), 1000);
+}
+
+// ------------------------------------------------------------ the footer
+
+async function next() {
+  const step = S.ui.step;
+  if (step === 1) {
+    ui({step: 2});
+    update({models: null, family: null});
+    await loadModels();
+    const all = S.models.models;
+    const have = all.filter(m => defaultCheckpoint(m).present);
+    return chooseFamily((have.find(m => m.recommended) || have[0] || all.find(m => m.recommended) || all[0]).family);
+  }
+  if (step === 2) return S.files?.bytes ? download() : enterReady();
+  if (step === 3) return enterReady();
+}
+
+async function start() {
+  const request = {
+    profile: S.profile, values: pending(), save_as: saveAs(),
+    server: {host: S.ui.host, port: S.ui.port, hf_home: S.folder, api_key: S.ui.key},
+  };
+  try {
+    await api.save(request);
+    S.st = await api.state();
+    ui({saved: true, error: null});
+  } catch (e) {
+    ui({error: e.message});
+  }
+}
+
+function footer(show) {
+  const step = S.ui.step;
+  const f = S.files;
+  const j = job(S.ui.job);
+  const busy = !f || f.loading;
+  const back = html`<button class="btn" @click=${() => ui({step: step === 4 ? 2 : step - 1})}>Back</button>`;
+  let note = "", buttons = nothing;
+  if (step === 1) {
+    note = "Nothing is downloaded until step 3.";
+    buttons = html`<button class="btn pri" ?disabled=${!S.folder} @click=${next}>Next</button>`;
+  } else if (step === 2) {
+    note = busy || f.error ? "" : f.bytes ? `${gb(f.bytes)} to download.` : "Everything is in this folder: nothing to download.";
+    buttons = html`${back}<button class="btn pri" ?disabled=${busy || !!f?.error} @click=${next}>${!busy && f?.bytes ? "Download" : "Next"}</button>`;
+  } else if (step === 3) {
+    buttons = !j ? nothing : j.state === "running" ? html`<button class="btn" @click=${() => api.stopDownload(j.id)}>Pause</button>`
+      : j.state === "done" ? html`<button class="btn pri" @click=${next}>Next</button>`
+      : html`${back}<button class="btn pri" @click=${download}>Resume</button>`;
+  } else {
+    buttons = S.ui.saved ? html`<button class="btn" @click=${() => show("settings")}>Settings</button>`
+      : html`${back}<button class="btn pri" ?disabled=${S.ui.portState === "in use"} @click=${start}>Start</button>`;
+  }
+  return html`<div class="foot"><span class="note">${note}</span>${buttons}</div>`;
+}
+
+export function setupView(show) {
+  const step = S.ui.step || 1;
+  const body = [stepFolder, stepModel, stepDownload, ready][step - 1]();
+  return html`<div class="panel"><div class="body">
+      <div class="steps">${STEPS.map((s, i) => html`<span class=${i + 1 === step ? "on" : i + 1 < step ? "done" : ""}>${i + 1 < step ? "✓ " : ""}${i + 1} ${s}</span>`)}</div>
+      ${body}
+      ${S.ui.error ? banner("bad", S.ui.error) : nothing}
+    </div>${footer(show)}</div>`;
+}

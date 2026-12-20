@@ -8,6 +8,11 @@ DETAILS = {
         "the container always listens on all its addresses"),
     "server.port": (
         "Port of the API and the web UI. With Docker, the port published on the host; in the container it stays 8000"),
+    "server.api_key": (
+        "API key that every request except `/health` must send, as `Authorization: Bearer KEY` (OpenAI clients, Codex, "
+        "Anthropic's `ANTHROPIC_AUTH_TOKEN`) or `x-api-key: KEY` (Anthropic's `ANTHROPIC_API_KEY`). Requests from this "
+        "PC need it too. The stats page and the chat page ask for it once per browser. Unset: no key "
+        "([Using it from other machines](#using-it-from-other-machines))"),
     "server.trusted_origins": (
         "Web origins (`scheme://host[:port]`, comma-separated; `*`: any) whose pages may send POST requests from a "
         "browser, besides the server's own. The server sends no CORS headers, so such a page can only send them, not "

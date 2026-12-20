@@ -1,0 +1,650 @@
+"""The configurator: a page to set QJet up and change its settings (frontend/ui/configurator/), served by this
+small HTTP server on 127.0.0.1, apart from the inference server, so that it works while that one is stopped, failed or
+not set up yet. It writes only the settings files (qjet.toml and profiles/, through config.py) and downloads weights
+(scripts/download_weights.py); the server applies what the files say.
+
+    python frontend/configurator.py [--config PATH] [--port 0] [--open]
+
+It prints {"url": ...} on its first line: the page with a token after '#', which the page sends with every request
+(X-QJet-Token); a request without it, or from another origin, gets 403. --open opens the page in the browser (the tray
+app opens it in an app window instead). With --port 0 (the default) the port is a free one.
+
+The page asks (all JSON; GET without a body, POST with one):
+  GET  /api/state            the settings file, first run or not, the hardware, the server's state
+  GET  /api/folders          folders that may hold weights, with the models in each (?path=... adds one)
+  GET  /api/models?folder=   the models (catalog), the presets, and the checkpoints in that folder
+  GET  /api/settings?profile=   a preset's settings with where each comes from, and the rows to show them
+  POST /api/plan             {profile, values, folder}: the estimates (frontend/plan.py) for these settings
+  POST /api/files            {profile, values, folder}: the files these settings need and what is missing
+  POST /api/check            {weights, folder}: whether a checkpoint runs, from its headers only (nothing downloaded)
+  GET  /api/search?base=&q=  derivatives of a model on Hugging Face (only when the page asks)
+  POST /api/download         {profile, values, folder}: start downloading what these settings need
+  GET  /api/downloads        the downloads and their progress; POST /api/download/stop {id}
+  POST /api/save             {profile, values, server, save_as, base}: write the settings (base: the files' hash as
+                             read, so a change made meanwhile by hand is not overwritten)
+  POST /api/port             {host, port}: whether the port is free
+  GET  /api/addresses        the addresses this PC can listen on
+  POST /api/key              a new API key
+"""
+
+import argparse
+import contextlib
+import hashlib
+import http.server
+import json
+import os
+import pathlib
+import secrets
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+import webbrowser
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "frontend"), str(ROOT / "reference")]
+
+import catalog  # noqa: E402
+import config  # noqa: E402
+from qwen27b import paths  # noqa: E402
+
+UI_DIR = ROOT / "frontend/ui/configurator"  # (the page: index.html, ES modules, style.css, vendor/)
+UI_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
+HF = "https://huggingface.co"
+# The settings plan.py takes as its start settings (launch.Launch.KEYS), by schema key.
+PLAN_KEYS = {"model.weights": "weights", "engine.kv_dtype": "kv_dtype", "model.spec": "spec", "model.vision": "vision",
+             "engine.max_seqs": "max_seqs", "engine.max_tokens": "max_tokens", "engine.vram_budget_gib": "vram_budget_gib",
+             "engine.act_a4x2": "act_a4x2"}
+HUB_LOCK = threading.Lock()  # (paths.HF_HUB is a module global: one folder at a time)
+
+
+# ------------------------------------------------------------ the machine
+
+
+def hardware():
+    """The GPU (name, total and free VRAM), the host RAM (total, available) and the CPU count."""
+    out = {"gpu": None, "vram_total": None, "vram_free": None, "ram_total": None, "ram_available": None}
+    try:
+        from stats import Nvml
+
+        nv = Nvml()
+        g = nv.sample()
+        out.update(gpu=nv.name, vram_total=g.get("total"),
+                   vram_free=(g["total"] - g["used"]) if g.get("used") is not None else None)
+    except (OSError, ImportError, AttributeError):
+        pass
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class Status(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total", ctypes.c_ulonglong),
+                            ("avail", ctypes.c_ulonglong), ("pf_total", ctypes.c_ulonglong), ("pf_avail", ctypes.c_ulonglong),
+                            ("v_total", ctypes.c_ulonglong), ("v_avail", ctypes.c_ulonglong), ("ext", ctypes.c_ulonglong)]
+            st = Status()
+            st.length = ctypes.sizeof(Status)
+            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
+            out.update(ram_total=st.total, ram_available=st.avail)
+        else:
+            info = dict(line.split(":", 1) for line in pathlib.Path("/proc/meminfo").read_text(encoding="ascii").splitlines() if ":" in line)
+            kb = lambda k: int(info[k].split()[0]) * 1024  # noqa: E731
+            out.update(ram_total=kb("MemTotal"), ram_available=kb("MemAvailable"))
+    except (OSError, KeyError, ValueError, AttributeError):
+        pass
+    return out
+
+
+def addresses():
+    """[(address, what)] this PC can listen on: 127.0.0.1, 0.0.0.0 and its own IPv4 addresses."""
+    out = [("127.0.0.1", "this PC only"), ("0.0.0.0", "all network adapters")]
+    seen = {a for a, _ in out}
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            a = info[4][0]
+            if a not in seen and not a.startswith("127."):
+                seen.add(a)
+                out.append((a, "this PC's address"))
+    except OSError:
+        pass
+    return out
+
+
+def port_state(host, port):
+    """"free", "qjet" (a QJet server answers there) or "in use"."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
+            if r.status in (200, 503):
+                return "qjet"
+    except Exception:  # noqa: BLE001  (nothing there, or another program)
+        pass
+    with socket.socket() as s:
+        try:
+            s.bind(("0.0.0.0" if host == "0.0.0.0" else host, port))
+            return "free"
+        except OSError:
+            return "in use"
+
+
+# ------------------------------------------------------------ folders of weights
+
+
+@contextlib.contextmanager
+def hub(folder):
+    """paths.HF_HUB set to folder/hub while in the block (one thread at a time)."""
+    with HUB_LOCK:
+        saved = paths.HF_HUB
+        paths.HF_HUB = pathlib.Path(folder) / "hub"
+        try:
+            yield paths.HF_HUB
+        finally:
+            paths.HF_HUB = saved
+
+
+def present(weights):
+    """Whether the weights are downloaded in paths.HF_HUB (the model's files; not its draft or vision tower)."""
+    try:
+        if paths.gguf_path(weights):
+            return True
+        if weights == "glimmer":
+            return (paths.snapshot(*paths.GLIMMER) / "config.json").is_file()
+        target = paths.engine_target(weights)
+        return (target / "config.json").is_file()
+    except (FileNotFoundError, ValueError, KeyError, OSError):
+        return False
+
+
+def scan(folder):
+    """What a folder holds: {path, exists, free, models: [{family, weights, label, known}], links: [repo]}: the
+    known checkpoints downloaded there and the other checkpoints of the models (paths.downloaded_repos)."""
+    folder = pathlib.Path(folder)
+    out = {"path": str(folder), "exists": (folder / "hub").is_dir(), "free": None, "models": [], "links": []}
+    place = folder
+    while not place.exists() and place != place.parent:
+        place = place.parent
+    try:
+        out["free"] = shutil.disk_usage(place).free
+    except OSError:
+        pass
+    if not out["exists"]:
+        return out
+    known = catalog.known_checkpoints()
+    with hub(folder):
+        for weights, (fam, c) in known.items():
+            if present(weights):
+                out["models"].append({"family": fam, "weights": weights, "label": c["label"], "known": True})
+        try:
+            others = paths.downloaded_repos()
+        except OSError:
+            others = {}
+        for weights, where in others.items():
+            if weights in known or any(m["weights"] == weights for m in out["models"]):
+                continue
+            fam = "qwen3_5"
+            try:
+                if str(where).endswith(".gguf"):
+                    fam = paths.gguf_model_type(where) or "qwen3_5"
+            except (OSError, ValueError, KeyError):
+                pass
+            out["models"].append({"family": fam, "weights": weights, "label": weights, "known": False})
+        for base in sorted(paths.HF_HUB.glob("models--*--*")):  # (Muse Glimmer's other checkpoints: by config.json)
+            repo = base.name.removeprefix("models--").replace("--", "/", 1)
+            if repo in (paths.GLIMMER[0], paths.GLIMMER_DFLASH2[0]):
+                continue
+            for snap in base.glob("snapshots/*"):
+                try:
+                    cfg = json.loads((snap / "config.json").read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+                if cfg.get("model_type") == "muse_glimmer":
+                    out["models"].append({"family": "muse_glimmer", "weights": repo, "label": repo, "known": False})
+                    break
+        try:
+            out["links"] = paths.unreadable_repos()
+        except OSError:
+            pass
+    return out
+
+
+def candidate_folders(cfg):
+    """Folders that may hold weights: the one the settings use, the package's, the Hugging Face default, HF_HOME, and
+    on Windows a few usual places on each drive."""
+    out = []
+
+    def add(p):
+        if p and str(p) not in out:
+            out.append(str(p))
+
+    try:
+        add(cfg.resolve().values.get("server.hf_home"))
+    except config.ConfigError:
+        pass
+    add(config.user_path().parent / "huggingface" if config.PACKAGE_FILE.is_file() else None)
+    add(os.environ.get("HF_HOME"))
+    add(pathlib.Path.home() / ".cache" / "huggingface")
+    if os.name == "nt":
+        for letter in "CDEFGHIJ":
+            for sub in ("huggingface", "hf", "models\\huggingface", "ai\\huggingface"):
+                p = pathlib.Path(f"{letter}:\\{sub}")
+                if (p / "hub").is_dir():
+                    add(p)
+    return out
+
+
+# ------------------------------------------------------------ settings → environment, plans, files
+
+
+def settings_env(cfg_path, profile, values, folder):
+    """The environment that starts plan.py or download_weights.py with a preset and changed values: QJET_PROFILE and a
+    variable per changed value (the environment wins over the preset), HF_HOME the folder."""
+    env = dict(os.environ)
+    env["QJET_CONFIG"] = str(cfg_path)
+    if profile:
+        env["QJET_PROFILE"] = profile
+    for key, value in (values or {}).items():
+        s = config.BY_KEY.get(key)
+        if s is None or not s.env or config.is_global(s):
+            continue
+        if value is None or value == "":
+            env.pop(s.env, None)
+        else:
+            env[s.env] = s.to_env(s.check(value, key))
+    if folder:
+        env["HF_HOME"] = str(folder)
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
+def run_json(args, env, timeout=120):
+    """Runs a script of the package; its stdout's JSON lines."""
+    p = subprocess.run([sys.executable, *args], env=env, capture_output=True, text=True, encoding="utf-8",
+                       timeout=timeout, cwd=str(ROOT))
+    lines = []
+    for line in p.stdout.splitlines():
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                lines.append(json.loads(line))
+            except ValueError:
+                pass
+    return lines, p.returncode, p.stderr.strip()[-2000:]
+
+
+def plan(cfg_path, profile, values, folder):
+    """plan.py's answer for these settings: the choices and the context each leaves."""
+    request = {"settings": {PLAN_KEYS[k]: v for k, v in (values or {}).items() if k in PLAN_KEYS and v is not None}}
+    env = settings_env(cfg_path, profile, {k: v for k, v in (values or {}).items() if k not in PLAN_KEYS}, folder)
+    env["QJET_PLAN_REQUEST"] = json.dumps(request)
+    lines, code, err = run_json([str(ROOT / "frontend/plan.py")], env)
+    if not lines:
+        return {"error": err or f"plan.py exited with code {code}"}
+    return lines[-1]
+
+
+def files(cfg_path, profile, values, folder, weights=None):
+    """What download_weights.py would download for these settings (a dry run: the repositories' file lists and the
+    checks of their headers): {repos: [...], bytes, free} or {error}."""
+    env = settings_env(cfg_path, profile, values, folder)
+    args = [str(ROOT / "scripts/download_weights.py"), "--dry-run", "--json"]
+    if weights:
+        args += ["--weights", weights]
+    lines, code, err = run_json(args, env, timeout=300)
+    out = {"repos": [x for x in lines if x["event"] == "repo"], "checks": [x for x in lines if x["event"] == "check"],
+           "notes": [x["text"] for x in lines if x["event"] in ("note", "offline")]}
+    errors = [x["text"] for x in lines if x["event"] == "error"]
+    planned = [x for x in lines if x["event"] == "plan"]
+    if errors or code:
+        out["error"] = errors[-1] if errors else (err or f"exit code {code}")
+    if planned:
+        out.update(bytes=planned[-1]["bytes"], free=planned[-1]["free"])
+    return out
+
+
+# ------------------------------------------------------------ downloads
+
+
+class Downloads:
+    """Downloads running in the background (download_weights.py --json), one per set of settings."""
+
+    def __init__(self):
+        self.jobs, self.lock = {}, threading.Lock()
+
+    def start(self, label, env, args=()):
+        with self.lock:
+            for job in self.jobs.values():
+                if job["state"] == "running" and job["env_key"] == env.get("HF_HOME", "") + label:
+                    return job["id"]
+            jid = secrets.token_hex(4)
+            proc = subprocess.Popen([sys.executable, str(ROOT / "scripts/download_weights.py"), "--json", *args],
+                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                    encoding="utf-8", cwd=str(ROOT),
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            job = {"id": jid, "label": label, "state": "running", "done": 0, "total": None, "rate": None, "eta": None,
+                   "message": "starting", "started": time.time(), "folder": env.get("HF_HOME"), "proc": proc,
+                   "env_key": env.get("HF_HOME", "") + label}
+            self.jobs[jid] = job
+        threading.Thread(target=self.read, args=(job,), daemon=True).start()
+        return jid
+
+    def read(self, job):
+        for line in job["proc"].stdout:
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+            except ValueError:
+                continue
+            with self.lock:
+                kind = ev.get("event")
+                if kind == "start":
+                    job["total"] = ev["bytes"]
+                elif kind == "progress":
+                    job.update(done=ev["done"], total=ev["total"], rate=ev["rate"])
+                    job["eta"] = (ev["total"] - ev["done"]) / ev["rate"] if ev["rate"] else None
+                elif kind == "done":
+                    job.update(state="done", done=job["total"] or 0)
+                elif kind == "error":
+                    job["state"] = "failed"
+                job["message"] = ev.get("text", "")
+        code = job["proc"].wait()
+        with self.lock:
+            if job["state"] == "running":
+                job["state"] = "stopped" if job.get("stop") else ("done" if code == 0 else "failed")
+
+    def stop(self, jid):
+        with self.lock:
+            job = self.jobs.get(jid)
+            if job and job["state"] == "running":
+                job["stop"] = True
+                job["proc"].terminate()
+
+    def list(self):
+        with self.lock:
+            return [{k: v for k, v in j.items() if k not in ("proc", "env_key")} for j in self.jobs.values()]
+
+
+# ------------------------------------------------------------ writing the settings
+
+
+def files_hash(path, profile):
+    """A hash of qjet.toml and the preset's file of the user's (what the page read), to notice a change by hand."""
+    h = hashlib.sha256()
+    for p in (pathlib.Path(path), config.profile_path(path, profile) if profile else None):
+        if p is not None:
+            try:
+                h.update(p.read_bytes())
+            except OSError:
+                h.update(b"-")
+    return h.hexdigest()[:16]
+
+
+def effect(keys):
+    """What applying these settings takes: "now", "engine" (the engine restarts) or "server"."""
+    order = {"now": 0, "engine": 1, "server": 2}
+    worst = "now"
+    for k in keys:
+        s = config.BY_KEY.get(k)
+        if s and order[s.apply] > order[worst]:
+            worst = s.apply
+    return worst
+
+
+def save(path, request):
+    """Writes {profile, values: {key: value or null}, server: {name: value or null}, save_as, base}: the server's
+    settings into [server], `profile` chosen, the preset's values into it (a shipped preset is copied first, to
+    save_as or NAME-custom). Returns {profile, written, effect, hash}."""
+    path = pathlib.Path(path)
+    profile = request.get("profile")
+    if request.get("base") and request["base"] != files_hash(path, profile):
+        raise config.ConfigError("the settings files changed since this page read them: reload to see the change")
+    values = {k: v for k, v in (request.get("values") or {}).items()}
+    server = {f"server.{k}" if not k.startswith("server.") else k: v for k, v in (request.get("server") or {}).items()}
+    for key, value in {**values, **server}.items():  # (all checked before anything is written)
+        s = config.BY_KEY.get(key)
+        if s is None:
+            raise config.ConfigError(f"unknown setting {key!r}")
+        if value is not None:
+            s.check(value, key)
+    written = []
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("# QJet's settings (docs/configuration.md). The configurator writes the values it changes.\n",
+                        encoding="utf-8")
+    cfg = config.Config(environ={}, path=path)
+    if values and profile:
+        if profile not in cfg.users:
+            new = request.get("save_as") or cfg.own_name(profile)
+            config.copy_profile(path, profile, new)
+            written.append(f"copy of {profile} as {new}")
+            profile = new
+    if profile and profile != config.Config(environ={}, path=path).user.get("profile"):
+        config.set_value(path, "profile", profile)
+        written.append("profile")
+    for key, value in server.items():
+        config.set_value(path, key, value)
+        written.append(key)
+    for key, value in values.items():
+        config.set_value(path, key, value, profile)
+        written.append(key)
+    return {"profile": profile, "written": written, "effect": effect(list(values) + list(server)),
+            "hash": files_hash(path, profile)}
+
+
+# ------------------------------------------------------------ the HTTP server
+
+
+def ui_file(path):
+    """The page's file at a URL path ("/" is index.html), or None: only files of UI_TYPES inside UI_DIR."""
+    name = urllib.parse.unquote(path).lstrip("/") or "index.html"
+    try:
+        f = (UI_DIR / name).resolve(strict=True)
+    except OSError:
+        return None
+    if not f.is_relative_to(UI_DIR.resolve()) or not f.is_file() or f.suffix not in UI_TYPES:
+        return None
+    return f
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    server_version = "qjet-configurator"
+    app = None  # the App
+
+    def log_message(self, fmt, *args):  # (quiet)
+        pass
+
+    def reply(self, code, body, kind="application/json"):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def allowed(self):
+        """The token, and no other site's page (a browser sends Origin with a POST; it must be this server's)."""
+        if not secrets.compare_digest(self.headers.get("X-QJet-Token", ""), self.app.token):
+            return False
+        origin = self.headers.get("Origin")
+        return origin is None or origin == f"http://{self.headers.get('Host', '')}"
+
+    def do_GET(self):
+        url = urllib.parse.urlsplit(self.path)
+        if not url.path.startswith("/api/"):
+            page = ui_file(url.path)
+            if page is None:
+                return self.reply(404, {"error": "not found"})
+            return self.reply(200, page.read_bytes(), UI_TYPES[page.suffix])
+        if not self.allowed():
+            return self.reply(403, {"error": "forbidden"})
+        q = dict(urllib.parse.parse_qsl(url.query))
+        try:
+            self.reply(200, self.app.get(url.path, q))
+        except config.ConfigError as e:
+            self.reply(400, {"error": str(e)})
+        except Exception as e:  # noqa: BLE001  (the page shows it)
+            self.reply(500, {"error": f"{type(e).__name__}: {e}"})
+
+    def do_POST(self):
+        url = urllib.parse.urlsplit(self.path)
+        if not self.allowed():
+            return self.reply(403, {"error": "forbidden"})
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+            body = json.loads(self.rfile.read(n) or b"{}") if n else {}
+            self.reply(200, self.app.post(url.path, body))
+        except config.ConfigError as e:
+            self.reply(400, {"error": str(e)})
+        except Exception as e:  # noqa: BLE001
+            self.reply(500, {"error": f"{type(e).__name__}: {e}"})
+
+
+class App:
+    def __init__(self, cfg_path):
+        self.path = pathlib.Path(cfg_path)
+        self.token = secrets.token_urlsafe(24)
+        self.downloads = Downloads()
+        self.hw = None
+
+    def config(self):
+        return config.Config(path=self.path)
+
+    def get(self, route, q):
+        if route == "/api/state":
+            if self.hw is None:
+                self.hw = hardware()
+            first = not self.path.exists()
+            state = {"config": str(self.path), "first_run": first, "package": config.PACKAGE_FILE.is_file(),
+                     "hardware": self.hw, "error": None, "server": None}
+            try:
+                cfg = self.config()
+                r = cfg.resolve()
+                port = r.values["server.port"]
+                state["server"] = {"port": port, "host": r.values["server.host"] or "127.0.0.1",
+                                   "state": port_state("127.0.0.1", port), "profile": r.profile,
+                                   "hf_home": r.values["server.hf_home"] or str(paths.HF_HUB.parent),
+                                   "api_key": bool(r.values.get("server.api_key"))}
+            except config.ConfigError as e:
+                state["error"] = str(e)
+            return state
+        if route == "/api/folders":
+            try:
+                cfg = self.config()
+            except config.ConfigError:
+                cfg = config.Config(environ={}, path=self.path.with_name("missing.toml"))
+            folders = candidate_folders(cfg)
+            if q.get("path"):
+                folders.insert(0, q["path"])
+            return {"folders": [scan(f) for f in folders]}
+        if route == "/api/models":
+            folder = q.get("folder")
+            have = {m["weights"]: m for m in scan(folder)["models"]} if folder else {}
+            cfg = self.config()
+            out = []
+            for fam, m in catalog.models().items():
+                m = dict(m)
+                m["checkpoints"] = [dict(c, present=c["weights"] in have) for c in m.get("checkpoints", [])]
+                m["others"] = [x for x in have.values() if x["family"] == fam and not x["known"]]
+                out.append(m)
+            profiles = cfg.profiles()
+            return {"models": out, "profiles": profiles, "chosen": cfg.profile_name()}
+        if route == "/api/settings":
+            cfg = self.config()
+            profile = q.get("profile") or cfg.profile_name()
+            r = cfg.resolve(profile)
+            values = {k: v for k, v in r.values.items() if k != "server.api_key"}
+            values["server.api_key"] = "set" if r.values.get("server.api_key") else None
+            return {"profile": profile, "family": r.family, "values": values, "sources": r.sources, "notes": r.notes,
+                    "shipped": profile in cfg.shipped, "own_name": cfg.own_name(profile),
+                    "rows": catalog.schema_json(r.family), "hash": files_hash(self.path, profile)}
+        if route == "/api/downloads":
+            return {"downloads": self.downloads.list()}
+        if route == "/api/addresses":
+            return {"addresses": [{"address": a, "what": w} for a, w in addresses()]}
+        if route == "/api/search":
+            return search(q.get("base", ""), q.get("q", ""))
+        raise config.ConfigError(f"no such request: GET {route}")
+
+    def post(self, route, b):
+        if route == "/api/plan":
+            return plan(self.path, b.get("profile"), b.get("values"), b.get("folder"))
+        if route == "/api/files":
+            return files(self.path, b.get("profile"), b.get("values"), b.get("folder"))
+        if route == "/api/check":
+            weights = b.get("weights", "").strip()
+            for prefix in (HF + "/", "hf.co/", "huggingface.co/"):
+                weights = weights.removeprefix(prefix)
+            return dict(files(self.path, None, {}, b.get("folder"), weights=weights.strip("/")), weights=weights)
+        if route == "/api/download":
+            env = settings_env(self.path, b.get("profile"), b.get("values"), b.get("folder"))
+            args = ["--weights", b["weights"]] if b.get("weights") else []
+            return {"id": self.downloads.start(b.get("label") or b.get("profile") or "weights", env, args)}
+        if route == "/api/download/stop":
+            self.downloads.stop(b.get("id"))
+            return {"ok": True}
+        if route == "/api/save":
+            return save(self.path, b)
+        if route == "/api/port":
+            port = int(b.get("port") or 0)
+            if not 1 <= port <= 65535:
+                return {"state": "invalid"}
+            return {"state": port_state(b.get("host") or "127.0.0.1", port)}
+        if route == "/api/key":
+            return {"key": "qjet-" + secrets.token_urlsafe(21)}
+        raise config.ConfigError(f"no such request: POST {route}")
+
+
+def search(base, text):
+    """Derivatives of `base` on Hugging Face (its model tree: base_model tags), newest by downloads, with what their tags
+    say of the format. Nothing is checked here: /api/check reads a result's headers."""
+    if not base:
+        return {"results": []}
+    query = {"filter": f"base_model:{base}", "sort": "downloads", "limit": "40"}
+    if text:
+        query["search"] = text
+    req = urllib.request.Request(f"{HF}/api/models?{urllib.parse.urlencode(query)}", headers={"User-Agent": "qjet"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        data = json.loads(r.read())
+    out = []
+    for m in data:
+        tags = [t.lower() for t in m.get("tags", [])]
+        name = m.get("id", "")
+        if "draft-model" in tags or "speculative-decoding" in tags:
+            continue
+        kind = "quantized" if f"base_model:quantized:{base}".lower() in tags else (
+            "fine-tune" if f"base_model:finetune:{base}".lower() in tags else "derivative")
+        low = name.lower()
+        fmt = ("gguf" if "gguf" in tags or "gguf" in low else
+               "nvfp4" if "nvfp4" in low or "fp4" in low or "modelopt" in tags else
+               "other" if any(x in low for x in ("awq", "gptq", "exl2", "mlx", "-int4", "-int8", "bnb")) else "safetensors")
+        out.append({"id": name, "kind": kind, "format": fmt, "downloads": m.get("downloads"), "likes": m.get("likes")})
+    return {"results": out}
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--config", default=None, help="the settings file (default: QJET_CONFIG, else config/qjet.toml; "
+                    "the Windows package: qjet.toml next to the program)")
+    ap.add_argument("--port", type=int, default=0, help="the port to listen on (0: a free one)")
+    ap.add_argument("--open", action="store_true", help="open the page in the browser")
+    args = ap.parse_args(argv)
+    app = App(args.config or config.user_path())
+    Handler.app = app
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    url = f"http://127.0.0.1:{srv.server_address[1]}/#t={app.token}"
+    print(json.dumps({"url": url}), flush=True)
+    if args.open:
+        webbrowser.open(url)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()
