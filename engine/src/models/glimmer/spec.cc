@@ -17,7 +17,13 @@ constexpr size_t kW16Bytes =
     size_t(std::max(Glimmer30B::kQkvg, 8192)) * std::max(Glimmer30B::kHidden, Glimmer30B::kHeads * Glimmer30B::kHeadDim) * 2;
 }  // namespace
 
-void GlimmerModel::draft_ctx(int rows, int pos_add) {
+void GlimmerModel::draft_ctx(int rows, int pos_add, int r0) {
+  if (r0 > 0) {  // (rows r0 .. of a prompt chunk: the BF16 GEMMs for more than a block, else the decode path)
+    const size_t ld = size_t(ddims::kCtxFeatures) * M::kHidden;
+    draft_->append_ctx(cap_ + ld * r0, rows - r0, pos_dev_, pos_add + r0, nullptr, skinny_ws_, kSkinnyWsBytes, w16_,
+                       kW16Bytes, s_);
+    return;
+  }
   // (w16_: the dequantization scratch of a prompt chunk's BF16 GEMMs; nothing else uses it meanwhile)
   if (rows > kSpecBlock && rows <= kSpecMax) {  // (a step with a lookup extension: the decode path, a block at a time)
     const size_t ld = size_t(ddims::kCtxFeatures) * M::kHidden;

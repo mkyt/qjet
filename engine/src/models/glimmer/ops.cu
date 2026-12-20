@@ -221,6 +221,10 @@ __device__ __forceinline__ void kv_raw_cvt(KvType type, const KvRaw& r, float* x
 constexpr int kD = M::kHeadDim;
 __constant__ double c_rope_inv[kD / 2];  // theta^(-2 i / kHeadDim), set once (rope_table)
 
+// A block per row and kHpb heads (q heads, k heads, v heads in order; 36 in all): the RoPE table of the row once per
+// block. kHpb 1 (decode, verify: many blocks for few rows) or 36 (prefill: the double sincos once per row, not once
+// per head); the same values either way.
+template <int kHpb>
 __global__ void __launch_bounds__(kD) qk_prep_kernel(const float* p, int ldp, const int32_t* pos_dev, bool rope,
                                                       GKv kv, float* q_out) {
   __shared__ float cs[kD];  // cos | sin of the 64 frequencies at this position
@@ -233,8 +237,8 @@ __global__ void __launch_bounds__(kD) qk_prep_kernel(const float* p, int ldp, co
     pages += int64_t(z) * kv.lane_stride, pos = pos_dev[z] + t - kv.lfirst[z];
   }
   const int rpos = kv.tree ? *pos_dev + kv.tree->depth[t] : pos;  // (a tree's node: its depth; its cell: pos)
-  const int h = blockIdx.y;  // (a block per row and head: q heads, k heads, v heads)
-  if (rope && h < M::kHeads + M::kKvHeads && d < kD / 2) {
+  const int h0 = blockIdx.y * kHpb;
+  if (rope && h0 < M::kHeads + M::kKvHeads && d < kD / 2) {
     double sn, cn;
     sincos(double(rpos) * c_rope_inv[d], &sn, &cn);
     cs[d] = float(cn);
@@ -242,7 +246,8 @@ __global__ void __launch_bounds__(kD) qk_prep_kernel(const float* p, int ldp, co
   }
   __syncthreads();
   const float* row = p + int64_t(t) * ldp;
-  {
+#pragma unroll 1
+  for (int h = h0; h < h0 + kHpb; h++) {
     float x = row[h * kD + d];
     if (h < M::kHeads + M::kKvHeads) {  // q, k: weightless RMSNorm (+ RoPE)
       const float r = rsqrtf(block_sum(x * x) / kD + M::kEps);
@@ -580,22 +585,30 @@ __global__ void __launch_bounds__(kQ * M::kGqa * 4) attention_dec_kernel(const f
 // chunks at absolute positions through two cp.async stages (FP8 / NVFP4 rows converted to BF16 in shared memory, exact),
 // rows XOR-swizzled by 16-byte unit for ldmatrix. S = Q K^T (mma m16n8k16; q is BF16 already), the softmax scale and
 // the masks (causal, the sliding layers' window) on S in FP32, the online softmax in registers, O += P V with P rounded
-// to BF16. A global layer's tile ending past kFSplitMin splits its keys in two at half the tile end (partials merged by
+// to BF16. A tile's keys split in two (pf_splits: partials merged by
 // prefill_combine_kernel). The chunks and the split depend only on the tile, and a chunk a row does not see leaves its
 // state unchanged, so a prefill cut anywhere gives the same rows.
 constexpr int kFQ = 64, kFH = 2, kFWarps = kFH * kFQ / 16, kFK = 32, kFSplitMin = 1024;
 constexpr int kFRow = 2 * kD;                // a BF16 row (bytes)
 constexpr int kFChunk = 2 * kFK * kFRow;     // a chunk's K then V in BF16
-// kT: 0 BF16 KV, 1 FP8 KV (converted to BF16), 2 NVFP4 KV (to BF16), 3 FP8 KV on FP8 MMAs (below).
+// kT: 0 BF16 KV, 1 FP8 KV (converted to BF16), 2 NVFP4 KV (to BF16), 3 FP8 KV on FP8 MMAs (below), 4 BF16 KV on FP8
+// MMAs (each chunk's K and V rounded to E4M3 in shared memory as the FP8 cache stores them: the sliding layers).
 template <int kT>
-constexpr int kFRaw = kT == 0 ? kFRow : kT == 2 ? kD / 2 + kD / 16 : kD;  // a cache row: BF16, NVFP4 (72), E4M3
+constexpr int kFRaw = kT == 0 || kT == 4 ? kFRow : kT == 2 ? kD / 2 + kD / 16 : kD;  // a cache row: BF16, NVFP4, E4M3
 template <int kT>
 constexpr int kFStage = 2 * kFK * kFRaw<kT>;
 constexpr int kFVt = kD * kFK;  // V^T of a chunk in E4M3 (kT 3)
 template <int kT>
-constexpr int kFSmem = 2 * kFStage<kT> + (kT == 3 ? kFVt : kT ? kFChunk : 0);
+constexpr int kFSmem = 2 * kFStage<kT> + (kT == 3 ? kFVt : kT == 4 ? 2 * kFK * kD + kFVt : kT ? kFChunk : 0);
 
-__host__ __device__ constexpr int pf_splits(int bend, int window) { return window == 0 && bend > kFSplitMin ? 2 : 1; }
+// The split of a tile ending at bend: a global layer's at half the tile end past kFSplitMin; a sliding layer's at the
+// middle of its keys, past 1,568 (unsplit, the 2 x 32 x 16 CTAs of a 2,048-row chunk filled 3.01 waves of 170 SMs).
+__host__ __device__ constexpr int pf_split_at(int bend, int window) {
+  return window == 0 ? bend / 2 : bend - (kFQ + window) / 2;
+}
+__host__ __device__ constexpr int pf_splits(int bend, int window) {
+  return (window == 0 ? bend > kFSplitMin : pf_split_at(bend, window) > kFSplitMin / 2) ? 2 : 1;
+}
 __device__ __forceinline__ uint32_t fswz(int row, int unit) { return row * kFRow + ((unit ^ (row & 7)) << 4); }
 // kT 3 (FP8 MMAs, as Qwen3.8-27B's attention_fa_kernel mode 2): the raw E4M3 rows XOR-swizzled by 16-byte unit (f8swz)
 // for ldmatrix; Q in E4M3 with a scale per row (applied to S); each chunk's V transposed in shared memory into V^T
@@ -627,7 +640,8 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
   const int h = blockIdx.y * kFH + threadIdx.x / (kFQ / 16 * 32), g = h / M::kGqa;
   const int rfirst = max(pos0, bend - kFQ), rend = min(bend, pos0 + T);  // the tile's rows of this call
   const int kmin = window > 0 ? max(0, rfirst - window + 1) : 0;        // (keys below: no row of the call sees them)
-  const int kbeg = split ? bend / 2 : kmin, kend = nsplit > 1 && !split ? bend / 2 : rend;
+  const int kbeg = split ? pf_split_at(bend, window) : kmin;
+  const int kend = nsplit > 1 && !split ? pf_split_at(bend, window) : rend;
   const int cbeg = kbeg / kFK, cend = kend > kbeg ? (kend + kFK - 1) / kFK : cbeg;
   const char* kp = static_cast<const char*>(kv.k);
   const char* vp = static_cast<const char*>(kv.v);
@@ -662,7 +676,7 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
   // Q of this warp's 16 tokens as A fragments (rows = tokens, k = dims); rows outside the call are zeros.
   const int r0 = lane / 4, c2 = 2 * (lane % 4), lm = lane / 8, lr = lane % 8;
   const int ta = warp * 16 + r0, tb = ta + 8;
-  constexpr bool kF8 = kT == 3;
+  constexpr bool kF8 = kT == 3 || kT == 4;
   uint32_t qa[kF8 ? kD / 32 : kD / 16][4];
   float sq[2] = {1.f, 1.f};  // kT 3: the rows' Q scales (times the softmax scale and log2 e)
   if constexpr (kF8) {
@@ -705,7 +719,7 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
       qa[kk][2] = pack_bf16(c.x, c.y), qa[kk][3] = pack_bf16(d.x, d.y);
     }
   }
-  const uint32_t vtbase = sbase + 2 * kStage;  // (kT 3)
+  const uint32_t vtbase = sbase + 2 * kStage + (kT == 4 ? 2 * kFK * kD : 0);  // (kT 3, 4)
   const float scale = rsqrtf(float(kD));
   const int pa = pos0 + q0 + ta, pb = pos0 + q0 + tb;  // the two rows' positions
   const int wfirst = pos0 + q0 + warp * 16;              // the warp's first row
@@ -760,6 +774,30 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
         const uint32_t d = cbase + kvh * kFK * kFRow;
         st_shared4(d + fswz(r, 2 * col), b), st_shared4(d + fswz(r, 2 * col + 1), b + 4);
       }
+    }
+    if constexpr (kT == 4) {  // BF16 -> E4M3 (to_kv): unit = 8 values -> 8 bytes of a swizzled E4M3 row
+#pragma unroll
+      for (int j = 0; j < 2 * kFK * 16 / (kFWarps * 32); j++) {
+        const int u = threadIdx.x + j * kFWarps * 32, kvh = u / (kFK * 16), r = u / 16 % kFK, col = u % 16;
+        uint32_t w[4];
+        asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+                     : "=r"(w[0]), "=r"(w[1]), "=r"(w[2]), "=r"(w[3])
+                     : "r"(ks + (kvh * kFK + r) * kRaw + col * 16));
+        uint32_t b[2];
+#pragma unroll
+        for (int x = 0; x < 2; x++) {
+          const float2 f0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[2 * x]));
+          const float2 f1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[2 * x + 1]));
+          b[x] = uint32_t(__nv_cvt_float_to_fp8(f0.x, __NV_SATFINITE, __NV_E4M3)) |
+                 uint32_t(__nv_cvt_float_to_fp8(f0.y, __NV_SATFINITE, __NV_E4M3)) << 8 |
+                 uint32_t(__nv_cvt_float_to_fp8(f1.x, __NV_SATFINITE, __NV_E4M3)) << 16 |
+                 uint32_t(__nv_cvt_float_to_fp8(f1.y, __NV_SATFINITE, __NV_E4M3)) << 24;
+        }
+        asm volatile("st.shared.v2.u32 [%0], {%1, %2};" ::"r"(cbase + kvh * kFK * kD + f8swz(r, col / 2) + (col % 2) * 8),
+                     "r"(b[0]), "r"(b[1]));
+      }
+      __syncthreads();
+      ks = cbase;
     }
     if constexpr (kF8) {
       // V^T: thread = (4 dims 4 dg .. 4 dg + 3, key group j, half hh); 4 words of V -> 4 words of V^T.
@@ -1145,10 +1183,10 @@ __global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* 
 
 // Block per token, a thread per (head, 4 dims) of 8 heads: merge the two key splits of the rows whose tile was split,
 // normalize, apply sigmoid(gate).
-__global__ void __launch_bounds__(256) prefill_combine_kernel(const float* gate, int ldg, int T, int pos0,
+__global__ void __launch_bounds__(256) prefill_combine_kernel(const float* gate, int ldg, int T, int pos0, int window,
                                                               const float* part, bf16* out) {
   const int t = blockIdx.x, p = pos0 + t;
-  if (pf_splits((p | (kFQ - 1)) + 1, 0) == 1) return;
+  if (pf_splits((p | (kFQ - 1)) + 1, window) == 1) return;
   const int h = blockIdx.y * 8 + threadIdx.x / (kD / 4), d = threadIdx.x % (kD / 4) * 4;
   const int64_t row = int64_t(t) * M::kHeads + h;
   const float* ml = part + int64_t(T) * M::kHeads * 2 * kD + row * 2 * 2;
@@ -1568,7 +1606,11 @@ void qk_prep(const float* p, int ldp, int T, const int32_t* pos_dev, bool rope, 
     table = true;
   }
   if (T == 0) return;
-  qk_prep_kernel<<<dim3(T, M::kHeads + 2 * M::kKvHeads), kD, 0, s>>>(p, ldp, pos_dev, rope, kv, q_out);
+  constexpr int kH = M::kHeads + 2 * M::kKvHeads;
+  if (T > 64 && !kv.rlane && !kv.tree)  // (prefill)
+    qk_prep_kernel<kH><<<dim3(T, 1), kD, 0, s>>>(p, ldp, pos_dev, rope, kv, q_out);
+  else
+    qk_prep_kernel<1><<<dim3(T, kH), kD, 0, s>>>(p, ldp, pos_dev, rope, kv, q_out);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -1600,10 +1642,15 @@ static void prefill_launch(const float* q, const float* gate, int ldg, int T, in
                                                                                              window, kv, out, ws);
 }
 
+static bool bf16_fp8_ = true;  // (BF16 KV on FP8 MMAs: set_prefill_bf16_fp8)
+void set_prefill_bf16_fp8(bool on) { bf16_fp8_ = on; }
+
 void prefill_attention(const float* q, const float* gate, int ldg, int T, int pos0, int window, GKv kv, bf16* out,
                        float* ws, cudaStream_t s, bool fp8_mma) {
   if (T == 0) return;
-  if (kv.type == KvType::BF16)
+  if (kv.type == KvType::BF16 && fp8_mma && bf16_fp8_)
+    prefill_launch<4>(q, gate, ldg, T, pos0, window, kv, out, ws, s);
+  else if (kv.type == KvType::BF16)
     prefill_launch<0>(q, gate, ldg, T, pos0, window, kv, out, ws, s);
   else if (kv.type == KvType::FP8 && fp8_mma)
     prefill_launch<3>(q, gate, ldg, T, pos0, window, kv, out, ws, s);
@@ -1611,8 +1658,8 @@ void prefill_attention(const float* q, const float* gate, int ldg, int T, int po
     prefill_launch<1>(q, gate, ldg, T, pos0, window, kv, out, ws, s);
   else
     prefill_launch<2>(q, gate, ldg, T, pos0, window, kv, out, ws, s);
-  if (window == 0 && pos0 + T > kFSplitMin)
-    prefill_combine_kernel<<<dim3(T, M::kHeads / 8), 256, 0, s>>>(gate, ldg, T, pos0, ws, out);
+  if (pf_splits(((pos0 + T - 1) | (kFQ - 1)) + 1, window) == 2)  // (the last tile splits: the combine has rows)
+    prefill_combine_kernel<<<dim3(T, M::kHeads / 8), 256, 0, s>>>(gate, ldg, T, pos0, window, ws, out);
   Q27_CUDA(cudaGetLastError());
 }
 

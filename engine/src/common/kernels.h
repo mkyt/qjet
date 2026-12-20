@@ -197,6 +197,12 @@ void quant_fp8(const float* x, int64_t n, float input_scale, uint8_t* q, cudaStr
 // Dynamic per-row FP8 (QuantOut::kFp8Row): scale[t] = amax(row t) / 448 (1 for an all-zero row),
 // q[t] = e4m3(x[t] / scale[t]); x rows ld floats apart, q rows K bytes apart (K a multiple of 16).
 void quant_fp8_rows(const float* x, int64_t ld, int T, int K, uint8_t* q, float* scale, cudaStream_t s);
+// Dynamic NVFP4 with a global scale per row (W4A4 with per-token scales): scale[t] = amax(row t) / (6 * 448) (1 for
+// an all-zero row), then quant_fp4's blocks with input_scale scale[t]; x BF16 rows ld elements apart, q [T][K / 2],
+// sf swizzled (gemm_fp4_rows takes scale as its ascale). row2 > 0 (a multiple of 128, >= T): two terms, the second
+// the quantization of what the first left with the same row scale (quant_fp4's row2), as rows row2 + t.
+void quant_fp4_rows(const bf16* x, int64_t ld, int T, int K, uint8_t* q, uint8_t* sf, float* scale, cudaStream_t s,
+                    int row2 = 0);
 // The same of silu(gate) * up ([T][I], gate / up rows ld floats apart): the down GEMM's input of an FP8 MLP.
 void silu_mul_quant_fp8_rows(const float* gate, const float* up, int64_t ld, int T, int I, uint8_t* q, float* scale,
                              cudaStream_t s);
@@ -271,12 +277,16 @@ void gemm_fp8(int M, int N, int K, const uint8_t* a, const uint8_t* b, float alp
 // weights, dynamic "token" activations): D = (A . B^T) * (wscale[n] * ascale[m]) + beta * C.
 void gemm_fp8_scaled(int M, int N, int K, const uint8_t* a, const float* ascale, const uint8_t* b, const float* wscale,
                      const float* c, float beta, float* d, cudaStream_t s);
+// NVFP4 with per-row activation scales (quant_fp4_rows): D = (A . B^T) * (alpha * ascale[m]) (+ D: accumulate), fp32.
+void gemm_fp4_rows(int M, int N, int K, const uint8_t* a, const uint8_t* a_sf, const float* ascale, const uint8_t* b,
+                   const uint8_t* b_sf, float alpha, float* d, cudaStream_t s, bool accumulate = false);
 // The MLP's gate | up GEMM with silu(gate) * up NVFP4-quantized in the epilogue: gate_up is the [2 I][K]
 // weight (gate rows, then up rows; scales likewise), q [M][I / 2] and q_sf (swizzled) the down GEMM's
-// activations, quantized with the global scale out_scale (I a multiple of 128).
+// activations, quantized with the global scale out_scale (I a multiple of 128). bf16_round: the gate and up
+// products (before their alphas) and silu(gate) * up rounded to BF16 first (Glimmer's silu_quant_fp4 numerics).
 void gemm_fp4_glu(int M, int I, int K, const uint8_t* a, const uint8_t* a_sf, const uint8_t* gate_up,
                   const uint8_t* gate_up_sf, float alpha_gate, float alpha_up, float out_scale, uint8_t* q,
-                  uint8_t* q_sf, cudaStream_t s);
+                  uint8_t* q_sf, cudaStream_t s, bool bf16_round = false);
 // BF16 x BF16 -> fp32 for many rows (N and K multiples of 8): D[M][N] = alpha * A[M][K] . W[N][K]^T + beta * C.
 void gemm_bf16(int M, int N, int K, const bf16* a, const bf16* w, float alpha, const float* c, float beta, float* d,
                cudaStream_t s);

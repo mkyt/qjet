@@ -97,6 +97,9 @@ size_t prefill_attention_ws_bytes(int T);
 // kv.lgroup). ws: attention_dec_ws_bytes().
 size_t attention_dec_ws_bytes();
 void set_dec_tc(bool on);  // (GLIMMER_DEC_TC=0: the decode attention on CUDA cores)
+// prefill_attention of a BF16 KV (the sliding layers) on FP8 MMAs as an FP8 KV's, K and V rounded to E4M3 in shared
+// memory (GLIMMER_PREFILL_SWA_FP8=0: BF16 MMAs).
+void set_prefill_bf16_fp8(bool on);
 void attention_dec(const float* q, const float* gate, int ldg, int T, const int32_t* pos_dev, int window, GKv kv,
                    const int32_t* lgroup_host, bf16* out, float* ws, cudaStream_t s);
 

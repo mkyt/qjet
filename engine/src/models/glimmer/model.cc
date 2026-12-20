@@ -74,8 +74,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
                o_y = add("y", size_t(R) * M::kHidden * 4), o_p = add("q|k|v|gate", size_t(R) * M::kQkvg * 4),
                o_q = add("q", size_t(R) * M::kHeads * M::kHeadDim * 4),
                o_gu = add("gate|up (decode)", size_t(64) * 2 * M::kInter * 4),
-               o_gub = add("gate|up bf16 (and the prefill attention's partials)",
-                           std::max(size_t(R) * 2 * M::kInter * 2, prefill_attention_ws_bytes(R))),
+               o_pfw = add("prefill attention partials", prefill_attention_ws_bytes(R)),
                o_logits = add("logits", size_t(kLogitRows) * M::kVocab * 4),
                o_head = add("lm_head slice", size_t(kLogitRows) * kHeadSlice * 4),
                o_xb = add("x bf16", size_t(R) * M::kHidden * 2),
@@ -84,8 +83,10 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
                            size_t(std::max(M::kQkvg, kHeadSlice)) * std::max(M::kHidden, M::kHeads * M::kHeadDim) * 2),
                o_aq = add("activations nvfp4", size_t(R) * M::kHidden / 2),
                o_asf = add("activation scales", size_t(sf_bytes(R128, M::kHidden / 16))),
-               o_mq = add("mlp activations nvfp4", size_t(R) * M::kInter / 2),
+               o_mq = add("mlp activations nvfp4 (and the projections' two terms)",
+                         std::max(size_t(R) * M::kInter / 2, size_t(R128) * M::kHidden)),
                o_msf = add("mlp activation scales", size_t(sf_bytes(R128, M::kInter / 16))),
+               o_rs = add("activation row scales (W4A4 projections)", size_t(R128) * 4),
                o_ws = add("skinny workspace", kSkinnyWsBytes), o_aws = add("decode attention partials", attention_dec_ws_bytes()), o_ti = add("top-k ids", size_t(kLogitRows) * 64 * 4),
                o_tl = add("top-k logp", size_t(kLogitRows) * 64 * 4),
                o_wp = add("window pages", size_t(kWindowPages) * 4),
@@ -171,9 +172,10 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   pos_dev_ = act_.at<int32_t>(o_pos), ids_ = act_.at<int32_t>(o_ids);
   x_ = act_.at<float>(o_x), y_ = act_.at<float>(o_y), p_ = act_.at<float>(o_p), q_ = act_.at<float>(o_q);
   gu_ = act_.at<float>(o_gu), logits_ = act_.at<float>(o_logits), head_tmp_ = act_.at<float>(o_head);
-  gub_ = act_.at<bf16>(o_gub);
+  pf_ws_ = act_.at<float>(o_pfw);
   xb_ = act_.at<bf16>(o_xb), ob_ = act_.at<bf16>(o_ob), w16_ = act_.at<bf16>(o_w16);
   aq_ = act_.at<uint8_t>(o_aq), asf_ = act_.at<uint8_t>(o_asf), mq_ = act_.at<uint8_t>(o_mq);
+  rs_ = act_.at<float>(o_rs);
   msf_ = act_.at<uint8_t>(o_msf), skinny_ws_ = act_.at<void>(o_ws), attn_ws_ = act_.at<float>(o_aws);
   topk_ids_ = act_.at<int32_t>(o_ti), topk_logp_ = act_.at<float>(o_tl);
   pages_dev_ = act_.at<int32_t>(o_wp), stage_ = act_.at<char>(o_stage), splanes_ = act_.at<char*>(o_planes);
@@ -292,6 +294,14 @@ void GlimmerModel::configure() {
   set_dec_tc(!(tc && *tc == '0'));
   const char* fn = getenv("GLIMMER_FUSE_NORM");  // (A/B: 0 = the post norms and the next norms as separate kernels)
   fuse_norm_ = !(fn && *fn == '0');
+  const char* pw = getenv("GLIMMER_PREFILL_W4A4");  // (0: the prefill projections W4A16, BF16 GEMMs)
+  w4a4_ = !(pw && *pw == '0');
+  const char* px = getenv("GLIMMER_PREFILL_X2");  // (A/B: two activation terms: 0 none, 1 the o projection, 2 both)
+  x2_ = px && *px ? atoi(px) : 1;
+  const char* sf = getenv("GLIMMER_PREFILL_SWA_FP8");  // (0: the sliding layers' prefill attention on BF16 MMAs)
+  set_prefill_bf16_fp8(!(sf && *sf == '0'));
+  const char* cs = getenv("GLIMMER_PREFILL_CTX_SKIP");  // (0: every prompt chunk into the drafter's context)
+  ctx_skip_ = !(cs && *cs == '0');
   const char* en = getenv("GLIMMER_DRAFT_EMBED_NORM");
   draft_embed_norm_ = en && *en == '1';
 }
@@ -317,6 +327,24 @@ void GlimmerModel::w4a16(const Fp4Rows& m, const bf16* x, int T, float* out) {
     (gemv_tc_ ? gemv_fp4_tc : gemv_fp4_bf16)(m, x, T, out, m.rows, s_);
     return;
   }
+  const bool qkvg = m.K == M::kHidden;  // (else the o projection)
+  if (w4a4_) {
+    // (prefill: NVFP4 activations with a scale per row, the weight's scales swizzled per use into w16_; x2: two
+    // terms, the second the quantization of what the first left, in the MLP's activation buffers, free here)
+    uint8_t* wsf = reinterpret_cast<uint8_t*>(w16_);
+    swizzle_sf(m.sf, m.rows, m.K / 16, wsf, s_);
+    if (qkvg ? x2_ >= 2 : x2_ >= 1) {
+      const int row2 = int(round_up(T, 128));
+      quant_fp4_rows(x, m.K, T, m.K, mq_, msf_, rs_, s_, row2);
+      gemm_fp4_rows(T, m.rows, m.K, mq_, msf_, rs_, m.w, wsf, m.global, out, s_);
+      gemm_fp4_rows(T, m.rows, m.K, mq_ + size_t(row2) * m.K / 2, msf_ + sf_bytes(row2, m.K / 16), rs_, m.w, wsf,
+                    m.global, out, s_, true);
+      return;
+    }
+    quant_fp4_rows(x, m.K, T, m.K, aq_, asf_, rs_, s_);
+    gemm_fp4_rows(T, m.rows, m.K, aq_, asf_, rs_, m.w, wsf, m.global, out, s_);
+    return;
+  }
   dequant_fp4_rows(m, 0, m.rows, w16_, s_);
   gemm_bf16(T, m.rows, m.K, x, w16_, m.global, nullptr, 0.f, out, s_);
 }
@@ -335,9 +363,8 @@ bool GlimmerModel::attn(int i, int T, bool normed) {
   if ((T <= kGemvMaxRows || lanes_fwd_ || wide_fwd_) && attn_dec_on_)  // (decode, verify, batched: split over the keys)
     attention_dec(q_, gate, M::kQkvg, T, pos, global ? 0 : M::kWindow, kv, lanes_fwd_ ? lio_host_->lgroup : nullptr,
                   ob_, attn_ws_, s_);
-  else if (prefill_fa_)  // (prefill: tensor cores; the long tiles' partials in the MLP's gate|up buffer, free here)
-    prefill_attention(q_, gate, M::kQkvg, T, seq_.pos, global ? 0 : M::kWindow, kv, ob_, reinterpret_cast<float*>(gub_),
-                      s_, prefill_f8_);
+  else if (prefill_fa_)  // (prefill: tensor cores; the long tiles' partials in pf_ws_)
+    prefill_attention(q_, gate, M::kQkvg, T, seq_.pos, global ? 0 : M::kWindow, kv, ob_, pf_ws_, s_, prefill_f8_);
   else
     attention(q_, gate, M::kQkvg, T, pos, global ? 0 : M::kWindow, kv, ob_, s_);
   w4a16(L.o, ob_, T, y_);
@@ -371,9 +398,9 @@ bool GlimmerModel::mlp(int i, int T, bool quantized, const bf16* next_norm) {
   // (the NVFP4 activations are quantized from BF16-rounded values, as the BF16 activations of the vendor's engines)
   if (!quantized) norm_quant_fp4(x_, L.pre_ff_norm, T, L.gate.in_scale, aq_, asf_, s_);
   const float ag = L.gate.alpha.alpha[0], au = L.up.alpha.alpha[0];
-  if (T > 64) {
-    gemm_fp4_bf16(T, 2 * M::kInter, M::kHidden, aq_, asf_, L.gate_up.w, L.gate_up.sf, 1.f, gub_, s_);
-    silu_quant_fp4(gub_, T, ag, au, L.down.in_scale, mq_, msf_, s_);
+  if (T > 64) {  // (silu(gate) * up NVFP4-quantized in the gate | up GEMM's epilogue, with silu_quant_fp4's roundings)
+    gemm_fp4_glu(T, M::kInter, M::kHidden, aq_, asf_, L.gate_up.w, L.gate_up.sf, ag, au, L.down.in_scale, mq_, msf_, s_,
+                 true);
     gemm_fp4(T, M::kHidden, M::kInter, mq_, msf_, L.down.w, L.down.sf, L.down.alpha.alpha[0], nullptr, 0.f, y_, s_);
   } else {
     skinny_fp4(T, 2 * M::kInter, M::kHidden, aq_, asf_, L.gate_up.w, L.gate_up.sf, L.gate_up.alpha, nullptr, 0.f, gu_,
@@ -402,7 +429,7 @@ void GlimmerModel::chunk(int T, int last_layer) {
   for (int i = 0; i <= last_layer; i++) {
     const bool quantized = attn(i, T, normed);
     normed = mlp(i, T, quantized, i < last_layer ? w_.layers[i + 1].in_norm : nullptr);
-    if (draft_)  // (the drafter's context: the outputs of its target layers)
+    if (draft_ && ctx_on_)  // (the drafter's context: the outputs of its target layers)
       for (int f = 0; f < ddims::kCtxFeatures; f++)
         if (ddims::kCtxLayers[f] == i)
           rows_bf16(x_, T, M::kHidden, cap_ + size_t(f) * M::kHidden, int64_t(ddims::kCtxFeatures) * M::kHidden, s_);
@@ -433,9 +460,21 @@ void GlimmerModel::run(const int32_t* ids, int T) {
   Q27_CHECK(seq_.pos + T <= opt_.max_tokens, "sequence longer than max_tokens");
   ensure_pages(seq_.pos + T);
   upload_ids(ids, T);
+  // The drafter's context is a ring of its window: the rows of a prompt chunk before the window of the prompt's end
+  // and of every planned checkpoint are left out of it (their K / V would be overwritten unread).
+  ctx_on_ = bool(draft_);
+  int r0 = 0;
+  if (ctx_on_ && ctx_skip_) {
+    int first = prompt_end_ - ddims::kWindow;
+    for (int p : seq_.plan)
+      if (p > seq_.pos) first = std::min(first, p - ddims::kWindow);
+    ctx_on_ = seq_.pos + T > first;
+    r0 = std::max(0, first - seq_.pos);
+  }
   chunk(T);
   mm_chunk_ = false;
-  if (draft_) draft_ctx(T, -T);
+  if (ctx_on_) draft_ctx(T, -T, r0);
+  ctx_on_ = true;  // (the other forwards: spec steps, batched steps, forward_hidden)
   seq_.pos += T;
   seq_.ids.insert(seq_.ids.end(), ids, ids + T);
   release_behind(seq_);
@@ -456,6 +495,7 @@ void GlimmerModel::forward_topk(const int32_t* ids, int n, int k,
   Q27_CHECK(k >= 1 && k <= 64, "top-k: k 1..64");
   std::vector<int32_t> hid(size_t(kLogitRows) * k);
   std::vector<float> hlp(hid.size());
+  prompt_end_ = seq_.pos + n;
   for (int c0 = 0, T = 0; c0 < n; c0 += T) {
     T = chunk_cut(std::min(opt_.prefill_chunk, n - c0));
     const int p0 = seq_.pos;
@@ -475,6 +515,7 @@ void GlimmerModel::forward_topk(const int32_t* ids, int n, int k,
 }
 
 int GlimmerModel::prefill(const int32_t* ids, int n, int budget) {
+  prompt_end_ = seq_.pos + n;
   int done = 0;
   while (n - done > opt_.prefill_chunk && done < budget) {
     const int T = chunk_cut(opt_.prefill_chunk);

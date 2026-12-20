@@ -183,6 +183,31 @@ __global__ void __launch_bounds__(256) quant_fp8_rows_kernel(const float* x, con
   }
 }
 
+// Dynamic NVFP4 with a global scale per row (quant_fp4_rows): one CTA per row, the row's amax first.
+__global__ void __launch_bounds__(256) quant_fp4_rows_kernel(const bf16* x, int64_t ld, int K, uint8_t* q,
+                                                             uint8_t* sf, float* scale, int row2) {
+  const int row = blockIdx.x, groups = K / 16;
+  const bf16* xr = x + row * ld;
+  float am = 0.f;
+  for (int g = threadIdx.x; g < groups; g += blockDim.x) {
+    float v[16];
+    load16(xr + g * 16, v);
+#pragma unroll
+    for (int j = 0; j < 16; j++) am = fmaxf(am, fabsf(v[j]));
+  }
+  am = block_max(am);
+  const float rs = am > 0.f ? am / (6.f * 448.f) : 1.f;
+  if (threadIdx.x == 0) scale[row] = rs;
+  for (int g = threadIdx.x; g < groups; g += blockDim.x) {
+    float v[16];
+    load16(xr + g * 16, v);
+    if (row2)
+      quant_block16_x2(v, rs, row, g, K, q, sf, row2);
+    else
+      quant_block16(v, rs, row, g, K, q, sf);
+  }
+}
+
 // One thread per 16 elements: e4m3 * the row's scale, rounded to BF16.
 __global__ void dequant_fp8_rows_kernel(const uint8_t* w, const float* scale, int rows, int K, bf16* out) {
   const int64_t idx = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -573,6 +598,15 @@ void quant_fp4_weight(const bf16* w, int M, int K, float global, uint8_t* q, uin
 void quant_fp8(const float* x, int64_t n, float input_scale, uint8_t* q, cudaStream_t s) {
   if (n == 0) return;
   quant_fp8_kernel<<<blocks(n), kThreads, 0, s>>>(x, n, input_scale, q);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void quant_fp4_rows(const bf16* x, int64_t ld, int T, int K, uint8_t* q, uint8_t* sf, float* scale, cudaStream_t s,
+                    int row2) {
+  Q27_CHECK(K % 16 == 0 && ld % 8 == 0 && row2 % 128 == 0 && (!row2 || row2 >= T),
+            "quant_fp4_rows: K must be a multiple of 16, row2 one of 128 (and >= T)");
+  if (T == 0) return;
+  quant_fp4_rows_kernel<<<T, 256, 0, s>>>(x, ld, K, q, sf, scale, row2);
   Q27_CUDA(cudaGetLastError());
 }
 

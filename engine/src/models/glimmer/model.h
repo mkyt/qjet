@@ -1,5 +1,6 @@
-// Muse Glimmer 1.5 30B runner: the NVFP4 checkpoint on the device (W4A16 attention / embedding / lm_head through BF16
-// GEMMs on weights dequantized per use, the W4A4 MLP on the shared NVFP4 kernels), the KV in two paged pools (the
+// Muse Glimmer 1.5 30B runner: the NVFP4 checkpoint on the device (the W4A16 attention projections: NVFP4 GEMVs in
+// decode, W4A4 GEMMs with per-row activation scales in prefill; the embedding, the lm_head through BF16 GEMMs on
+// weights dequantized per use; the W4A4 MLP on the shared NVFP4 kernels), the KV in two paged pools (the
 // global layers' BF16 / FP8 / NVFP4 over the whole context; the sliding layers' BF16 over the last 2,048 positions of
 // each sequence, released behind it), several sequences (one running, the others parked: their pages stay where they
 // are), the prefix cache (checkpoints: the global pages by reference, the sliding window copied to pinned host
@@ -231,7 +232,8 @@ class GlimmerModel {
   void set_pos_dev();     // pos_dev_ = seq_.pos
   void sync() const;
   int ckpt_pages() const;  // global pages only checkpoints hold
-  void draft_ctx(int rows, int pos_add);  // the drafter's context of rows of cap_ (positions pos_dev_ + pos_add ..)
+  // the drafter's context of rows r0 .. rows - 1 of cap_ (positions pos_dev_ + pos_add + r0 ..)
+  void draft_ctx(int rows, int pos_add, int r0 = 0);
   void ring_copy(int a, int dir);                  // drafter ring -> area a's (dir 0), back (1), exchanged (2)
   void ring_slot(char* slot, bool to_slot, int area = -1);  // drafter ring (or area's) <-> a checkpoint's slot
   // Pages of s for positions [0, end) (the sliding pool from the window of s.pos on); returns the first logical page
@@ -346,7 +348,8 @@ class GlimmerModel {
   int32_t* ids_ = nullptr;
   float *x_ = nullptr, *y_ = nullptr, *p_ = nullptr, *q_ = nullptr, *gu_ = nullptr, *logits_ = nullptr;
   float* head_tmp_ = nullptr;      // [kLogitRows][kHeadSlice]
-  bf16 *xb_ = nullptr, *ob_ = nullptr, *w16_ = nullptr, *gub_ = nullptr;
+  bf16 *xb_ = nullptr, *ob_ = nullptr, *w16_ = nullptr;
+  float* pf_ws_ = nullptr;  // the prefill attention's partials
   uint8_t *aq_ = nullptr, *asf_ = nullptr, *mq_ = nullptr, *msf_ = nullptr;
   void* skinny_ws_ = nullptr;
   int32_t* topk_ids_ = nullptr;
@@ -396,6 +399,16 @@ class GlimmerModel {
   int draft_lanes_ = 1;          // lanes of 16 rows a drafter call takes (its batch row budget)
   int lane_rows_ = 4;            // a drafted lane's verify rows in a batched step, 16 in all at least (GLIMMER_LANE_ROWS)
   bool draft_embed_norm_ = false;  // (A/B: GLIMMER_DRAFT_EMBED_NORM=1 feeds the normed embedding)
+  // The attention projections of prefill chunks (more than kGemvMaxRows rows) as W4A4: the activations NVFP4 with a
+  // global scale per row (GLIMMER_PREFILL_W4A4; 0: W4A16 through BF16 GEMMs); the o projection's activations
+  // in two terms (the second the quantization of what the first left: GLIMMER_PREFILL_X2, 0 none, 1 o, 2 both).
+  bool w4a4_ = true;
+  int x2_ = 1;
+  float* rs_ = nullptr;  // [R128] the row scales
+  // The drafter's context of a prompt chunk only where its window needs it (GLIMMER_PREFILL_CTX_SKIP):
+  // prompt_end_ the end of the running forward call's tokens, ctx_on_ this chunk's.
+  bool ctx_skip_ = true, ctx_on_ = true;
+  int prompt_end_ = 0;
   bool fuse_norm_ = true;  // (A/B: GLIMMER_FUSE_NORM=0 runs the post norms and the next norms as separate kernels)
 };
 

@@ -52,7 +52,9 @@ constexpr int kSfBytes = 2 * 512;              // two scale atoms per operand
 // NVFP4-quantized (the next GEMM's activations). (With gate and up stored apart, the tile took half of a gate
 // and half of an up atom: 50% more B-scale bytes per stage, ~3% of the GEMM time.)
 // kOutF32S: fp32 with per-row (activation) and per-column (weight) scales in place of alpha (gemm_fp8_scaled).
-enum { kOutF32, kOutBf16, kOutGlu, kOutF32S };
+enum { kOutF32, kOutBf16, kOutGlu, kOutF32S, kOutGluB };  // (kOutGluB: kOutGlu with Glimmer's BF16 roundings)
+template <int kOut>
+constexpr bool kIsGlu = kOut == kOutGlu || kOut == kOutGluB;
 template <int kIn>
 constexpr int kStageBytes = 2 * kTileBytes + (kIn == kInFp4 ? 2 * kSfBytes : 0);
 
@@ -72,7 +74,7 @@ struct MmaParams {
   uint8_t* sf;
   int gm;  // tile order: groups of gm M tiles, M fastest within a group (tile_mn)
   const float* ascale;  // kOutF32S: [M]
-  const float* wscale;  // kOutF32S: [N]
+  const float* wscale;  // kOutF32S: [N] (null: alpha)
 };
 enum { kEpiStore, kEpiAdd, kEpiLoadC };
 
@@ -258,7 +260,7 @@ __device__ __forceinline__ void mma_step(float (&acc)[4][4][4], const Frags& f) 
 template <int kStages, int kWc, int kOut, int kIn>
 __device__ __forceinline__ void mainloop(float (&acc)[4][4][4], uint32_t base, uint32_t full, uint32_t empty,
                                          int ktiles, FragOffsets o, int lane, int& s, uint32_t& phase) {
-  constexpr bool kGlu = kOut == kOutGlu;
+  constexpr bool kGlu = kIsGlu<kOut>;
   Frags f0, f1;
   mbar_wait(full + 8 * s, phase);
   load_frags<0, kGlu, kIn>(f0, base + s * kStageBytes<kIn>, o);
@@ -335,7 +337,7 @@ template <int kStages, int kWc, int kOut, int kIn>
 __device__ __forceinline__ void consumer(const MmaParams& p, const TmaDesc& map_d, uint32_t base, uint32_t full,
                                          uint32_t empty, uint32_t epi, uint32_t epi_bar, int mtiles, int ntiles, int wm,
                                          int lane) {
-  constexpr bool kBf16 = kOut == kOutBf16, kGlu = kOut == kOutGlu;
+  constexpr bool kBf16 = kOut == kOutBf16, kGlu = kIsGlu<kOut>;
   constexpr int wn = kGlu ? kWc * 16 : kWc * 32;  // (kGlu: gate rows wn .. + 15, up rows 64 further)
   const FragOffsets o(wm, wn, lane);
   const int g = lane / 4, t = lane % 4, ktiles = (p.K + kStageK<kIn> - 1) / kStageK<kIn>;
@@ -373,8 +375,11 @@ __device__ __forceinline__ void consumer(const MmaParams& p, const TmaDesc& map_
           for (int j = 0; j < 2; j++)
 #pragma unroll
             for (int e = 0; e < 2; e++) {
-              const float gt = p.alpha * acc[mt][j][2 * h + e], up = p.alpha_up * acc[mt][2 + j][2 * h + e];
+              float a = acc[mt][j][2 * h + e], b = acc[mt][2 + j][2 * h + e];
+              if constexpr (kOut == kOutGluB) a = __bfloat162float(__float2bfloat16(a)), b = __bfloat162float(__float2bfloat16(b));
+              const float gt = p.alpha * a, up = p.alpha_up * b;
               v[2 * j + e] = gt * rcp_ftz(1.f + ex2_approx(gt * -1.44269504f)) * up;
+              if constexpr (kOut == kOutGluB) v[2 * j + e] = __bfloat162float(__float2bfloat16(v[2 * j + e]));
             }
           float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
           amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
@@ -428,7 +433,9 @@ __device__ __forceinline__ void consumer(const MmaParams& p, const TmaDesc& map_
       float2 ws[4];  // (kScaled: the weight scales of this thread's columns)
       if constexpr (kScaled)
 #pragma unroll
-        for (int nt = 0; nt < 4; nt++) ws[nt] = *reinterpret_cast<const float2*>(p.wscale + n0 + wn + nt * 8 + 2 * t);
+        for (int nt = 0; nt < 4; nt++)
+          ws[nt] = p.wscale ? *reinterpret_cast<const float2*>(p.wscale + n0 + wn + nt * 8 + 2 * t)
+                            : make_float2(p.alpha, p.alpha);  // (no wscale: alpha for every column)
 #pragma unroll
       for (int mt = 0; mt < 4; mt++) {
         epi_wait();
@@ -474,7 +481,7 @@ __global__ void __launch_bounds__(kThreads) gemm_mma_kernel(const __grid_constan
   // (as CUTLASS's canonical_warp_idx_sync: the compiler then knows the warp index and the role branches are
   // warp-uniform, which the uniform stage arithmetic of the K loop needs)
   const int warp = __shfl_sync(0xffffffffu, tid / 32, 0);
-  constexpr bool kGlu = kOut == kOutGlu;
+  constexpr bool kGlu = kIsGlu<kOut>;
   const int mtiles = (p.M + kBM - 1) / kBM, ntiles = mtiles * ((p.N + kBN - 1) / kBN * (kGlu ? 2 : 1));
   const int ktiles = (p.K + kStageK<kIn> - 1) / kStageK<kIn>, steps = p.K / 64;
 
@@ -570,7 +577,7 @@ void launch(const TmaDesc& ma, const TmaDesc& mb, const TmaDesc& md, const MmaPa
     init = true;
   }
   const int sms = device_sms();
-  const int tiles = (p.M + kBM - 1) / kBM * ((p.N + kBN - 1) / kBN * (kOut == kOutGlu ? 2 : 1));
+  const int tiles = (p.M + kBM - 1) / kBM * ((p.N + kBN - 1) / kBN * (kIsGlu<kOut> ? 2 : 1));
   // (a grid of all tiles, 1 CTA per SM: +1.4-3.1%; as many tiles on every CTA, e.g. 154 x 5 for 768: the same)
   const int grid = std::min(tiles, sms);
   gemm_mma_kernel<kStages, kOut, kIn><<<grid, kThreads, smem, s>>>(ma, mb, md, p);
@@ -580,7 +587,7 @@ void launch(const TmaDesc& ma, const TmaDesc& mb, const TmaDesc& md, const MmaPa
 template <int kOut, int kIn = kInFp4>
 void run(const uint8_t* a, const uint8_t* b, const MmaParams& p, cudaStream_t s) {
   if (p.M == 0) return;
-  constexpr bool kBf16 = kOut == kOutBf16, kGlu = kOut == kOutGlu;
+  constexpr bool kBf16 = kOut == kOutBf16, kGlu = kIsGlu<kOut>;
   // (BF16: any N and K with 16-byte rows (K and N multiples of 8); TMA reads zeros past the edges and clips the
   // stores. An fp32 C apart from D is read by the threads, unguarded: full tiles only.)
   if (kIn == kInBf16)
@@ -632,6 +639,13 @@ void gemm_fp8_scaled(int M, int N, int K, const uint8_t* a, const float* ascale,
   run<kOutF32S, kInFp8>(a, b, p, s);
 }
 
+void gemm_fp4_rows(int M, int N, int K, const uint8_t* a, const uint8_t* a_sf, const float* ascale, const uint8_t* b,
+                   const uint8_t* b_sf, float alpha, float* d, cudaStream_t s, bool accumulate) {
+  MmaParams p{M, N, K, a_sf, b_sf, alpha, accumulate ? 1.f : 0.f, accumulate ? d : nullptr, d, nullptr};
+  p.ascale = ascale;
+  run<kOutF32S, kInFp4>(a, b, p, s);
+}
+
 void gemm_bf16(int M, int N, int K, const bf16* a, const bf16* w, float alpha, const float* c, float beta, float* d,
                cudaStream_t s) {
   run<kOutF32, kInBf16>(reinterpret_cast<const uint8_t*>(a), reinterpret_cast<const uint8_t*>(w),
@@ -640,10 +654,13 @@ void gemm_bf16(int M, int N, int K, const bf16* a, const bf16* w, float alpha, c
 
 void gemm_fp4_glu(int M, int I, int K, const uint8_t* a, const uint8_t* a_sf, const uint8_t* gate_up,
                   const uint8_t* gate_up_sf, float alpha_gate, float alpha_up, float out_scale, uint8_t* q,
-                  uint8_t* q_sf, cudaStream_t s) {
+                  uint8_t* q_sf, cudaStream_t s, bool bf16_round) {
   MmaParams p{M, I, K, a_sf, gate_up_sf, alpha_gate, 0.f, nullptr, nullptr, nullptr};
   p.alpha_up = alpha_up, p.out_scale = out_scale, p.q = q, p.sf = q_sf;
-  run<kOutGlu>(a, gate_up, p, s);
+  if (bf16_round)
+    run<kOutGluB>(a, gate_up, p, s);
+  else
+    run<kOutGlu>(a, gate_up, p, s);
 }
 
 }  // namespace q27

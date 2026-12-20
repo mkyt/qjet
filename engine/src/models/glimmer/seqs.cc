@@ -362,6 +362,7 @@ void GlimmerModel::cache_stats(int64_t* out) const {
 
 int32_t GlimmerModel::forward_sample(const int32_t* ids, int n, const Sampling& smp) {
   Q27_CHECK(n >= 1, "forward_sample: no tokens");
+  prompt_end_ = seq_.pos + n;
   int T = 0;
   for (int c0 = 0; c0 < n; c0 += T) {
     T = chunk_cut(std::min(opt_.prefill_chunk, n - c0));

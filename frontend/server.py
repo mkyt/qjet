@@ -1181,6 +1181,9 @@ class HTTPServer(ThreadingHTTPServer):
 class Handler(BaseHTTPRequestHandler):
     srv: Server = None
     protocol_version = "HTTP/1.1"
+    # TCP_NODELAY: the headers and the body (and the SSE events) are separate writes; with Nagle's algorithm a write
+    # after an unacknowledged one waited for the client's delayed ACK (~40 ms at the end of every response).
+    disable_nagle_algorithm = True
 
     def log_message(self, fmt, *args):
         if self.command == "GET" and self.path.split("?")[0] in ("/health", "/metrics", "/ui/state"):
