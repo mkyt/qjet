@@ -5,7 +5,7 @@
 // pinned, read by the rows' decode kernel in order) and answers with the same number. No host node: on WSL2 one
 // costs about 0.9 ms a step. The rows come from a row cache when it has them, else from the file (RowReader).
 //
-// The cache is direct-mapped (a row's slot from its id; a new row replaces the slot's old one): it keeps rows that
+// The cache uses direct mapping or four-way sets with FIFO replacement. It keeps rows that
 // recur in a conversation (a repeated bigram or trigram needs its rows again) and the rows of a prompt's next
 // chunks, which the thread reads ahead while the GPU runs the current one (hint: the rows the host computes from
 // the prompt's ids; a wrong guess only costs a read, since requests always look up the rows the GPU asks for).
@@ -39,12 +39,14 @@ class PleIo {
 
   // The prompt ids[0..n) that the next forwards will run (prev: the two tokens before it, oldest first; -1: none):
   // their rows are read ahead into the cache, at most a few chunks ahead of the requests.
-  void hint(const int32_t* ids, int n, const int32_t prev[2]);
+  // Independent anchors each supply their own pair of preceding tokens.
+  void hint(const int32_t* ids, int n, const int32_t* prev, bool independent = false);
 
  private:
   void serve();
   void answer(int n);
   void prefetch();
+  int find_slot(int32_t id) const;
   bool lookup(int32_t id, uint8_t* dst) const;
   void insert(int32_t id, const uint8_t* row);
   void read_or_die(const int32_t* ids, int n, uint8_t* out);
@@ -64,6 +66,7 @@ class PleIo {
   int cache_bits_ = 0;
   std::vector<int32_t> tags_;  // -1: empty
   std::vector<uint8_t> cache_;
+  std::vector<uint8_t> next_way_;  // one FIFO cursor per four slots, empty for direct mapping
   uint64_t hits_ = 0, misses_ = 0, prefetched_ = 0;
 
   // read-ahead: the hinted rows; pf_at_ the next to read, consumed_ the rows requested since the hint

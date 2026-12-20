@@ -87,6 +87,10 @@ void Qwen4Model::alloc_areas() {
     return p;
   };
   const int L = n + 1, tab = max_tokens_ / qw4::kPageTokens + 1;
+  if (mtp_ && L > 1) {
+    mtp_meta_h_ = static_cast<int4*>(pinned(size_t(L) * sizeof(int4)));
+    mtp_meta_d_ = dalloc_t<int4>(L);
+  }
   lane_pos_d_ = dalloc_t<int>(L);
   lane_pos_h_ = static_cast<int*>(pinned(size_t(L) * sizeof(int)));
   lane_anc_h_ = static_cast<int32_t*>(pinned(size_t(L) * sizeof(int32_t)));
@@ -105,7 +109,7 @@ void Qwen4Model::alloc_areas() {
   lane_out_h_ = static_cast<int32_t*>(pinned(size_t(L) * (1 + kSpecMax) * sizeof(int32_t)));
   lane_lp_d_ = dalloc_t<Logprobs>(L);
   lane_lp_h_ = static_cast<Logprobs*>(pinned(size_t(L) * sizeof(Logprobs)));
-  lane_top_h_ = static_cast<int32_t*>(pinned(kMaxBatchRows * sizeof(int32_t)));
+  lane_top_h_ = static_cast<int32_t*>(pinned(batch_rows_ * sizeof(int32_t)));
 }
 
 // The running sequence's host state <-> h.
@@ -119,6 +123,7 @@ void Qwen4Model::seq_exchange(SeqHost& h) {
   std::swap(mtp_cell_, h.mtp_cell);
   std::swap(mtp_rows_, h.mtp_rows);
   std::swap(mtp_keep_, h.mtp_keep);
+  std::swap(mtp_lane_, h.mtp_lane);
   std::swap(smp_, h.smp);
   std::swap(spec_last_, h.spec_last);
   std::swap(spec_left_, h.spec_left);

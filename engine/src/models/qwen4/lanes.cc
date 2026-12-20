@@ -9,6 +9,7 @@
 // lane's tokens are the ones its spec_step would give: the per-row products (skinny_gg, the MoE as decode steps) do not
 // depend on the row count, the per-lane parts run each lane's rows with a single step's arithmetic.
 #include <algorithm>
+#include <chrono>
 #include <climits>
 #include <cstring>
 
@@ -28,6 +29,10 @@ using M = Qwen4_35B_A3B;
 constexpr int kHD = M::kHc * M::kHidden;
 
 bool is_eos(int32_t t) { return t == Qwen4Model::kEos[0] || t == Qwen4Model::kEos[1]; }
+
+double now_ms() {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 }  // namespace
 
 void Qwen4Model::lane_bind(int z) {
@@ -77,8 +82,123 @@ const Logprobs& Qwen4Model::logprobs(int lane) const {
   return areas_[a].h.lp_last;
 }
 
-// Each lane drafts its step (its drafter's graph on its pointers); its verify tokens go to ids_d_ from its first row.
-void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
+// One MTP pass per draft depth across all lanes. Only the first pass has
+// variable input lengths (the rows accepted last step). Pad on the right so
+// graphs depend on the maximum length, not every combination of accept counts.
+bool Qwen4Model::mtp_draft_lanes(int depth, bool expose) {
+  const int n = int(lanes_.size());
+  static const bool enabled = [] {
+    const char* e = getenv("QWEN4_BATCH_MTP");
+    return !(e && atoi(e) == 0);
+  }();
+  if (!enabled || n < 2 || depth < 1 || depth >= kLaneSlot) return false;
+  // When shrinking, the previous step can have more retained rows than
+  // the new depth. Reserve room for both the padding and the draft chain.
+  const int capacity = depth;
+  static const bool allow_zero = [] {
+    const char* e = getenv("QWEN4_MTP_ZERO");
+    return e && atoi(e) != 0;
+  }();
+  // At small batch sizes the anchor-only trials cost more than they save.
+  const bool try_zero = allow_zero && n >= 16;
+  static const bool split = [] {
+    const char* e = getenv("QWEN4_MTP_LANES");
+    return e && atoi(e) != 0;
+  }();
+  const bool per_lane = auto_mtp_ && split && n >= 16;
+  if (per_lane) depth = 0;
+  else if (auto_mtp_) depth = mtp_width_[n].choose(capacity, try_zero);
+  int offset = 0;
+  int rank[kMaxLanes], active[kLaneSlot] = {};
+  int4 metadata[kMaxLanes];
+  int width = 1;
+  bool ready = true, select_all = true;
+  each_lane([&](int z, int, int) {
+    // Prompt catch-up, a drafter switch or a short final step uses the
+    // ordinary path. The pages reserved for verification cover padding.
+    if (mtp_rows_ < 1 || mtp_rows_ > capacity + 1 || mtp_cell_ + mtp_rows_ != pos_ ||
+        max_tokens_ - pos_ <= capacity || !mtp_keep_) ready = false;
+    width = std::max(width, mtp_rows_);
+    select_all &= (pos_ + capacity) / M::kGroup <= M::kSelGroups;
+    expose |= !smp_dev();
+    const int d = per_lane ? mtp_lane_.depth(capacity) : depth;
+    depth = std::max(depth, d);
+    if (!d) lane_anc_h_[z] = spec_last_;
+    static_assert(kLaneSlot <= 16);
+    metadata[z] = make_int4(mtp_rows_, mtp_cell_, spec_last_, (z << 16) | (offset << 4) | d);
+    for (int j = 0; j < d; ++j) ++active[j];
+    offset += d + 1;
+  });
+  if (!ready) return false;
+  mtp_split_ = per_lane;
+  mtp_observe_ = !per_lane && auto_mtp_ && (capacity > 1 || try_zero);
+  std::vector<int> key = {-3, n, depth, width, select_all, expose};
+  // Group by decreasing depth so each follow-up MTP pass consumes a prefix
+  // of the previous pass. Lane slots and target verification stay in caller order.
+  int next[kLaneSlot] = {};
+  for (int d = 0; d < depth; ++d) next[d] = active[d];
+  for (int z = 0; z < n; ++z) {
+    const int d = metadata[z].w & 15;
+    rank[z] = next[d]++;
+    mtp_meta_h_[rank[z]] = metadata[z];
+    key.push_back(lanes_[z].area);
+    if (per_lane) key.push_back(d);
+  }
+  if (ssm_commit_pending_) flush_ssm_commit();  // MTP also uses the side stream
+  lanes_on_ = true, lanes_select_all_ = select_all, moe_vec_max_ = batch_rows_;
+  try {
+    lanes_graph(key, [&] {
+      // Only a cached MTP draft can carry deferred replay into verification.
+      flush_ssm_commit();
+      qw4::MtpLanes src{};
+      qw4::Rows rows{};
+      rows.n = n;
+      each_lane([&](int z, int, int) {
+        const int i = rank[z];
+        src.h[i] = mtp_hin_, src.ids[i] = mtp_tok_d_;
+        rows.pt[i] = pt_d_, rows.pos[i] = mtp_pos_d_ + i;
+        if (vision_) rows.mr[i] = mrope();
+      });
+      Q27_CUDA(cudaMemcpyAsync(mtp_meta_d_, mtp_meta_h_, size_t(n) * sizeof(int4), cudaMemcpyHostToDevice, s_));
+      qw4::mtp_pack(src, mtp_meta_d_, n, width, mtp_pos_d_, mtp_hprev_, mtp_chain_d_, s_);
+      if (!depth) {
+        for (int z = 0; z < n; z++) rows.r0[z] = z * width, rows.k[z] = width;
+        mtp_run(mtp_hprev_, mtp_chain_d_, n * width, -1, &rows);
+        Q27_CUDA(cudaMemcpyAsync(ids_d_, lane_anc_h_, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
+        return;
+      }
+      for (int j = 0; j < depth; j++) {
+        const int k = j ? 1 : width;
+        // The first pass also maintains cache entries for zero-depth lanes.
+        rows.n = j ? active[j] : n;
+        for (int z = 0; z < rows.n; z++) rows.r0[z] = z * k, rows.k[z] = k;
+        static const bool trim = [] { const char* e = getenv("QWEN4_MTP_TRIM"); return e && atoi(e); }();
+        const int draft_lanes = trim && active[j] < rows.n ? active[j] : -1;
+        mtp_run(mtp_hprev_, j ? top_i_ : mtp_chain_d_, rows.n * k, 0, &rows, draft_lanes);
+        // Emit anchors for every lane even when only the prefix produced logits.
+        qw4::mtp_emit(mtp_meta_d_, rows.n, depth, j, top_i_, mtp_out_d_, ids_d_, s_);
+      }
+      if (expose)
+        Q27_CUDA(cudaMemcpyAsync(lane_drafts_h_, mtp_out_d_, size_t(n) * depth * 4, cudaMemcpyDeviceToHost, s_));
+    });
+  } catch (...) {
+    lanes_on_ = false, moe_vec_max_ = kMoeVecMax;
+    throw;
+  }
+  lanes_on_ = false, moe_vec_max_ = kMoeVecMax;
+  each_lane([&](int z, int, int) {
+    Lane& l = lanes_[z];
+    const int layout = metadata[z].w & 0xffff;
+    l.src = kMtp, l.D = layout & 15, l.k = l.D + 1, l.r0 = layout >> 4;
+    h_io_[0] = spec_last_;
+    mtp_rows_ = 0;
+  });
+  lane_staged_nd_ = expose ? depth : 0;
+  return true;
+}
+
+// Each lane's verify tokens go to ids_d_ from its first row.
+void Qwen4Model::lanes_draft(const int32_t* lanes, int n, bool expose) {
   Q27_CHECK(n >= 1 && n <= max_lanes(), "spec_step_lanes: 1..MAX_SEQS lanes");
   int running = 0;
   for (int z = 0; z < n; z++) {
@@ -94,13 +214,17 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
   if (pending_ || spec_dd_ >= 0) seq_quiesce();  // (the running sequence's step launched ahead dropped)
   spec_k_ = 0, spec_dd_ = -1;
   lane_staged_nd_ = 0;
+  mtp_split_ = mtp_observe_ = lane_graph_new_ = false;
+  if (auto_mtp_) mtp_start_ms_ = now_ms(), mtp_draft_ms_ = 0;
   lanes_.assign(n, Lane{});
   for (int z = 0; z < n; z++) lanes_[z].area = lanes[z];
-  // The rows of the step: kSpecMax per lane at most, and what the buffers hold (kMaxBatchRows, the prefill chunk, the
+  // The rows of the step: kLaneSlot per lane at most, and what the buffers hold (batch_rows_, the prefill chunk, the
   // kept GDN inputs, the DFlash 2 taps).
-  int rows = std::min({kMaxBatchRows, vrows_, chunk_});
+  int rows = std::min(vrows_, chunk_);
+  if (auto_mtp_ && spec_kind_ != kMtp) rows = std::min(rows, kMaxBatchRows);
   if (dflash_) rows = std::min(rows, df_rows_);
-  const int dcap = rows / n - 1;
+  int dcap = std::min(rows / n, kLaneSlot) - 1;
+  if (auto_mtp_ && spec_kind_ == kMtp && n > 1) dcap = std::min(dcap, qw4::MtpWidth::kMaxDepth);
   Q27_CHECK(dcap >= 0, "spec_step_lanes: too many lanes for the step's rows");
   // The parked lanes' positions and page tables into their slots; pages for the step (before anything is launched:
   // a KvFull leaves every sequence as it was). The positions in one copy (the running lane's slot is not read); of a
@@ -126,6 +250,7 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
     if (pos_ >= max_tokens_) throw KvFull("qwen4: the sequence would exceed max_tokens");
     ensure_pages(pos_ + kSpecMax);  // (the draft's and the verify's cells)
   });
+  if (mtp_ && spec_kind_ == kMtp && mtp_draft_lanes(std::min(spec_dmax_, dcap), expose)) return;
   // DFlash 2 for every lane (none near max_tokens): the blocks in one pass (df_draft_lanes_body); else each lane's
   // drafter on its own.
   bool batch = dflash_ && spec_kind_ == kDFlash && dcap >= 1;
@@ -209,7 +334,7 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n) {
   lane_staged_nd_ = nd;
 }
 
-// The staged drafts of a batched DFlash 2 draft (after a sync) to each lane's io_drafts(): the commit's tokens.
+// The staged drafts (after a sync) to each lane's io_drafts(): the commit's tokens.
 void Qwen4Model::lanes_unstage() {
   const int nd = lane_staged_nd_;
   if (!nd) return;
@@ -222,27 +347,36 @@ void Qwen4Model::lanes_unstage() {
 // Runs body once eagerly, then captured into a CUDA graph of lgraphs_ (key: the layout) and replayed.
 void Qwen4Model::lanes_graph(const std::vector<int>& key, const std::function<void()>& body) {
   if (graphs_off()) return body();
+  ++lane_calls_;
   auto it = lgraphs_.find(key);
   if (it == lgraphs_.end()) {
-    if (lgraphs_.size() >= 128) {  // (layouts come and go with the requests)
-          Q27_CUDA(cudaStreamSynchronize(s_));
-      for (auto& g : lgraphs_)
-        if (g.second) cudaGraphExecDestroy(g.second);
-      lgraphs_.clear();
+    lane_graph_new_ = true;
+    ++lane_misses_;
+    if (lgraphs_.size() >= 128) {
+      // Only scan on a full-cache miss. Keep common layouts across request turnover.
+      auto victim = std::min_element(lgraphs_.begin(), lgraphs_.end(),
+                                    [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
+      if (victim->second.exec) Q27_CUDA(cudaGraphExecDestroy(victim->second.exec));
+      lgraphs_.erase(victim);
+      ++lane_evictions_;
     }
-    lgraphs_[key] = nullptr;  // eager this time, captured the next
+    lgraphs_[key].used = lane_calls_;
     return body();
   }
-  if (!it->second) {
+  it->second.used = lane_calls_;
+  auto& exec = it->second.exec;
+  if (!exec) {
+    lane_graph_new_ = true;
+    ++lane_captures_;
     flush_ssm_commit();
     cudaGraph_t g = nullptr;
     Q27_CUDA(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
     body();
     Q27_CUDA(cudaStreamEndCapture(s_, &g));
-    Q27_CUDA(cudaGraphInstantiate(&it->second, g, 0));
+    Q27_CUDA(cudaGraphInstantiate(&exec, g, 0));
     Q27_CUDA(cudaGraphDestroy(g));
   }
-  Q27_CUDA(cudaGraphLaunch(it->second, s_));
+  Q27_CUDA(cudaGraphLaunch(exec, s_));
 }
 
 // One forward over every lane's rows (ids_d_ in place), each lane's rows kept for its MTP, the lm_head of all the
@@ -260,7 +394,10 @@ void Qwen4Model::lanes_verify_body(int R, int topk_mode) {
     qw4::argmax_rows(logits_, R, M::kVocab, top_i_, lin_ws_[0], s_);
     Q27_CUDA(cudaMemcpyAsync(lane_top_h_, top_i_, size_t(R) * 4, cudaMemcpyDeviceToHost, s_));
   } else if (topk_mode > 0) {
-    topk_rows(logits_, R, M::kVocab, topk_mode, top_l_, top_i_, s_);
+    // The common sampler has scratch for kMaxBatchRows candidate lists.
+    for (int i = 0; i < R; i += kMaxBatchRows)
+      topk_rows(logits_ + size_t(i) * M::kVocab, std::min(kMaxBatchRows, R - i), M::kVocab, topk_mode,
+                top_l_ + i * topk_mode, top_i_ + i * topk_mode, s_);
   }
 }
 
@@ -282,7 +419,7 @@ void Qwen4Model::lane_commit_body(int n) {
 }
 
 void Qwen4Model::spec_draft_lanes(const int32_t* lanes, int n, int32_t* chain) {
-  lanes_draft(lanes, n);
+  lanes_draft(lanes, n, true);
   Q27_CUDA(cudaStreamSynchronize(s_));
   lanes_unstage();
   for (int z = 0; z < n; z++) {
@@ -293,6 +430,7 @@ void Qwen4Model::spec_draft_lanes(const int32_t* lanes, int n, int32_t* chain) {
     lane_bind(z);
   }
   lanes_drafted_ = true;
+  if (mtp_observe_) mtp_draft_ms_ = now_ms() - mtp_start_ms_;
 }
 
 void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts) {
@@ -300,6 +438,7 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
   for (int z = 0; drafted && z < n; z++) drafted = lanes_[z].area == lanes[z];
   lanes_drafted_ = false;
   if (!drafted) lanes_draft(lanes, n);
+  else if (mtp_observe_) mtp_start_ms_ = now_ms();  // exclude host grammar work
   const int R = lanes_.back().r0 + lanes_.back().k;
   // Determine top-k mode across lanes: greedy (-1), uniform simple sampled (>0), or mixed/complex (0).
   bool any_greedy = false, all_simple = true;
@@ -329,13 +468,23 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
   for (const Lane& l : lanes_) key.insert(key.end(), {l.area, l.k});
   static const int lane_moe_max = [] {
     if (const char* e = getenv("QWEN4_MOE_VEC_MAX"); e && *e) return atoi(e);
-    return kMaxBatchRows;
+    return INT_MAX;
   }();
-  lanes_on_ = true, moe_vec_max_ = lane_moe_max;
+  lanes_on_ = true, moe_vec_max_ = std::min(batch_rows_, lane_moe_max);
   try {
-    flush_ssm_commit();
+    // A cached MTP draft has produced all ids. Start SSD reads before
+    // replaying the previous step, then join both before verification.
+    if (deferred_ssm_.n) {
+      ple_fetch(R, true);
+      ple_fetched_ = true;
+      key.push_back(-3);
+    } else {
+      flush_ssm_commit();
+    }
     lanes_graph(key, [&] { lanes_verify_body(R, topk_mode); });
+    ple_fetched_ = false;
   } catch (...) {
+    ple_fetched_ = false;
     lanes_on_ = false, moe_vec_max_ = kMoeVecMax;
     lanes_.clear();
     throw;
@@ -378,10 +527,16 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
   qw4::CommitConvLanes cconv{};
   qw4::CommitPleLanes cple{};
   qw4::CommitDfLanes cdf{};
-  cssm.n = cconv.n = cple.n = cdf.n = n;
+  cconv.n = cple.n = cdf.n = n;
   if (dflash_) {
     for (int l = 0; l < DF::kLayers; l++) cdf.k_norm[l] = df_l_[l].k_norm;
   }
+  static const bool read_ahead = [] {
+    const char* e = getenv("QWEN4_PLE_ANCHORS");
+    return e && atoi(e) != 0;
+  }();
+  int32_t anchors[kMaxLanes], previous[2 * kMaxLanes];
+  int nanchors = 0;
   int max_m = 0;
   for (int z = 0; z < n; z++) {
     lane_bind(z);
@@ -411,12 +566,21 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
     }
     // the commit of the block's first m tokens (the anchor, then the drafts)
     hist_.push_back(spec_last_);
-    hist_.insert(hist_.end(), io_drafts(), io_drafts() + m - 1);
+    // Every output before the last is a verified draft, already in the sampler result.
+    hist_.insert(hist_.end(), o, o + m - 1);
+    if (mtp_split_) mtp_lane_.record(m > 1);
     const int pos0 = pos_;
     const int pos_new = pos_ + m;
-    cssm.r0[z] = cconv.r0[z] = cple.r0[z] = cdf.r0[z] = l.r0;
-    cssm.m[z] = cconv.m[z] = cple.m[z] = cdf.m[z] = m;
-    cssm.ssm[z] = ssm_all_[par_];
+    cconv.r0[z] = cple.r0[z] = cdf.r0[z] = l.r0;
+    cconv.m[z] = cple.m[z] = cdf.m[z] = m;
+    // A single-row lane always commits its anchor. Verification already
+    // updated its recurrent state, even in a batch with speculative lanes.
+    if (l.k > 1) {
+      const int i = cssm.n++;
+      cssm.r0[i] = l.r0;
+      cssm.m[i] = m;
+      cssm.ssm[i] = ssm_all_[par_];
+    }
     cconv.conv[z] = conv_all_[par_];
     cple.pos_new[z] = pos_new;
     cple.pos_d[z] = pos_d_;
@@ -428,8 +592,7 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
       cdf.rv[z] = df_ring_v_;
     }
     max_m = std::max(max_m, m);
-    if (mtp_ && mtp_keep_ && m > 1)
-      Q27_CUDA(cudaMemcpyAsync(mtp_tok_d_, ids_d_ + l.r0 + 1, size_t(m - 1) * 4, cudaMemcpyDeviceToDevice, s_));
+    if (mtp_ && mtp_keep_ && m > 1) cple.mtp_tokens[z] = mtp_tok_d_;
     if (mtp_ && mtp_keep_) mtp_cell_ = pos_, mtp_rows_ = m;
     pos_ = pos_new;
     sample_read(m);
@@ -437,6 +600,12 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
     spec_last_ = o[m - 1];
     if (spec_left_ != INT_MAX) spec_left_ -= m;
     if (eos) spec_left_ = 0;
+    if (read_ahead && ple_io_ && spec_left_ > 0 && pos_ < max_tokens_ && spec_last_ != smp_.until) {
+      const size_t h = hist_.size();
+      previous[2 * nanchors] = h >= 2 ? hist_[h - 2] : -1;
+      previous[2 * nanchors + 1] = hist_.back();
+      anchors[nanchors++] = spec_last_;
+    }
     counts[z] = m;
     lane_bind(z);
   }
@@ -446,11 +615,22 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
   qw4::ple_commit_lanes(ids_d_, pkey_, cple, s_);
   if (!lanes_in_place_) {
     qw4::gdn_conv_commit_lanes(vraw_, vrows_, M::kGdnLayers, cconv, s_);
-    fork();
-    qw4::gdn_recurrent_commit_lanes(vq_, vk_, vv_, vg_, vb_, vrows_, int64_t(kSsmSt), M::kGdnLayers, cssm, s2_);
-    ssm_commit_pending_ = true;
+    static const bool defer = [] { const char* e = getenv("QWEN4_PLE_REPLAY"); return e && atoi(e); }();
+    if (defer && mtp_ && ple_io_ && !graphs_off()) {
+      deferred_ssm_ = cssm;
+    } else {
+      fork();
+      qw4::gdn_recurrent_commit_lanes(vq_, vk_, vv_, vg_, vb_, vrows_, int64_t(kSsmSt), M::kGdnLayers, cssm, s2_);
+      ssm_commit_pending_ = true;
+    }
   }
+  // Overlap file reads with replay. The next GPU request still verifies every cache tag.
+  if (nanchors) ple_io_->hint(anchors, nanchors, previous, true);
   lanes_in_place_ = false;
+  if (mtp_observe_) {
+    const float ms = lane_graph_new_ ? 0.f : float(mtp_draft_ms_ + now_ms() - mtp_start_ms_);
+    mtp_width_[n].record(lanes_.front().D, counts, n, ms);
+  }
   lane_last_ = lanes_;
   lanes_.clear();
   ex_adapt();

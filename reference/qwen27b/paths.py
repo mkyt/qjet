@@ -130,7 +130,14 @@ def qwen4_spec_drafts(gguf=None, spec=None) -> str | None:
     if name == "none":
         return None
     if name in ("dflash", "mtp"):
-        return qwen4_drafts(gguf, name)
+        draft = qwen4_drafts(gguf, name)
+        if name == "mtp" and not draft:
+            # The engine accepts shard one itself as the MTP GGUF. Only opt
+            # into this extra allocation when MTP was requested explicitly.
+            target = gguf or qwen4_model()
+            if "blk.40.nextn.eh_proj.weight" in ggufmeta.header(target)[1]:
+                return str(target)
+        return draft
     return qwen4_drafts(gguf, "dflash") or qwen4_drafts(gguf, "mtp")
 
 

@@ -53,6 +53,10 @@ PleIo::PleIo(const std::string& path, int64_t offset, int64_t n_rows, int row_by
   if (want > 0) {
     while ((int64_t(2) << cache_bits_) <= want && cache_bits_ < 26) cache_bits_++;
     const size_t slots = size_t(1) << cache_bits_;
+    if (slots >= 4 && env_int("QWEN4_PLE_WAYS", 1) == 4) {
+      next_way_.resize(slots / 4);
+      host_bytes_ += next_way_.size();
+    }
     tags_.assign(slots, -1);
     cache_.resize(slots * size_t(row_bytes));
     host_bytes_ += slots * (size_t(row_bytes) + 4);
@@ -84,17 +88,22 @@ std::string PleIo::describe() const {
 }
 
 // ple_rows_kernel's ids on the host (the same arithmetic).
-void PleIo::hint(const int32_t* ids, int n, const int32_t prev[2]) {
+void PleIo::hint(const int32_t* ids, int n, const int32_t* prev, bool independent) {
+  if (tags_.empty()) return;
   const int take = int(std::min<int64_t>(n, 3 * lookahead_ / 2 / M::kPleHeads));  // (three chunks)
   std::vector<int32_t> rows(size_t(take) * M::kPleHeads);
   const int64_t eos = M::kPleEos;
-  auto tok = [&](int j) -> int64_t { return j >= 0 ? ids[j] : (prev[2 + j] < 0 ? eos : prev[2 + j]); };
   for (int t = 0; t < take; t++) {
+    auto prior = [&](int distance) -> int64_t {
+      if (!independent && t >= distance) return ids[t - distance];
+      const int32_t id = prev[(independent ? 2 * t : t) + 2 - distance];
+      return id < 0 ? eos : id;
+    };
     const int64_t c0 = ids[t];
-    int64_t c1 = tok(t - 1);
+    int64_t c1 = prior(1);
     bool cut = c1 == eos;
     c1 = cut ? eos : c1;
-    int64_t c2 = tok(t - 2);
+    int64_t c2 = prior(2);
     cut = cut || c2 == eos;
     c2 = cut ? eos : c2;
     const int64_t v2 = (c0 * pid_.mult[0]) ^ (c1 * pid_.mult[1]);
@@ -110,19 +119,37 @@ void PleIo::hint(const int32_t* ids, int n, const int32_t prev[2]) {
   consumed_ = 0;
 }
 
-inline uint32_t slot_of(int32_t id, int bits) { return (uint32_t(id) * 2654435761u) >> (32 - bits); }
+inline uint32_t slot_of(int32_t id, int bits) {
+  return bits ? (uint32_t(id) * 2654435761u) >> (32 - bits) : 0;
+}
+
+int PleIo::find_slot(int32_t id) const {
+  if (tags_.empty()) return -1;
+  const int slot = slot_of(id, cache_bits_);
+  if (next_way_.empty()) return tags_[slot] == id ? slot : -1;
+  const int base = slot & ~3;
+  for (int i = 0; i < 4; ++i)
+    if (tags_[base + i] == id) return base + i;
+  return -1;
+}
 
 bool PleIo::lookup(int32_t id, uint8_t* dst) const {
-  if (tags_.empty()) return false;
-  const uint32_t s = slot_of(id, cache_bits_);
-  if (tags_[s] != id) return false;
+  const int s = find_slot(id);
+  if (s < 0) return false;
   memcpy(dst, cache_.data() + size_t(s) * row_bytes_, size_t(row_bytes_));
   return true;
 }
 
 void PleIo::insert(int32_t id, const uint8_t* row) {
   if (tags_.empty()) return;
-  const uint32_t s = slot_of(id, cache_bits_);
+  uint32_t s = slot_of(id, cache_bits_);
+  if (!next_way_.empty()) {
+    // A batch can request the same missing row more than once.
+    if (find_slot(id) >= 0) return;
+    auto& way = next_way_[s / 4];
+    s = (s & ~3u) + way;
+    way = (way + 1) % 4;
+  }
   tags_[s] = id;
   memcpy(cache_.data() + size_t(s) * row_bytes_, row, size_t(row_bytes_));
 }
@@ -173,8 +200,7 @@ void PleIo::prefetch() {
     std::lock_guard<std::mutex> g(hint_mu_);
     while (pf_at_ < hint_rows_.size() && int64_t(pf_at_) < int64_t(consumed_) + lookahead_ && ids.size() < 4096) {
       const int32_t id = hint_rows_[pf_at_++];
-      const uint32_t s = slot_of(id, cache_bits_);
-      if (tags_[s] != id) ids.push_back(id);
+      if (find_slot(id) < 0) ids.push_back(id);
     }
   }
   if (ids.empty()) return;

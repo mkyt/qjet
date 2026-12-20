@@ -458,7 +458,7 @@ __global__ void __launch_bounds__(gg_warps<kT, kG>() * 32) gg_skinny_kernel(GgPa
       const Frag f0 = decode<kT>(r0, u, t), f1 = decode<kT>(r1, u, t);
 #pragma unroll
       for (int gi = 0; gi < kG; gi++) {
-        if (8 * gi >= p.M) break;  // (uniform; tokens past M carry garbage into discarded outputs)
+        // launch_type selects ceil(M / 8) groups. Only the last can be partial, and stores mask it.
         const uint8_t* xb = act + (8 * gi + g) * kActRow + 32 * u + 4 * t;
         const uint32_t b[2] = {ld32(xb), ld32(xb + 16)};
         // this lane's tokens: 8 gi + 2t and + 1 (accumulators j = 0 / 2 and 1 / 3)
@@ -1680,7 +1680,7 @@ constexpr int kMoeVecTile = 4;
 template <GgType kT, bool kGateUp, bool kSmemAct>
 __global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_grouped_vec_kernel(GgMoeParams p) {
   constexpr int U = gg_unit_bytes(kT), kN = kGateUp ? 2 : 1;
-  __shared__ float red[kMoeWarps][kN][32];
+  static_assert(U >= kMoeVecTile * kN * sizeof(float));
   extern __shared__ __align__(16) uint8_t smem[];
   pdl_trigger();
   pdl_wait();
@@ -1760,15 +1760,26 @@ __global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_grouped_vec_kernel(GgMo
       }
     }
   }
-  for (int m = 0; m < cnt; m++) {
+  // The last weight read is warp-synchronized. Reuse each warp's private
+  // slot for all its partial sums, so a single barrier covers the tile.
+  auto* red = reinterpret_cast<float (*)[U / 4][32]>(smem);
 #pragma unroll
-    for (int j = 0; j < kN; j++) red[warp][j][lane] = acc[m][j];
-    __syncthreads();
-    if (live && !kw) {
+  for (int m = 0; m < kMoeVecTile; m++) {
+#pragma unroll
+    for (int j = 0; j < kN; j++) red[warp][m * kN + j][lane] = acc[m][j];
+  }
+  __syncthreads();
+  // Split output rows among the warps that computed this K reduction.
+  // Keep the addition order identical to the single-row path.
+  if (live) {
+    for (int m = kw; m < cnt; m += ks) {
       const int64_t a = m0 + m;
       if constexpr (kGateUp) {
         float g = 0.f, u = 0.f;
-        for (int j = 0; j < ks; j++) g += red[warp + j][0][lane], u += red[warp + j][1][lane];
+        for (int j = 0; j < ks; j++) {
+          g += red[warp - kw + j][2 * m][lane];
+          u += red[warp - kw + j][2 * m + 1][lane];
+        }
         const float v = g / (1.f + expf(-g)) * u;
         float am = fabsf(v);
 #pragma unroll
@@ -1785,11 +1796,10 @@ __global__ void __launch_bounds__(kMoeWarps * 32) gg_moe_grouped_vec_kernel(GgMo
         }
       } else {
         float y = 0.f;
-        for (int j = 0; j < ks; j++) y += red[warp + j][0][lane];
+        for (int j = 0; j < ks; j++) y += red[warp - kw + j][m][lane];
         p.y[a * p.rows + 32 * k + lane] = y;
       }
     }
-    if (m + 1 < cnt) __syncthreads();
   }
 }
 
@@ -1797,19 +1807,30 @@ template <GgType kT, bool kGateUp>
 void moe_launch_grouped_vec(int ref_slot, int max_tiles, int rows, int chunks, cudaStream_t s, const GgMoeParams& p) {
   // Match moe_launch_one's nw/ks across all quant types for bit-exactness; stage activations in smem only when
   // doing so preserves 2 CTAs/SM (<= 49 KiB on sm_120's 100 KiB smem) or when already at 1 CTA/SM.
-  constexpr int kMax = 99 * 1024, kHalf = 49 * 1024, kRed = kMoeWarps * (kGateUp ? 2 : 1) * 32 * 4;
+  constexpr int kMax = 99 * 1024, kHalf = 49 * 1024;
   constexpr int kRefDyn = kMax - int(sizeof(MoeAct)) - kMoeWarps * 2 * 32 * 4;
   int nw = kMoeWarps;
   while (nw > 1 && nw * ref_slot > kRefDyn) nw /= 2;
+  // Qwen4 35B routed down: two K chunks reduce in the same order with
+  // four warps, leaving room for three smaller blocks on SM 120.
+  if constexpr (!kGateUp && kT == GgType::kQ6K) {
+    static const bool use_small = [] { const char* e = getenv("QWEN4_MOE_Q6_SMALL"); return e && atoi(e); }();
+    if (use_small && chunks == 2 && rows == 2048) nw = 4;
+  }
   const int slot = 32 * gg_unit_bytes(kT);
   const int act_bytes = kMoeVecTile * moe_act_bytes(p.K);
-  const int base_smem = nw * slot + kRed;
-  const bool smem_act = (base_smem <= kHalf) ? (base_smem + act_bytes <= kHalf) : (base_smem + act_bytes <= kMax);
+  const int base_smem = nw * slot;
+  bool smem_act = (base_smem <= kHalf) ? (base_smem + act_bytes <= kHalf) : (base_smem + act_bytes <= kMax);
+  // Trade occupancy for activation reuse in the 2048 -> 512 projections.
+  if constexpr (kGateUp && kT == GgType::kQ5K) {
+    static const bool stage = [] { const char* e = getenv("QWEN4_MOE_Q5_STAGE"); return e && atoi(e); }();
+    if (stage && chunks == 8 && rows == 512 && base_smem + act_bytes <= kMax) smem_act = true;
+  }
   const int dyn = nw * slot + (smem_act ? act_bytes : 0);
   const auto launch = [&](auto kernel) {
     static thread_local std::vector<const void*> set;
     if (std::find(set.begin(), set.end(), reinterpret_cast<const void*>(kernel)) == set.end()) {
-      Q27_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMax - kRed));
+      Q27_CUDA(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kMax));
       set.push_back(reinterpret_cast<const void*>(kernel));
     }
     const int ks = std::min(moe_ks(chunks), nw), per = nw / ks;
@@ -2001,7 +2022,12 @@ void gg_moe_down_sum(GgType type, int A, int N, int K, const int8_t* a, const fl
 
 int gg_moe_tiles(int A, int experts) { return (A + kMoeTk - 1) / kMoeTk + std::min(A, experts); }
 int gg_moe_tile_rows() { return kMoeTk; }
-int gg_moe_vec_tiles(int A, int experts) { return (A + kMoeVecTile - 1) / kMoeVecTile + std::min(A, experts); }
+int gg_moe_vec_tiles(int A, int experts) {
+  // Each active expert needs one assignment to start its first tile, then
+  // kMoeVecTile more per extra tile. The maximum uses as many experts as possible.
+  const int active = std::min(A, experts);
+  return active + (A - active) / kMoeVecTile;
+}
 int gg_moe_vec_tile_rows() { return kMoeVecTile; }
 
 void gg_moe_grouped_vec_gate_up(GgType type, int A, int experts, int I, int K, const int8_t* a, const float2* ds,
