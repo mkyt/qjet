@@ -1,8 +1,8 @@
 // Tray app of the Windows package: starts the server (frontend/server.py, as start.cmd does) in a job object, so that it
-// never outlives the app, shows its state from /health and its output in a log window, and opens the configurator
-// (frontend/configurator.py: the first run, the settings, the models and their downloads). The settings are files
-// (qjet.toml, profiles\): the configurator writes them and the server follows them, so this app keeps no settings of
-// its own. docs/configuration.md.
+// never outlives the app, shows its state (/health, and state\qjet.state.json for the settings) and its output in a log
+// window, and opens the configurator (frontend/configurator.py: the first run, the settings, the models and their
+// downloads). The settings are files (qjet.toml, profiles\): the configurator writes them and the server follows them,
+// so this app keeps no settings of its own. docs/configuration.md.
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -60,6 +60,8 @@ struct Shared {  // written by the worker threads, read by the window's thread (
     std::wstring failure;   // why it is Phase::failed
     std::string health;     // "status" of /health ("": no answer yet)
     std::wstring refused;   // why the last load was refused (too little VRAM)
+    std::wstring settings;  // the settings files' state (state\qjet.state.json): not applied, waiting, pending
+    bool settings_bad = false;  // not applied or waiting (else only pending)
 };
 
 struct App {
@@ -276,6 +278,8 @@ std::string json_string(const std::string& body, const std::string& key) {
     return out;
 }
 
+std::wstring settings_state(bool* bad);
+
 void poll_loop() {
     HINTERNET session = http_session();
     while (WaitForSingleObject(app.quit_event, POLL_MS) == WAIT_TIMEOUT) {
@@ -289,10 +293,15 @@ void poll_loop() {
             health = json_string(body, "status");
             refused = widen(json_string(body, "refused"));
         }
+        bool bad = false;
+        std::wstring settings = settings_state(&bad);
         std::lock_guard lock(app.mutex);
-        if (app.shared.phase == Phase::running && (app.shared.health != health || app.shared.refused != refused)) {
+        if (app.shared.phase == Phase::running && (app.shared.health != health || app.shared.refused != refused ||
+                                                   app.shared.settings != settings)) {
             app.shared.health = health;
             app.shared.refused = refused;
+            app.shared.settings = settings;
+            app.shared.settings_bad = bad;
             changed();
         }
     }
@@ -309,6 +318,7 @@ void set_phase(Phase phase, const std::wstring& failure = {}) {
     if (phase != Phase::running) {
         app.shared.health.clear();
         app.shared.refused.clear();
+        app.shared.settings.clear();
     }
     changed();
 }
@@ -533,6 +543,7 @@ View view_of(const Shared& s) {
         case Phase::running: break;
     }
     if (!s.refused.empty()) return {orange, L"Not enough VRAM to load the model"};
+    if (s.settings_bad) return {orange, s.settings};
     if (s.health == "ok") return {green, L"Ready"};
     if (s.health == "unloaded") return {blue, L"Waiting: the first request loads the model"};
     if (s.health == "loading") return {amber, L"Loading the model"};
@@ -540,6 +551,13 @@ View view_of(const Shared& s) {
     if (s.health == "restarting") return {amber, L"Restarting the engine"};
     if (s.health == "stopping") return {amber, L"Stopping the engine"};
     return {amber, L"Starting the server"};
+}
+
+// The view with what the settings files wait for (a restart when the running requests finish) after its text.
+View view_with_settings(const Shared& s) {
+    View v = view_of(s);
+    if (s.phase == Phase::running && !s.settings_bad && !s.settings.empty()) v.text += L"; " + s.settings;
+    return v;
 }
 
 void copy_text(wchar_t* to, size_t size, const std::wstring& from) { wcsncpy_s(to, size, from.c_str(), _TRUNCATE); }
@@ -566,7 +584,7 @@ void refresh() {
         std::lock_guard lock(app.mutex);
         s = app.shared;
     }
-    View view = view_of(s);
+    View view = view_with_settings(s);
     if (view.color != app.icon_color) {
         HICON icon = make_icon(view.color, GetSystemMetrics(SM_CXSMICON));
         app.icon.hIcon = icon;
@@ -916,6 +934,29 @@ std::string python_output(const std::wstring& script, const std::wstring& args) 
     return out;
 }
 
+// What the server's state file (state\qjet.state.json next to qjet.toml, frontend/reconcile.py) says of the settings
+// files: an error (not applied), settings that wait for files, or a restart that waits for the running requests; ""
+// when they apply. *bad: the first two.
+std::wstring settings_state(bool* bad) {
+    Json state;
+    std::string text = narrow(read_text(app.root + L"\\state\\qjet.state.json"));
+    *bad = false;
+    if (text.empty() || !JsonReader(text).read(&state)) return {};
+    const Json& s = state["settings"];
+    auto first_line = [](const std::string& t) { return widen(t.substr(0, t.find('\n'))); };
+    if (s["error"].type == Json::string) {
+        *bad = true;
+        return L"Settings not applied (the configurator shows why): " + first_line(s["error"].text);
+    }
+    if (s["waiting"].type == Json::object) {
+        *bad = true;
+        return L"New settings wait for files: " + first_line(s["waiting"]["why"].text);
+    }
+    if (s["pending"].type == Json::string)
+        return L"the " + widen(s["pending"].text) + L" restarts with new settings when the running requests finish";
+    return {};
+}
+
 // ------------------------------------------------------------ qjet.toml (frontend/config.py)
 
 // The settings by variable, of a profile ("": the chosen one), as `config.py vars` answers them. (update.cmd rewrites
@@ -1077,7 +1118,7 @@ void show_menu() {
     }
     std::wstring ignored;
     HMENU menu = CreatePopupMenu();
-    AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_STATUS, view_of(s).text.c_str());
+    AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_STATUS, view_with_settings(s).text.c_str());
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (s.phase == Phase::stopping ? MF_GRAYED : 0), ID_TOGGLE, active ? L"&Stop server" : L"&Start server");
     AppendMenuW(menu, MF_STRING | (s.phase == Phase::running ? 0 : MF_GRAYED), ID_UI, L"Open stats &page");

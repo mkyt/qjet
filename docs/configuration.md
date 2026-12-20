@@ -846,6 +846,8 @@ app reports it and does not start one. It does not download weights and keeps no
 **Settings...** and **Models...** open the [configurator](#configurator). The first start (no `qjet.toml` yet) opens
 the configurator's first run instead of starting the server, and starts the server when the configurator has
 written `qjet.toml`. When the server stops to start again with new settings (exit code 75), the app starts it again.
+Its icon and menu also say when the settings files are not applied (an error), wait for files, or wait for the
+running requests (the server's `state\qjet.state.json`).
 
 Its defaults differ from `start.cmd`: `engine_autostart = false` and `idle_unload_s = 1800`, so the service is up from the
 start but holds VRAM only between the first request and 30 minutes after the last one ([Unloading when idle](#unloading-when-idle)).
