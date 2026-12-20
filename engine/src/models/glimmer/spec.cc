@@ -19,6 +19,13 @@ constexpr size_t kW16Bytes =
 
 void GlimmerModel::draft_ctx(int rows, int pos_add) {
   // (w16_: the dequantization scratch of a prompt chunk's BF16 GEMMs; nothing else uses it meanwhile)
+  if (rows > kSpecBlock && rows <= kSpecMax) {  // (a step with a lookup extension: the decode path, a block at a time)
+    const size_t ld = size_t(ddims::kCtxFeatures) * M::kHidden;
+    for (int r0 = 0; r0 < rows; r0 += kSpecBlock)
+      draft_->append_ctx(cap_ + ld * r0, std::min(kSpecBlock, rows - r0), pos_dev_, pos_add + r0, nullptr, skinny_ws_,
+                         kSkinnyWsBytes, w16_, kW16Bytes, s_);
+    return;
+  }
   draft_->append_ctx(cap_, rows, pos_dev_, pos_add, nullptr, skinny_ws_, kSkinnyWsBytes, w16_, kW16Bytes, s_);
 }
 
@@ -43,6 +50,8 @@ int32_t GlimmerModel::spec_begin(const int32_t* ids, int n, const Sampling& smp,
   seq_.smp = smp, seq_.until = until, seq_.ignore_eos = ignore_eos;
   seq_.last = first;
   seq_.left = max_new > 0 ? max_new - 1 : INT_MAX;
+  seq_.uid = ++next_uid_;
+  seq_.ext_reach = false, seq_.ext_prev = seq_.ext_wait = seq_.ext_fails = 0, seq_.ext_win = kExtFirst;
   if (!ignore_eos && is_eos(first)) seq_.left = 0;
   last_block_ = 1;
   drafted_pos_ = -1;
@@ -66,6 +75,66 @@ namespace {
 // The drafts of a step at position P (0: one token): a block's, cut at the context's and the output's end.
 int step_drafts(int P, int max_tokens, int left) { return std::min({kSpecBlock - 1, max_tokens - P - 1, left - 1}); }
 }  // namespace
+
+// The lookup extension's rows for a step of D drafts at q.pos (GLIMMER_SPEC_EXTEND): S = q.ids, then the anchor.
+int GlimmerModel::ext_plan(Seq& q, int D, int left) {
+  if (ext_max_ <= 0) return 0;
+  if (q.ext_wait > 0) {
+    q.ext_wait--;
+    return 0;
+  }
+  if (!q.ext_reach) return 0;
+  const int E = std::min({ext_max_, q.ext_win, kSpecMax - 1 - D, opt_.max_tokens - q.pos - 1 - D, left - 1 - D});
+  if (E <= 0) return 0;
+  constexpr int kKeys[2] = {kExtMinMatch, kExtStartMatch};
+  constexpr uint32_t kMask = (1u << kExtTabBits) - 1;
+  const std::vector<int32_t>& h = q.ids;
+  const int64_t L = int64_t(h.size());
+  auto S = [&](int64_t i) { return i < L ? h[size_t(i)] : q.last; };
+  auto key = [&](int64_t end, int n) {  // (the n tokens ending at S[end])
+    uint64_t x = 0x9E3779B97F4A7C15ull * uint64_t(n);
+    for (int j = 0; j < n; j++) x = (x ^ uint64_t(uint32_t(S(end - j)))) * 0x100000001B3ull;
+    return uint32_t(x ^ (x >> 29)) & kMask;
+  };
+  if (ext_tab_[0].empty())
+    for (auto& t : ext_tab_) t.assign(size_t(1) << kExtTabBits, -1);
+  if (ext_owner_ != q.uid || int64_t(ext_indexed_) > L) ext_indexed_ = 0, ext_owner_ = q.uid;  // (stale entries fail the check)
+  for (int64_t i = int64_t(ext_indexed_); i < L; i++)
+    for (int t = 0; t < 2; t++)
+      if (i + 1 >= kKeys[t]) ext_tab_[t][key(i, kKeys[t])] = int32_t(i);
+  ext_indexed_ = size_t(L);
+  int64_t best = -1;
+  int bm = 0;
+  for (int t = 1; t >= 0 && bm < kExtStartMatch; t--) {
+    if (L + 1 < kKeys[t]) continue;
+    const int64_t p = ext_tab_[t][key(L, kKeys[t])];
+    if (p < 0 || p >= L) continue;
+    int m = 0;
+    while (m < kExtMatchMax && p - m >= 0 && S(p - m) == S(L - m)) m++;
+    if (m > bm) bm = m, best = p;
+  }
+  if (bm < (q.ext_prev > 0 ? kExtMinMatch : kExtStartMatch)) return 0;
+  const int64_t c0 = best + 1 + D;  // (S[best + 1 ..] continues S[.. L]: past the drafts' positions)
+  const int n = int(std::min<int64_t>(E, L + 1 - c0));
+  for (int i = 0; i < n; i++) ext_tok_[i] = S(c0 + i);
+  return std::max(n, 0);
+}
+
+// The step's result: D drafts and E continuation rows verified, m tokens accepted (the bonus included).
+void GlimmerModel::ext_result(Seq& q, int D, int E, int m) {
+  if (E > 0 && m - 1 >= D) {  // (the walk reached the continuation)
+    const int took = m - 1 - D;
+    if (took >= std::max(2, (m - took) / 4)) {
+      q.ext_fails = 0;
+    } else {
+      q.ext_fails = std::min(q.ext_fails + 1, 6);
+      q.ext_wait = 1 << q.ext_fails;
+    }
+  }
+  q.ext_reach = m == D + E + 1;
+  if (E > 0) q.ext_win = q.ext_reach ? std::min(2 * q.ext_win, int(kSpecMax)) : kExtFirst;
+  q.ext_prev = E;
+}
 
 void GlimmerModel::spec_draft(int32_t* chain) {
   Q27_CHECK(seq_.last >= 0, "spec_draft: spec_begin first");
@@ -106,29 +175,38 @@ int GlimmerModel::spec_step(int32_t* out) {
     last_block_ = 1;
   } else {
     if (!drafted) draft_block();
-    // Verify: anchor and D drafts at P .., each row's token drawn with its position's key (and its mask row).
-    const int T = D + 1;
+    // Verify: anchor, D drafts and E continuation rows at P .., each row's token drawn with its position's key (and
+    // its mask row).
+    const int E = smp.masked ? 0 : ext_plan(seq_, D, seq_.left);
+    if (E) {  // (staged apart: draft_block's upload from io_ may still be pending)
+      memcpy(io_ + 4 * kSpecMax, ext_tok_, size_t(E) * 4);
+      Q27_CUDA(cudaMemcpyAsync(vids_ + 1 + D, io_ + 4 * kSpecMax, size_t(E) * 4, cudaMemcpyHostToDevice, s_));
+    }
+    const int T = D + 1 + E;
     ensure_pages(P + T);
     Q27_CUDA(cudaMemcpyAsync(ids_, vids_, size_t(T) * 4, cudaMemcpyDeviceToDevice, s_));
+    wide_fwd_ = T > glimmer::kGemvMaxRows;
     chunk(T);
     logits(x_, T);
+    wide_fwd_ = false;
     if (smp.masked) {
       Q27_CUDA(cudaMemcpyAsync(mask_dev_, mask_host_, size_t(T) * kMaskWords * 4, cudaMemcpyHostToDevice, s_));
       mask_logits(logits_, M::kVocab, mask_dev_, kMaskWords, LaneRows::one(T), 1u, s_);
     }
-    uint64_t* keys = reinterpret_cast<uint64_t*>(io_ + 32);
+    uint64_t* keys = reinterpret_cast<uint64_t*>(io_ + 2 * kSpecMax);
     for (int r = 0; r < T; r++) keys[r] = sample_key(smp.seed, uint64_t(P + 1 + r));
     Q27_CUDA(cudaMemcpyAsync(vkeys_, keys, size_t(T) * 8, cudaMemcpyHostToDevice, s_));
     const int top_k = smp.top_k >= 1 && smp.top_k <= 64 ? smp.top_k : 64;
     sample(logits_, T, M::kVocab, smp.temperature, top_k, smp.top_p, vkeys_, vtok_, s_, smp.min_p);
     Q27_CUDA(cudaMemcpyAsync(io_, vids_, size_t(T) * 4, cudaMemcpyDeviceToHost, s_));
-    Q27_CUDA(cudaMemcpyAsync(io_ + 16, vtok_, size_t(T) * 4, cudaMemcpyDeviceToHost, s_));
+    Q27_CUDA(cudaMemcpyAsync(io_ + kSpecMax, vtok_, size_t(T) * 4, cudaMemcpyDeviceToHost, s_));
     sync();
     const int32_t* drafts = io_ + 1;
-    const int32_t* tok = io_ + 16;
+    const int32_t* tok = io_ + kSpecMax;
     int na = 0;
-    while (na < D && tok[na] == drafts[na]) na++;
+    while (na < D + E && tok[na] == drafts[na]) na++;
     m = na + 1;
+    if (!smp.masked) ext_result(seq_, D, E, m);
     memcpy(out, tok, size_t(m) * 4);
     last_block_ = T;
   }

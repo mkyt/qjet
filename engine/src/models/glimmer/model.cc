@@ -99,8 +99,8 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   }
   if (draft_) {
     o_cap = add("drafter context features", size_t(R) * size_t(ddims::kCtxFeatures * M::kHidden) * 2);
-    o_vids = add("verify ids", kSpecBlock * 4), o_bids = add("draft block ids", kSpecBlock * 4);
-    o_vkeys = add("verify draw keys", kSpecBlock * 8), o_vtok = add("verify tokens", kSpecBlock * 4);
+    o_vids = add("verify ids", kSpecMax * 4), o_bids = add("draft block ids", kSpecBlock * 4);
+    o_vkeys = add("verify draw keys", kSpecMax * 8), o_vtok = add("verify tokens", kSpecMax * 4);
     o_rng = add("selector rng", 16), o_tree = add("draft tree", sizeof(SpecTree)), o_src = add("draft source", 4);
     ring_bytes_ = 2 * draft_->ring_layers_bytes();
     for (auto& a : areas_) a.ring = add("parked drafter ring", ring_bytes_);
@@ -192,7 +192,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
     swizzle_sf(w_.lm_head.sf, M::kVocab, M::kHidden / 16, lm_sfz_, s_);
     Q27_CUDA(cudaMemsetAsync(rng_, 0, 16, s_));
     draft_->reset(s_);
-    Q27_CUDA(cudaHostAlloc(&io_, 64 * 4, cudaHostAllocDefault));
+    Q27_CUDA(cudaHostAlloc(&io_, kIoInts * 4, cudaHostAllocDefault));
   }
   Q27_CUDA(cudaMemsetAsync(skinny_ws_, 0, kSkinnyWsBytes, s_));
   Q27_CUDA(cudaMemsetAsync(asf_, 0, size_t(sf_bytes(R128, M::kHidden / 16)), s_));
@@ -247,6 +247,7 @@ void GlimmerModel::configure() {
   gemv_tc_ = !(e && *e == '1');
   if (const char* h = getenv("GLIMMER_DRAFT_HEAD_SCALE"); h && *h) lm_in_scale_ = float(atof(h));
   if (const char* l = getenv("GLIMMER_LANE_ROWS"); l && *l) lane_rows_ = std::max(0, atoi(l));
+  if (const char* x = getenv("GLIMMER_SPEC_EXTEND"); x && *x) ext_max_ = std::clamp(atoi(x), 0, kSpecMax - kSpecBlock);
   const char* en = getenv("GLIMMER_DRAFT_EMBED_NORM");
   draft_embed_norm_ = en && *en == '1';
 }
@@ -267,7 +268,7 @@ GKv GlimmerModel::kv_of(int i) const {
 }
 
 void GlimmerModel::w4a16(const Fp4Rows& m, const bf16* x, int T, float* out) {
-  if ((T <= kGemvMaxRows || lanes_fwd_) && gemv_on_) {
+  if ((T <= kGemvMaxRows || lanes_fwd_ || wide_fwd_) && gemv_on_) {
     (gemv_tc_ ? gemv_fp4_tc : gemv_fp4_bf16)(m, x, T, out, m.rows, s_);
     return;
   }
@@ -284,7 +285,7 @@ void GlimmerModel::attn(int i, int T) {
   const int32_t* pos = lanes_fwd_ ? lio_dev_->pos : pos_dev_;
   qk_prep(p_, M::kQkvg, T, pos, !global, kv, q_, s_);
   const float* gate = p_ + (M::kHeads + 2 * M::kKvHeads) * M::kHeadDim;
-  if ((T <= kGemvMaxRows || lanes_fwd_) && attn_dec_on_)  // (decode, verify, batched: split over the keys)
+  if ((T <= kGemvMaxRows || lanes_fwd_ || wide_fwd_) && attn_dec_on_)  // (decode, verify, batched: split over the keys)
     attention_dec(q_, gate, M::kQkvg, T, pos, global ? 0 : M::kWindow, kv, lanes_fwd_ ? lio_host_->lgroup : nullptr,
                   ob_, attn_ws_, s_);
   else if (prefill_fa_)  // (prefill: tensor cores; the long tiles' partials in the MLP's gate|up buffer, free here)
@@ -347,7 +348,7 @@ void GlimmerModel::chunk(int T, int last_layer) {
 void GlimmerModel::logits(const float* x_rows, int rows) {
   norm_bf16(x_rows, w_.final_norm, rows, M::kEps, false, xb_, s_);
   const Fp4Rows& h = w_.lm_head;
-  if ((rows <= kGemvMaxRows || lanes_fwd_) && gemv_on_) {
+  if ((rows <= kGemvMaxRows || lanes_fwd_ || wide_fwd_) && gemv_on_) {
     (gemv_tc_ ? gemv_fp4_tc : gemv_fp4_bf16)(h, xb_, rows, logits_, M::kVocab, s_);
     softcap(logits_, int64_t(rows) * M::kVocab, w_.out_mult, s_);
     return;

@@ -81,6 +81,7 @@ class GlimmerModel {
   void penalty_init(const int32_t* ids, int n);
   void bias_set(const int32_t* ids, const float* vals, int n, int eos_before);
   static constexpr int kMaskWords = (M::kVocab + 31) / 32;
+  static constexpr int kSpecMax = 2 * kSpecBlock;  // a single sequence's verify rows at most (GLIMMER_SPEC_EXTEND)
   static constexpr int kMaskRows = kMaxLanes * kSpecBlock;
   uint32_t* mask_rows() const { return mask_host_; }
 
@@ -147,6 +148,10 @@ class GlimmerModel {
     int left = 0, until = -1;
     bool ignore_eos = false;
     Sampling smp;
+    // The lookup extension (ext_plan): the last step accepted all its rows, its rows, the back-off, the next window.
+    bool ext_reach = false;
+    int ext_prev = 0, ext_wait = 0, ext_fails = 0, ext_win = 8;
+    uint64_t uid = 0;  // (the n-gram index's owner: a new sequence, or one swapped in, is indexed again)
   };
   struct Area {
     bool used = false;
@@ -170,6 +175,7 @@ class GlimmerModel {
   // every row count (each row computed as in a step alone).
   glimmer::GKv lanes_kv_;
   bool lanes_fwd_ = false;
+  bool wide_fwd_ = false;  // a single sequence's verify of more than kGemvMaxRows rows (the decode kernels too)
   void logits(const float* x_rows, int rows);  // final norm + lm_head + softcap into logits_
   glimmer::GKv kv_of(int layer) const;
   // Pages for positions [0, end) of the running sequence (the sliding pool from the window of seq_.pos on). Throws
@@ -213,6 +219,21 @@ class GlimmerModel {
     int32_t lanes[kMaxLanes];
     int D[kMaxLanes], T[kMaxLanes], first[kMaxLanes + 1];
   } lplan_;
+  // GLIMMER_SPEC_EXTEND (the 27B engine's P3-41, Qwen4's PM-37): a single sequence's unmasked drafted step whose
+  // last step accepted all its rows gets up to ext_max_ more verify rows after its drafts (kSpecMax rows in all): the
+  // prompt-lookup continuation of the latest earlier occurrence (3..kExtMatchMax tokens; 8 to start) of the tokens
+  // ending at the anchor, past the drafts' positions. Still a chain: every row is drawn with its position's key, so the
+  // tokens do not change. The index: the latest end of a 3- and an 8-token key in a direct-mapped table over the
+  // running sequence's ids (a candidate is checked against them). An extended step that took fewer continuation tokens
+  // than about its rows' cost pauses it for 2, 4, .. 64 steps; the window starts at 8 and doubles while all are taken.
+  static constexpr int kExtStartMatch = 8, kExtMinMatch = 3, kExtMatchMax = 16, kExtTabBits = 21, kExtFirst = 8;
+  int ext_max_ = 16;
+  int32_t ext_tok_[kSpecMax] = {};
+  std::vector<int32_t> ext_tab_[2];
+  size_t ext_indexed_ = 0;
+  uint64_t ext_owner_ = 0, next_uid_ = 0;
+  int ext_plan(Seq& q, int D, int left);  // the step's continuation rows (ext_tok_) after D drafts
+  static void ext_result(Seq& q, int D, int E, int m);
   int drafted_pos_ = -1;  // spec_draft drafted the running sequence's step at this position (-1: none)
   void mlp_rows(int i, int r0, int T);  // the MLP of rows r0 .. r0 + T - 1 (T <= 64: the skinny kernels)
 
@@ -285,14 +306,15 @@ class GlimmerModel {
   bf16* cap_ = nullptr;          // context features of a chunk [prefill_chunk][5 x hidden]
   uint8_t* lm_sfz_ = nullptr;    // the lm_head's block scales swizzled (the drafter's candidates, skinny_fp4)
   float lm_in_scale_ = 0.0625f;  // the candidates' activation scale (GLIMMER_DRAFT_HEAD_SCALE)
-  int32_t* vids_ = nullptr;      // device [kSpecBlock]: the verify block (anchor, drafts)
+  int32_t* vids_ = nullptr;      // device [kSpecMax]: the verify block (anchor, drafts, a lookup extension's rows)
   int32_t* bids_ = nullptr;      // device [kSpecBlock]: the drafter's block (anchor, mask x 15)
-  uint64_t* vkeys_ = nullptr;    // device [kSpecBlock]: the draw keys of the verify rows
-  int32_t* vtok_ = nullptr;      // device [kSpecBlock]: the target's tokens of the verify rows
+  uint64_t* vkeys_ = nullptr;    // device [kSpecMax]: the draw keys of the verify rows
+  int32_t* vtok_ = nullptr;      // device [kSpecMax]: the target's tokens of the verify rows
   uint64_t* rng_ = nullptr;      // device [2] (the selector's; greedy walks)
   SpecTree* tree_ = nullptr;
   int32_t* src_ = nullptr;
-  int32_t* io_ = nullptr;        // pinned [64]
+  int32_t* io_ = nullptr;  // pinned [kIoInts]: verify ids [0, 32), tokens [32, 64), draw keys [64, 128), extension [128, 160)
+  static constexpr int kIoInts = 5 * kSpecMax;
   size_t ring_bytes_ = 0;        // the drafter's ring (K and V of every layer)
   int last_block_ = 1;
   int lane_block_[kMaxLanes] = {};
