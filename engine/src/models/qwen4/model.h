@@ -847,7 +847,8 @@ class Qwen4Model {
   // The least recently used checkpoint; false: none. pages (a page is needed): with QJET_KV_RAM_GIB, a checkpoint on
   // the device moves its pages to host RAM first, else one on the device is dropped (one in RAM frees no page).
   // drop false: only a move to host RAM (false when none is possible).
-  bool evict_one(bool pages = true, bool drop = true);
+  // body_only true: skip active shared prefixes whose only reclaimable pages are the copied tail (MTP / partial page).
+  bool evict_one(bool pages = true, bool drop = true, bool body_only = false);
   // QJET_KV_RAM_GIB: KV pages in pinned host memory, in chunks of kKvhChunk pages allocated as needed up to the budget.
   static constexpr int kKvhChunk = 32;
   std::vector<char*> kvh_chunks_;

@@ -1886,8 +1886,9 @@ void Qwen4Model::page_unref(int p) {
 bool Qwen4Model::kv_more() {
   if (kvh_budget_ && evict_one(true, false)) return true;
   if (kv_grow(false)) return true;
-  if (evict_one()) return true;
-  return kv_grow(true) || kv_ram_more();
+  if (evict_one(true, true, true)) return true;
+  if (kv_grow(true) || kv_ram_more()) return true;
+  return evict_one(true, true, false);
 }
 
 void Qwen4Model::page_copy(int dst, int src) {
