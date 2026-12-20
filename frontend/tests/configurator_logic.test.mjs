@@ -64,3 +64,14 @@ test("repositories and GGUF names", () => {
   assert.ok(L.isGguf("unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL"));
   assert.ok(!L.isGguf("gdnfp4"));
 });
+
+test("a value set by hand shows as Custom and stays when another choice changes", () => {
+  const saved = {"engine.max_tokens": 100000, "engine.max_seqs": 3, "engine.act_a4x2": "decode"};
+  const w = L.want(qwen27, {}, saved);
+  assert.deepEqual(w, {ctx: 100000, seqs: 3, images: true, quality: "decode"});
+  assert.deepEqual(L.withCustom([1, 2], 3, String).at(-1), {value: 3, label: "Custom: 3", custom: true});
+  assert.equal(L.withCustom([1, 2], 2, String).length, 2);
+  assert.deepEqual(L.wantChange(qwen27, w, "images", false), {"model.vision": "off"});
+  assert.deepEqual(L.wantChange(qwen27, w, "quality", true), {"engine.act_a4x2": "all"});
+  assert.equal(L.wantValues(qwen27, w)["engine.act_a4x2"], "decode");
+});

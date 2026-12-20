@@ -5,7 +5,7 @@ import {html, nothing} from "./vendor/lit-html/lit-html.js";
 import {S, mount, update} from "./store.js";
 import * as api from "./api.js";
 import {banner} from "./components.js";
-import {loadPreset, pollDownloads} from "./actions.js";
+import {loadPreset, pollDownloads, watchFiles} from "./actions.js";
 import {setupView, startSetup} from "./views/setup.js";
 import {settingsView} from "./views/settings.js";
 import {modelsView} from "./views/models.js";
@@ -29,7 +29,7 @@ function serverLine() {
 // The settings file cannot be read: nothing to change here until it is fixed (the server keeps the last good one).
 const broken = () => html`<div class="panel"><div class="body"><h3>The settings file has an error</h3>${banner("bad", S.st.error)}
   <p class="small spaced">Not applied: the server keeps the last settings that worked. Fix the file
-  (<span class="mono">${S.st.config}</span>) and reload this page.</p></div></div>`;
+  (<span class="mono">${S.st.config}</span>); this page follows when it is fixed.</p></div></div>`;
 
 function page() {
   return html`<header>
@@ -48,9 +48,11 @@ async function boot() {
   } catch (e) {
     return update({fatal: e.message});
   }
+  const broke = !!S.st.error;
   setInterval(async () => {
     try {
       S.st = await api.state();
+      if (broke && !S.st.error) location.reload();  // (the file had an error when the page opened, and is fixed)
       update();
     } catch {
       /* the configurator was closed */
@@ -63,6 +65,7 @@ async function boot() {
   show(VIEWS[asked] ? asked : "settings");
   await loadPreset(null);
   pollDownloads();
+  setInterval(() => watchFiles().catch(() => {}), 3000);
 }
 
 boot();

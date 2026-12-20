@@ -391,3 +391,89 @@ def engine_target(weights: str = "nvidia") -> pathlib.Path:
         os.environ["Q27_LM_HEAD_CKPT"] = str(snapshot(*TARGET))
         return snapshot(*QUASAR)
     return snapshot(*TARGET)
+
+
+# What a checkpoint's own repository is, for removal(): the weight variants and Muse Glimmer by name.
+VARIANT_REPOS = {"gdnfp4": GDNFP4, "nvidia": TARGET, "quasar": QUASAR, "bf16": BF16, "glimmer": GLIMMER}
+
+
+def _blob_key(path: pathlib.Path):
+    """What a snapshot entry's bytes are: the blob a link points to, else the file itself (a hard link to a blob, as
+    scripts/download_weights.py --fix-links leaves them on Windows, has the blob's device and inode)."""
+    if path.is_symlink():
+        return ("link", str(path.resolve()))
+    st = path.stat()
+    return ("inode", st.st_dev, st.st_ino)
+
+
+def _tree_bytes(folder: pathlib.Path) -> int:
+    """The bytes of the files under a folder, each file once (blobs and the hard links to them)."""
+    seen, total = set(), 0
+    for f in folder.rglob("*"):
+        if f.is_file() and not f.is_symlink():
+            st = f.stat()
+            if (st.st_dev, st.st_ino) not in seen:
+                seen.add((st.st_dev, st.st_ino))
+                total += st.st_size
+    return total
+
+
+def removal(weights: str) -> dict:
+    """What removing a downloaded checkpoint deletes from HF_HUB: {"repo", "paths", "bytes", "whole"}. The
+    repository's folder, unless it is a GGUF repository that keeps other quantizations: then only this one's files (all
+    parts) and the blobs no other file of the repository uses; its vision projector and MTP file stay with the others.
+    Draft models and other repositories stay. ValueError for a .gguf file outside the cache, FileNotFoundError when it
+    is not downloaded."""
+    spec = ggufmeta.parse(weights)
+    if spec and spec[0] == "file":
+        raise ValueError(f"{weights} is a file outside the models folder; delete it yourself")
+    if weights in VARIANT_REPOS:
+        repo = VARIANT_REPOS[weights][0]
+    elif spec:
+        repo = spec[1]
+    elif r := hf_repo(weights):
+        repo = r[0]
+    else:
+        raise ValueError(f"{weights!r} names no checkpoint in the models folder")
+    base = HF_HUB / f"models--{repo.replace('/', '--')}"
+    if not base.is_dir():
+        raise FileNotFoundError(f"{repo} is not in {HF_HUB}")
+    whole = {"repo": repo, "paths": [str(base)], "bytes": _tree_bytes(base), "whole": True}
+    if not spec:
+        return whole
+    snap = base / "snapshots" / commit_of(repo, spec[2])
+    files = gguf_files(snap) if snap.is_dir() else []
+    try:
+        mine = ggufmeta.parts(ggufmeta.pick(files, spec[3]))
+    except (ggufmeta.NotThere, ValueError):
+        raise FileNotFoundError(f"{weights} is not downloaded") from None
+    others = [(s, f) for s in base.glob("snapshots/*") for f in ggufmeta.model_files(gguf_files(s))
+              if not (s == snap and f in mine)]
+    if not others:
+        return whole
+    gone = [snap / f for f in mine if os.path.lexists(snap / f)]
+    keys = {_blob_key(p) for p in gone if p.exists()}
+    kept = {_blob_key(e) for e in base.glob("snapshots/**/*") if e.is_file() and e not in gone}
+    blobs = [b for b in (base / "blobs").glob("*")
+             if b.is_file() and (("link", str(b.resolve())) in keys or _blob_key(b) in keys)
+             and ("link", str(b.resolve())) not in kept and _blob_key(b) not in kept]
+    seen, total = set(), 0
+    for p in gone + blobs:
+        if p.exists() and not p.is_symlink():
+            st = p.stat()
+            if (st.st_dev, st.st_ino) not in seen:
+                seen.add((st.st_dev, st.st_ino))
+                total += st.st_size
+    return {"repo": repo, "paths": [str(p) for p in gone + blobs], "bytes": total, "whole": False}
+
+
+def remove(weights: str) -> dict:
+    """Deletes what removal(weights) lists; returns it."""
+    import shutil
+    plan = removal(weights)
+    for p in map(pathlib.Path, plan["paths"]):
+        if p.is_dir() and not p.is_symlink():
+            shutil.rmtree(p)
+        elif os.path.lexists(p):
+            p.unlink()
+    return plan

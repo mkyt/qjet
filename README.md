@@ -330,7 +330,9 @@ profile of `config/qjet.toml` (or `QJET_PROFILE`), with `WEIGHTS` and `SPEC` of 
   ([GGUF files](docs/configuration.md#gguf-files), [Qwen4-35B-A3B](docs/configuration.md#qwen4-35b-a3b)).
 - **Other NVFP4 checkpoints** of Qwen3.8-27B, such as fine-tunes: [Other checkpoints](#other-checkpoints).
 - **No draft.** `SPEC=none` downloads and loads no draft model (slower decode, a little more KV cache).
-- **Removing weights.** Delete the model's folder `hf/hub/models--<org>--<name>`.
+- **Removing weights.** **Remove** in the configurator's Models view, or `scripts/download_weights.py --remove WEIGHTS`
+  (`--dry-run` first lists what it deletes): the repository's folder, or for one quantization of a GGUF repository
+  that holds others, only its files. The draft model stays. `--list` prints what the folder holds.
 - **A repository that changes.** A name without `@REVISION` stays at the commit downloaded first, so a newer upload
   to the repository is never downloaded by itself. `--update` on
   `scripts/download-weights.sh` or `scripts/download_weights.py` moves to the newest commit. One exception: unsloth

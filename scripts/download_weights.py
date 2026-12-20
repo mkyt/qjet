@@ -33,6 +33,10 @@ The files go to $HF_HOME/hub/models--<org>--<name>/snapshots/<commit>/ (HF_HOME 
 where paths.py looks for them. Files already there with the right size are kept; a download resumes from its
 .incomplete file (also on network errors, retried), and every LFS file is checked against its SHA-256 before it takes
 its final name. HF_TOKEN, if set, is sent (needed for gated repositories).
+
+--list prints the checkpoints in $HF_HOME as JSON (as the configurator lists them). --remove WEIGHTS deletes one: its
+repository's folder, or for one quantization of a GGUF repository that holds others, only its files and their blobs.
+Its draft model and other repositories stay. With --dry-run it lists what it would delete.
 """
 
 import argparse
@@ -340,6 +344,9 @@ def main():
                     help="move a branch (main) already downloaded to its newest commit; without it the commit "
                          "downloaded before stays, so a start never downloads again when the repository changes")
     ap.add_argument("--fix-links", action="store_true", help="on Windows: the model's LX symlinks as hard links to their blobs")
+    ap.add_argument("--list", action="store_true", help="list the checkpoints in the models folder (HF_HOME), as JSON")
+    ap.add_argument("--remove", metavar="WEIGHTS", help="delete a checkpoint from the models folder (with --dry-run: "
+                    "list what it deletes); its draft model and other repositories stay")
     ap.add_argument("--json", action="store_true", help="one JSON object per line: events repo, plan, start, progress, "
                     "retry, note, done, error (the configurator)")
     args = ap.parse_args()
@@ -348,6 +355,18 @@ def main():
 
     if args.fix_links:
         print(json.dumps(fix_links()))
+        return
+    if args.list:
+        import configurator
+        print(json.dumps(configurator.scan(paths.HF_HUB.parent), indent=1))
+        return
+    if args.remove:
+        try:
+            done = (paths.removal if args.dry_run else paths.remove)(args.remove)
+        except (OSError, ValueError) as e:
+            fail(f"--remove {args.remove}: {e}")
+        say(f"{args.remove}: {'would delete' if args.dry_run else 'deleted'} {done['bytes'] / 1e9:.2f} GB "
+            f"({'the repository ' + done['repo'] if done['whole'] else ', '.join(done['paths'])})", "removed", **done)
         return
 
     pins = []

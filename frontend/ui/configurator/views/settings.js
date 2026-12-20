@@ -11,6 +11,7 @@ import {gb, duration} from "../format.js";
 import {requiresMet, effect, changed} from "../logic.js";
 import {model, weights, pending, loadPreset, setValue, startDownload, finished, job} from "../actions.js";
 import {wantBlock} from "./want.js";
+import {others} from "./others.js";
 
 const SOURCES = {default: "default", environment: "fixed by an environment variable"};
 function source(key) {
@@ -126,8 +127,11 @@ export function settingsView(show) {
   return html`<div class="panel"><div class="body">
       <div class="row head"><span class="small muted">Preset</span>${presets()}
         <span class="small muted">${m?.name || ""} · <span class="mono">${m ? weights() : ""}</span></span>${needs(S.files, S.rate)}</div>
+      ${S.ui.stale && !S.st?.error ? banner("warn", html`<b>The settings files changed</b> since this page read them (the stats page, an editor or another
+        window). Apply would not overwrite them. <button class="btn link" @click=${() => { ui({applied: null}); loadPreset(S.profile); }}>Read them again</button>
+        (your changes here are dropped)`) : nothing}
       ${S.settings.notes?.length ? banner("warn", S.settings.notes.map(n => html`${n}<br>`)) : nothing}
-      ${m ? html`<h4 class="first">What you want</h4>${wantBlock(m)}${estimate(S.plan)}` : nothing}
+      ${m ? html`<h4 class="first">What you want</h4>${wantBlock(m)}${estimate(S.plan)}${others(m)}` : nothing}
       ${details(S.ui.advOpen, o => { S.ui.advOpen = o; }, `${m?.name || "Model"} settings`, "only this model's",
                 settingGroups(modelRows, values, source, setValue))}
       ${details(S.ui.srvOpen, o => { S.ui.srvOpen = o; }, "Server", "address, port, folder, API key", serverSettings())}

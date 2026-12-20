@@ -233,6 +233,30 @@ def candidate_folders(cfg):
     return out
 
 
+def remove_checkpoint(cfg, weights, folder, dry=True):
+    """Deleting a checkpoint from a folder (paths.removal): {repo, paths, bytes, whole, presets} with the presets that
+    use it, or {error}. The chosen preset's checkpoint in the folder the server uses is refused: the server may have
+    it open, and would not start again without it."""
+    folder = pathlib.Path(folder)
+    presets = [p["name"] for p in cfg.profiles() if p.get("weights") == weights]
+    try:
+        r = cfg.resolve()
+        used = pathlib.Path(r.values["server.hf_home"] or paths.HF_HUB.parent)
+        if r.values["model.weights"] == weights and used.resolve() == folder.resolve():
+            return {"error": f"{weights} is what the preset in use ({r.profile or 'the defaults'}) runs; "
+                             "choose another preset in Settings first", "presets": presets}
+    except (config.ConfigError, OSError):
+        pass
+    with hub(folder):
+        try:
+            out = (paths.removal if dry else paths.remove)(weights)
+        except (OSError, ValueError) as e:
+            return {"error": str(e), "presets": presets}
+        if weights == "nvidia" and (paths.HF_HUB / f"models--{paths.QUASAR[0].replace('/', '--')}").is_dir():
+            out["note"] = "QUASAR reads its output layer from this checkpoint"
+    return dict(out, presets=presets)
+
+
 # ------------------------------------------------------------ settings → environment, plans, files
 
 
@@ -501,6 +525,10 @@ class App:
             return {"profile": profile, "family": r.family, "values": values, "sources": r.sources, "notes": r.notes,
                     "shipped": profile in cfg.shipped, "own_name": cfg.own_name(profile),
                     "rows": catalog.schema_json(r.family), "hash": files_hash(self.path, profile)}
+        if route == "/api/hash":  # (the page asks every few seconds: a change by another page or an editor)
+            every = sorted(config.user_profile_dir(self.path).glob("*.toml"))
+            return {"hash": files_hash(self.path, q.get("profile") or None),
+                    "all": files_hash(self.path, None) + "".join(f"{p.name}:{p.stat().st_mtime_ns}:{p.stat().st_size}" for p in every)}
         if route == "/api/downloads":
             return {"downloads": self.downloads.list()}
         if route == "/api/addresses":
@@ -526,6 +554,9 @@ class App:
         if route == "/api/download/stop":
             self.downloads.stop(b.get("id"))
             return {"ok": True}
+        if route == "/api/remove":
+            return remove_checkpoint(self.config(), b.get("weights") or "", b.get("folder") or paths.HF_HUB.parent,
+                                     dry=b.get("dry", True) is not False)
         if route == "/api/save":
             return save(self.path, b)
         if route == "/api/port":

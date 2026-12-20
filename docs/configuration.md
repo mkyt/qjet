@@ -869,8 +869,13 @@ a token that every request must send, so other pages in the browser cannot use i
 - **Settings**: the preset in use or another one, the same choices, the server's settings, and every setting with where
   its value comes from. **Apply** says first what it takes (at once, an engine restart, a server restart). A change
   that needs files (another checkpoint, a draft model, the vision tower) downloads them first, and the server keeps
-  its settings meanwhile.
-- **Models**: every model's checkpoints, which are in the folder, and their downloads.
+  its settings meanwhile. A value set in the file that none of the choices has shows as **Custom** and stays when
+  another choice changes. Changes to the files while the page is open (the stats page, an editor) show at once; with
+  changes of its own not applied yet, the page says so, and **Apply** does not overwrite the files.
+- **Models**: every model's checkpoints, which are in the folder, and their downloads. **Use** opens Settings with the
+  model's preset and that checkpoint (Apply saves it as a preset of yours). **Remove** says first what it deletes
+  (the repository's folder, or one quantization's files of a GGUF repository that holds others; the draft model
+  stays) and which presets use it; the checkpoint of the preset in use is not removed.
 
 ### Updating
 

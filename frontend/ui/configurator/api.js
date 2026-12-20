@@ -21,6 +21,7 @@ export const state = () => call("/api/state");
 export const folders = path => call("/api/folders?" + q({path}));
 export const models = folder => call("/api/models?" + q({folder}));
 export const settings = profile => call("/api/settings?" + q({profile}));
+export const hash = profile => call("/api/hash?" + q({profile}));
 export const downloads = () => call("/api/downloads").then(r => r.downloads);
 export const addresses = () => call("/api/addresses").then(r => r.addresses);
 export const search = (base, text) => call("/api/search?" + q({base, q: text}));
@@ -31,6 +32,7 @@ export const files = (profile, values, folder) => call("/api/files", {profile, v
 export const check = (weights, folder) => call("/api/check", {weights, folder});
 export const download = (label, profile, values, folder) => call("/api/download", {label, profile, values, folder}).then(r => r.id);
 export const stopDownload = id => call("/api/download/stop", {id});
+export const remove = (weights, folder, dry) => call("/api/remove", {weights, folder, dry});
 export const save = request => call("/api/save", request);
 export const port = (host, number) => call("/api/port", {host, port: number}).then(r => r.state);
 export const newKey = () => call("/api/key", {}).then(r => r.key);

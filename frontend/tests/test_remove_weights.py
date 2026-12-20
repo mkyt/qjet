@@ -1,0 +1,98 @@
+"""Removing a checkpoint from the models folder: paths.removal / paths.remove, the configurator's /api/remove."""
+
+import os
+import pathlib
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "frontend"))
+sys.path.insert(0, str(ROOT / "reference"))
+
+import config  # noqa: E402
+import configurator  # noqa: E402
+from qwen27b import paths  # noqa: E402
+
+GGUF_REPO = "someone/Qwen3.8-27B-GGUF"
+COMMIT = "a" * 40
+
+
+def repo(hub, name, files, commit=COMMIT, links=True):
+    """A repository in a Hugging Face cache: blobs, refs/main, a snapshot of links (or hard links) to the blobs."""
+    base = hub / f"models--{name.replace('/', '--')}"
+    snap = base / "snapshots" / commit
+    snap.mkdir(parents=True)
+    (base / "blobs").mkdir()
+    (base / "refs").mkdir()
+    (base / "refs" / "main").write_text(commit)
+    for i, (path, size) in enumerate(files.items()):
+        blob = base / "blobs" / f"blob{i}"
+        blob.write_bytes(b"x" * size)
+        (snap / path).parent.mkdir(parents=True, exist_ok=True)
+        if links:
+            (snap / path).symlink_to(os.path.relpath(blob, (snap / path).parent))
+        else:
+            os.link(blob, snap / path)
+    return base
+
+
+@pytest.fixture
+def hub(tmp_path, monkeypatch):
+    hub = tmp_path / "hf" / "hub"
+    hub.mkdir(parents=True)
+    monkeypatch.setattr(paths, "HF_HUB", hub)
+    return hub
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_one_quantization_of_several(hub, links):
+    base = repo(hub, GGUF_REPO, {"Qwen3.8-27B-UD-Q4_K_XL.gguf": 100, "Qwen3.8-27B-Q8_0.gguf": 200,
+                                 "mmproj-F16.gguf": 10}, links=links)
+    plan = paths.removal(f"{GGUF_REPO}:UD-Q4_K_XL")
+    assert not plan["whole"] and plan["bytes"] == 100 and plan["repo"] == GGUF_REPO
+    paths.remove(f"{GGUF_REPO}:UD-Q4_K_XL")
+    left = sorted(p.name for p in (base / "snapshots" / COMMIT).iterdir())
+    assert left == ["Qwen3.8-27B-Q8_0.gguf", "mmproj-F16.gguf"]
+    assert sum(b.stat().st_size for b in (base / "blobs").iterdir()) == 210  # (its blob went too)
+    # (the last quantization: the whole repository, with its vision projector)
+    plan = paths.removal(f"{GGUF_REPO}:Q8_0")
+    assert plan["whole"] and plan["bytes"] == 210 + 40  # (and refs/main)
+    paths.remove(f"{GGUF_REPO}:Q8_0")
+    assert not base.exists()
+
+
+def test_split_file_goes_whole(hub):
+    repo(hub, GGUF_REPO, {"Q8_0/Qwen3.8-27B-Q8_0-00001-of-00002.gguf": 50, "Q8_0/Qwen3.8-27B-Q8_0-00002-of-00002.gguf": 60,
+                          "Qwen3.8-27B-UD-Q4_K_XL.gguf": 100})
+    plan = paths.removal(f"{GGUF_REPO}:Q8_0")
+    assert not plan["whole"] and plan["bytes"] == 110
+
+
+def test_a_repository_and_a_variant(hub):
+    other = repo(hub, "someone/Qwen3.8-27B-NVFP4", {"config.json": 5, "model.safetensors": 300})
+    assert paths.removal("someone/Qwen3.8-27B-NVFP4") == {"repo": "someone/Qwen3.8-27B-NVFP4", "paths": [str(other)],
+                                                          "bytes": 305 + 40, "whole": True}
+    repo(hub, paths.GDNFP4[0], {"config.json": 5}, commit=paths.GDNFP4[1])
+    assert paths.removal("gdnfp4")["repo"] == paths.GDNFP4[0]
+    with pytest.raises(FileNotFoundError):
+        paths.removal("nvidia")
+    with pytest.raises(ValueError):
+        paths.removal("/somewhere/model.gguf")
+
+
+def test_the_preset_in_use_is_refused(hub, tmp_path):
+    repo(hub, GGUF_REPO, {"Qwen3.8-27B-UD-Q4_K_XL.gguf": 100})
+    path = tmp_path / "qjet.toml"
+    weights = f"{GGUF_REPO}:UD-Q4_K_XL"
+    configurator.save(path, {"profile": "qwen3.8-27b", "values": {"model.weights": weights}, "save_as": "mine",
+                             "server": {"hf_home": str(hub.parent)}})
+    cfg = config.Config(environ={}, path=path)
+    out = configurator.remove_checkpoint(cfg, weights, hub.parent, dry=False)
+    assert "preset in use" in out["error"] and out["presets"] == ["mine"]
+    assert (hub / f"models--{GGUF_REPO.replace('/', '--')}").is_dir()
+    # (another folder than the server's: allowed)
+    other = tmp_path / "other"
+    repo(other / "hub", GGUF_REPO, {"Qwen3.8-27B-UD-Q4_K_XL.gguf": 100})
+    out = configurator.remove_checkpoint(cfg, weights, other, dry=False)
+    assert out["whole"] and out["presets"] == ["mine"] and not (other / "hub" / f"models--{GGUF_REPO.replace('/', '--')}").exists()

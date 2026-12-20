@@ -2,7 +2,7 @@
 
 import * as api from "./api.js";
 import {S, update} from "./store.js";
-import {defaultCheckpoint, wantValues, want, changed} from "./logic.js";
+import {defaultCheckpoint, wantChange, want, changed} from "./logic.js";
 
 export const model = (family = S.family) => (S.models?.models || []).find(m => m.family === family);
 export const weights = () => S.values["model.weights"] ?? S.settings?.values?.["model.weights"] ?? defaultCheckpoint(model()).weights;
@@ -27,6 +27,7 @@ export async function chooseFamily(family) {
 
 // A preset to change (Settings): the saved values, no changes.
 export async function loadPreset(profile) {
+  S.ui.stale = false;
   update({settings: null, values: {}, serverChanges: {}});
   const [models, settings] = await Promise.all([api.models(S.folder), api.settings(profile).catch(e => ({error: e.message}))]);
   update({models, settings, profile: settings.profile, family: settings.family});
@@ -41,7 +42,7 @@ export function setValue(key, value) {
 export function setWant(name, value) {
   const m = model();
   const w = want(m, S.values, S.settings?.values);
-  S.values = {...S.values, ...wantValues(m, {...w, [name]: value})};
+  S.values = {...S.values, ...wantChange(m, w, name, value)};
   changed_();
 }
 
@@ -104,3 +105,73 @@ export function finished(id) {
     tick();
   });
 }
+
+// Removing a checkpoint from the folder: first what it deletes (S.ui.removing), then, confirmed, the deletion.
+export async function askRemove(weights) {
+  S.ui.removing = {weights, loading: true};
+  update();
+  const r = await api.remove(weights, S.folder, true).catch(e => ({error: e.message}));
+  if (S.ui.removing?.weights === weights) S.ui.removing = {weights, ...r};
+  update();
+}
+
+export async function confirmRemove() {
+  const {weights} = S.ui.removing || {};
+  if (!weights) return;
+  S.ui.removing = {weights, loading: true, deleting: true};
+  update();
+  const r = await api.remove(weights, S.folder, false).catch(e => ({error: e.message}));
+  S.ui.removing = r.error ? {weights, ...r} : null;
+  S.ui.removed = r.error ? null : {weights, bytes: r.bytes};
+  S.folders = null;  // (what the folders hold changed)
+  await loadModels();
+}
+
+// The files changed while the page is open (the stats page, an editor, another window): with nothing changed here,
+// the page reads them again; with changes, it says so (Apply would refuse: the hash differs) and offers to reload.
+export async function watchFiles() {
+  if (S.view !== "settings" || !S.settings?.hash || S.ui.applying) return;
+  if (S.st?.error) {  // (the file had an error: is it fixed?)
+    S.st = await api.state().catch(() => S.st);
+    if (!S.st.error) await loadPreset(null);
+    return update();
+  }
+  const r = await api.hash(S.profile).catch(() => null);
+  if (!r) return;
+  if (r.all !== S.ui.allFiles) {  // (any settings file: one with an error shows at once)
+    const first = S.ui.allFiles === undefined;
+    S.ui.allFiles = r.all;
+    if (!first) {
+      S.st = await api.state().catch(() => S.st);
+      if (S.st.error) return update();
+    }
+  }
+  if (r.hash === S.settings.hash) return;
+  if (Object.keys(pending()).length || Object.keys(changed(S.serverChanges, S.settings.values)).length) {
+    if (!S.ui.stale) {
+      S.ui.stale = true;
+      update();
+    }
+    return;
+  }
+  S.ui.stale = false;
+  S.st = await api.state().catch(() => S.st);
+  if (S.st.error) return update();  // (the page says what is wrong; the server keeps its last good settings)
+  S.ui.applied = S.ui.applied || "The settings files changed; this page shows them as they are now.";
+  S.ui.appliedKind = S.ui.appliedKind || "ok";
+  // (the preset in use shown: the one in use now, which the file may have changed; another: it, unless removed)
+  const followed = !S.models || S.profile === S.models.chosen;
+  const profiles = (await api.models(S.folder).catch(() => null))?.profiles || [];
+  await loadPreset(!followed && profiles.some(p => p.name === S.profile) ? S.profile : null);
+}
+
+// A checkpoint from the Models view: Settings with its model's shipped preset and the checkpoint chosen (Apply saves
+// it as a preset of the user's).
+export async function useCheckpoint(family, w, show) {
+  show("settings");
+  await loadPreset(model(family).default_profile);
+  setValue("model.weights", w);
+}
+
+// The checkpoint the server runs (the chosen preset's), to mark it in lists.
+export const inUse = () => S.models?.profiles?.find(p => p.name === S.models.chosen)?.weights;
