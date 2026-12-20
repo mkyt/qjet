@@ -7,6 +7,7 @@
 
 #include "glimmer.h"
 #include "kernels.h"
+#include "spec.h"
 
 namespace q27 {
 namespace glimmer {
@@ -59,6 +60,10 @@ struct GKv {
   const int32_t* pages = nullptr;
   const int32_t *rlane = nullptr, *lfirst = nullptr, *lgroup = nullptr;
   int lane_stride = 0, ngroups = 0;
+  // A single sequence's tree verify (PU-22): row t is node t of the draft tree, at position *pos_dev + depth[t] (its
+  // RoPE and its window), its k and v in the cell of *pos_dev + t; its keys past *pos_dev are its path's cells, so the
+  // row is the one a chain (or decode) of its path computes, bit for bit. Attention runs a row a group.
+  const SpecTree* tree = nullptr;
 };
 constexpr int kAttnGroup = 4;  // query rows of an attention CTA
 
@@ -86,6 +91,28 @@ size_t prefill_attention_ws_bytes(int T);
 size_t attention_dec_ws_bytes();
 void attention_dec(const float* q, const float* gate, int ldg, int T, const int32_t* pos_dev, int window, GKv kv,
                    const int32_t* lgroup_host, bf16* out, float* ws, cudaStream_t s);
+
+// A tree verify's commit (PU-22): the kept path's nodes path[0..m) (path[0] = 0, increasing) move to rows 0..m - 1.
+struct TreeCommit {
+  int8_t path[kSpecDepth];
+  int m = 0;
+  int pos0 = 0;
+};
+constexpr int kMaxKvLayers = M::kLayers;
+struct KvPlanes {  // every layer's cache of one sequence
+  void* k[kMaxKvLayers];
+  void* v[kMaxKvLayers];
+  const int32_t* pages[kMaxKvLayers];
+  uint8_t type[kMaxKvLayers];
+};
+// Cells pos0 + path[k] -> pos0 + k of every layer's K and V, and rows path[k] -> k of rows (ld bytes apart, row_bytes
+// each; the drafter's context features). In k order per word, so a row is read before it is overwritten.
+void tree_compact(const KvPlanes& kv, const TreeCommit& c, void* rows, size_t ld, size_t row_bytes, cudaStream_t s);
+// *p = v on the stream (the value travels in the launch).
+void set_int(int32_t* p, int v, cudaStream_t s);
+// keys[r] = sample_key(seed, pos + 1 + depth[r]) of the tree's T rows (a tree verify's draws).
+// (seed, pos: device; pos read before the verify's forward advances it)
+void tree_keys(const SpecTree* tree, const uint64_t* seed, const int32_t* pos, int T, uint64_t* keys, cudaStream_t s);
 
 // The MLP's input: the pre-feedforward norm (1 + w, kEps), rounded to BF16, NVFP4 with the static input scale
 // (q [T][hidden / 2], sf swizzled).

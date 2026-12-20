@@ -31,8 +31,7 @@ GlimmerModel::Seq GlimmerModel::new_seq() const {
 }
 
 void GlimmerModel::set_pos_dev() {
-  Q27_CUDA(cudaMemcpyAsync(pos_dev_, &seq_.pos, 4, cudaMemcpyHostToDevice, s_));
-  sync();  // (a pageable source)
+  set_int(pos_dev_, seq_.pos, s_);  // (the value in the launch: no host sync, PU-22)
 }
 
 void GlimmerModel::reset() {

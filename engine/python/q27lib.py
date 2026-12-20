@@ -141,6 +141,7 @@ SIGNATURES = {
     "q27_mm_dim": ([P], I),
     "q27_debug_kv": ([P, I, I, I, P], I),
     "q27_debug_ssm": ([P, I, P], I),
+    "q27_debug_draft_tables": ([P, P, P], I),
     "q27t_skinny_bf16": ([I, I, I, P, P, P, P, SZ], I),
     "q27t_gemm_bf16": ([I, I, I, P, P, P], I),
     "q27t_vision_pixels": ([P, P, P, I, I, P], I),

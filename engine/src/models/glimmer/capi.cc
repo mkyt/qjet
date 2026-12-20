@@ -77,6 +77,10 @@ int q27_reset(void* m) {
 
 int q27_pos(void* m) { return G(m)->pos(); }
 
+int q27_debug_draft_tables(void* m, int32_t* cand, float* lattice) {
+  return guard([&] { G(m)->debug_draft_tables(cand, lattice); });
+}
+
 int q27_max_tokens(void* m) { return G(m)->max_tokens(); }
 
 // Top-k next-token log-probs for every one of the n positions: out_ids / out_logp [n][k].

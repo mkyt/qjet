@@ -186,10 +186,11 @@ __global__ void __launch_bounds__(kD) qk_prep_kernel(const float* p, int ldp, co
     const int z = kv.rlane[t];
     pages += int64_t(z) * kv.lane_stride, pos = pos_dev[z] + t - kv.lfirst[z];
   }
+  const int rpos = kv.tree ? *pos_dev + kv.tree->depth[t] : pos;  // (a tree's node: its depth; its cell: pos)
   const int h = blockIdx.y;  // (a block per row and head: q heads, k heads, v heads)
   if (rope && h < M::kHeads + M::kKvHeads && d < kD / 2) {
     double sn, cn;
-    sincos(double(pos) * c_rope_inv[d], &sn, &cn);
+    sincos(double(rpos) * c_rope_inv[d], &sn, &cn);
     cs[d] = float(cn);
     cs[kD / 2 + d] = float(sn);
   }
@@ -362,14 +363,25 @@ __global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q
     const int z = kv.rlane[t0];
     nq = min(kAQ, kv.lfirst[z + 1] - t0), pos0 = pos_dev[z] - kv.lfirst[z], pages += int64_t(z) * kv.lane_stride;
   }
+  // (a tree verify: row t is at its node's depth, its keys past tree0 the cells of its path's nodes; a tile holding
+  // tree keys runs once per row of the group, the others masked, which leaves their state as it was, bit for bit)
+  const int tree0 = pos0;
+  auto rpos = [&](int j) { return kv.tree ? tree0 + kv.tree->depth[t0 + j] : pos0 + t0 + j; };
   const int r = tid / 4, part = tid % 4;
   const int tq = r / M::kGqa;
   const bool live = tq < nq, live_warp = (tid / 32) * 8 / M::kGqa < nq;  // (a warp's 8 rows: one token)
   int ks, ke;  // this row's keys of the split
-  dec_range(pos0 + t0 + min(tq, nq - 1), window, split, ks, ke);
+  dec_range(rpos(min(tq, nq - 1)), window, split, ks, ke);
   // The group's keys: the union of its rows' parts (each row masks the others').
   int lo, hi;
-  {
+  if (kv.tree) {
+    lo = INT_MAX, hi = -1;
+    for (int j = 0; j < nq; j++) {
+      int a, b;
+      dec_range(rpos(j), window, split, a, b);
+      if (a < b) lo = min(lo, a), hi = max(hi, b - 1);
+    }
+  } else {
     int a, b;
     dec_range(pos0 + t0, window, split, lo, a);
     dec_range(pos0 + t0 + nq - 1, window, split, b, hi);
@@ -393,12 +405,17 @@ __global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q
   for (int i = 0; i < 32; i++) acc[i] = 0.f;
   const int lk = tid / 8, ld = (tid % 8) * 16;
   for (int k0 = lo / kAK * kAK; k0 <= hi; k0 += kAK) {
+    const int subs = kv.tree && k0 + kAK > tree0 ? nq : 0;  // (a tile with tree keys: once per row)
+    for (int sub = 0; sub < max(subs, 1); sub++) {
     __syncthreads();
     {
       const int kpos = k0 + lk;
       float kx[16], vx[16];
-      if (kpos >= lo && kpos <= hi) {
-        const int64_t slot = kv_slot(pages, kpos, g);
+      // (a tree row's keys past tree0: its path's cells, up to its own depth)
+      const int tr = subs ? t0 + sub : -1;
+      const bool in = kpos >= lo && kpos <= hi && (tr < 0 || kpos < tree0 || kpos - tree0 <= kv.tree->depth[tr]);
+      if (in) {
+        const int64_t slot = kv_slot(pages, tr >= 0 && kpos >= tree0 ? tree0 + kv.tree->path[tr][kpos - tree0] : kpos, g);
         kv_load16(kv.k, kv.type, slot, ld, kx);
         kv_load16(kv.v, kv.type, slot, ld, vx);
       } else {
@@ -409,7 +426,7 @@ __global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q
       for (int i = 0; i < 16; i++) sK[lk * kDKPad + ld + i] = kx[i], sV[lk * kD + ld + i] = vx[i];
     }
     __syncthreads();
-    if (!live_warp) continue;  // (a warp of padding rows: nothing to add)
+    if (!live_warp || (subs && (tid / 32) * 8 / M::kGqa != sub)) continue;  // (padding rows, or rows masked in this pass: nothing to add)
     float sc[8], dot[8];
     float tmax = -INFINITY;
 #pragma unroll
@@ -432,7 +449,7 @@ __global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q
 #pragma unroll
     for (int e = 0; e < 8; e++) {
       const int kpos = k0 + part + 4 * e;
-      const bool ok = live && kpos >= ks && kpos < ke;
+      const bool ok = live && kpos >= ks && kpos < ke && (!subs || tq == sub);
       sc[e] = ok ? dot[e] * scale : -INFINITY;
       tmax = fmaxf(tmax, sc[e]);
     }
@@ -463,6 +480,7 @@ __global__ void __launch_bounds__(kAThreads) attention_dec_kernel(const float* q
         acc[4 * i] += pj * v.x, acc[4 * i + 1] += pj * v.y, acc[4 * i + 2] += pj * v.z, acc[4 * i + 3] += pj * v.w;
       }
     }
+      }
   }
   if (!live) return;
   const int h = g * M::kGqa + r % M::kGqa, pr = t0 + tq - prow0;
@@ -1279,6 +1297,57 @@ void attention_dec(const float* q, const float* gate, int ldg, int T, const int3
     Q27_CUDA(cudaGetLastError());
     g0 = g1;
   }
+}
+
+__global__ void tree_compact_kv_kernel(KvPlanes kv, TreeCommit c) {
+  const int l = blockIdx.x;
+  const KvType type = KvType(kv.type[l]);
+  char* base = static_cast<char*>(blockIdx.y ? kv.v[l] : kv.k[l]);
+  const int32_t* pages = kv.pages[l];
+  const int cell = kv_row_bytes(type) * M::kKvHeads, words = cell / 4;
+  auto at = [&](int pos) {
+    return reinterpret_cast<uint32_t*>(base + (int64_t(pages[pos / kPageTokens]) * kPageTokens + pos % kPageTokens) * cell);
+  };
+  for (int w = threadIdx.x; w < words; w += blockDim.x)
+    for (int k = 1; k < c.m; k++)
+      if (c.path[k] != k) at(c.pos0 + k)[w] = at(c.pos0 + c.path[k])[w];
+}
+
+__global__ void tree_compact_rows_kernel(char* rows, size_t ld, int words, TreeCommit c) {
+  const int w = blockIdx.x * blockDim.x + threadIdx.x;
+  if (w >= words) return;
+  for (int k = 1; k < c.m; k++)
+    if (c.path[k] != k)
+      reinterpret_cast<uint32_t*>(rows + k * ld)[w] = reinterpret_cast<const uint32_t*>(rows + c.path[k] * ld)[w];
+}
+
+void tree_compact(const KvPlanes& kv, const TreeCommit& c, void* rows, size_t ld, size_t row_bytes, cudaStream_t s) {
+  tree_compact_kv_kernel<<<dim3(M::kLayers, 2), 128, 0, s>>>(kv, c);
+  Q27_CUDA(cudaGetLastError());
+  if (!rows) return;
+  const int words = int(row_bytes / 4);
+  tree_compact_rows_kernel<<<(words + 255) / 256, 256, 0, s>>>(static_cast<char*>(rows), ld, words, c);
+  Q27_CUDA(cudaGetLastError());
+}
+
+__global__ void set_int_kernel(int32_t* p, int v) { *p = v; }
+
+void set_int(int32_t* p, int v, cudaStream_t s) {
+  set_int_kernel<<<1, 1, 0, s>>>(p, v);
+  Q27_CUDA(cudaGetLastError());
+}
+
+__global__ void tree_keys_kernel(const SpecTree* tree, const uint64_t* seed, const int32_t* pos, int T, uint64_t* keys) {
+  const int r = threadIdx.x;
+  const uint64_t sd = *seed;
+  const int p = *pos;
+  __syncthreads();  // (seed may be keys' last slot)
+  if (r < T) keys[r] = sample_key(sd, int64_t(p) + 1 + tree->depth[r]);
+}
+
+void tree_keys(const SpecTree* tree, const uint64_t* seed, const int32_t* pos, int T, uint64_t* keys, cudaStream_t s) {
+  tree_keys_kernel<<<1, 32, 0, s>>>(tree, seed, pos, T, keys);
+  Q27_CUDA(cudaGetLastError());
 }
 
 void norm_quant_fp4(const float* x, const bf16* w, int T, float input_scale, uint8_t* q, uint8_t* sf, cudaStream_t s) {

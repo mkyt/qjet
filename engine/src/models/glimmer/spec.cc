@@ -58,17 +58,64 @@ int32_t GlimmerModel::spec_begin(const int32_t* ids, int n, const Sampling& smp,
   return first;
 }
 
-void GlimmerModel::draft_block() {
-  // The block (anchor, mask x 15) at the anchor's position; its rows are the embedding's (not normed).
+// Runs ops on s_: eagerly the first time a shape (key) is seen, then from its captured graph.
+void GlimmerModel::step_graph(const std::string& key, const std::function<void()>& ops) {
+  StepGraph& g = graphs_[key];
+  if (g.seen++ == 0) {
+    ops();
+    return;
+  }
+  if (!g.exec) {
+    if (graphs_.size() > 64) {  // (many sampling settings: start over)
+      for (auto& [k, v] : graphs_)
+        if (v.exec && k != key) cudaGraphExecDestroy(v.exec), v.exec = nullptr;
+    }
+    cudaGraph_t graph = nullptr;
+    Q27_CUDA(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
+    ops();
+    Q27_CUDA(cudaStreamEndCapture(s_, &graph));
+    Q27_CUDA(cudaGraphInstantiate(&g.exec, graph, 0));
+    Q27_CUDA(cudaGraphDestroy(graph));
+  }
+  Q27_CUDA(cudaGraphLaunch(g.exec, s_));
+}
+
+void GlimmerModel::clear_graphs() {
+  for (auto& [k, v] : graphs_)
+    if (v.exec) cudaGraphExecDestroy(v.exec);
+  graphs_.clear();
+}
+
+glimmer::KvPlanes GlimmerModel::kv_planes() const {
+  glimmer::KvPlanes p{};
+  for (int i = 0; i < M::kLayers; i++) {
+    const glimmer::GKv kv = kv_of(i);
+    p.k[i] = kv.k, p.v[i] = kv.v, p.pages[i] = kv.pages, p.type[i] = uint8_t(kv.type);
+  }
+  return p;
+}
+
+void GlimmerModel::draft_block(bool tree) {
+  draft_block_host();
+  set_pos_dev();
+  draft_block_ops(tree);
+}
+
+void GlimmerModel::draft_block_host() {
   int32_t* h = io_;
   h[0] = seq_.last;
   for (int i = 1; i < kSpecBlock; i++) h[i] = M::kMask;
-  Q27_CUDA(cudaMemcpyAsync(bids_, h, kSpecBlock * 4, cudaMemcpyHostToDevice, s_));
-  set_pos_dev();
+}
+
+void GlimmerModel::draft_block_ops(bool tree) {
+  // The block (anchor, mask x 15) at the anchor's position; its rows are the embedding's (not normed).
+  Q27_CUDA(cudaMemcpyAsync(bids_, io_, kSpecBlock * 4, cudaMemcpyHostToDevice, s_));
   embed_fp4(w_.embed, bids_, kSpecBlock, draft_->x_rows(), s_, draft_embed_norm_);
   Q27_CUDA(cudaMemcpyAsync(vids_, bids_, 4, cudaMemcpyDeviceToDevice, s_));
+  SpecSampling sp;
+  if (tree) sp.tree = tree_rows_;
   draft_->propose(bids_, pos_dev_, nullptr, w_.lm_head.w, lm_sfz_, lm_in_scale_, lm_in_scale_ * w_.lm_head.global,
-                  SpecSampling{}, rng_, vids_, aq_, asf_, logits_, skinny_ws_, kSkinnyWsBytes, Lookup{}, s_);
+                  sp, rng_, vids_, aq_, asf_, logits_, skinny_ws_, kSkinnyWsBytes, Lookup{}, s_);
 }
 
 namespace {
@@ -156,6 +203,15 @@ void GlimmerModel::spec_draft(int32_t* chain) {
   drafted_pos_ = seq_.pos;
 }
 
+void GlimmerModel::debug_draft_tables(int32_t* cand, float* lattice) {
+  Q27_CHECK(draft_ != nullptr, "debug_draft_tables: no drafter");
+  constexpr int nd = kSpecBlock - 1;
+  Q27_CUDA(cudaMemcpyAsync(cand, draft_->lane_cand(), size_t(nd) * ddims::kSelK * 4, cudaMemcpyDeviceToHost, s_));
+  Q27_CUDA(cudaMemcpyAsync(lattice, draft_->lane_lattice(), size_t(nd) * ddims::kSelK * ddims::kSelK * 4,
+                           cudaMemcpyDeviceToHost, s_));
+  sync();
+}
+
 void GlimmerModel::spec_set_masked(int area) {
   Q27_CHECK(area >= -1 && area < park_slots() && (area < 0 || areas_[size_t(area)].used), "spec_set_masked: no such sequence");
   Seq& q = area < 0 ? seq_ : areas_[size_t(area)].seq;
@@ -175,45 +231,88 @@ int GlimmerModel::spec_step(int32_t* out) {
   drafted_pos_ = -1;
   const bool plain = no_drafts(smp) || D < 1 || (smp.masked && !drafted);
   int m = 0;
+  bool tree = false;
+  int8_t tpath[kSpecDepth] = {};
   if (plain) {  // one token, as forward_sample
     out[0] = forward_sample(&seq_.last, 1, smp);
     m = 1;
     last_block_ = 1;
   } else {
-    if (!drafted) draft_block();
     // Verify: anchor, D drafts and E continuation rows at P .., each row's token drawn with its position's key (and
-    // its mask row).
+    // its mask row). Or (PU-22) the drafter's best-first tree of tree_rows_ nodes, each row drawn at its depth.
     const int E = smp.masked ? 0 : ext_plan(seq_, D, seq_.left);
-    if (E) {  // (staged apart: draft_block's upload from io_ may still be pending)
-      memcpy(io_ + 4 * kSpecMax, ext_tok_, size_t(E) * 4);
-      Q27_CUDA(cudaMemcpyAsync(vids_ + 1 + D, io_ + 4 * kSpecMax, size_t(E) * 4, cudaMemcpyHostToDevice, s_));
-    }
-    const int T = D + 1 + E;
-    ensure_pages(P + T);
-    Q27_CUDA(cudaMemcpyAsync(ids_, vids_, size_t(T) * 4, cudaMemcpyDeviceToDevice, s_));
-    wide_fwd_ = T > glimmer::kGemvMaxRows;
-    chunk(T);
-    logits(x_, T);
-    wide_fwd_ = false;
-    if (smp.masked) {
-      Q27_CUDA(cudaMemcpyAsync(mask_dev_, mask_host_, size_t(T) * kMaskWords * 4, cudaMemcpyHostToDevice, s_));
-      mask_logits(logits_, M::kVocab, mask_dev_, kMaskWords, LaneRows::one(T), 1u, s_);
-    }
+    tree = !drafted && !smp.masked && E == 0 && tree_rows_ > 1 && D == kSpecBlock - 1;
+    const int T = tree ? tree_rows_ : D + 1 + E;
+    // Host side first (pinned io_, read by the stream when it runs), then the step's stream work, which depends on
+    // nothing else the host holds: a CUDA graph per shape (GLIMMER_SPEC_GRAPH; a shape's first step runs eagerly).
+    if (!drafted) draft_block_host();
+    if (E) memcpy(io_ + 4 * kSpecMax, ext_tok_, size_t(E) * 4);
     uint64_t* keys = reinterpret_cast<uint64_t*>(io_ + 2 * kSpecMax);
-    for (int r = 0; r < T; r++) keys[r] = sample_key(smp.seed, uint64_t(P + 1 + r));
-    Q27_CUDA(cudaMemcpyAsync(vkeys_, keys, size_t(T) * 8, cudaMemcpyHostToDevice, s_));
-    const int top_k = smp.top_k >= 1 && smp.top_k <= 64 ? smp.top_k : 64;
-    sample(logits_, T, M::kVocab, smp.temperature, top_k, smp.top_p, vkeys_, vtok_, s_, smp.min_p);
-    Q27_CUDA(cudaMemcpyAsync(io_, vids_, size_t(T) * 4, cudaMemcpyDeviceToHost, s_));
-    Q27_CUDA(cudaMemcpyAsync(io_ + kSpecMax, vtok_, size_t(T) * 4, cudaMemcpyDeviceToHost, s_));
+    if (tree)
+      keys[kSpecMax - 1] = smp.seed;  // (tree_keys reads the seed from the last key slot)
+    else
+      for (int r = 0; r < T; r++) keys[r] = sample_key(smp.seed, uint64_t(P + 1 + r));
+    ensure_pages(P + T);
+    if (!drafted) set_pos_dev();
+    auto ops = [&] {
+      if (!drafted) draft_block_ops(tree);
+      if (E) Q27_CUDA(cudaMemcpyAsync(vids_ + 1 + D, io_ + 4 * kSpecMax, size_t(E) * 4, cudaMemcpyHostToDevice, s_));
+      Q27_CUDA(cudaMemcpyAsync(ids_, vids_, size_t(T) * 4, cudaMemcpyDeviceToDevice, s_));
+      if (tree) {  // (the draws' keys before chunk advances pos_dev_)
+        Q27_CUDA(cudaMemcpyAsync(vkeys_ + kSpecMax - 1, keys + kSpecMax - 1, 8, cudaMemcpyHostToDevice, s_));
+        glimmer::tree_keys(tree_, vkeys_ + kSpecMax - 1, pos_dev_, T, vkeys_, s_);
+      } else {
+        Q27_CUDA(cudaMemcpyAsync(vkeys_, keys, size_t(T) * 8, cudaMemcpyHostToDevice, s_));
+      }
+      wide_fwd_ = T > glimmer::kGemvMaxRows;
+      fwd_tree_ = tree ? tree_ : nullptr;
+      chunk(T);
+      fwd_tree_ = nullptr;
+      logits(x_, T);
+      wide_fwd_ = false;
+      if (smp.masked) {
+        Q27_CUDA(cudaMemcpyAsync(mask_dev_, mask_host_, size_t(T) * kMaskWords * 4, cudaMemcpyHostToDevice, s_));
+        mask_logits(logits_, M::kVocab, mask_dev_, kMaskWords, LaneRows::one(T), 1u, s_);
+      }
+      const int top_k = smp.top_k >= 1 && smp.top_k <= 64 ? smp.top_k : 64;
+      sample(logits_, T, M::kVocab, smp.temperature, top_k, smp.top_p, vkeys_, vtok_, s_, smp.min_p);
+      Q27_CUDA(cudaMemcpyAsync(io_, vids_, size_t(T) * 4, cudaMemcpyDeviceToHost, s_));
+      Q27_CUDA(cudaMemcpyAsync(io_ + kSpecMax, vtok_, size_t(T) * 4, cudaMemcpyDeviceToHost, s_));
+      if (tree) Q27_CUDA(cudaMemcpyAsync(htree_, tree_, sizeof(SpecTree), cudaMemcpyDeviceToHost, s_));
+    };
+    if (graphs_on_ && !drafted && !smp.masked) {
+      char key[160];
+      snprintf(key, sizeof key, "%d %d %d %d %a %d %a %a", int(tree), T, D, E, double(smp.temperature), smp.top_k,
+               double(smp.top_p), double(smp.min_p));
+      step_graph(key, ops);
+    } else {
+      ops();
+    }
     sync();
-    const int32_t* drafts = io_ + 1;
     const int32_t* tok = io_ + kSpecMax;
-    int na = 0;
-    while (na < D + E && tok[na] == drafts[na]) na++;
-    m = na + 1;
-    if (!smp.masked) ext_result(seq_, D, E, m);
-    memcpy(out, tok, size_t(m) * 4);
+    if (tree) {  // the kept path: from the root through the child whose token is its parent's draw
+      const SpecTree& tr = *htree_;
+      const int n = std::min(int(tr.n), T);
+      int cur = 0, deep = 0;
+      for (int i = 0; i < n; i++) deep = std::max(deep, int(tr.depth[i]));
+      tpath[0] = 0, out[0] = tok[0], m = 1;
+      for (;;) {
+        const int d = tr.depth[cur];
+        int next = -1;
+        for (int c = cur + 1; c < n && next < 0; c++)
+          if (tr.depth[c] == d + 1 && tr.path[c][d] == cur && tr.tok[c] == tok[cur]) next = c;
+        if (next < 0) break;
+        cur = next, tpath[m] = int8_t(cur), out[m++] = tok[cur];
+      }
+      ext_result(seq_, deep, 0, m);
+    } else {
+      const int32_t* drafts = io_ + 1;
+      int na = 0;
+      while (na < D + E && tok[na] == drafts[na]) na++;
+      m = na + 1;
+      if (!smp.masked) ext_result(seq_, D, E, m);
+      memcpy(out, tok, size_t(m) * 4);
+    }
     last_block_ = T;
   }
   m = std::min(m, seq_.left);
@@ -222,6 +321,16 @@ int GlimmerModel::spec_step(int32_t* out) {
     if ((eos = !seq_.ignore_eos && is_eos(out[i])) || out[i] == seq_.until) {
       m = i + 1;
       break;
+    }
+  }
+  if (tree) {  // the kept path's cells and drafter features to rows 0 .. m - 1
+    bool moved = false;
+    glimmer::TreeCommit c;
+    c.m = m, c.pos0 = P;
+    for (int k = 0; k < m; k++) c.path[k] = tpath[k], moved = moved || tpath[k] != k;
+    if (moved) {
+      const size_t ld = size_t(ddims::kCtxFeatures) * M::kHidden * 2;
+      glimmer::tree_compact(kv_planes(), c, cap_, ld, ld, s_);
     }
   }
   if (!plain) {  // commit: the anchor and the m - 1 drafts kept (positions P .. P + m - 1)

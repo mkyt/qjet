@@ -7,6 +7,7 @@
 #pragma once
 
 #include <functional>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -131,6 +132,8 @@ class GlimmerModel {
   // to output at most (0: no limit). Steps with penalties, logit bias or logprobs decode one token; a step with
   // grammar masks is drafted by spec_draft first (the host then writes a mask row per verify row), else one token.
   bool has_draft() const { return bool(draft_); }
+  // (debug) the last drafted block's candidates [15][16] and selector lattice [15][16][16], to host
+  void debug_draft_tables(int32_t* cand, float* lattice);
   int32_t spec_begin(const int32_t* ids, int n, const Sampling& smp, int max_new, int until, bool ignore_eos);
   int spec_step(int32_t* out);
   void spec_draft(int32_t* chain);  // a masked step's first part: drafts it, its verify tokens (spec_step verifies)
@@ -237,7 +240,20 @@ class GlimmerModel {
   bool no_drafts(const Sampling& smp) const {  // a step of one token whatever happens (masked: spec_draft drafts)
     return !draft_ || smp.biased || smp.logprobs >= 0 || smp.presence != 0.f || smp.frequency != 0.f;
   }
-  void draft_block();  // the drafter's block after seq_.last at seq_.pos: verify ids in vids_ (anchor, 15 drafts)
+  // the drafter's block after seq_.last at seq_.pos: verify ids in vids_ (anchor, 15 drafts), or (tree) the best-first
+  // tree of tree_rows_ nodes in tree_ and its tokens in vids_
+  void draft_block(bool tree = false);
+  void draft_block_host();             // its host part (the block's ids in io_)
+  void draft_block_ops(bool tree);     // its stream part (capturable)
+  struct StepGraph {
+    int seen = 0;
+    cudaGraphExec_t exec = nullptr;
+  };
+  std::map<std::string, StepGraph> graphs_;  // a single sequence's spec steps by shape (GLIMMER_SPEC_GRAPH)
+  bool graphs_on_ = true;
+  void step_graph(const std::string& key, const std::function<void()>& ops);
+  void clear_graphs();
+  glimmer::KvPlanes kv_planes() const;  // the running sequence's caches (a tree verify's commit)
   // A batched step's first part: the rows of each lane (masked lanes drafted only with drafted_masked), their pages,
   // the upload and the drafts (lplan_).
   void lanes_prepare(const int32_t* lanes, int n, bool drafted_masked);
@@ -257,6 +273,9 @@ class GlimmerModel {
   // than about its rows' cost pauses it for 2, 4, .. 64 steps; the window starts at 8 and doubles while all are taken.
   static constexpr int kExtStartMatch = 8, kExtMinMatch = 3, kExtMatchMax = 16, kExtTabBits = 21, kExtFirst = 8;
   int ext_max_ = 16;
+  int tree_rows_ = 16;  // a single sequence's best-first verify tree (GLIMMER_SPEC_TREE, 0: chains; PU-22)
+  const SpecTree* fwd_tree_ = nullptr;  // the forward is a tree verify (kv_of)
+  SpecTree* htree_ = nullptr;  // pinned: the last tree verify's tree
   int32_t ext_tok_[kSpecMax] = {};
   // (an entry: the indexing's generation << 32 | the end; entries of an earlier generation, another sequence's or
   // before a shorter history, count as empty, so a step's rows depend on the running sequence's ids alone)

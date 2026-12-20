@@ -893,20 +893,29 @@ __global__ void __launch_bounds__(256) select_kernel(const float* cand_v, const 
     return (c ? smp.pen.presence + smp.pen.frequency * float(c) : 0.f) - bias;
   };
   const bool best_first = smp.tree > 0;
+#ifdef Q27_DRAFT_GLIMMER
+  // (Glimmer: the tree's scores softened, softmax(0.6 score): the selector's stated chances run high, so the nodes go
+  // to alternatives near the root more and to long paths less; +2% tokens a step offline, PU-22)
+  constexpr float kBestFirstScale = 0.6f;
+  constexpr int kBfRows = kTreeMax;  // (no GDN states to keep: any tree of the verify rows)
+#else
+  constexpr float kBestFirstScale = 1.f;
+  constexpr int kBfRows = kBestFirstMax;
+#endif
   if (best_first) {
     // Best-first tree (P3-40): nodes are added by path probability, the product of the drafter's distributions
     // softmax(score) (temperature 1, penalties and bias as the walks take them) along the path, until the tree has
     // smp.tree rows. Any tree is lossless: the accept step follows the target's own draws (spec.h). s_cl[v][c]: the
     // log probability of node v's child candidate c (-inf: added, or past the last draft position).
     __shared__ float s_cl[kTreeMax][kSelK];
-    const int rows = min(smp.tree, min(nrows, kBestFirstMax));
+    const int rows = min(smp.tree, min(nrows, kBfRows));
     auto expand = [&](int v) {  // (warp) s_cl[v] from the node's path
       const int e = tr->depth[v];
       float lp = -INFINITY;
       if (e < nd) {
         int32_t ptok[kMaxDraft];
         for (int j = 0; j < e; j++) ptok[j] = tr->tok[tr->path[v][j + 1]];
-        const float x = row(e, e == 0 ? 0 : tr->cidx[v]) - penalty(e, ptok);
+        const float x = (row(e, e == 0 ? 0 : tr->cidx[v]) - penalty(e, ptok)) * kBestFirstScale;
         float mx = x;
         for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
         const float ex = lane < kSelK ? expf(x - mx) : 0.f;

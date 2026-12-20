@@ -222,6 +222,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
     Q27_CUDA(cudaMemsetAsync(rng_, 0, 16, s_));
     draft_->reset(s_);
     Q27_CUDA(cudaHostAlloc(&io_, kIoInts * 4, cudaHostAllocDefault));
+    Q27_CUDA(cudaHostAlloc(&htree_, sizeof(SpecTree), cudaHostAllocDefault));
   }
   Q27_CUDA(cudaMemsetAsync(skinny_ws_, 0, kSkinnyWsBytes, s_));
   Q27_CUDA(cudaMemsetAsync(asf_, 0, size_t(sf_bytes(R128, M::kHidden / 16)), s_));
@@ -260,7 +261,9 @@ GlimmerModel::~GlimmerModel() {
   for (char* m : slot_mem_) cudaFreeHost(m);
   if (mask_host_) cudaFreeHost(mask_host_);
   if (lp_) cudaFreeHost(lp_);
+  clear_graphs();
   if (io_) cudaFreeHost(io_);
+  if (htree_) cudaFreeHost(htree_);
   if (lio_host_) cudaFreeHost(lio_host_);
   if (mm_host_) cudaFreeHost(mm_host_);
 }
@@ -278,6 +281,11 @@ void GlimmerModel::configure() {
   if (const char* h = getenv("GLIMMER_DRAFT_HEAD_SCALE"); h && *h) lm_in_scale_ = float(atof(h));
   if (const char* l = getenv("GLIMMER_LANE_ROWS"); l && *l) lane_rows_ = std::max(0, atoi(l));
   if (const char* x = getenv("GLIMMER_SPEC_EXTEND"); x && *x) ext_max_ = std::clamp(atoi(x), 0, kSpecMax - kSpecBlock);
+  if (const char* x = getenv("GLIMMER_SPEC_TREE"); x && *x) tree_rows_ = std::clamp(atoi(x), 0, int(kSpecMax));
+  if (tree_rows_ == 1) tree_rows_ = 0;
+  const char* sg = getenv("GLIMMER_SPEC_GRAPH");
+  graphs_on_ = !(sg && *sg == '0');
+  clear_graphs();  // (captured with the settings above)
   const char* en = getenv("GLIMMER_DRAFT_EMBED_NORM");
   draft_embed_norm_ = en && *en == '1';
 }
@@ -287,6 +295,7 @@ void GlimmerModel::sync() const { Q27_CUDA(cudaStreamSynchronize(s_)); }
 GKv GlimmerModel::kv_of(int i) const {
   GKv kv;
   kv.k = kv_k_[i], kv.v = kv_v_[i];
+  kv.tree = fwd_tree_;
   kv.type = M::is_global(i) ? opt_.kv : KvType::BF16;
   kv.pages = M::is_global(i) ? gpt_ : spt_;
   if (lanes_fwd_) {  // (a batched step: the lanes' tables in the upload)
