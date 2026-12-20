@@ -226,6 +226,30 @@ def test_qwen4_gguf_model_dir(tmp_path, monkeypatch):
     assert "n-gram table" in launch.gguf_check(w)
 
 
+def test_qwen4_mtp_pinned(tmp_path, monkeypatch):
+    """A GGUF of unsloth's Qwen4-35B-A3B repository takes the pinned, updated MTP GGUF (paths.QWEN4_MTP) when it is
+    downloaded, whichever commit the model files are at; before that the MTP GGUF next to the model, as for others."""
+    hub = tmp_path / "hub"
+    repo = hub / f"models--{paths.QWEN4[0].replace('/', '--')}" / "snapshots"
+    model = repo / paths.QWEN4[1] / paths.QWEN4[2]
+    old = repo / paths.QWEN4[1] / "MTP" / "mtp-Qwen4-35B-A3B-Q8_0.gguf"
+    for f in (model, old):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(b"GGUF")
+    monkeypatch.setattr(paths, "HF_HUB", hub)
+    monkeypatch.setattr(paths, "LOCAL_COPIES", tmp_path / "none")
+    assert paths.QWEN4_MTP[0] == paths.QWEN4[0] and paths.QWEN4_MTP[1] != paths.QWEN4[1]
+    assert paths.qwen4_drafts(model, "mtp") == str(old)
+    new = repo / paths.QWEN4_MTP[1] / paths.QWEN4_MTP[2]
+    new.parent.mkdir(parents=True)
+    new.write_bytes(b"GGUF")
+    assert paths.qwen4_drafts(model, "mtp") == str(new) == paths.qwen4_spec_drafts(model, "mtp:3")
+    other = hub / "models--org--q4-GGUF" / "snapshots" / ("e" * 40)  # (another repository: its own MTP GGUF)
+    (other / "MTP").mkdir(parents=True)
+    (other / "MTP" / "mtp-q4-Q8_0.gguf").write_bytes(b"GGUF")
+    assert paths.qwen4_drafts(other / "q4-Q4.gguf", "mtp") == str(other / "MTP" / "mtp-q4-Q8_0.gguf")
+
+
 def test_gguf_path(tmp_path, monkeypatch):
     hub = tmp_path / "hub"
     commit = "c" * 40

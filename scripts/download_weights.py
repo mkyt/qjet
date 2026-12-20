@@ -17,7 +17,8 @@ Q4_K_M, or its only model file). Before a download its header (a few MB) is chec
   - Qwen3.8-27B (llama.cpp's qwen35): one file, the repository's mmproj GGUF (the vision tower; not with VISION=off)
     and the draft of SPEC; block types the engine runs.
   - Qwen4-35B-A3B (qwen4exp): its two files (the second holds the n-gram table, IQ4_NL), the repository's mmproj GGUF
-    (not with VISION=off), llama.cpp's MTP GGUF of the repository with QWEN4_SPEC=mtp:D, and the DFlash 2 drafter
+    (not with VISION=off), llama.cpp's MTP GGUF of the repository with QWEN4_SPEC=mtp:D (of unsloth's repository: the
+    updated one, paths.QWEN4_MTP, at its own commit), and the DFlash 2 drafter
     (paths.QWEN4_DFLASH2) unless SPEC=none.
 Muse Glimmer 1.5 30B (--weights glimmer or its repository): the checkpoint and its DFlash 2 drafter
 (paths.GLIMMER_DFLASH2; not with --no-draft).
@@ -408,7 +409,10 @@ def main():
                 sys.exit(f"{repo}@{commit[:7]}: {e}")
             model = ggufmeta.model_type(kv)
             wanted = ggufmeta.parts(only)
-            wanted += ggufmeta.companions(names, only, mmproj=vision, mtp=mtp and model == "qwen4_moe")
+            pinned_mtp = mtp and model == "qwen4_moe" and repo == paths.QWEN4_MTP[0]
+            wanted += ggufmeta.companions(names, only, mmproj=vision, mtp=mtp and model == "qwen4_moe" and not pinned_mtp)
+            if pinned_mtp:  # (unsloth's updated MTP GGUF, whichever commit the model files are at: paths.QWEN4_MTP)
+                add((paths.QWEN4_MTP[0], paths.QWEN4_MTP[1], None, paths.QWEN4_MTP[2]))
             needs(model, main)
             missing_names = [p for p in wanted if p not in names]
             if missing_names:

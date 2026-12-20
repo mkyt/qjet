@@ -34,7 +34,10 @@ GGUF_TESTED = f"{GGUF_Q4KXL[0]}@{GGUF_Q4KXL[1]}:UD-Q4_K_XL"
 QWEN4 = ("unsloth/Qwen4-35B-A3B-GGUF", "85a51187d937d87d799be9a10fa30732ee31432c",
          "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")
 QWEN4_TESTED = f"{QWEN4[0]}@{QWEN4[1]}:UD-Q4_K_XL"
-QWEN4_MTP = (QWEN4[0], QWEN4[1], "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
+# The MTP GGUF (QWEN4_SPEC=mtp:D) is pinned on its own: unsloth's updated MTP layer of 2026-12-07 (the same tensors and
+# types, new weights; greedy MTP D 3 accepts 2.2-3.4 tokens per step on chat and code instead of 2.0-2.7). The model files stay at QWEN4[1]:
+# the update changed only the MTP layer built into them, which the engine does not read, and moving would download 24.7 GB.
+QWEN4_MTP = (QWEN4[0], "3260a77d6f04ad2a5b227b1915b6a1d148140fad", "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
 QWEN4_DFLASH2 = ("RadixArk/Qwen4-35B-A3B-Dflash2", "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7")
 # Muse Glimmer 1.5 30B (libglimmer, model_type muse_glimmer): Meta's NVFP4 checkpoint (ModelOpt MIXED_PRECISION) and
 # its DFlash 2 drafter (W4A16 NVFP4).
@@ -101,7 +104,12 @@ def qwen4_drafts(gguf=None, kind=None) -> str | None:
     gguf = pathlib.Path(gguf or qwen4_model())
     out = []
     if kind in (None, "mtp"):
-        for d in (gguf.parent, gguf.parent.parent):
+        try:  # (a GGUF of unsloth's repository: the pinned, updated MTP GGUF when downloaded, else the one next to it)
+            if QWEN4[0].replace("/", "--") in str(gguf):
+                out.append(str(gguf_file(*QWEN4_MTP)))
+        except FileNotFoundError:
+            pass
+        for d in (gguf.parent, gguf.parent.parent) if not out else ():
             found = sorted(d.glob("mtp-*.gguf")) + sorted(d.glob("*/mtp-*.gguf"))
             if found:
                 out.append(str(found[0]))

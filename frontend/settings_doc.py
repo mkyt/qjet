@@ -65,8 +65,9 @@ DETAILS = {
         "the drafter of the speculative steps (`spec_begin` / `spec_step`; `dflash:D` with D 1..7, `mtp:D`, `none` "
         "for plain steps). Default: `dflash:7` when the DFlash 2 drafter is loaded, else `mtp:3`. "
         "`Engine.spec_set_drafter` changes it at run time; the server loads only the drafter it names. Measured "
-        "(greedy, 512 tokens): DFlash 2 D 7 suits structured output and code (1,013 / 806 tok/s), D 3 conversation "
-        "(503), MTP D 2 prose (406 English, 309 Japanese)"),
+        "(greedy, 384 tokens, one request): DFlash 2 D 7 suits structured output and code (747 JSON / 589 code tok/s), "
+        "MTP D 3 (unsloth's updated MTP GGUF of 2026-12-07) English prose (512; DFlash 2 476) and continuing a "
+        "document (629 Python, 417 English); Japanese chat is about even (437; DFlash 2 457)"),
     "model.vision": (
         "Image input. `host`: the vision tower's BF16 weights (0.86 GiB) stay in pinned host memory and are streamed "
         "to the GPU one layer ahead of the computation; the KV pool loses 192 tokens, small images take +13 ms (the "

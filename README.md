@@ -166,7 +166,7 @@ scripts and settings ([benchmarks](docs/benchmarks.md#qwen4-35b-a3b)).
 - **A small KV cache.** Only the 10 attention layers keep one, in FP8 with FP8 indexer keys: 12,160 bytes per token,
   so the full 262K context fits next to the weights with four requests, the vision tower and the drafter.
 - **Speculative decoding** with RadixArk's [DFlash 2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter
-  (`QWEN4_SPEC=mtp:2`: the model's own MTP layer, better on prose), batched across requests like Qwen3.8-27B's.
+  (`QWEN4_SPEC=mtp:3`: the model's own MTP layer, better on English prose), batched across requests like Qwen3.8-27B's.
 - **The same prefix cache** as Qwen3.8-27B's, with checkpoints inside a prompt (the end of the system prompt, of a
   document) as well as after each request: a later agent turn starts in 0.52 s (four agents at once: 0.21 s), and a
   new question on a 73K-token document in 0.10 s instead of 4.8 s.
@@ -332,9 +332,11 @@ profile of `config/qjet.toml` (or `QJET_PROFILE`), with `WEIGHTS` and `SPEC` of 
 - **No draft.** `SPEC=none` downloads and loads no draft model (slower decode, a little more KV cache).
 - **Removing weights.** Delete the model's folder `hf/hub/models--<org>--<name>`.
 - **A repository that changes.** A name without `@REVISION` stays at the commit downloaded first, so a newer upload
-  to the repository is never downloaded by itself (unsloth updated the MTP layer of the Qwen4-35B-A3B GGUF on
-  2026-12-07, after these measurements). `--update` on
-  `scripts/download-weights.sh` or `scripts/download_weights.py` moves to the newest commit.
+  to the repository is never downloaded by itself. `--update` on
+  `scripts/download-weights.sh` or `scripts/download_weights.py` moves to the newest commit. One exception: unsloth
+  updated the MTP layer of the Qwen4-35B-A3B GGUF on 2026-12-07 (more draft tokens accepted), and `QWEN4_SPEC=mtp:D`
+  downloads that MTP GGUF (2 GB) by itself; the model files stay (only their built-in MTP layer changed, which qjet
+  does not read).
 
 The Windows package downloads the weights of its `WEIGHTS` at the start, with the progress in the tray
 ([Windows (native)](#windows-native)).
