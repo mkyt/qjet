@@ -257,6 +257,45 @@ int q27_configure(void* m) {
 }
 
 int q27_has_draft(void* m) { return G(m)->has_draft() ? 1 : 0; }
-int q27_has_vision(void*) { return 0; }
+
+// Images (GlimmerModel::mm_*), libq27.so's signatures: spans [n][3] = (start, gh, gw) of the request (after q27_reset /
+// q27_prefix_begin), the vision tower on image i from the resized image [28 * gh][28 * gw][3] uint8 with norm = mean[3],
+// std[3], a video's frame pairs, the embeddings [gh * gw][6656] BF16 (tests). (The processor's pixel_values:
+// q27_mm_encode is not taken.)
+int q27_has_vision(void* m) { return G(m)->has_vision() ? 1 : 0; }
+int q27_mm_set(void* m, const int32_t* spans, int n) {
+  return guard([&] { G(m)->mm_set(spans, n); });
+}
+int q27_mm_place(void* m, int i, int n, int row) {
+  return guard([&] { G(m)->mm_place(i, n, row); });
+}
+int q27_mm_encode(void*, int, const float*) {
+  return guard([&] { Q27_CHECK(false, "glimmer: q27_mm_encode is not supported (q27_mm_encode_rgb)"); });
+}
+int q27_mm_encode_rgb(void* m, int i, const uint8_t* rgb, const float* norm) {
+  return guard([&] {
+    glimmer::VisionFrame f;
+    f.rgb = rgb;
+    for (int c = 0; c < 3; c++) f.mean[c] = norm[c], f.std[c] = norm[3 + c];
+    G(m)->mm_encode(i, &f);
+  });
+}
+int q27_mm_encode_frames(void* m, int i, int n, const uint8_t* const* frames, const float* norm) {
+  return guard([&] {
+    std::vector<glimmer::VisionFrame> f(size_t(std::max(n, 0)));
+    for (int k = 0; k < n; k++) {
+      f[size_t(k)].rgb = frames[2 * k], f[size_t(k)].rgb2 = frames[2 * k + 1];
+      for (int c = 0; c < 3; c++) f[size_t(k)].mean[c] = norm[c], f[size_t(k)].std[c] = norm[3 + c];
+    }
+    G(m)->mm_encode(i, f.data(), n);
+  });
+}
+int q27_mm_embeds(void* m, int i, bf16* out) {
+  return guard([&] { G(m)->mm_embeds(i, out); });
+}
+int q27_mm_put(void* m, int i, const bf16* in) {
+  return guard([&] { G(m)->mm_put(i, in); });
+}
+int q27_mm_dim(void*) { return GlimmerModel::M::kHidden; }
 
 }  // extern "C"

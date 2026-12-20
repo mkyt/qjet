@@ -10,6 +10,7 @@
 #include "memory.h"
 #include "ops.h"
 #include "safetensors.h"
+#include "vision.h"
 
 namespace q27 {
 namespace glimmer {
@@ -26,12 +27,16 @@ class Weights {
  public:
   // Reserves the device regions (checks the shapes against Glimmer30B); load() reads them once dev is committed.
   void plan(const SafeTensors& ckpt, Pool& dev);
+  // The vision tower (after plan): the layers' quantized matrices in big (the device pool, or a pinned host pool for
+  // VISION=host), the rest on the device.
+  void plan_vision(Pool& big);
   void load(cudaStream_t s);
 
   std::vector<LayerWeights> layers;
   const bf16* final_norm = nullptr;
   Fp4Rows embed, lm_head;
   float out_mult = 0.f;  // config.json output_multiplier
+  VisionWeights vision;
 
  private:
   struct Job {
@@ -39,6 +44,7 @@ class Weights {
     size_t offset;
     int sf_rows = 0, sf_kblocks = 0;  // > 0: swizzle as NVFP4 scale factors
     int glu = 0;                      // 1 / 2: the MLP's gate / up, interleaved from offset
+    Pool* pool = nullptr;             // (nullptr: dev_)
   };
   const SafeTensors* ckpt_ = nullptr;
   Pool* dev_ = nullptr;
@@ -49,6 +55,14 @@ class Weights {
   };
   std::vector<ScalarJob> scalars_;
   std::vector<std::pair<const void**, size_t>> ptrs_;
+  struct PoolPtr {
+    const void** dst;
+    Pool* pool;
+    size_t off;
+  };
+  std::vector<PoolPtr> pool_ptrs_;  // (pointers into another pool than dev_)
+  std::vector<std::pair<size_t, size_t>> spans_;  // the vision layers' spans in big (first offset, end)
+  Pool* big_ = nullptr;
 
   size_t tensor(const std::string& name, const void** dst, int sf_rows = 0, int sf_kblocks = 0);
   void scalar(const std::string& name, float* dst) { scalars_.push_back({name, dst}); }

@@ -11,6 +11,7 @@ engine process decodes and resizes (rgb) only the images it has to encode (not t
 
 import array
 import io
+import itertools
 import json
 import math
 import pathlib
@@ -63,10 +64,66 @@ class ImageProcessor:
         return 1, size[1] // self.patch, size[0] // self.patch
 
 
-def rgb(raw, size):
-    """The resized image's [height][width][3] uint8 bytes, from the encoded image `raw` and the resized size."""
+class GlimmerImageProcessor:
+    """Muse Glimmer's processor_config.json "image_processor" (transformers' MuseGlimmerImageProcessor): the patch grid
+    in multiples of patch * merge closest to the image's aspect ratio with at most max_image_tokens merged tokens
+    (glimmer_size), a Lanczos resize, (v / 255 - 0.5) / 0.5. The server expands each image's `<|patch|>` to
+    `<|image_start|>`, a token per 2 x 2 patches, `<|image_end|>` (MuseGlimmerProcessor.replace_image_token)."""
+
+    resample = "lanczos"
+
+    def __init__(self, path):
+        c = json.loads((pathlib.Path(path) / "processor_config.json").read_text(encoding="utf-8"))["image_processor"]
+        self.patch, self.merge, self.temporal = c["patch_size"], c["merge_size"], c["temporal_patch_size"]
+        self.max_image_tokens = c.get("max_image_tokens", 4096)
+        rescale = c.get("rescale_factor", 1 / 255)
+        mean = [_f32(_f32(v) * _f32(1.0 / rescale)) for v in c["image_mean"]]
+        std = [_f32(_f32(v) * _f32(1.0 / rescale)) for v in c["image_std"]]
+        self.norm = tuple(mean + std)
+
+    def size(self, size, max_pixels):
+        """The resized (width, height) of an image of `size` (width, height); max_pixels (IMAGE_MAX_PIXELS) lowers
+        the checkpoint's token cap."""
+        w, h = size
+        f = self.patch * self.merge
+        rh, rw = glimmer_size(h, w, f, min(self.max_image_tokens, max(1, max_pixels // (f * f))))
+        return rw, rh
+
+    def grid(self, size):
+        return 1, size[1] // self.patch, size[0] // self.patch
+
+
+def glimmer_size(height, width, factor, max_tokens):
+    """transformers' muse_glimmer smart_resize: (height, width) in multiples of factor, the grid of floor / ceil
+    candidates with at most max_tokens cells whose aspect ratio is closest to the image's."""
+    ih, iw = height / factor, width / factor
+    ratio = iw / ih if ih > 0 else 1.0
+    if ih * iw > max_tokens:
+        ih = (max_tokens / ratio) ** 0.5
+        iw = ih * ratio
+    # (the candidates in the order of transformers' list(set(itertools.product(...))), CPython's set of int tuples:
+    # its min takes the first of a tie, e.g. 36 x 36 and 37 x 37 of a square image)
+    cands = [(a, b) for a, b in set(itertools.product([math.floor(ih), math.ceil(ih)], [math.floor(iw), math.ceil(iw)]))
+             if a >= 1 and b >= 1 and a * b <= max_tokens]
+    if not cands:
+        cands = [(max(1, round(ih)), max(1, round(iw)))]
+    a, b = min(cands, key=lambda g: abs(g[0] / g[1] - height / width))
+    return a * factor, b * factor
+
+
+def processor(path):
+    """The image processor of a model directory: Muse Glimmer's (processor_config.json) or Qwen's."""
+    f = pathlib.Path(path) / "processor_config.json"
+    if f.is_file() and json.loads(f.read_text(encoding="utf-8")).get("processor_class") == "MuseGlimmerProcessor":
+        return GlimmerImageProcessor(path)
+    return ImageProcessor(path)
+
+
+def rgb(raw, size, resample="bicubic"):
+    """The resized image's [height][width][3] uint8 bytes, from the encoded image `raw` and the resized size
+    (resample: bicubic, Qwen's, or lanczos, Muse Glimmer's)."""
     img = to_rgb(Image.open(io.BytesIO(raw)))
-    return (resize(img, size) if img.size != tuple(size) else img).tobytes()
+    return (resize(img, size, resample) if img.size != tuple(size) else img).tobytes()
 
 
 def to_rgb(img):
@@ -80,8 +137,8 @@ def to_rgb(img):
     return img.convert("RGB")
 
 
-def resize(img, size):
-    """img.resize(size, BICUBIC), the same pixels, on RESIZE_STRIPS threads (PIL releases the GIL). PIL resizes
+def resize(img, size, resample="bicubic"):
+    """img.resize(size, BICUBIC or LANCZOS), the same pixels, on RESIZE_STRIPS threads (PIL releases the GIL). PIL resizes
     in two passes, horizontal then vertical, with a uint8 image in between: the horizontal pass runs here on bands
     of rows and the vertical one on bands of columns, each a resize along one axis whose length is the whole
     image's, so its filter coefficients are those of the single call. (Bands of output rows through resize's box
@@ -91,10 +148,11 @@ def resize(img, size):
     rw, rh = size
     if _pool is None:
         _pool = ThreadPoolExecutor(RESIZE_STRIPS, thread_name_prefix="resize")
+    flt = Image.LANCZOS if resample == "lanczos" else Image.BICUBIC
     if rw != w:
-        img = _bands(img, h, lambda b, n: b.resize((rw, n), Image.BICUBIC), rows=True)
+        img = _bands(img, h, lambda b, n: b.resize((rw, n), flt), rows=True)
     if rh != h:
-        img = _bands(img, rw, lambda b, n: b.resize((n, rh), Image.BICUBIC), rows=False)
+        img = _bands(img, rw, lambda b, n: b.resize((n, rh), flt), rows=False)
     return img
 
 

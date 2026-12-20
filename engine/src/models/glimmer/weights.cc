@@ -146,9 +146,92 @@ void Weights::plan(const SafeTensors& ckpt, Pool& dev) {
   rows({"lm_head"}, lm_head, GM::kVocab, GM::kHidden);
 }
 
+void Weights::plan_vision(Pool& big) {
+  using namespace gv;
+  const Json& cfg = ckpt_->config();
+  Q27_CHECK(cfg.has("vision_config"), "config.json: no vision_config (VISION needs the vision tower)");
+  const Json& v = cfg["vision_config"];
+  auto expect = [&](const char* key, double val) {
+    Q27_CHECK(v.has(key) && v[key].as_num() == val, std::string("config.json vision_config: unexpected ") + key);
+  };
+  expect("hidden_size", kHidden);
+  expect("intermediate_size", kInter);
+  expect("num_hidden_layers", kLayers);
+  expect("num_attention_heads", kHeads);
+  expect("patch_size", kPatch);
+  expect("patch_temporal", 2);
+  expect("merge_size", kMerge);
+  expect("pos_emb_height", kPosSide);
+  expect("pos_emb_width", kPosSide);
+  Q27_CHECK(v.has("use_ij_pos_encoding") && v["use_ij_pos_encoding"].b, "vision_config: expected use_ij_pos_encoding");
+  Q27_CHECK(v["hidden_act"].as_str() == "gelu" && cfg["projector_hidden_act"].as_str() == "gelu", "vision: expected GELU");
+  Q27_CHECK(cfg["projector_hidden_size"].as_num() == kAdapter && cfg["out_hidden_size"].as_num() == kMergedDim,
+            "config.json: unexpected adapter sizes");
+  const Json& lt = v["layer_types"];
+  for (int i = 0; i < kLayers; i++)
+    Q27_CHECK((lt[i].as_str() == "full_attention") == is_full(i), "vision_config: unexpected layer_types");
+  VisionWeights& W = vision;
+  W.host = big.host();
+  big_ = &big;
+  const std::string t = "model.vision_tower";
+  auto dev = [&](const std::string& name, const bf16** dst) { tensor(name, reinterpret_cast<const void**>(dst)); };
+  auto on_big = [&](const std::string& name, const void** dst) {
+    const size_t off = big.add(name, size_t(ckpt_->info(name).nbytes));
+    jobs_.push_back({name, off, 0, 0, 0, &big});
+    pool_ptrs_.push_back({dst, &big, off});
+    return off;
+  };
+  dev(t + ".patch_embedder.patch_embedding.weight", &W.patch);
+  dev(t + ".patch_embedder.position_embedding_table.weight", &W.pos);
+  dev(t + ".ln_pre.weight", &W.ln_pre_w), dev(t + ".ln_pre.bias", &W.ln_pre_b);
+  dev(t + ".ln_post.weight", &W.ln_post_w), dev(t + ".ln_post.bias", &W.ln_post_b);
+  dev("model.vision_adapter.fc1.weight", &W.ad_fc1);
+  dev("model.vision_adapter.fc2.weight", &W.ad_fc2);
+  dev("model.vision_projection.weight", &W.proj);
+  for (int i = 0; i < kLayers; i++) {
+    VisionLayer& L = W.layers[i];
+    const std::string p = t + ".layers." + std::to_string(i);
+    dev(p + ".norm1.weight", &L.ln1_w), dev(p + ".norm1.bias", &L.ln1_b);
+    dev(p + ".norm2.weight", &L.ln2_w), dev(p + ".norm2.bias", &L.ln2_b);
+    dev(p + ".attn.q_proj.bias", &L.q_b), dev(p + ".attn.k_proj.bias", &L.k_b), dev(p + ".attn.v_proj.bias", &L.v_b);
+    dev(p + ".attn.proj.bias", &L.proj_b), dev(p + ".mlp.fc1.bias", &L.fc1_b), dev(p + ".mlp.fc2.bias", &L.fc2_b);
+    size_t first = 0, end = 0;
+    auto mx8 = [&](const std::string& q, Mx8& m, int out, int in) {
+      const auto& wi = ckpt_->info(q + ".weight");
+      const auto& si = ckpt_->info(q + ".weight_scale_inv");
+      Q27_CHECK(wi.dtype == "F8_E4M3" && wi.shape.size() == 2 && wi.shape[0] == out && wi.shape[1] == in, q + ": expected MXFP8");
+      Q27_CHECK(si.dtype == "U8" && si.shape.size() == 2 && si.shape[0] == out && si.shape[1] * 32 == in, q + ": scale shape");
+      const size_t o = on_big(q + ".weight", reinterpret_cast<const void**>(&m.w));
+      if (!end) first = o;
+      end = on_big(q + ".weight_scale_inv", reinterpret_cast<const void**>(&m.sc)) + size_t(si.nbytes);
+      m.out = out, m.in = in;
+    };
+    mx8(p + ".attn.q_proj", L.q, kHidden, kHidden);
+    mx8(p + ".attn.k_proj", L.k, kHidden, kHidden);
+    mx8(p + ".attn.v_proj", L.v, kHidden, kHidden);
+    mx8(p + ".attn.proj", L.proj, kHidden, kHidden);
+    const std::string f1 = p + ".mlp.fc1";
+    const auto& wi = ckpt_->info(f1 + ".weight");
+    Q27_CHECK(wi.dtype == "U8" && wi.shape[0] == kInter && wi.shape[1] * 2 == kHidden, f1 + ": expected NVFP4");
+    on_big(f1 + ".weight", reinterpret_cast<const void**>(&L.fc1.w));
+    on_big(f1 + ".weight_scale", reinterpret_cast<const void**>(&L.fc1.sf));
+    scalar(f1 + ".weight_scale_2", &L.fc1.global);
+    L.fc1.rows = kInter, L.fc1.K = kHidden;
+    mx8(p + ".mlp.fc2", L.fc2, kHidden, kInter);
+    spans_.push_back({first, end});
+    W.max_span = std::max(W.max_span, end - first);
+  }
+}
+
 void Weights::load(cudaStream_t s) {
   auto t0 = std::chrono::steady_clock::now();
   for (auto& [dst, off] : ptrs_) *dst = dev_->at<void>(off);
+  for (auto& p : pool_ptrs_) *p.dst = p.pool->at<void>(p.off);
+  for (size_t i = 0; i < spans_.size(); i++) {
+    VisionLayer& L = vision.layers[i];
+    L.span = big_->at<char>(spans_[i].first);
+    L.span_bytes = spans_[i].second - spans_[i].first;
+  }
   constexpr int64_t kChunk = Prefetcher::kSlotBytes;
   std::vector<Prefetcher::Read> plan;
   // The scalars: the layers' weight_scale_2 / input_scale (F32, [] or [1]), the groups' global scales.
@@ -178,7 +261,7 @@ void Weights::load(cudaStream_t s) {
   for (auto& j : jobs_) {
     const auto& info = ckpt_->info(j.name);
     total += size_t(info.nbytes);
-    char* dst = dev_->at<char>(j.offset);
+    char* dst = (j.pool ? j.pool : dev_)->at<char>(j.offset);
     if (j.sf_rows) {
       swizzle_sf(static_cast<uint8_t*>(pf.get(ri, j.name, 0)), j.sf_rows, j.sf_kblocks, reinterpret_cast<uint8_t*>(dst),
                  s, j.glu - 1);
@@ -191,7 +274,7 @@ void Weights::load(cudaStream_t s) {
       if (j.glu)
         copy_glu(dst, size_t(off), buf, len, size_t(info.shape[1]) * 64, j.glu - 1, s);
       else
-        Q27_CUDA(cudaMemcpyAsync(dst + off, buf, len, cudaMemcpyHostToDevice, s));
+        Q27_CUDA(cudaMemcpyAsync(dst + off, buf, len, cudaMemcpyDefault, s));
       pf.release(ri++, s);
     }
   }

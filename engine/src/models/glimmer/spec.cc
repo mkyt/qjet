@@ -115,9 +115,9 @@ int GlimmerModel::ext_plan(Seq& q, int D, int left) {
   }
   if (bm < (q.ext_prev > 0 ? kExtMinMatch : kExtStartMatch)) return 0;
   const int64_t c0 = best + 1 + D;  // (S[best + 1 ..] continues S[.. L]: past the drafts' positions)
-  const int n = int(std::min<int64_t>(E, L + 1 - c0));
-  for (int i = 0; i < n; i++) ext_tok_[i] = S(c0 + i);
-  return std::max(n, 0);
+  int n = 0;  // (up to an image's ids, >= kVocab)
+  for (; n < E && c0 + n <= L && S(c0 + n) >= 0 && S(c0 + n) < M::kVocab; n++) ext_tok_[n] = S(c0 + n);
+  return n;
 }
 
 // The step's result: D drafts and E continuation rows verified, m tokens accepted (the bonus included).

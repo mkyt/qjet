@@ -104,6 +104,15 @@ def with_video_parts(messages):
     return out
 
 
+def pads_of(tok):
+    """The ids of the image pad, the video pad and the image's start and end marks in the tokenizer's vocabulary
+    (Qwen's <|image_pad|> ..., else Muse Glimmer's <|patch|>, <|video|>, <|image_start|>, <|image_end|>)."""
+    names = ("<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>")
+    if tok.token_id(names[0]) is None:
+        names = ("<|patch|>", "<|video|>", "<|image_start|>", "<|image_end|>")
+    return tuple(tok.token_id(t) for t in names)
+
+
 class Images:
     """Image and video inputs (P4-12): data URLs (or http(s) URLs) -> the token ids and, for the engine process,
     the encoded images with their resized size (it decodes only those it has to encode: imageproc.py), and the
@@ -113,10 +122,11 @@ class Images:
     MAX_BYTES = {"image": 32 << 20, "video": 256 << 20}
 
     def __init__(self, path, max_pixels, max_tokens=16384):
-        from imageproc import ImageProcessor
+        from imageproc import GlimmerImageProcessor, processor
 
         self.path = path
-        self.proc = ImageProcessor(path)
+        self.proc = processor(path)
+        self.glimmer = isinstance(self.proc, GlimmerImageProcessor)
         self.max_pixels = max_pixels
         self.max_tokens = max_tokens  # (IMAGE_TOKENS: the engine's embedding rows, reused within a request)
         self._video = None
@@ -182,7 +192,7 @@ class Images:
         [source per span], [(encoded video, videoproc.Plan) per video]). The source of an image's span is
         ("image", encoded image, resized (width, height), norm) for imageproc.rgb and q27_mm_encode_rgb, of a
         video's pair ("video", video index, pair index, norm). pads: the ids of <|image_pad|>, <|video_pad|>,
-        <|vision_start|>, <|vision_end|>; encode(text) -> ids (the pairs' times). video_options: the request's
+        <|vision_start|>, <|vision_end|> (Muse Glimmer: <|patch|>, <|video|>, <|image_start|>, <|image_end|>); encode(text) -> ids (the pairs' times). video_options: the request's
         (videoproc.options_of)."""
         import hashlib
 
@@ -203,10 +213,16 @@ class Images:
                 rsize = self.proc.size(size, self.max_pixels)
                 _, gh, gw = self.proc.grid(rsize)
                 n = gh * gw // 4
+                if self.glimmer:  # (its template writes one <|patch|>: <|image_start|> rows <|image_end|>)
+                    out.append(vstart)
                 spans.append((len(out), gh // 2, gw // 2))
-                srcs.append(("image", raw, rsize, self.proc.norm))
+                srcs.append(("image", raw, rsize, self.proc.norm) + ((self.proc.resample,) if self.glimmer else ()))
                 out.extend(image_token_ids(raw + repr(([1, gh, gw], self.max_pixels)).encode(), n))
+                if self.glimmer:
+                    out.append(vend)
                 continue
+            if self.glimmer:
+                raise ApiError(400, "Muse Glimmer takes images (videos are not supported yet)")
             try:
                 plan = self.video.plan(*size, frame_pixels=self.max_pixels, options=video_options)
             except ValueError as e:
@@ -777,7 +793,7 @@ class Server:
         self.model_gen = 0                   # +1 at each profile switch (EngineClient.submit)
         self.local = threading.local()       # the HTTP thread's request: model_gen when it started
         self.switch_lock = threading.Lock()
-        self.pads = tuple(tok.token_id(t) for t in ("<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"))
+        self.pads = pads_of(tok)
 
     def set_model(self, m, resolved):
         """Serves the model of a model_setup() and its resolved settings from here on (a profile switch, with the
@@ -787,7 +803,7 @@ class Server:
             self.tok = m.tok
         with self.images_lock:
             self._images = None
-        self.pads = tuple(m.tok.token_id(t) for t in ("<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>"))
+        self.pads = pads_of(m.tok)
         self.launch, self.max_tokens_conf, self.resolved, self.derived = m.launch, m.max_tokens, resolved, m.derived
         self.defaults = dict(DEFAULTS, **{k: v for k, v in resolved.request_defaults().items() if v is not None})
         MODEL_NAME = m.model_name
@@ -909,7 +925,7 @@ class Server:
             try:
                 from videoproc import options_of
 
-                opts = options_of(video, proc.video.max_frames)
+                opts = None if proc.glimmer else options_of(video, proc.video.max_frames)  # (Glimmer: no videos yet)
             except ValueError as e:
                 raise ApiError(400, str(e)) from e
             ids, spans, srcs, videos = proc.prepare(ids, media, self.pads, self.encode, opts)

@@ -104,6 +104,8 @@ qjet_add_model(glimmer glimmer glimmer
   src/models/glimmer/spec.cc
   src/models/glimmer/lanes.cc
   src/models/glimmer/capi.cc
+  src/models/glimmer/vision.cu
+  src/models/glimmer/vision.cc
   # The DFlash2 drafter: Qwen3.8-27B's sources built again with the dimensions of Glimmer's (draft.h).
   src/models/qwen38_27b/draft.cu
   src/models/qwen38_27b/draft.cc

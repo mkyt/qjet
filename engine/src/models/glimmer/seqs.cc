@@ -50,6 +50,7 @@ void GlimmerModel::drop_pages(Seq& s) {
   s.pos = 0;
   s.ids.clear();
   s.plan.clear();
+  s.spans.clear();
 }
 
 void GlimmerModel::upload_tables(int from_page) {

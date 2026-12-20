@@ -156,7 +156,7 @@ def env_settings():
     budget = env("VRAM_BUDGET_GIB")
     return {"weights": env("WEIGHTS", "gdnfp4"), "kv_dtype": env("KV_DTYPE") or default_kv_dtype(env("WEIGHTS", "gdnfp4")),
             "spec": os.environ.get("SPEC") or default_spec_of(env("WEIGHTS", "gdnfp4")),
-            "vision": env("VISION") or ("off" if is_glimmer(env("WEIGHTS", "gdnfp4")) else "host"),
+            "vision": env("VISION") or "host",
             "max_seqs": max(1, min(int(env("MAX_SEQS") or default_max_seqs(env("WEIGHTS", "gdnfp4"))),
                                    max_seqs_cap(env("WEIGHTS", "gdnfp4")))),
             "max_tokens": int(env("MAX_TOKENS") or default_max_tokens(env("WEIGHTS", "gdnfp4"))), "vram_budget_gib": float(budget) if budget else None,

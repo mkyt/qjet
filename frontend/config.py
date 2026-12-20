@@ -194,8 +194,9 @@ SCHEMA = [
       "dflash2 when its drafter is downloaded, else none"),
     S("model.drafter", "QWEN4_SPEC", "str", None, "engine", "Qwen4-35B-A3B: the drafter, loaded alone: dflash:D (D 1..7) "
       "or mtp:D", family=QWEN4, auto="dflash:7"),
-    S("model.vision", "VISION", "choice", {"qwen3_5": "host", QWEN4: "host", GLIMMER: "off"}, "engine", "Image and video input: the vision tower in pinned host "
-      "memory (host), in VRAM (fp8, bf16), or none (off)", choices=("host", "fp8", "bf16", "off")),
+    S("model.vision", "VISION", "choice", {"qwen3_5": "host", QWEN4: "host", GLIMMER: "host"}, "engine", "Image and video input: the vision tower in pinned host "
+      "memory (host), in VRAM (fp8, bf16; Muse Glimmer: either keeps the checkpoint's MXFP8 / NVFP4 matrices), or none "
+      "(off)", choices=("host", "fp8", "bf16", "off")),
     S("model.mmproj", "QJET_MMPROJ", "str", None, "engine", "A GGUF's vision tower: the mmproj GGUF file",
       auto="mmproj-BF16.gguf of the GGUF's repository"),
     S("model.served_model_name", "SERVED_MODEL_NAME", "str", {"qwen3_5": "qwen3.8-27b", QWEN4: "qwen4-35b-a3b",

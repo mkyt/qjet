@@ -337,8 +337,8 @@ class Scheduler:
             return videoproc.frames(raw, videoproc.tail(plan, g), sessions=sessions)
         import imageproc
 
-        _, raw, size, _ = srcs[key]
-        return imageproc.rgb(raw, size)
+        _, raw, size, _, *resample = srcs[key]  # (Muse Glimmer: its filter, imageproc.GlimmerImageProcessor)
+        return imageproc.rgb(raw, size, *resample)
 
     def drop_decoding(self, s):
         for f in s.decoding.values():

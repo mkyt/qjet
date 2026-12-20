@@ -9,7 +9,7 @@
    right) -> the colors in order, the change near 3 s (3 or 4 s: the model sees a time per second); 7. an image
    and the video in one message; 8. bytes that are not a video -> HTTP 400.
 
-    python3 scripts/vision_api_test.py [--base-url http://127.0.0.1:8000]   # (standard library only)
+    python3 scripts/vision_api_test.py [--base-url http://127.0.0.1:8000] [--no-video]   # (standard library only)
 """
 
 import argparse
@@ -34,6 +34,7 @@ def data_url(name):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
+    ap.add_argument("--no-video", action="store_true", help="images only (6-8 skipped: a model without video input)")
     args = ap.parse_args()
     off = {"enable_thinking": False}
 
@@ -94,8 +95,13 @@ def main():
     r.raise_for_status()
     u3 = r.json()["usage"]
     print(f"other image: {r.json()['choices'][0]['message']['content']!r} {u3}")
-    # (the same system prompt before the image may be reused; the chart's image tokens must not be)
-    check(u3["prompt_tokens_details"]["cached_tokens"] < 64, "another image does not reuse the first one's tokens")
+    # (the same system prompt before the image may be reused, the chart's image tokens must not be: at most the
+    # length of the same system prompt and a short text turn, ~30 tokens on Qwen, ~170 on Muse Glimmer's template)
+    r = chat([sysm, {"role": "user", "content": "Hi."}], max_tokens=1)
+    r.raise_for_status()
+    head = r.json()["usage"]["prompt_tokens"]
+    check(u3["prompt_tokens_details"]["cached_tokens"] <= head,
+          f"another image does not reuse the first one's tokens ({u3['prompt_tokens_details']['cached_tokens']} <= {head})")
 
     m4 = [{"role": "user", "content": [
         {"type": "text", "text": "Picture A:"}, {"type": "image_url", "image_url": {"url": data_url("astronaut.jpg")}},
@@ -111,6 +117,8 @@ def main():
                                            {"type": "text", "text": "hi"}]}])
     check(r.status_code == 400, f"a non-data URL is rejected with 400 ({r.status_code})")
 
+    if args.no_video:
+        sys.exit(0 if ok else 1)
     video = {"type": "video_url", "video_url": {"url": data_url("colors.mp4")}}
     r = chat([{"role": "user", "content": [video, {"type": "text", "text":
                "List the background colors in the order they appear, and when the first change happens. Briefly."}]}], 96)

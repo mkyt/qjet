@@ -73,7 +73,11 @@ DETAILS = {
         "copy is about 20 ms), 1024x1024 and larger +1–4 ms; output identical to `bf16`. `fp8`: E4M3 weights with "
         "per-row scales on the GPU, widened per layer (0.43 GiB; embedding error about 3x that of `bf16`, answers "
         "can change). `bf16`: BF16 weights on the GPU (fastest, 0.86 GiB). `off`: requests with images get HTTP 400 "
-        "(the engine library's default). Activations and the weight staging (90 MiB) share the prefill's buffers"),
+        "(the engine library's default). Activations and the weight staging (90 MiB) share the prefill's buffers. "
+        "Muse Glimmer 1.5 30B: images only; `host` keeps its tower's MXFP8 / NVFP4 matrices (1.6 GB) in pinned host "
+        "memory, copied a layer ahead and widened to BF16 on the GPU, `fp8` and `bf16` keep the same matrices in "
+        "VRAM: the same output and speed (a 1036x1036 image, 1,369 tokens: 175 ms); its workspace (0.58 GiB) is its "
+        "own"),
     "model.mmproj": (
         "A GGUF of either model: the mmproj GGUF of the vision tower (images and videos; `VISION`), BF16. Default: "
         "the first `mmproj*.gguf` by name next to the model GGUF or in its parent directory (unsloth's "
@@ -155,7 +159,8 @@ DETAILS = {
         "8% slower: [Q27_SPEC_TREE](#other-variables); a file rewrite 1.4 to 2.2 times slower: "
         "[Q27_SPEC_EXTEND](#other-variables))"),
     "engine.image_max_pixels": (
-        "Images are resized to at most this many pixels (2048x2048 = 4,096 tokens, 370 ms in the vision tower)"),
+        "Images are resized to at most this many pixels (2048x2048 = 4,096 tokens, 370 ms in the vision tower; Muse "
+        "Glimmer: also at most its processor's 4,096 tokens of 28x28 pixels)"),
     "engine.image_tokens": (
         "Rows of the image table (embeddings in pinned host memory, 10 KiB per token: 160 MiB). Not a limit on a "
         "request's images: the table holds the images near one prefill call (two prefill chunks and the largest "

@@ -38,6 +38,17 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   vram_ = opt_.plan_only ? budget_for(opt_.plan_free, opt_.plan_total) : make_budget();
   ckpt_ = std::make_unique<SafeTensors>(opt_.model_dir);
   w_.plan(*ckpt_, dev_weights_);
+  if (const char* v = getenv("VISION"); v && *v && std::string(v) != "off") {  // (unset: off; the server sets it)
+    const std::string vm = v;
+    // (fp8 and bf16, the server's choices of Qwen3.8-27B's VRAM modes: here the checkpoint's matrices in VRAM)
+    Q27_CHECK(vm == "host" || vm == "gpu" || vm == "fp8" || vm == "bf16", "VISION: off, host or gpu (Muse Glimmer)");
+    // (at most the processor's 4,096 merged tokens of 28 x 28 pixels: the workspace of a larger cap stays unused)
+    if (const char* p = getenv("IMAGE_MAX_PIXELS"); p && *p) image_max_pixels_ = std::min(atoi(p), 4096 * 784);
+    if (const char* p = getenv("IMAGE_TOKENS"); p && *p) image_tokens_ = atoi(p);
+    Q27_CHECK(image_max_pixels_ >= 65536 && image_tokens_ >= 256, "IMAGE_MAX_PIXELS >= 65536, IMAGE_TOKENS >= 256");
+    w_.plan_vision(vm == "host" ? vhost_ : dev_weights_);
+    vision_ = true;
+  }
   size_t o_lmsf = 0;
   if (!opt_.draft_dir.empty()) {  // (its weights and buffers in this model's pools)
     // (lanes: its batch rows, batch_row_budget(MAX_SEQS), take draft_lanes_ blocks of 16 at a time)
@@ -78,6 +89,10 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
                o_ws = add("skinny workspace", kSkinnyWsBytes), o_aws = add("decode attention partials", attention_dec_ws_bytes()), o_ti = add("top-k ids", size_t(kLogitRows) * 64 * 4),
                o_tl = add("top-k logp", size_t(kLogitRows) * 64 * 4),
                o_wp = add("window pages", size_t(kWindowPages) * 4),
+               o_mmr = vision_ ? add("image rows of a chunk", size_t(R) * 4) : 0,
+               o_vis = vision_ ? add("vision work area", vision_ws_bytes(image_max_pixels_ / (gv::kPatch * gv::kPatch),
+                                                                         w_.vision.host, w_.vision.max_span))
+                               : 0,
                o_stage = add("sliding window stage (prefix cache)",
                              opt_.state_cache_gib > 0 ? size_t(2 * M::kSwaLayers) * kWindowPages * spage_bytes_ : 16),
                o_planes = add("sliding planes", size_t(2 * M::kSwaLayers) * sizeof(char*)),
@@ -147,6 +162,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   if (opt_.plan_only) return;
   check_and_log(vram_, {&dev_weights_, &kv_, &act_});
   dev_weights_.commit();
+  if (vhost_.size()) vhost_.commit();
   Q27_CUDA(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
   w_.load(s_);
 
@@ -165,6 +181,19 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   lp_dev_ = act_.at<Logprobs>(o_lp), lpv_ = act_.at<float>(o_lpv);
   lpi_ = reinterpret_cast<int32_t*>(lpv_ + kMaxTopLogprobs);
   skey_ = act_.at<uint64_t>(o_key), sampled_ = act_.at<int32_t>(o_smp);
+  if (vision_) {
+    mm_rows_ = act_.at<int32_t>(o_mmr), vis_ws_ = act_.at<void>(o_vis);
+    vis_ws_bytes_ = vision_ws_bytes(image_max_pixels_ / (gv::kPatch * gv::kPatch), w_.vision.host, w_.vision.max_span);
+    void* p = nullptr;
+    Q27_CUDA(cudaHostAlloc(&p, size_t(image_tokens_) * M::kHidden * 2, cudaHostAllocMapped | cudaHostAllocPortable));
+    mm_host_ = static_cast<bf16*>(p);
+    void* dp = nullptr;
+    Q27_CUDA(cudaHostGetDevicePointer(&dp, p, 0));
+    mm_ = static_cast<bf16*>(dp);
+    log("glimmer: vision tower (VISION=%s, %.2f GB of its layers' weights), workspace %.0f MiB for %d pixels, image "
+        "table %d tokens", w_.vision.host ? "host" : "gpu", vhost_.size() / 1e9, vis_ws_bytes_ / 1048576.0,
+        image_max_pixels_, image_tokens_);
+  }
   if (opt_.max_seqs > 1) {
     lio_dev_ = act_.at<LaneIo>(o_lio), ltok_ = act_.at<int32_t>(o_ltok);
     Q27_CUDA(cudaHostAlloc(&lio_host_, lio_bytes_, cudaHostAllocDefault));
@@ -233,6 +262,7 @@ GlimmerModel::~GlimmerModel() {
   if (lp_) cudaFreeHost(lp_);
   if (io_) cudaFreeHost(io_);
   if (lio_host_) cudaFreeHost(lio_host_);
+  if (mm_host_) cudaFreeHost(mm_host_);
 }
 
 void GlimmerModel::configure() {
@@ -334,6 +364,7 @@ void GlimmerModel::mlp(int i, int T) {
 
 void GlimmerModel::chunk(int T, int last_layer) {
   embed_fp4(w_.embed, ids_, T, x_, s_);
+  if (mm_chunk_) put_image_rows(x_, mm_rows_, T, mm_, s_);
   for (int i = 0; i <= last_layer; i++) {
     attn(i, T);
     mlp(i, T);
@@ -366,10 +397,10 @@ void GlimmerModel::logits(const float* x_rows, int rows) {
 // One forward chunk of T tokens at seq_.pos (the pages first; a checkpoint after it when the plan says so).
 void GlimmerModel::run(const int32_t* ids, int T) {
   Q27_CHECK(seq_.pos + T <= opt_.max_tokens, "sequence longer than max_tokens");
-  for (int t = 0; t < T; t++) Q27_CHECK(ids[t] >= 0 && ids[t] < M::kVocab, "token id out of range");
   ensure_pages(seq_.pos + T);
-  Q27_CUDA(cudaMemcpyAsync(ids_, ids, size_t(T) * 4, cudaMemcpyHostToDevice, s_));
+  upload_ids(ids, T);
   chunk(T);
+  mm_chunk_ = false;
   if (draft_) draft_ctx(T, -T);
   seq_.pos += T;
   seq_.ids.insert(seq_.ids.end(), ids, ids + T);

@@ -1,11 +1,11 @@
 # Muse Glimmer 1.5 30B (meta-models' NVFP4 checkpoint) with its DFlash 2 drafter, the global layers' KV in FP8 (its
-# native 1,048,576-token context in VRAM), 8 requests at once (batched steps). The sampling defaults are the checkpoint's.
+# native 1,048,576-token context in VRAM), 8 requests at once (batched steps), images (the vision tower in pinned host memory). The sampling defaults are the checkpoint's.
 description = "Muse Glimmer 1.5 30B NVFP4, DFlash 2, FP8 KV, 1M context, 8 requests at once"
 
 [model]
 weights = "glimmer"
 spec = "dflash2"
-vision = "off"
+vision = "host"
 
 [engine]
 kv_dtype = "fp8"

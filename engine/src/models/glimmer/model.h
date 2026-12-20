@@ -75,6 +75,19 @@ class GlimmerModel {
     int logprobs = -1;
     bool masked = false, biased = false;
   };
+  // Images (vision.cc; VISION=host / gpu, off by default): the vision tower (vision.h) and a table of IMAGE_TOKENS
+  // embedding rows in pinned host memory. The prompt holds each image as a run of gh * gw ids >= kVocab (any values:
+  // the frontend derives them from the image) at positions start .. start + gh * gw - 1, gh x gw the merged grid;
+  // mm_set (after reset / prefix_begin, before the forward calls) gives the running sequence's images, spans [n][3] =
+  // (start, gh, gw) ascending; their rows take the embeddings of the table (mm_place: their rows; mm_encode: the tower
+  // on images i .. i + n - 1 of one grid; mm_embeds / mm_put: tests), as Qwen4Model's.
+  bool has_vision() const { return vision_; }
+  void mm_set(const int32_t* spans, int n);
+  void mm_place(int i, int n, int row);
+  void mm_encode(int i, const glimmer::VisionFrame* frames, int n = 1);
+  void mm_embeds(int i, bf16* out);
+  void mm_put(int i, const bf16* in);
+
   // Runs ids and samples the token after the last one.
   int32_t forward_sample(const int32_t* ids, int n, const Sampling& smp);
   const Logprobs& logprobs(int lane = -1) const { return last_lp_[lane < 0 ? 0 : lane]; }
@@ -138,6 +151,10 @@ class GlimmerModel {
  private:
   // A sequence's host state. Its pages: logical page i (positions 64 i ..) -> the physical page of the global / the
   // sliding pool (0: none; the sliding pages behind the window are released).
+  struct MmSpan {
+    int start, gh, gw, row;  // positions start .. start + gh * gw - 1, rows of the image table from row (-1: none yet)
+    int len() const { return gh * gw; }
+  };
   struct Seq {
     int pos = 0;
     std::vector<int32_t> ids;
@@ -152,6 +169,7 @@ class GlimmerModel {
     bool ext_reach = false;
     int ext_prev = 0, ext_wait = 0, ext_fails = 0, ext_win = 8;
     uint64_t uid = 0;  // (the n-gram index's owner: a new sequence, or one swapped in, is indexed again)
+    std::vector<MmSpan> spans;  // its images (mm_set)
   };
   struct Area {
     bool used = false;
@@ -176,6 +194,17 @@ class GlimmerModel {
   glimmer::GKv lanes_kv_;
   bool lanes_fwd_ = false;
   bool wide_fwd_ = false;  // a single sequence's verify of more than kGemvMaxRows rows (the decode kernels too)
+  // Vision (vision.cc)
+  bool vision_ = false;
+  int image_max_pixels_ = 4096 * 4 * 196, image_tokens_ = 16384;
+  size_t vis_ws_bytes_ = 0;
+  void* vis_ws_ = nullptr;
+  bf16* mm_host_ = nullptr;      // pinned [image_tokens_][kHidden]: the image table
+  bf16* mm_ = nullptr;           // (its device pointer)
+  int32_t* mm_rows_ = nullptr;   // device [chunk]: a chunk's table rows (-1: a token's)
+  bool mm_chunk_ = false;        // chunk() runs rows of images
+  Pool vhost_{"vision (pinned)", true};  // VISION=host: the layers' quantized matrices
+  void upload_ids(const int32_t* ids, int T);  // a prompt chunk's ids at seq_.pos into ids_ (and mm_rows_)
   void logits(const float* x_rows, int rows);  // final norm + lm_head + softcap into logits_
   glimmer::GKv kv_of(int layer) const;
   // Pages for positions [0, end) of the running sequence (the sliding pool from the window of seq_.pos on). Throws
