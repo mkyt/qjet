@@ -1,0 +1,126 @@
+{
+ "label": "glimmer-decode",
+ "model": "muse-glimmer-1.5-30b",
+ "started": "2026-12-20T22:25:48.536260",
+ "args": {
+  "base_url": "http://127.0.0.1:8000",
+  "label": "decode",
+  "scenarios": "decode",
+  "seed": 0,
+  "thinking": false,
+  "decode_reps": 3,
+  "decode_max_tokens": 1024,
+  "agent_sessions": "1,4",
+  "agent_turns": 8,
+  "agent_max_tokens": 512,
+  "system_tokens": 4000,
+  "tools": 20,
+  "tool_output_min": 800,
+  "tool_output_max": 3000,
+  "longctx_tokens": "32000,120000",
+  "longctx_max_tokens": 256,
+  "extra_body": "{}"
+ },
+ "results": {
+  "decode": {
+   "rows": [
+    {
+     "prompt": "code",
+     "rep": 0,
+     "completion_tokens": 1024,
+     "ttft": 0.041,
+     "decode_tps": 323.59
+    },
+    {
+     "prompt": "code",
+     "rep": 1,
+     "completion_tokens": 1024,
+     "ttft": 0.04,
+     "decode_tps": 348.03
+    },
+    {
+     "prompt": "code",
+     "rep": 2,
+     "completion_tokens": 1024,
+     "ttft": 0.04,
+     "decode_tps": 338.59
+    },
+    {
+     "prompt": "json",
+     "rep": 0,
+     "completion_tokens": 1024,
+     "ttft": 0.04,
+     "decode_tps": 586.61
+    },
+    {
+     "prompt": "json",
+     "rep": 1,
+     "completion_tokens": 1024,
+     "ttft": 0.04,
+     "decode_tps": 591.22
+    },
+    {
+     "prompt": "json",
+     "rep": 2,
+     "completion_tokens": 1024,
+     "ttft": 0.04,
+     "decode_tps": 602.92
+    },
+    {
+     "prompt": "prose",
+     "rep": 0,
+     "completion_tokens": 1024,
+     "ttft": 0.039,
+     "decode_tps": 230.69
+    },
+    {
+     "prompt": "prose",
+     "rep": 1,
+     "completion_tokens": 1024,
+     "ttft": 0.039,
+     "decode_tps": 237.22
+    },
+    {
+     "prompt": "prose",
+     "rep": 2,
+     "completion_tokens": 1024,
+     "ttft": 0.04,
+     "decode_tps": 219.31
+    }
+   ],
+   "decode_tps": {
+    "mean": 386.464,
+    "p50": 338.59,
+    "min": 219.31,
+    "max": 602.92
+   },
+   "per_prompt_tps": {
+    "code": {
+     "mean": 336.737,
+     "p50": 338.59,
+     "min": 323.59,
+     "max": 348.03
+    },
+    "json": {
+     "mean": 593.583,
+     "p50": 591.22,
+     "min": 586.61,
+     "max": 602.92
+    },
+    "prose": {
+     "mean": 229.073,
+     "p50": 230.69,
+     "min": 219.31,
+     "max": 237.22
+    }
+   },
+   "prefix_cache_hit_rate": 0.6995,
+   "prefix_cache_hits": 1152,
+   "prefix_cache_queries": 1647,
+   "prefix_cache_reusable": 1539,
+   "prefix_cache_hit_of_reusable": 0.7485,
+   "spec_mean_accept_len": 4.835,
+   "spec_draft_acceptance": null
+  }
+ }
+}

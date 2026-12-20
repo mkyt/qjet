@@ -15,7 +15,7 @@ these models, chosen with one setting, `WEIGHTS`:
 | [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), NVFP4 (default) | `gdnfp4` | 23 GB | 262,144 tokens, KV cache for 601,856 | 407 / 742 / 250 | 6,852 (22.2 s) |
 | Qwen3.8-27B, GGUF | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` (or another quantization) | 22.7 GB | 262,144 tokens, KV cache for 521,600 | 380 / 552 / 213 | 3,203 (47.4 s) |
 | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | 37.9 GB | 262,144 tokens with 4 requests at once; **1,048,576** with the KV cache in host RAM | 669 / 729 / 411 | 14,097 (10.8 s) |
-| [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), NVFP4 | `glimmer` | 19.3 GB | **1,048,576** tokens in VRAM, KV cache for 1,477,248 | 260 / 435 / 150 | 5,514 (25.6 s; 141K tokens of its tokenizer) |
+| [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), NVFP4 | `glimmer` | 19.3 GB | **1,048,576** tokens in VRAM, KV cache for 1,491,520 | 339 / 591 / 231 | 7,910 (17.9 s; 141K tokens of its tokenizer) |
 
 All of them serve up to eight requests at once (four by default for Qwen4-35B-A3B), speculative decoding (each model's
 draft is downloaded with it), a prefix cache for agents' growing conversations, images, videos, tool calls,
@@ -37,7 +37,7 @@ and Muse Glimmer 1.5 30B its 1M-token context with the KV cache in VRAM ([below]
   than Qwen3.8-27B at parallel tool calls and Japanese ([Quality](docs/benchmarks.md#qwen4-35b-a3b-quality)).
 - **Muse Glimmer 1.5 30B** (meta-models' NVFP4 checkpoint) keeps the KV cache of only 13 of its 52 layers for the
   whole context, so 1,048,576 tokens fit in VRAM; it is the best of the four at tool calls (BFCL 93.6%) and decodes
-  more slowly than Qwen3.8-27B.
+  one request more slowly than Qwen3.8-27B, but reads long prompts faster.
 
 It is not a general engine: the kernels, the memory plan and the scheduler are written for these models on this one
 GPU, and each model has its own engine library over the shared kernels. That buys two things:
@@ -219,19 +219,19 @@ tokens and 13 to the whole context, a sigmoid gate on attention, NVFP4 MLPs and 
 
 | On one RTX 5090 at 400 W, through the server | Muse Glimmer 1.5 30B | Qwen3.8-27B (`gdnfp4`) |
 | --- | ---: | ---: |
-| Decode, one request: code / JSON / prose (tok/s) | 260 / 435 / 150 | **407 / 742 / 250** |
-| Concurrent requests, total: 1 / 4 / 8 (tok/s) | 277 / 596 / 852 | **318 / 872–899 / 1,339–1,399** |
-| Time to first token for the 152K-token document (141K of its tokens) | 25.6 s | **22.2 s** |
+| Decode, one request: code / JSON / prose (tok/s) | 339 / 591 / 231 | **407 / 742 / 250** |
+| Concurrent requests, total: 1 / 4 / 8 (tok/s) | **389** / 696 / 1,023 | 318 / **872–899 / 1,339–1,399** |
+| Time to first token for the 152K-token document (141K of its tokens) | **17.9 s** | 22.2 s |
 | Context of one request, KV cache in VRAM | **1,048,576 tokens** | 262,144 tokens |
 | BFCL v3, all 1,000 | **93.6%** | 90.1% (GGUF `UD-Q4_K_XL`) |
 
-Measured on 2026-12-20 (on `68676b2`, its defaults; Qwen3.8-27B: the 2026-11-23 runs above), the same scripts and
+Measured on 2026-12-20 (v0.13.0, its defaults; Qwen3.8-27B: the 2026-11-23 runs above), the same scripts and
 settings ([benchmarks](docs/benchmarks.md#muse-glimmer-15-30b)).
 
 - **Weights.** 15.7 GB on the GPU as the checkpoint stores them: NVFP4 weights and activations in the MLPs (FP4 tensor
-  cores), NVFP4 weights with BF16 activations in attention.
+  cores), NVFP4 weights in attention, with BF16 activations in decode and NVFP4 activations in prefill.
 - **A 1M-token context in VRAM.** Only the 13 global layers keep the whole context (FP8: 6.5 KiB per token), the others
-  their window: with eight requests, the vision tower and the drafter, the pool holds 1.48M tokens. A 931K-token
+  their window: with eight requests, the vision tower and the drafter, the pool holds 1.49M tokens. A 931K-token
   prompt is answered after 427 s, all 24 needles found at 119K, 477K and 931K tokens.
 - **Speculative decoding** with its [DFlash 2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
   (15 tokens a step) and the lookup extension, batched across requests; every token is the one plain decoding of the
@@ -241,8 +241,9 @@ settings ([benchmarks](docs/benchmarks.md#muse-glimmer-15-30b)).
 - **Its chat format**: reasoning, answers and tool calls go to different recipients; the server turns them into
   `reasoning_content`, `content` and `tool_calls` (and the Anthropic and Responses forms), with `reasoning_effort`
   low / medium / high / xhigh.
-- **Quality.** Next-token distributions against SGLang on the same checkpoint: KL 0.0367 (a PyTorch reference differs
-  from SGLang by 0.031). GSM8K 95.3%, BFCL 93.6%, Japanese on par with Qwen3.8-27B
+- **Quality.** Next-token distributions against SGLang on the same checkpoint: KL 0.0445 with the default NVFP4
+  activations in the prefill's attention projections (0.0367 before them; a PyTorch reference differs from SGLang by
+  0.031). GSM8K 95.3%, BFCL 93.6%, Japanese on par with Qwen3.8-27B
   ([Quality](docs/benchmarks.md#muse-glimmer-quality)).
 
 ## Requirements
@@ -256,8 +257,8 @@ settings ([benchmarks](docs/benchmarks.md#muse-glimmer-15-30b)).
   `QWEN4_PLE_IO=ram` pins 11.5 GB more, `QWEN4_EXPERTS_RAM_GIB` pins what it moves out of VRAM, and a 1M context
   pins about 12 GB more for its KV cache, `QWEN4_KV_RAM_GIB`: 32 GB in all); 16 GB for Muse Glimmer 1.5 30B (the
   vision tower and the prefix cache pin about 6 GB).
-- Disk: the weights of the models you use (23 GB for the default, [Models and downloads](#models-and-downloads)); 280 MB
-  for the serving image (an 80 MB download) or 60 MB for the Windows package (the development image, for the tests
+- Disk: the weights of the models you use (23 GB for the default, [Models and downloads](#models-and-downloads)); 380 MB
+  for the serving image (a 120 MB download) or 100 MB for the Windows package (the development image, for the tests
   and benchmarks, is 20 GB).
 - To download the weights on Linux: Python 3.11+ (standard library only) or [uv](https://docs.astral.sh/uv/) for
   `scripts/download-weights.sh`.
@@ -350,7 +351,7 @@ Docker keeps using the image it already has until you ask for a newer one: `dock
 
 ```bash
 git pull                      # the newest compose.yaml and scripts
-docker compose pull serve     # download the newest image (80 MB at most)
+docker compose pull serve     # download the newest image (120 MB at most)
 docker compose up -d serve    # replace the running container with one from the new image
 docker compose logs -f serve  # wait for "engine ready", then Ctrl+C (the server keeps running)
 ```
@@ -426,7 +427,7 @@ package now have the name QJet; the old names keep working for a while, but the 
 
 The same engine and server also run on Windows itself, without WSL2 or Docker, and as fast: decode measured
 326.6 / 1,393 tok/s (one / eight requests) natively against 325.4 / 1,386 under WSL2 on the same day, and the output
-is bit-identical to Linux on the golden set. The package, `qjet-<version>-windows-x64.zip` (60 MB,
+is bit-identical to Linux on the golden set. The package, `qjet-<version>-windows-x64.zip` (100 MB,
 attached to the [releases](https://github.com/mkyt/qjet/releases);
 `scripts/windows/package.ps1` builds it from a checkout), holds the engine libraries `q27.dll` (Qwen3.8-27B) and
 `qwen4.dll` (Qwen4-35B-A3B) and `glimmer.dll` (Muse Glimmer 1.5 30B; from v0.13.0), the embeddable Python from python.org with the server's packages, and

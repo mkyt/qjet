@@ -386,7 +386,7 @@ The runs are [results/](results/) `20261208-*-qwen4-*.json`.
 
 `WEIGHTS=glimmer` (meta-models' NVFP4 checkpoint, `QJET_PROFILE=muse-glimmer-30b`) with its defaults: the global
 layers' KV cache in FP8, its DFlash 2 drafter with the lookup extension, `MAX_SEQS=8`, `MAX_TOKENS=1048576`,
-`VISION=host`. Measured on 2026-12-20 on `68676b2` (the dev image, CUDA 13.3), the same GPU, power limit, host and
+`VISION=host`. Measured on 2026-12-20 on v0.13.0 (the serve image built from the tag), the same GPU, power limit, host and
 scripts as above. The Qwen3.8-27B column repeats the 2026-11-23 runs of `gdnfp4` with DSpine. Glimmer's tokenizer
 makes the long documents shorter: the documents of 19.5K / 73K / 152K Qwen tokens are 18.2K / 67.9K / 141K.
 
@@ -394,12 +394,12 @@ makes the long documents shorter: the documents of 19.5K / 73K / 152K Qwen token
 
 | Through the server | Muse Glimmer 1.5 30B | Qwen3.8-27B (`gdnfp4`) |
 | --- | ---: | ---: |
-| Decode, one request: code / JSON / prose (tok/s, median of 3) | 260 / 435 / 150 | 407 / 742 / 250 |
-| ... range | 208–278 / 397–442 / 145–153 | 400–422 / 721–749 / 248–254 |
-| Concurrent, sum at C=1 / 4 / 8 (tok/s; reasoning prompt, 4,096 tokens each, 2 runs) | 277 / 596 / 852 | 318 / 872–899 / 1,339–1,399 |
-| Concurrent, wall at C=8 (tok/s) | 823 | |
-| Prefill of 18.2K / 67.9K / 141K tokens (tok/s, cold) | 7,170 / 6,385 / 5,514 | |
-| Time to first token, the same documents (19.5K / 73K / 152K Qwen tokens) | 2.54 / 10.6 / 25.6 s | 1.67 / 7.99 / 22.2 s |
+| Decode, one request: code / JSON / prose (tok/s, median of 3) | 339 / 591 / 231 | 407 / 742 / 250 |
+| ... range | 324–348 / 587–603 / 219–237 | 400–422 / 721–749 / 248–254 |
+| Concurrent, sum at C=1 / 4 / 8 (tok/s; reasoning prompt, 4,096 tokens each, 2 runs) | 389 / 696 / 1,023 | 318 / 872–899 / 1,339–1,399 |
+| Concurrent, wall at C=8 (tok/s) | 983 | |
+| Prefill of 18.2K / 67.9K / 141K tokens (tok/s, cold) | 11,669 / 9,752 / 7,910 | |
+| Time to first token, the same documents (19.5K / 73K / 152K Qwen tokens) | 1.56 / 6.96 / 17.9 s | 1.67 / 7.99 / 22.2 s |
 
 The concurrent runs sample at the model's defaults (temperature 1.0, top_p 0.95, top_k 64). The model is dense
 (15.7 GB of NVFP4 weights on the card); the drafter proposes 15 tokens a step and a step verifies 16 rows (more with
@@ -407,17 +407,17 @@ the lookup extension when the answer copies the context).
 
 ### Agent sessions and long documents
 
-- **agent**: one session: time to the first token of a later turn 0.74 s (p50), decode 213 tok/s (p50), 99.98% of the
-  reusable prompt tokens from the prefix cache. Four at once: 1.39 s, 79 tok/s each, 99.98%.
-- **longctx**: a follow-up question on the same document: 18.2K tokens 0.08 s (first question 2.54 s), 67.9K 0.15 s
-  (10.6 s), 141K 0.73 s (25.6 s).
+- **agent**: one session: time to the first token of a later turn 0.62 s (p50), decode 334 tok/s (p50), 99.6% of the
+  reusable prompt tokens from the prefix cache. Four at once: 1.30 s, 120 tok/s each, 99.99%.
+- **longctx**: a follow-up question on the same document: 18.2K tokens 0.06 s (first question 1.56 s), 67.9K 0.12 s
+  (6.96 s), 141K 0.22 s (17.9 s).
 
 ### KV cache capacity
 
 Only the 13 global layers keep the whole context (FP8 K and V, 2 heads of 128: 6.5 KiB per token); the 39
 sliding-window layers keep their last 2,048 tokens. With `MAX_SEQS=8`, the vision tower in host memory and the
-drafter, the pool holds 1,477,248 tokens (9.16 GiB): the full 1,048,576-token context of one request, or eight
-requests sharing about 1.48M tokens. `KV_DTYPE=bf16` does not fit 1M; `nvfp4` costs KL (0.0400 against 0.0367).
+drafter, the pool holds 1,491,520 tokens (9.25 GiB): the full 1,048,576-token context of one request, or eight
+requests sharing about 1.49M tokens. `KV_DTYPE=bf16` does not fit 1M; `nvfp4` costs KL (0.0400 against 0.0367, measured before the NVFP4 prefill projections).
 
 ### A 1M-token context
 
@@ -429,8 +429,8 @@ in 415 s.
 ### Muse Glimmer quality
 
 The engine is compared with SGLang's Muse Glimmer branch (`lmsysorg/sglang:dev-cu13-muse-glimmer-15`) on the same
-checkpoint: next-token distributions over the 23,040 prefill positions of the golden prompts, KL 0.0367 (BF16 KV
-0.0364) where a PyTorch reference of the model differs from SGLang by 0.031; with images and videos, the same prompt
+checkpoint: next-token distributions over the 23,040 prefill positions of the golden prompts, KL 0.0445 with the default NVFP4 activations in the prefill's attention projections (0.0371 with
+`GLIMMER_PREFILL_X2=2`; before them 0.0367, BF16 KV 0.0364) where a PyTorch reference of the model differs from SGLang by 0.031; with images and videos, the same prompt
 ids to the token and the same greedy text up to near-ties. Tasks through the server, thinking off, greedy:
 
 | Task | Muse Glimmer 1.5 30B | Qwen3.8-27B, GGUF `UD-Q4_K_XL` | Qwen4-35B-A3B |

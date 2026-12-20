@@ -1,0 +1,212 @@
+{
+ "label": "glimmer-concurrent",
+ "model": "muse-glimmer-1.5-30b",
+ "started": "2026-12-20T22:26:16.786855",
+ "args": {
+  "base_url": "http://127.0.0.1:8000",
+  "label": "concurrent",
+  "prompts": "reason",
+  "concurrency": "1,4,8",
+  "max_tokens": 4096,
+  "reps": 2,
+  "extra_body": "{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":64,\"presence_penalty\":0}"
+ },
+ "results": {
+  "reason": [
+   {
+    "concurrency": 1,
+    "tokens": [
+     4096
+    ],
+    "finish": [
+     "length"
+    ],
+    "ttft": [
+     0.053
+    ],
+    "stream_tps": [
+     388.97
+    ],
+    "sum_stream_tps": 388.97,
+    "window_s": 10.53,
+    "wall_s": 10.59,
+    "wall_tps": 386.95
+   },
+   {
+    "concurrency": 1,
+    "tokens": [
+     4096
+    ],
+    "finish": [
+     "length"
+    ],
+    "ttft": [
+     0.031
+    ],
+    "stream_tps": [
+     387.87
+    ],
+    "sum_stream_tps": 387.87,
+    "window_s": 10.56,
+    "wall_s": 10.59,
+    "wall_tps": 386.81
+   },
+   {
+    "concurrency": 4,
+    "tokens": [
+     4096,
+     4096,
+     4096,
+     4096
+    ],
+    "finish": [
+     "length",
+     "length",
+     "length",
+     "length"
+    ],
+    "ttft": [
+     0.034,
+     0.126,
+     0.126,
+     0.079
+    ],
+    "stream_tps": [
+     173.14,
+     175.75,
+     173.17,
+     175.55
+    ],
+    "sum_stream_tps": 697.62,
+    "window_s": 23.28,
+    "wall_s": 23.78,
+    "wall_tps": 689.04
+   },
+   {
+    "concurrency": 4,
+    "tokens": [
+     4096,
+     4096,
+     4096,
+     4096
+    ],
+    "finish": [
+     "length",
+     "length",
+     "length",
+     "length"
+    ],
+    "ttft": [
+     0.05,
+     0.096,
+     0.049,
+     0.095
+    ],
+    "stream_tps": [
+     172.26,
+     174.99,
+     171.94,
+     174.87
+    ],
+    "sum_stream_tps": 694.05,
+    "window_s": 23.4,
+    "wall_s": 23.87,
+    "wall_tps": 686.48
+   },
+   {
+    "concurrency": 8,
+    "tokens": [
+     4096,
+     4096,
+     4096,
+     4096,
+     4096,
+     4096,
+     4096,
+     4096
+    ],
+    "finish": [
+     "length",
+     "length",
+     "length",
+     "length",
+     "length",
+     "length",
+     "length",
+     "length"
+    ],
+    "ttft": [
+     0.05,
+     0.095,
+     0.095,
+     0.161,
+     0.05,
+     0.16,
+     0.198,
+     0.16
+    ],
+    "stream_tps": [
+     126.17,
+     128.84,
+     126.48,
+     128.92,
+     123.44,
+     139.12,
+     126.68,
+     123.48
+    ],
+    "sum_stream_tps": 1023.12,
+    "window_s": 29.4,
+    "wall_s": 33.33,
+    "wall_tps": 983.16
+   },
+   {
+    "concurrency": 8,
+    "tokens": [
+     4096,
+     4096,
+     4096,
+     4096,
+     4096,
+     4096,
+     4096,
+     4096
+    ],
+    "finish": [
+     "length",
+     "length",
+     "length",
+     "length",
+     "length",
+     "length",
+     "length",
+     "length"
+    ],
+    "ttft": [
+     0.097,
+     0.163,
+     0.162,
+     0.05,
+     0.2,
+     0.096,
+     0.05,
+     0.162
+    ],
+    "stream_tps": [
+     126.1,
+     128.91,
+     126.57,
+     128.65,
+     123.71,
+     138.76,
+     126.2,
+     123.4
+    ],
+    "sum_stream_tps": 1022.3,
+    "window_s": 29.41,
+    "wall_s": 33.35,
+    "wall_tps": 982.57
+   }
+  ]
+ }
+}

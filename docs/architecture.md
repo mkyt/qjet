@@ -718,7 +718,7 @@ Lanczos); a video's pairs of frames (2 per second) go through the tower as tempo
 2 x 2 patches before the fold, at most 256 tokens per pair, each pair after its time as text.
 
 **Correctness.** The engine is compared with SGLang's Muse Glimmer branch on the same checkpoint, at the level of
-next-token distributions (KL 0.0367 over 23,040 prefill positions with the FP8 KV cache, where a PyTorch reference of
+next-token distributions (KL 0.0445 over 23,040 prefill positions with the FP8 KV cache and the W4A4 prefill projections, 0.0367 before them, where a PyTorch reference of
 the model differs from SGLang by 0.031) and of whole answers with images and videos (the same prompts to the token,
 the same greedy text up to near-ties). The vision tower is checked against a PyTorch reference in FP32
 (`reference/glimmer/vision.py`): it is closer to it than transformers' BF16 modules are. `scripts/glimmer_test.py` tests the bit-for-bit

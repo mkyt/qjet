@@ -1,0 +1,94 @@
+{
+ "label": "glimmer-prefill-s0",
+ "model": "muse-glimmer-1.5-30b",
+ "started": "2026-12-20T22:29:37.874491",
+ "args": {
+  "base_url": "http://127.0.0.1:8000",
+  "label": "prefill-s0",
+  "scenarios": "longctx",
+  "seed": 0,
+  "thinking": false,
+  "decode_reps": 2,
+  "decode_max_tokens": 1024,
+  "agent_sessions": "1,4",
+  "agent_turns": 8,
+  "agent_max_tokens": 512,
+  "system_tokens": 4000,
+  "tools": 20,
+  "tool_output_min": 800,
+  "tool_output_max": 3000,
+  "longctx_tokens": "32000,120000,250000",
+  "longctx_max_tokens": 256,
+  "extra_body": "{}"
+ },
+ "results": {
+  "longctx": [
+   {
+    "target_tokens": 32000,
+    "cold": {
+     "prompt_tokens": 18204,
+     "ttft": 1.563,
+     "prefill_tps": 11647.1,
+     "decode_tps": 220.4
+    },
+    "warm": {
+     "prompt_tokens": 18201,
+     "ttft": 0.057,
+     "prefill_tps": 317985.3,
+     "decode_tps": 245.27
+    },
+    "prefix_cache_hit_rate": 0.5028,
+    "prefix_cache_hits": 18304,
+    "prefix_cache_queries": 36405,
+    "prefix_cache_reusable": 18338,
+    "prefix_cache_hit_of_reusable": 0.9981,
+    "spec_mean_accept_len": 3.586,
+    "spec_draft_acceptance": null
+   },
+   {
+    "target_tokens": 120000,
+    "cold": {
+     "prompt_tokens": 67872,
+     "ttft": 6.963,
+     "prefill_tps": 9747.4,
+     "decode_tps": 159.65
+    },
+    "warm": {
+     "prompt_tokens": 67869,
+     "ttft": 0.118,
+     "prefill_tps": 576458.7,
+     "decode_tps": 170.4
+    },
+    "prefix_cache_hit_rate": 0.5007,
+    "prefix_cache_hits": 67968,
+    "prefix_cache_queries": 135741,
+    "prefix_cache_reusable": 68006,
+    "prefix_cache_hit_of_reusable": 0.9994,
+    "spec_mean_accept_len": 2.836,
+    "spec_draft_acceptance": null
+   },
+   {
+    "target_tokens": 250000,
+    "cold": {
+     "prompt_tokens": 141266,
+     "ttft": 17.861,
+     "prefill_tps": 7909.1,
+     "decode_tps": 145.66
+    },
+    "warm": {
+     "prompt_tokens": 141263,
+     "ttft": 0.221,
+     "prefill_tps": 638995.2,
+     "decode_tps": 150.62
+    },
+    "prefix_cache_hit_rate": 0.5004,
+    "prefix_cache_hits": 141376,
+    "prefix_cache_queries": 282529,
+    "prefix_cache_reusable": 141399,
+    "prefix_cache_hit_of_reusable": 0.9998,
+    "spec_mean_accept_len": 2.8,
+    "spec_draft_acceptance": null
+   }
+  ]
+ }
+}
