@@ -25,7 +25,7 @@ __global__ void __launch_bounds__(256) gdn_recurrent_lanes_kernel(const float* q
   const int64_t r = L.r0[z];
   gdn_recurrent_body<M4, true>(q + r * M4::kKHeads * M4::kKDim, k + r * M4::kKHeads * M4::kKDim,
                                v + r * M4::kVHeads * M4::kVDim, g + r * M4::kVHeads, beta + r * M4::kVHeads, L.k[z],
-                               L.ssm[z], kInPlace ? L.ssm[z] : nullptr, o + r * M4::kVHeads * M4::kVDim);
+                               L.ssm[z], (kInPlace || L.k[z] == 1) ? L.ssm[z] : nullptr, o + r * M4::kVHeads * M4::kVDim);
 }
 __global__ void __launch_bounds__(256) gdn_recurrent_commit_lanes_kernel(const float* q, const float* k, const float* v,
                                                                          const float* g, const float* beta,

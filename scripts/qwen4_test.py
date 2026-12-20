@@ -3,7 +3,7 @@ request features, grammar masks, parked sequences, checkpoints and batched steps
 with itself run another way (plain decode, one sequence alone) or with a host reference, so a pass means the paths
 agree token for token (greedy) or logprob for logprob.
 
-Suites (--suites, comma-separated; default all):
+Suites (--suites, comma-separated; default all except wide and adaptive):
   features  spec_step with DFlash 2 / MTP / no drafter == plain decode (greedy), logprobs, penalties against a host
             reference, forward_sample, logit_bias, min_tokens, EOS / until stops, prefix continuation
   mask      grammar masks: all-open masks == unmasked, forced sequences, banned sets (all drafters agree),
@@ -13,6 +13,8 @@ Suites (--suites, comma-separated; default all):
             prompt resumes from a checkpoint inside an earlier prompt (prefix_begin's `at`), the output equals a run
             without checkpoints; checkpoints are evicted when needed and their pages come back
   lanes     batched steps (spec_step_lanes) over four sequences, in subsets and with swaps == each alone, logprobs too
+  wide      32 workers with MTP at 64 / 96 / 128 verification rows against plain decoding (opt-in)
+  adaptive  32 workers with adaptive MTP and varying depth caps against plain decoding (opt-in)
 
     docker compose --profile dev run --rm dev python scripts/qwen4_test.py [--suites lanes,park] [--n 80] [--kv-dtype nvfp4]
 
@@ -463,6 +465,54 @@ def first_diff(a, b):
     return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
 
 
+def suite_wide(eng, n, adaptive=False):
+    """Keep the longest prompt in the last lane to exercise selection beyond row 64."""
+    ps = prompts()
+    inputs = [ps[i % 3][:32 + i] for i in range(31)] + [(sum(ps, []) * 2)[:2100]]
+    pool = eng.cache_stats()["pool_pages"]
+    reference = None
+    per_lane = adaptive and int(os.environ.get("QWEN4_MTP_LANES", "0"))
+    for depth in (0, 1, 2, 3):
+        eng.reset()
+        eng.spec_set_drafter("mtp" if depth else "none", depth)
+        out, parked = [], {}
+        for i, ids in enumerate(inputs):
+            temp = 0 if per_lane and i % 2 else 0.7
+            out.append([eng.spec_begin(ids, temperature=temp, seed=100 + i, ignore_eos=True)])
+            if i < 31:
+                parked[i] = eng.seq_park()
+        lanes = [*parked.values(), None]
+        widths = set()
+        ordered = out.copy()
+        split = per_lane and depth
+        for step in range(max(n - 1, 3)):
+            if per_lane and step in (24, 48):
+                # Keep the output buffers paired with their sequences as slots change.
+                lanes.reverse()
+                ordered.reverse()
+            if adaptive and depth and step % 4 == 1:
+                chains = eng.spec_draft_lanes(lanes)
+                assert all(chain[0] == seq[-1] for chain, seq in zip(chains, ordered, strict=True))
+            for seq, block in zip(ordered, eng.spec_step_lanes(lanes), strict=True):
+                seq.extend(block)
+            blocks = [eng.last_lane_block(z) for z in range(32)]
+            if split:
+                assert all(1 <= k <= depth + 1 for k in blocks)
+            widths.add(sum(blocks))
+            if all(len(seq) >= n for seq in out):
+                break
+        minimum = 32 if int(os.environ.get("QWEN4_MTP_ZERO", "0")) else 64
+        allowed = set(range(minimum, 32 * (depth + 1) + 1, 32)) if adaptive and depth else {32 * (depth + 1)}
+        if split:
+            allowed = set(range(32, 32 * (depth + 1) + 1))
+        check(widths <= allowed, f"MTP depth cap {depth} verified widths {sorted(widths)}")
+        if reference is None:
+            reference = out
+        else:
+            check(all(a[:n] == b[:n] for a, b in zip(out, reference)), f"depth cap {depth} == plain ({n} tokens per lane)")
+        release(eng, parked, pool)
+
+
 def suite_lanes(eng, n, modes=(("dflash", 7), ("mtp", 3), ("none", 1)), b_kw=None):
     struct, conv, prose = prompts()
     # D crosses the attention selection budget during decode while the other lanes remain below it.
@@ -487,8 +537,15 @@ def suite_lanes(eng, n, modes=(("dflash", 7), ("mtp", 3), ("none", 1)), b_kw=Non
         running = "D"
 
         def lanes_step(names):
-            new = eng.spec_step_lanes([None if k == running else where[k] for k in names])
+            lanes = [None if k == running else where[k] for k in names]
+            # Also exercise the two-call path used by grammar masks. A lane's
+            # accepted draft prefix must match the chain exposed to the host.
+            chains = eng.spec_draft_lanes(lanes) if kind == "mtp" and turn % 2 else None
+            new = eng.spec_step_lanes(lanes)
             for z, k in enumerate(names):
+                if chains is not None:
+                    assert chains[z][0] == runs[k].out[-1]
+                    assert chains[z][1:len(new[z])] == new[z][:-1]
                 runs[k].out += new[z]
                 runs[k].lp += eng.logprobs(z)
 
@@ -526,7 +583,7 @@ kv_ram = any(float(os.environ.get(v) or 0) > 0 for v in ("QJET_KV_RAM_GIB", "QWE
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--suites", default=",".join(SUITES), help=f"comma-separated: {', '.join(SUITES)}")
+    ap.add_argument("--suites", default=",".join(SUITES), help=f"comma-separated: {', '.join(SUITES)}, wide, adaptive")
     ap.add_argument("--n", type=int, default=80, help="tokens generated per sequence (features: also the plain run)")
     ap.add_argument("--model", help="the Qwen4-35B-A3B GGUF (default: the pinned download)")
     ap.add_argument("--drafts", help="the drafters, comma-separated: MTP GGUF, DFlash 2 directory (default: downloads)")
@@ -534,8 +591,13 @@ def main():
                     help="the KV cache (bf16: f16 for Qwen4; default bf16)")
     args = ap.parse_args()
     suites = [s for s in args.suites.split(",") if s]
-    if bad := set(suites) - set(SUITES):
+    if bad := set(suites) - set(SUITES) - {"wide", "adaptive"}:
         sys.exit(f"unknown suites: {', '.join(sorted(bad))}")
+    wide = set(suites) & {"wide", "adaptive"}
+    if len(wide) > 1:
+        sys.exit("Run wide and adaptive separately. They need different startup settings.")
+    if wide:
+        os.environ.update(MAX_SEQS="32", QWEN4_BATCH_ROWS="auto" if "adaptive" in wide else "128")
     os.environ.setdefault("MAX_SEQS", "4")  # (park, ckpt and lanes need parking areas; lanes four sequences)
     os.environ.setdefault("STATE_HOST_CACHE", "4")  # (ckpt: the prefix cache, as the server's default)
 
@@ -543,8 +605,9 @@ def main():
     from q27lib import Engine
 
     model = args.model or str(paths.qwen4_model())
-    drafts = args.drafts or paths.qwen4_drafts(model)
-    if not drafts or "," not in drafts:
+    wide_only = bool(wide) and len(suites) == 1
+    drafts = args.drafts or (model if wide_only else paths.qwen4_drafts(model))
+    if not drafts or (not wide_only and "," not in drafts):
         sys.exit("both drafters are needed (the MTP GGUF and the DFlash 2 directory): scripts/download_weights.py")
     tokenizer = None
     try:
@@ -552,7 +615,8 @@ def main():
         tokenizer = Tokenizer.from_file(str(paths.qwen4_tokenizer(model)))
     except (ImportError, OSError, AttributeError) as e:
         print(f"no tokenizer ({e}): the EOS checks are skipped")
-    eng = Engine(model, max_tokens=16384, prefill_chunk=1024, draft=drafts, kv_dtype=args.kv_dtype)
+    eng = Engine(model, max_tokens=65536 if wide else 16384, prefill_chunk=1024,
+                 draft=drafts, kv_dtype=args.kv_dtype)
     print(f"parking areas {eng.park_slots}, lanes {eng.max_lanes}, KV {args.kv_dtype}", flush=True)
     for s in suites:
         if s == "features":
@@ -565,6 +629,8 @@ def main():
             suite_ckpt(eng)
         elif s == "lanes":
             suite_lanes(eng, args.n)
+        elif s in wide:
+            suite_wide(eng, args.n, adaptive=s == "adaptive")
     eng.close()
     print("ALL OK" if not fails else f"FAILED ({len(fails)}): {fails}")
     sys.exit(1 if fails else 0)

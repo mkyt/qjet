@@ -63,13 +63,14 @@ __global__ void rms_rows_kernel(const float* x, int64_t ld, int D, const float* 
 }
 
 // The same for D = 1024 N (N <= 8, rows 16-byte aligned): a thread's float4s loaded once and kept.
-template <int N>
+template <int N, bool Packed = false>
 __global__ void rms_rows_vec_kernel(const float* x, int64_t ld, const float* w, int wrows, float eps, float* out) {
   pdl_trigger();
   pdl_wait();
   constexpr int D = 1024 * N;
-  const int r = blockIdx.x;
-  const float4* xr = reinterpret_cast<const float4*>(x + r * ld);
+  const int r = Packed ? blockIdx.y * gridDim.x + blockIdx.x : blockIdx.x;
+  const int64_t offset = Packed ? blockIdx.y * ld + blockIdx.x * D : r * ld;
+  const float4* xr = reinterpret_cast<const float4*>(x + offset);
   float4 v[N];
   float ss = 0.f;
 #pragma unroll
@@ -904,6 +905,14 @@ __global__ void ple_exchange_kernel(const int32_t* rows, int n, int32_t* host_ro
   __threadfence_system();
   r[0] = q;
   __threadfence_system();
+  if (!done) return;  // replay runs before the matching ple_wait_kernel
+  const volatile unsigned* d = done;
+  while (d[0] != q) __nanosleep(500);
+  __threadfence_system();
+}
+
+__global__ void ple_wait_kernel(const unsigned* done, const unsigned* seq) {
+  const unsigned q = *seq;
   const volatile unsigned* d = done;
   while (d[0] != q) __nanosleep(500);
   __threadfence_system();
@@ -1429,12 +1438,12 @@ __device__ int block_scan(int v, int* total) {
 // Grid (groups / 64, T): warp w of a CTA scores groups 64 x + 8 w .. + 7 of token t (those it has complete):
 // order_key(sum_h relu(q[t][h] . pooled[g]) / sqrt(D)) -> keys row t (ws + t * stride).
 template <int PF>
-__global__ void __launch_bounds__(256) qsa_score_kernel(const float* q, const void* pooled,
+__global__ void __launch_bounds__(256) qsa_score_kernel(const float* q, const void* pooled, int t0,
                                                         const __grid_constant__ Rows R, float* ws, int64_t stride) {
   pdl_trigger();
   pdl_wait();
   constexpr int D = M::kIdxDim;
-  const int t = blockIdx.y;
+  const int t = t0 + blockIdx.y;
   const RowAt ra = row_at(R, t);
   const int p = ra.p, n = (p + 1) / M::kGroup;
   const int* pt = ra.pt;
@@ -1444,7 +1453,7 @@ __global__ void __launch_bounds__(256) qsa_score_kernel(const float* q, const vo
   float4 qv[M::kIdxHeads];
 #pragma unroll
   for (int h = 0; h < M::kIdxHeads; h++) qv[h] = *reinterpret_cast<const float4*>(q + (int64_t(t) * M::kIdxHeads + h) * D + lane * 4);
-  uint32_t* keys = reinterpret_cast<uint32_t*>(ws + int64_t(t) * stride);
+  uint32_t* keys = reinterpret_cast<uint32_t*>(ws + int64_t(blockIdx.y) * stride);
 #pragma unroll 2
   for (int g = g0; g < min(n, g0 + 8); g++) {
     const float4 k4 = pooled4<PF>(pooled, pgroup(pt, g) * D + lane * 4);
@@ -2222,6 +2231,77 @@ void rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, int w
   Q27_CUDA(cudaGetLastError());
 }
 
+namespace {
+__global__ void mtp_pack_kernel(const __grid_constant__ MtpLanes lanes, const int4* meta, int* pos, float* h,
+                                int32_t* ids) {
+  pdl_trigger();
+  pdl_wait();
+  const int z = blockIdx.y, t = blockIdx.x, r = z * gridDim.x + t;
+  const int4 m = meta[z];
+  // Repeat the last input for padding. Causal attention cannot see the
+  // trailing cells, and the next draft overwrites them before reading them.
+  const float* src = lanes.h[z] + min(t, m.x - 1) * kHD;
+  for (int i = threadIdx.x; i < kHD / 4; i += blockDim.x)
+    reinterpret_cast<float4*>(h + r * kHD)[i] = reinterpret_cast<const float4*>(src)[i];
+  if (!threadIdx.x) {
+    ids[r] = t < m.x - 1 ? lanes.ids[z][t] : m.z;
+    if (!t) pos[z] = m.y;
+  }
+}
+
+__global__ void mtp_pick_kernel(const int4* meta, int width, int* pos, const float* h, const int8_t* q,
+                                const float2* ds, float* next, int8_t* out, float2* scales) {
+  pdl_trigger();
+  pdl_wait();
+  const int z = blockIdx.x, count = width == 1 ? 1 : meta[z].x, r = z * width + count - 1;
+  for (int i = threadIdx.x; i < kHD / 4; i += blockDim.x)
+    reinterpret_cast<float4*>(next + z * kHD)[i] = reinterpret_cast<const float4*>(h + r * kHD)[i];
+  if (threadIdx.x < kD / 16)
+    reinterpret_cast<int4*>(out + z * kD)[threadIdx.x] = reinterpret_cast<const int4*>(q + r * kD)[threadIdx.x];
+  if (threadIdx.x < kD / 32) scales[z * (kD / 32) + threadIdx.x] = ds[r * (kD / 32) + threadIdx.x];
+  if (!threadIdx.x) pos[z] += count;
+}
+
+__global__ void mtp_emit_kernel(const int4* meta, int n, int depth, int j, const int32_t* top, int32_t* drafts,
+                                int32_t* ids) {
+  pdl_trigger();
+  pdl_wait();
+  const int z = threadIdx.x;
+  if (z >= n) return;
+  // Drafts have a uniform stride, target rows are packed by actual depth.
+  const int layout = meta[z].w, r = (layout & 0xffff) >> 4, lane = layout >> 16;
+  if (!j) ids[r] = meta[z].z;
+  if (j < (layout & 15)) ids[r + j + 1] = drafts[lane * depth + j] = top[z];
+}
+}  // namespace
+
+void mtp_pack(const MtpLanes& lanes, const int4* meta, int n, int width, int* pos, float* h, int32_t* ids,
+              cudaStream_t s) {
+  launch_pdl(mtp_pack_kernel, dim3(width, n), dim3(256), 0, s, lanes, meta, pos, h, ids);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void mtp_pick(const int4* meta, int n, int width, int* pos, const float* h, const int8_t* q, const float2* ds,
+              float* next, int8_t* out, float2* scales, cudaStream_t s) {
+  static_assert(kD / 16 <= 256);
+  launch_pdl(mtp_pick_kernel, dim3(n), dim3(256), 0, s, meta, width, pos, h, q, ds, next, out, scales);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void mtp_emit(const int4* meta, int n, int depth, int j, const int32_t* top, int32_t* drafts, int32_t* ids,
+              cudaStream_t s) {
+  launch_pdl(mtp_emit_kernel, dim3(1), dim3(32), 0, s, meta, n, depth, j, top, drafts, ids);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void df_rms_drafts(const float* x, int B, int n, int nd, const float* w, float eps, float* out, cudaStream_t s) {
+  // Skip the anchor of each B-row block and pack the nd draft rows in lane order.
+  static_assert(kD % 1024 == 0);
+  launch_pdl(rms_rows_vec_kernel<kD / 1024, true>, dim3(nd, n), dim3(256), 0, s, x + kD, int64_t(B) * kD,
+             w, 1, eps, out);
+  Q27_CUDA(cudaGetLastError());
+}
+
 void df_rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, float eps, float* out, cudaStream_t s) {
   if (rows == 0) return;
   const int wrows = 1;
@@ -2429,6 +2509,11 @@ void ple_exchange(const int32_t* rows, int n, int32_t* host_rows, unsigned* req,
   Q27_CUDA(cudaGetLastError());
 }
 
+void ple_wait(const unsigned* done, const unsigned* seq, cudaStream_t s) {
+  ple_wait_kernel<<<1, 1, 0, s>>>(done, seq);
+  Q27_CUDA(cudaGetLastError());
+}
+
 void gdn_conv_commit(const float* raw, int rs, int n, const float* in, float* out, int layers, cudaStream_t s) {
   launch_pdl(gdn_conv_commit_kernel, dim3(blocks(M::kConvDim, 256), layers), dim3(256), 0, s, raw, rs, n, in, out);
   Q27_CUDA(cudaGetLastError());
@@ -2558,10 +2643,15 @@ void qsa_select_t(const float* q, const void* pooled, const Rows& R, int L, int3
   if (T == 0) return;
   const int64_t stride = L / M::kGroup + 1;  // floats per row (the groups of the longest row, and one)
   const int rows = int(std::max<int64_t>(1, std::min<int64_t>(T, int64_t(kSelWsBytes) / (stride * 4))));
-  if ((R.kmax() <= kAttnSplitMax || R.steps) && T <= rows) {  // few tokens: the scores by many CTAs, then the selections
-    launch_pdl(qsa_score_kernel<PF>, dim3(unsigned((L / M::kGroup + 63) / 64), unsigned(T)), dim3(256), 0, s, q,
-               pooled, R, ws, stride);
-    launch_pdl(qsa_select_kernel<PF>, dim3(T), dim3(kSelThreads), 0, s, q, pooled, 0, R, sel, nsel, ws, stride, true);
+  if (R.kmax() <= kAttnSplitMax || R.steps) {
+    // At long contexts a wide batch can exceed the score workspace. Keep
+    // global row indices for lane lookup but reuse the workspace per chunk.
+    for (int t0 = 0; t0 < T; t0 += rows) {
+      const int n = std::min(rows, T - t0);
+      launch_pdl(qsa_score_kernel<PF>, dim3(unsigned((L / M::kGroup + 63) / 64), unsigned(n)), dim3(256), 0, s, q,
+                 pooled, t0, R, ws, stride);
+      launch_pdl(qsa_select_kernel<PF>, dim3(n), dim3(kSelThreads), 0, s, q, pooled, t0, R, sel, nsel, ws, stride, true);
+    }
     return;
   }
   Q27_CHECK(R.n == 1, "qsa_select: many tokens of one sequence only");
@@ -3382,6 +3472,8 @@ __global__ void ple_prev_pos_lanes_kernel(const int32_t* ids, CommitPleLanes L) 
   int32_t* prev = L.prev[z];
   if (n > 0) {
     const int32_t* row = ids + L.r0[z];
+    if (L.mtp_tokens[z])
+      for (int i = 1; i < n; ++i) L.mtp_tokens[z][i - 1] = row[i];
     const int32_t a = n >= 2 ? row[n - 2] : prev[1], b = row[n - 1];
     prev[0] = a, prev[1] = b;
   }

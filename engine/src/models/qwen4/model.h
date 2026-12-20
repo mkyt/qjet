@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "linear.h"
+#include "mtp_width.h"
 #include "ple_io.h"
 #include "ops.h"
 #include "qwen4.h"
@@ -468,7 +469,15 @@ class Qwen4Model {
   // A batched step's SSM commit runs on s2_ beside the next step's draft: s_ waits for it (join) before anything
   // that reads or writes the lanes' states (the next verify, a park / unpark / swap / drop / reset, a graph capture).
   bool ssm_commit_pending_ = false;
+  // SSD + MTP can instead keep the commit descriptor until draft IDs are
+  // known. All state users still flush it before reusing verification data.
+  qw4::CommitSsmLanes deferred_ssm_{};
+  bool ple_fetched_ = false;  // verification graph excludes the fetch and stream join
   void flush_ssm_commit() {
+    if (deferred_ssm_.n) {
+      qw4::gdn_recurrent_commit_lanes(vq_, vk_, vv_, vg_, vb_, vrows_, int64_t(kSsmSt), M::kGdnLayers, deferred_ssm_, s_);
+      deferred_ssm_.n = 0;
+    }
     if (!ssm_commit_pending_) return;
     join();
     ssm_commit_pending_ = false;
@@ -477,6 +486,12 @@ class Qwen4Model {
   int64_t gtag_ = 0;          // graph keys of a bound lane (its area and slot: their pointers)
   int lrow_ = 0;              // sample_launch / df_ctx: the lane's first row
   int lmask_ = 0;             // sample_launch: the lane's first mask row (kLaneSlot z)
+  int batch_rows_ = kMaxBatchRows;  // Qwen4 verification budget, independent of the shared 64-row kernels
+  qw4::MtpLane mtp_lane_;
+  bool mtp_split_ = false;
+  bool auto_mtp_ = false, mtp_observe_ = false, lane_graph_new_ = false;
+  double mtp_start_ms_ = 0, mtp_draft_ms_ = 0;
+  qw4::MtpWidth mtp_width_[kMaxLanes + 1];
   int vrows_ = kSpecMax;      // rows of the kept GDN inputs per layer (the lanes' rows packed)
   int nlanes_ = 1;            // MAX_SEQS
   KvType kv_type_ = KvType::BF16;
@@ -484,7 +499,7 @@ class Qwen4Model {
   std::vector<size_t> region_off_;  // offsets of seq_regions in an area
   int* lane_pos_d_ = nullptr;   // [kMaxLanes]: a parked lane's position (slot z)
   int* lane_pos_h_ = nullptr;   // (pinned)
-  // A batched DFlash 2 draft's anchors (pinned, then the device's) and its drafts as the device left them (pinned,
+  // DFlash 2 anchors (pinned, then the device's) and batched drafts from either drafter (pinned,
   // nd a lane: lanes_unstage copies them to each lane's io_drafts() after the step's sync; 0: none staged).
   int32_t *lane_anc_h_ = nullptr, *lane_anc_d_ = nullptr, *lane_drafts_h_ = nullptr;
   int lane_staged_nd_ = 0;
@@ -493,8 +508,13 @@ class Qwen4Model {
   int32_t* lane_out_d_ = nullptr;   // [kMaxLanes][1 + kSpecMax]: the sampler's results
   int32_t* lane_out_h_ = nullptr;   // pinned [kMaxLanes][1 + kSpecMax]: batched sampled accept results
   Logprobs *lane_lp_d_ = nullptr, *lane_lp_h_ = nullptr;
-  int32_t* lane_top_h_ = nullptr;  // pinned [kMaxBatchRows]: every row's greedy token
-  std::map<std::vector<int>, cudaGraphExec_t> lgraphs_;  // batched verify graphs by the lanes' layout
+  int32_t* lane_top_h_ = nullptr;  // pinned [batch_rows_]: every row's greedy token
+  struct LaneGraph {
+    cudaGraphExec_t exec = nullptr;
+    uint64_t used = 0;
+  };
+  uint64_t lane_calls_ = 0, lane_misses_ = 0, lane_captures_ = 0, lane_evictions_ = 0;
+  std::map<std::vector<int>, LaneGraph> lgraphs_;  // batched verify graphs by the lanes' layout
   void lane_bind(int z);    // the members <-> lane z's sequence (a parked one; again: back)
   template <class F>
   void each_lane(F&& f) {  // f(z, r0, k) with lane z bound
@@ -509,7 +529,7 @@ class Qwen4Model {
       lane_bind(z);
     }
   }
-  void lanes_draft(const int32_t* lanes, int n);
+  void lanes_draft(const int32_t* lanes, int n, bool expose = false);
   void lanes_verify_body(int R, int topk_mode);
   void lanes_graph(const std::vector<int>& key, const std::function<void()>& body);
   void lane_commit_body(int n);
@@ -540,7 +560,9 @@ class Qwen4Model {
   int32_t sample_next(const int32_t* ids, int n);  // runs ids, the next token by the sampling set
   // MTP: T rows (hidden streams hin [T][8192], tokens ids [T], cells from *mtp_pos_d_); row >= 0: then the head mixer,
   // the lm_head and the greedy draft of that row into top_i_[0], its output streams into mtp_hprev_.
-  void mtp_run(const float* hin, const int32_t* ids, int T, int row);
+  void mtp_run(const float* hin, const int32_t* ids, int T, int row, const qw4::Rows* batch = nullptr,
+               int draft_lanes = -1);
+  bool mtp_draft_lanes(int depth, bool expose);
   void mtp_flush(int32_t next);  // fills the kept rows (eager), `next` the token after the last one
   void mtp_draft_body(int T, int D);
   void commit_body(int n);
@@ -560,10 +582,10 @@ class Qwen4Model {
   float* ym_ = nullptr;  // one token's expert sum (gg_moe_down_sum)
   bool pre_done_ = false;  // the next layer's attention hc_pre already ran (fused into the MoE's update)
   void up_mix(const LinearGg& up, const float* norm, int T);
-  void ple_fetch(int T);
+  void ple_fetch(int T, bool replay = false);
   void ple(const Layer& L, int T);
   void gdn(int i, int T);
-  void qsa(const Layer& L, State& S, const int* pos, int T);  // (pos: the first token's position, device)
+  void qsa(const Layer& L, State& S, const int* pos, int T, const qw4::Rows* batch = nullptr, int query_lanes = -1);
   void moe(const Layer& L, int T, int layer = -1);  // (layer: the routing statistics' row; -1 the MTP's)
   void moe_out(const int32_t* slot, int T);  // the MoE's residual update (+ rms_quant with next_norm_)
   const float* next_norm_ = nullptr;
@@ -696,10 +718,11 @@ class Qwen4Model {
   float* mtp_hin_ = nullptr;     // [max(chunk_, kSpecMax)][8192]: the kept rows' main hidden streams
   float* mtp_hv_ = nullptr;      // [kSpecMax][8192]: a verify block's rows, into mtp_hin_ at its commit (a dropped
                                  // block leaves the kept rows as they were, for its redraft)
-  float* mtp_hprev_ = nullptr;   // [8192]: the last draft row's output streams (the next chain step's input)
+  float* mtp_hprev_ = nullptr;   // packed inputs, then the last output streams per lane for the next chain step
+  int4 *mtp_meta_h_ = nullptr, *mtp_meta_d_ = nullptr;  // pinned/device per-lane kept rows, cell, anchor, packed lane/offset/depth
   int32_t* mtp_tok_d_ = nullptr;   // [max(chunk_, kSpecMax)]: the kept rows' tokens (the last one set by flush / draft)
-  int32_t* mtp_chain_d_ = nullptr; // [1]: the chain step's token
-  int32_t* mtp_out_d_ = nullptr;   // [kSpecMax]: drafts
+  int32_t* mtp_chain_d_ = nullptr; // packed input tokens
+  int32_t* mtp_out_d_ = nullptr;   // drafts in lane order
   int* mtp_pos_d_ = nullptr;
   int mtp_cell_ = 0, mtp_rows_ = 0;  // the kept rows: first cell, count
   int mtp_draft_rows_ = 0;  // the rows the last MTP draft took (drop_pending keeps them again for the step's redo)
@@ -806,6 +829,7 @@ class Qwen4Model {
     std::vector<MmSpan> spans;
     std::vector<int32_t> plan;  // (the checkpoints its prefill still has to save)
     int mtp_cell = 0, mtp_rows = 0;
+    qw4::MtpLane mtp_lane;
     bool mtp_keep = true;
     Sampling smp;
     int32_t spec_last = -1;
@@ -915,7 +939,7 @@ class Qwen4Model {
   // MoE
   static constexpr int kMoeVecMax = 16;
   // tokens up to which the routed experts run as gg_moe_* (every token as a decode step would): a verify block's rows,
-  // a batched verify's kMaxBatchRows
+  // a batched verify's batch_rows_
   int moe_vec_max_ = kMoeVecMax;
   bool rowwise() const { return lanes_on_ || spec_; }  // (a verify: every row as a decode step's arithmetic)
   float *rlog_ = nullptr, *ew_ = nullptr, *shg_ = nullptr, *sh_ = nullptr,
@@ -925,12 +949,12 @@ class Qwen4Model {
   float2 *exds_ = nullptr, *ehds_ = nullptr, *shds_ = nullptr;
   int4* etiles_ = nullptr;  // gg_moe_grouped's tile table
   // Routing statistics (QWEN4_ROUTE_STATS=file): counts [2 (decode / verify, prefill)][kLayers][kExperts] and per
-  // layer and rows (1..kMaxBatchRows) {distinct experts summed, calls}; a JSON line appended at reset() and close.
+  // layer and rows (1..batch_rows_) {distinct experts summed, calls}; a JSON line appended at reset() and close.
   uint32_t* rstat_ = nullptr;
   unsigned long long* runi_ = nullptr;
   std::string rstat_path_;
   void route_stats_dump();
-  // The shared expert as the one expert of gg_moe_grouped_vec_* (batched steps): the identity map [kMaxBatchRows] and
+  // The shared expert as the one expert of gg_moe_grouped_vec_* (batched steps): the identity map [batch_rows_] and
   // a tile table per row count T, at sh_tiles_ + sh_toff_[T] (built once: they depend on T only).
   int32_t* sh_map_ = nullptr;
   int4* sh_tiles_ = nullptr;
@@ -943,7 +967,7 @@ class Qwen4Model {
   bf16* xbf_ = nullptr;
   float* rtmp_ = nullptr;
   // Output
-  // (the most rows a step's logits take: a batched verify, kMaxBatchRows; forward_topk's positions go in pieces)
+  // forward_topk processes positions in chunks even when the batched logits buffer is larger.
   static constexpr int kLogitRows = kMaxBatchRows;
   float* logits_ = nullptr;
   int32_t* top_i_ = nullptr;

@@ -148,8 +148,12 @@ Qwen4Model::~Qwen4Model() {
   for (auto* m : {&vgraphs_, &cgraphs_, &mgraphs_, &dgraphs_})
     for (auto& g : *m)
       if (g.second) cudaGraphExecDestroy(g.second);
+  if (lane_calls_ && getenv("QWEN4_GRAPH_STATS"))
+    log("lane graphs: calls=%llu misses=%llu captures=%llu replays=%llu evictions=%llu",
+        (unsigned long long)lane_calls_, (unsigned long long)lane_misses_, (unsigned long long)lane_captures_,
+        (unsigned long long)(lane_calls_ - lane_misses_ - lane_captures_), (unsigned long long)lane_evictions_);
   for (auto& g : lgraphs_)
-    if (g.second) cudaGraphExecDestroy(g.second);
+    if (g.second.exec) cudaGraphExecDestroy(g.second.exec);
   if (table_host_) cudaFreeHost(table_host_);
   if (ex_host_) {
     if (ex_seen_)
@@ -956,7 +960,10 @@ void Qwen4Model::graphs_drop() {
       if (g.second) cudaGraphExecDestroy(g.second);
     m.clear();
   };
-  drop(graphs_), drop(vgraphs_), drop(cgraphs_), drop(mgraphs_), drop(dgraphs_), drop(lgraphs_);
+  drop(graphs_), drop(vgraphs_), drop(cgraphs_), drop(mgraphs_), drop(dgraphs_);
+  for (auto& g : lgraphs_)
+    if (g.second.exec) cudaGraphExecDestroy(g.second.exec);
+  lgraphs_.clear();
 }
 
 float Qwen4Model::ex_key(int id) const {
@@ -1548,19 +1555,36 @@ void Qwen4Model::alloc_buffers() {
   int gl = 0;
   for (int i = 0; i < M::kLayers; i++)
     if (!M::is_attn(i)) st_[i].gi = gl++;
+  if (const char* e = getenv("MAX_SEQS"); e && *e) nlanes_ = std::clamp(atoi(e), 1, kMaxLanes);
+  if (const char* e = getenv("QWEN4_BATCH_ROWS"); e && *e) {
+    int requested = kMaxBatchRows;
+    if (std::strcmp(e, "auto") == 0) {
+      const char* batch = getenv("QWEN4_BATCH_MTP");
+      auto_mtp_ = mtp_ && (!batch || atoi(batch) != 0);
+      if (auto_mtp_) requested = std::max(kMaxBatchRows, nlanes_ * (qw4::MtpWidth::kMaxDepth + 1));
+    } else {
+      char* end = nullptr;
+      const long value = std::strtol(e, &end, 10);
+      Q27_CHECK(!*end && value >= 64 && value <= 128, "QWEN4_BATCH_ROWS must be auto or 64..128");
+      requested = int(value);
+    }
+    const int usable = std::min({requested, C, nlanes_ * kLaneSlot});
+    batch_rows_ = std::max(kMaxBatchRows, usable);
+    log("qwen4: batched verification up to %d rows%s", usable, auto_mtp_ ? " (adaptive MTP)" : "");
+  }
   if (mtp_) {
     const int R = std::max(C, int(kSpecMax));
     mtp_hin_ = dalloc_t<float>(size_t(R) * kHD);
     mtp_hv_ = dalloc_t<float>(size_t(kSpecMax) * kHD);
-    mtp_hprev_ = dalloc_t<float>(kHD);
+    const int packed = nlanes_ > 1 ? batch_rows_ : 1;
+    mtp_hprev_ = dalloc_t<float>(size_t(packed) * kHD);
     mtp_tok_d_ = dalloc_t<int32_t>(R);
-    mtp_chain_d_ = dalloc_t<int32_t>(1);
-    mtp_out_d_ = dalloc_t<int32_t>(kSpecMax);
-    mtp_pos_d_ = dalloc_t<int>(1);
+    mtp_chain_d_ = dalloc_t<int32_t>(packed);
+    mtp_out_d_ = dalloc_t<int32_t>(std::max(packed, int(kSpecMax)));
+    mtp_pos_d_ = dalloc_t<int>(nlanes_);
   }
-  if (const char* e = getenv("MAX_SEQS"); e && *e) nlanes_ = std::clamp(atoi(e), 1, kMaxLanes);
-  // (a batched step's rows: at most kSpecMax per lane, kMaxBatchRows in all)
-  vrows_ = std::min(kMaxBatchRows, int(kSpecMax) * nlanes_);
+  // A batched step has at most kLaneSlot rows per lane. Single steps can use kSpecMax.
+  vrows_ = std::min(batch_rows_, int(kSpecMax) * nlanes_);
   const int GL = M::kGdnLayers, V = vrows_;
   dtag(kPoolState, "GDN and n-gram state");
   for (int c = 0; c < 2; c++) {
@@ -1579,17 +1603,17 @@ void Qwen4Model::alloc_buffers() {
   if (dflash_) df_alloc();
   dtag(kPoolAct, "work buffers");
   pos_d_ = dalloc_t<int>(1);
-  zeros_ = dalloc_t<int32_t>(kMaxBatchRows);
-  Q27_CUDA(cudaMemset(zeros_, 0, kMaxBatchRows * 4));
+  zeros_ = dalloc_t<int32_t>(batch_rows_);
+  Q27_CUDA(cudaMemset(zeros_, 0, batch_rows_ * 4));
   {  // the shared expert's identity map and tile tables (tiles of gg_moe_vec_tile_rows() rows of expert 0)
-    std::vector<int32_t> map(kMaxBatchRows);
-    for (int i = 0; i < kMaxBatchRows; i++) map[i] = i;
-    sh_map_ = dalloc_t<int32_t>(kMaxBatchRows);
-    Q27_CUDA(cudaMemcpy(sh_map_, map.data(), kMaxBatchRows * 4, cudaMemcpyHostToDevice));
+    std::vector<int32_t> map(batch_rows_);
+    for (int i = 0; i < batch_rows_; i++) map[i] = i;
+    sh_map_ = dalloc_t<int32_t>(batch_rows_);
+    Q27_CUDA(cudaMemcpy(sh_map_, map.data(), batch_rows_ * 4, cudaMemcpyHostToDevice));
     const int tr = gg_moe_vec_tile_rows();
     std::vector<int4> tiles;
-    sh_toff_.assign(kMaxBatchRows + 1, 0);
-    for (int T = 1; T <= kMaxBatchRows; T++) {
+    sh_toff_.assign(batch_rows_ + 1, 0);
+    for (int T = 1; T <= batch_rows_; T++) {
       sh_toff_[T] = int(tiles.size());
       const int n = gg_moe_vec_tiles(T, 1);
       for (int t = 0; t < n; t++)
@@ -1657,7 +1681,7 @@ void Qwen4Model::alloc_buffers() {
   eslot_ = dalloc_t<int32_t>(A);
   if (const char* e = getenv("QWEN4_ROUTE_STATS"); e && *e) {
     rstat_path_ = e;
-    const size_t nc = size_t(2) * M::kLayers * M::kExperts, nu = size_t(M::kLayers) * (kMaxBatchRows + 1) * 2;
+    const size_t nc = size_t(2) * M::kLayers * M::kExperts, nu = size_t(M::kLayers) * (batch_rows_ + 1) * 2;
     rstat_ = dalloc_t<uint32_t>(nc);
     runi_ = dalloc_t<unsigned long long>(nu);
     Q27_CUDA(cudaMemset(rstat_, 0, nc * 4));
@@ -1672,11 +1696,11 @@ void Qwen4Model::alloc_buffers() {
   exq_ = dalloc_t<int8_t>(A * kD);
   exds_ = dalloc_t<float2>(A * kD / 32);
   ehq_ = dalloc_t<int8_t>(A * M::kExpertInter);
-  shq_ = dalloc_t<int8_t>(size_t(kMaxBatchRows) * M::kSharedInter);
-  shds_ = dalloc_t<float2>(size_t(kMaxBatchRows) * M::kSharedInter / 32);
+  shq_ = dalloc_t<int8_t>(size_t(batch_rows_) * M::kSharedInter);
+  shds_ = dalloc_t<float2>(size_t(batch_rows_) * M::kSharedInter / 32);
   ehds_ = dalloc_t<float2>(A * M::kExpertInter / 32);
   etiles_ = dalloc_t<int4>(std::max(gg_moe_tiles(int(A), M::kExperts),
-                                    gg_moe_vec_tiles(kMaxBatchRows * M::kExpertsUsed, M::kExperts)));
+                                    gg_moe_vec_tiles(batch_rows_ * M::kExpertsUsed, M::kExperts)));
 
   prow_ = dalloc_t<int32_t>(size_t(C) * M::kPleHeads);
   if (!table_path_.empty()) {
@@ -1699,9 +1723,9 @@ void Qwen4Model::alloc_buffers() {
   pval_ = dalloc_t<float>(size_t(C) * kD);
   pscore_ = dalloc_t<float>(size_t(C) * M::kHc);
 
-  logits_ = dalloc_t<float>(size_t(kLogitRows) * M::kVocab);
-  top_i_ = dalloc_t<int32_t>(size_t(kLogitRows) * 64);
-  top_l_ = dalloc_t<float>(size_t(kLogitRows) * 64);
+  logits_ = dalloc_t<float>(size_t(batch_rows_) * M::kVocab);
+  top_i_ = dalloc_t<int32_t>(size_t(batch_rows_) * 64);
+  top_l_ = dalloc_t<float>(size_t(batch_rows_) * 64);
   spec_out_d_ = dalloc_t<int32_t>(1 + kSpecMax);
   mask_dev_ = dalloc_t<uint32_t>(size_t(kMaskRows) * kMaskWords);
   Q27_CUDA(cudaHostAlloc(&mask_host_, size_t(kMaskRows) * kMaskWords * 4, cudaHostAllocDefault));
@@ -1827,7 +1851,7 @@ void Qwen4Model::alloc_context() {
     const size_t c = a->chunk();
     if (kvr_cap_ && kind == 3)  // (the pooled keys of the host pages: VRAM, all at load)
       for (size_t i = size_t(kvr_lo_) * per_page / c; i < size_t(kvs_lo_) * per_page / c; i++) a->map(i);
-    if (kvr_cap_ && kind < 2) {  // (the staging range)
+    if (kvs_cap_ && kind < 2) {  // No staging range when QWEN4_KV_STAGE_MIB=0.
       const size_t i = size_t(kvs_lo_) * per_page / c;
       if (!stage_owner[kind]) a->map(i, false, size_t(kvs_cap_) * per_page / c), stage_owner[kind] = a.get();
       else a->alias(i, *stage_owner[kind], i);
@@ -1970,7 +1994,7 @@ void Qwen4Model::release_pages() {
 void Qwen4Model::route_stats_dump() {
   if (!rstat_) return;
   Q27_CUDA(cudaStreamSynchronize(s_));
-  const size_t nc = size_t(2) * M::kLayers * M::kExperts, nu = size_t(M::kLayers) * (kMaxBatchRows + 1) * 2;
+  const size_t nc = size_t(2) * M::kLayers * M::kExperts, nu = size_t(M::kLayers) * (batch_rows_ + 1) * 2;
   std::vector<uint32_t> c(nc);
   std::vector<unsigned long long> u(nu);
   Q27_CUDA(cudaMemcpy(c.data(), rstat_, nc * 4, cudaMemcpyDeviceToHost));
@@ -2040,9 +2064,15 @@ void Qwen4Model::quant(const float* x, int64_t ld, int T, int K) { quant_q8_1(x,
 
 void Qwen4Model::mm(const LinearGg& l, const int8_t* a, const float2* ds, int T, float* d) {
   if (T == 0) return;
-  if (T <= 64)
-    skinny_gg(l.type, T, l.out, l.in, a, ds, l.w, nullptr, 0.f, d, skinny_ws_, skinny_ws_bytes_, s_);
-  else
+  if (T <= kMaxBatchRows || lanes_on_) {
+    // Keep decode arithmetic for wide verifies and the MTP stream projection.
+    // Each chunk reuses the same split-K scratch in stream order.
+    for (int i = 0; i < T; i += kMaxBatchRows) {
+      const size_t off = size_t(i) * l.in;
+      skinny_gg(l.type, std::min(kMaxBatchRows, T - i), l.out, l.in, a + off, ds + off / 32, l.w, nullptr, 0.f,
+                d + size_t(i) * l.out, skinny_ws_, skinny_ws_bytes_, s_);
+    }
+  } else
     gemm_gg_split(l.type, T, l.out, l.in, a, ds, l.w, nullptr, 0.f, d, static_cast<float*>(skinny_ws_),
                   skinny_ws_bytes_, s_);
 }
@@ -2091,7 +2121,7 @@ void Qwen4Model::hc_pre_fused(const Layer& L, bool attn, const float* y, const f
 // (the gate stays on chip; its inputs in xq_'s rows past chunk_ * kD, which the outputs do not reach); else gemm_gg and
 // mix_quant. The same values either way.
 void Qwen4Model::up_mix(const LinearGg& up, const float* norm, int T) {
-  if (T > 64 && up.type == GgType::kQ8_0 && up.in == M::kHcRank && up.out == kHD && !up.vtiled) {
+  if (T > 64 && !lanes_on_ && up.type == GgType::kQ8_0 && up.in == M::kHcRank && up.out == kHD && !up.vtiled) {
     int8_t* aq = xq_ + size_t(chunk_) * kD;
     float2* ads = xds_ + size_t(chunk_) * kD / 32;
     qw4::act_quant(lo_, M::kHcDownPad, T, aq, ads, s_);
@@ -2106,9 +2136,11 @@ void Qwen4Model::up_mix(const LinearGg& up, const float* norm, int T) {
 // The PLE rows (from the n-gram table in host memory, over PCIe) on the side stream from the start of the forward.
 // QWEN4_PLE_IO=ssd: on a stream of their own (sp_), since a host node reads them from the file and s2_'s other work
 // (layer 0's shared expert) must not wait behind it.
-void Qwen4Model::ple_fetch(int T) {
+void Qwen4Model::ple_fetch(int T, bool replay) {
   cudaStream_t sp = s2_;
-  if (ple_io_) {
+  if (replay) {
+    sp = s_;
+  } else if (ple_io_) {
     sp = sp_;
     Q27_CUDA(cudaEventRecord(ev_pfork_, s_));
     Q27_CUDA(cudaStreamWaitEvent(sp, ev_pfork_, 0));
@@ -2130,7 +2162,14 @@ void Qwen4Model::ple_fetch(int T) {
     qw4::ple_rows(ids_d_, T, ple_prev_[par_], ple_prev_[spec_ ? 1 - par_ : par_], ple_ids_, prow_, sp);
   const int n = T * M::kPleHeads;
   if (ple_io_) {  // (the rows from the file: ple_exchange waits for PleIo's thread; graphs keep it)
-    qw4::ple_exchange(prow_, n, ple_io_->rows_dev(), ple_io_->ctl_dev(), ple_io_->ctl_dev() + 32, ple_seq_d_, sp);
+    const unsigned* done = ple_io_->ctl_dev() + 32;
+    qw4::ple_exchange(prow_, n, ple_io_->rows_dev(), ple_io_->ctl_dev(), replay ? nullptr : done, ple_seq_d_, sp);
+    if (replay) {
+      // Posting and waiting on either side of replay avoids relying on
+      // concurrent kernel scheduling when the GDN grid fills every SM.
+      flush_ssm_commit();
+      qw4::ple_wait(done, ple_seq_d_, sp);
+    }
     qw4::iq4nl_rows(table_, table_row_bytes_, iota_d_, n, M::kPleHeadDim, pemb_, sp);
     return;
   }
@@ -2146,10 +2185,10 @@ void Qwen4Model::ple_hint(const int32_t* ids, int n) {
 }
 
 void Qwen4Model::ple(const Layer& L, int T) {
-  if (ple_io_) {  // (ple_fetch)
+  if (ple_io_ && !ple_fetched_) {  // (ple_fetch)
     Q27_CUDA(cudaEventRecord(ev_pjoin_, sp_));
     Q27_CUDA(cudaStreamWaitEvent(s_, ev_pjoin_, 0));
-  } else {
+  } else if (!ple_io_) {
     join();  // (ple_fetch)
   }
   // (a batched verify: gemv, every row as a single step's)
@@ -2201,7 +2240,7 @@ void Qwen4Model::gdn(int i, int T) {
     gdn_recurrent_to<M>(q, kk, v, g, b, k, 0, ssm_st(gi, c), lanes_on_ ? nullptr : ssm_st(gi, 1 - c), 0, 1,
                         go_ + r * M::kVHeads * M::kVDim, s_);
   };
-  if (lanes_on_) {  // (each lane on its own state; in-place when D=0, else commit replays into it)
+  if (lanes_on_) {  // Single-row lanes update SSM in place. Conv is in place only for an all-anchor batch.
     qw4::GdnLanes gl{};
     each_lane([&](int z, int r0, int k) {
       gl.n = z + 1, gl.r0[z] = r0, gl.k[z] = k;
@@ -2228,12 +2267,14 @@ void Qwen4Model::gdn(int i, int T) {
   mm(L.ssm_out, T, y_);
 }
 
-void Qwen4Model::qsa(const Layer& L, State& S, const int* pos, int T) {
+void Qwen4Model::qsa(const Layer& L, State& S, const int* pos, int T, const qw4::Rows* batch, int query_lanes) {
   constexpr int HD = M::kHeadDim, IQ = M::kIdxHeads * M::kIdxDim;
   // The rows: this sequence's, or a batched verify's lanes, each at its position, on its pages, with its M-RoPE
   // (images).
   qw4::Rows R;
-  if (lanes_on_)
+  if (batch)
+    R = *batch;
+  else if (lanes_on_)
     each_lane([&](int z, int r0, int k) {
       R.n = z + 1, R.r0[z] = r0, R.k[z] = k, R.pos[z] = pos_d_, R.pt[z] = pt_d_;
       R.mr[z] = vision_ ? mrope() : qw4::Mrope{};
@@ -2242,27 +2283,31 @@ void Qwen4Model::qsa(const Layer& L, State& S, const int* pos, int T) {
     R = qw4::Rows::one(T, pos, pt_d_, vision_ ? mrope() : qw4::Mrope{});
   R.steps = spec_;  // (a verify of more than 16 rows: still split attention, as decode steps)
   // The indexer and the selection on the side stream, beside the q / k / v GEMM.
-  const bool select_all = lanes_on_ && lanes_select_all_;
+  const bool select_all = query_lanes == 0 || (lanes_on_ && lanes_select_all_);
+  // Keep the full batch for index and KV writes. Drafting lanes form a prefix.
+  qw4::Rows queries = R;
+  if (query_lanes >= 0) queries.n = query_lanes;
   fork();
   qw4::linear_bf16w(x_, kD, L.idx_k, T, M::kIdxDim, kD, idxk_, lin_ws_[1], lin_ws_bytes_, s2_, rowwise());
   if (!select_all)
-    qw4::linear_bf16w(x_, kD, L.idx_q, T, IQ, kD, idxq_, lin_ws_[1], lin_ws_bytes_, s2_, rowwise());
+    qw4::linear_bf16w(x_, kD, L.idx_q, queries.rows(), IQ, kD, idxq_, lin_ws_[1], lin_ws_bytes_, s2_, rowwise());
   // Keep the index keys for later steps, including steps past the selection budget.
   qw4::idx_store(idxk_, R, S.idx_raw, L.idx_k_norm, M::kEps, S.idx_pooled, idx_type_, s2_);
   if (!select_all) {
-    qw4::norm_rope(idxq_, IQ, M::kIdxDim, M::kIdxHeads, M::kIdxDim, L.idx_q_norm, R, M::kEps, idxqn_, s2_);
-    qw4::qsa_select(idxqn_, S.idx_pooled, idx_type_, R, max_tokens_, sel_, nsel_, sel_ws_, s2_);
+    qw4::norm_rope(idxq_, IQ, M::kIdxDim, M::kIdxHeads, M::kIdxDim, L.idx_q_norm, queries, M::kEps, idxqn_, s2_);
+    qw4::qsa_select(idxqn_, S.idx_pooled, idx_type_, queries, max_tokens_, sel_, nsel_, sel_ws_, s2_);
   }
   mm(L.qkv, T, qg_);  // q | gate, k, v
-  qw4::norm_rope(qg_, kQkv, 2 * HD, M::kHeads, HD, L.q_norm, R, M::kEps, qn_, s_);
+  if (queries.n) qw4::norm_rope(qg_, kQkv, 2 * HD, M::kHeads, HD, L.q_norm, queries, M::kEps, qn_, s_);
   qw4::norm_rope(qg_ + kQg, kQkv, HD, M::kKvHeads, HD, L.k_norm, R, M::kEps, kn_, s_);
   qw4::kv_store(kn_, qg_ + kQg + kKv, kQkv, R, S.kc, S.vc, kv_type_, s_);
   join();
+  if (!queries.n) return;
   // (no staging while lanes_on_, kvs_prepare: select_all never meets the host pages' staging)
-  if (stage_on_) kvs_copy(S, T), R.pt[0] = pt_stage_d_;  // (the selection read the pooled keys: in VRAM)
+  if (stage_on_) kvs_copy(S, T), queries.pt[0] = pt_stage_d_;  // (the selection read the pooled keys: in VRAM)
   qw4::qsa_attention(qn_, qg_, kQkv, S.kc, S.vc, kv_type_, select_all ? nullptr : sel_, select_all ? nullptr : nsel_,
-                     R, xq_, xds_, attn_ws_, s_);
-  mm(L.o, T, y_);
+                     queries, xq_, xds_, attn_ws_, s_);
+  mm(L.o, queries.rows(), y_);
 }
 
 void Qwen4Model::moe(const Layer& L, int T, int layer) {
@@ -2277,7 +2322,7 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
       if (const char* e = getenv("QWEN4_SH_GRP_MIN"); e && *e) return atoi(e);
       return 8;
     }();
-    if (sh_grp_min > 0 && T >= sh_grp_min && T <= kMaxBatchRows) {
+    if (sh_grp_min > 0 && T >= sh_grp_min && T <= batch_rows_) {
       const int4* tiles = sh_tiles_ + sh_toff_[T];
       gg_moe_grouped_vec_gate_up(L.sh_gu.type, T, 1, M::kSharedInter, kD, xq_, xds_, sh_map_, tiles, L.sh_gu.w, up,
                                  shq_, shds_, s2_);
@@ -2303,7 +2348,7 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
   if (rstat_ && layer >= 0) {
     const int pre = T > moe_vec_max_ ? 1 : 0;
     qw4::moe_count(eids_, T * E, rstat_ + (size_t(pre) * M::kLayers + layer) * M::kExperts,
-                   runi_ + (size_t(layer) * (kMaxBatchRows + 1) + (pre ? 0 : std::min(T, kMaxBatchRows))) * 2, s_);
+                   runi_ + (size_t(layer) * (batch_rows_ + 1) + (pre ? 0 : std::min(T, batch_rows_))) * 2, s_);
   }
   if (!vec) {
     mm(L.sh_gu, T, shg_);
@@ -2409,7 +2454,7 @@ void Qwen4Model::run(int T) {
   qw4::iq4nl_rows(embed_, embed_row_bytes_, ids_d_, T, kD, x_, s_);
   if (mm_chunk_) qw4::mm_rows(mm_, mm_ids_d_, T, M::kVocab, kD, x_, s_);
   qw4::hc_repeat(x_, T, h_, s_);
-  ple_fetch(T);
+  if (!ple_fetched_) ple_fetch(T);
   auto next_attn = [](int i) {
     while (i < M::kLayers && !M::is_attn(i)) i++;
     return i;
@@ -2708,7 +2753,7 @@ void Qwen4Model::commit(int n) {
 
 // ---------------------------------------------------------------- MTP
 
-void Qwen4Model::mtp_run(const float* hin, const int32_t* ids, int T, int row) {
+void Qwen4Model::mtp_run(const float* hin, const int32_t* ids, int T, int row, const qw4::Rows* batch, int draft_lanes) {
   // input: h[t][s] = We enorm(embed(ids[t])) + Wh hnorm(hin[t])_s (hnorm: one RMS over the 4 streams)
   qw4::iq4nl_rows(embed_, embed_row_bytes_, ids, T, kD, x_, s_);
   qw4::rms_rows(x_, kD, T, kD, mtp_enorm_, 1, M::kEps, pemb_, s_);
@@ -2719,19 +2764,34 @@ void Qwen4Model::mtp_run(const float* hin, const int32_t* ids, int T, int row) {
   mm(mtp_wh_, T * M::kHc, h_);
   qw4::hc_add(h_, y_, T, s_);
   hc_pre(mtp_l_, true, T, false);
-  qsa(mtp_l_, mtp_st_, mtp_pos_d_, T);
+  // A zero-draft batch still writes index keys and KV for later MTP probes.
+  if (batch && row < 0) draft_lanes = 0;
+  qsa(mtp_l_, mtp_st_, mtp_pos_d_, T, batch, draft_lanes);
+  if (draft_lanes == 0) return;
+  if (draft_lanes > 0) T = batch->r0[draft_lanes - 1] + batch->k[draft_lanes - 1];
   qw4::combine_rms_quant(h_, y_, lo_, M::kHcDownPad, T, mtp_l_.hc_ffn_norm, M::kEps, rinv_, xq_, xds_, s_);
   hc_pre(mtp_l_, false, T, true);
   next_norm_ = row >= 0 ? mtp_head_norm_ : nullptr;
   moe(mtp_l_, T);
   if (row < 0) return;
-  Q27_CUDA(cudaMemcpyAsync(mtp_hprev_, h_ + size_t(row) * kHD, kHD * 4, cudaMemcpyDeviceToDevice, s_));
+  if (!batch)
+    Q27_CUDA(cudaMemcpyAsync(mtp_hprev_, h_ + size_t(row) * kHD, kHD * 4, cudaMemcpyDeviceToDevice, s_));
   // the head mixer (rms_quant with the head norm: in moe's combine), the lm_head of the row, its top-1
   mm(mtp_head_down_, T, lo_);
   qw4::act_quant(lo_, M::kHcRank, T, xq_, xds_, s_);
   mm(mtp_head_up_, T, gate8_);
   qw4::mix_quant(h_, rinv_, mtp_head_norm_, gate8_, T, x_, xq_, xds_, s_);
   const LinearGg& head = vocab_lm_.out ? vocab_lm_ : lm_head_;
+  if (batch) {
+    // The MoE scratch is free. Compact only the final real row of each
+    // lane for the vocabulary projection and advance its private position.
+    const int n = draft_lanes > 0 ? draft_lanes : batch->n;
+    qw4::mtp_pick(mtp_meta_d_, n, batch->k[0], mtp_pos_d_, h_, xq_, xds_, mtp_hprev_, exq_, exds_, s_);
+    mm(head, exq_, exds_, n, logits_);
+    qw4::argmax_rows(logits_, n, head.out, top_i_, lin_ws_[0], s_);
+    if (vocab_lm_.out) qw4::map_ids(top_i_, n, vocab_ids_d_, s_);
+    return;
+  }
   mm(head, xq_ + size_t(row) * kD, xds_ + size_t(row) * kD / 32, 1, logits_);
   qw4::top1_logsoftmax(logits_, head.out, top_i_, top_l_, attn_ws_, s_);
   if (vocab_lm_.out) qw4::map_ids(top_i_, 1, vocab_ids_d_, s_);

@@ -323,9 +323,7 @@ int Qwen4Model::df_draft_lanes_body(int nd) {
     df_mm(L.down, df_act_, DF::kInter, R, df_y_);
     qw4::df_conv(df_y_, df_coef_, 1, L.mlp_base, R, df_x_, true, s_, B);
   }
-  for (int z = 0; z < n; z++)  // rows 1..7 of each block, packed
-    qw4::df_rms_rows(df_x_ + (size_t(z) * B + 1) * kD, kD, ND, kD, df_norm_, DF::kEps, df_hn_ + size_t(z) * ND * kD,
-                     s_);
+  qw4::df_rms_drafts(df_x_, B, n, ND, df_norm_, DF::kEps, df_hn_, s_);
   quant(df_hn_, kD, n * ND, kD);
   const LinearGg& head = vocab_lm_.out ? vocab_lm_ : lm_head_;
   mm(head, n * ND, logits_);

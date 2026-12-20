@@ -110,9 +110,11 @@ void ple_commit(const int32_t* ids, int n, const int32_t* prev, int32_t* prev_ou
                 const float* hist, float* hist_out, cudaStream_t s);
 // QWEN4_PLE_IO=ssd: hands the n row ids to the host through mapped pinned memory (host_rows, then n in req[1] and
 // the next sequence number of *seq in req[0]) and returns once the host has put the same number in done[0] (its
-// rows are then in the staging rows). No host node: on WSL2 one costs about 0.9 ms a step.
+// rows are then in the staging rows). With done=nullptr the caller must issue
+// ple_wait on the same stream before consuming the rows or submitting another request.
 void ple_exchange(const int32_t* rows, int n, int32_t* host_rows, unsigned* req, const unsigned* done,
                   unsigned* seq, cudaStream_t s);
+void ple_wait(const unsigned* done, const unsigned* seq, cudaStream_t s);
 
 // ---- GDN (key heads 16, value heads 32; the GGUF's value heads in tiled order: head j * 16 + g reads key head g)
 // conv[t][c] = silu(sum_i w[c][i] x[t + i - 3]) over [state (3) | qkv[t][c]] (qkv rows ld apart), then from it
@@ -237,8 +239,21 @@ void gather_q8_1(const int8_t* q, const float2* ds, const int32_t* map, int n, i
 void hc_combine_moe(float* h, const float* ey, const int32_t* slot, const float* w, const float* sh, const float* sg,
                     int sgld, const float* lo, int ld, int T, cudaStream_t s);
 
+// MTP: pack the kept rows into equal-width blocks. meta[z] = {rows, first cell, anchor, unused}.
+struct MtpLanes {
+  const float* h[kMaxLanes];
+  const int32_t* ids[kMaxLanes];
+};
+void mtp_pack(const MtpLanes& lanes, const int4* meta, int n, int width, int* pos, float* h, int32_t* ids,
+              cudaStream_t s);
+void mtp_pick(const int4* meta, int n, int width, int* pos, const float* h, const int8_t* q, const float2* ds,
+              float* next, int8_t* out, float2* scales, cudaStream_t s);
+void mtp_emit(const int4* meta, int n, int depth, int j, const int32_t* top, int32_t* drafts, int32_t* ids,
+              cudaStream_t s);
+
 // ---- DFlash 2 drafter (Qwen4DFlash2; rows [T][2048], T a multiple of the block of 8 for the convolutions)
 // rms_rows with one weight row (another order of the sums: the drafter's only; float4 rows when D is 1024 N <= 8192).
+void df_rms_drafts(const float* x, int B, int n, int nd, const float* w, float eps, float* out, cudaStream_t s);
 void df_rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, float eps, float* out, cudaStream_t s);
 // The 2-tap dynamic convolution: v[n] = c0 h[n] + c1 h[n - 1] (no second term on a block's first row), c_tap[d] =
 // base[side][tap][d] + coef[n][side][tap][d / 16]; out = v (acc: out += v). Blocks of blk rows (a batched step's
@@ -334,6 +349,7 @@ struct CommitPleLanes {
   int r0[kMaxLanes], m[kMaxLanes], pos_new[kMaxLanes];
   int* pos_d[kMaxLanes];
   int32_t* prev[kMaxLanes];
+  int32_t* mtp_tokens[kMaxLanes];
   float* hist[kMaxLanes];
 };
 struct CommitDfLanes {

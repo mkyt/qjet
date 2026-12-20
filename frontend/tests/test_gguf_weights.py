@@ -250,6 +250,21 @@ def test_qwen4_mtp_pinned(tmp_path, monkeypatch):
     assert paths.qwen4_drafts(other / "q4-Q4.gguf", "mtp") == str(other / "MTP" / "mtp-q4-Q8_0.gguf")
 
 
+def test_qwen4_builtin_mtp(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "HF_HUB", tmp_path / "hub")
+    gg = tmp_path / "weights" / "q4.gguf"
+    gg.parent.mkdir()
+    write_gguf(gg, QWEN4_KV, QWEN4_TENSORS)
+    assert paths.qwen4_spec_drafts(gg, "mtp:2") is None
+    write_gguf(gg, QWEN4_KV, {**QWEN4_TENSORS, "blk.40.nextn.eh_proj.weight": (8, (2048, 4096))})
+    assert paths.qwen4_spec_drafts(gg, "mtp:2") == str(gg)
+    for mode in ("none", "", "dflash:7"):
+        assert paths.qwen4_spec_drafts(gg, mode) is None
+    standalone = gg.parent / "mtp-q4-Q8_0.gguf"
+    write_gguf(standalone, {}, {})
+    assert paths.qwen4_spec_drafts(gg, "mtp:2") == str(standalone)
+
+
 def test_gguf_path(tmp_path, monkeypatch):
     hub = tmp_path / "hub"
     commit = "c" * 40
