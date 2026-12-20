@@ -23,7 +23,7 @@ if __name__ == "__main__":  # (the chosen profile's settings under the window's:
         print(json.dumps({"error": f"settings: {e}"}))
         sys.exit(0)
 
-from launch import Launch, env_settings, is_qwen4, set_engine_env  # noqa: E402
+from launch import Launch, env_settings, family, is_qwen4, set_engine_env  # noqa: E402
 from q27lib import env  # noqa: E402
 from qwen27b import paths  # noqa: E402
 from stats import HUB, Nvml  # noqa: E402
@@ -37,6 +37,17 @@ def has_draft(spec, weights=None):
         return (paths.snapshot(*paths.DRAFTS.get(spec, paths.DSPINE)) / "config.json").is_file()
     except FileNotFoundError:
         return False
+
+
+def start_settings(requested):
+    """The settings the plans start from: the variables', or the requested ones when they are another model's weights
+    (the tray app's window showing another profile than the one in qjet.toml: its weights count as downloaded, and as
+    the model the plans are for, only when the model is the requested one's)."""
+    start = env_settings()
+    weights = requested.get("weights")
+    if weights and family(weights) != family(start["weights"]):
+        start.update((k, v) for k, v in requested.items() if k in Launch.KEYS)
+    return start
 
 
 def main():
@@ -55,7 +66,7 @@ def main():
     if device is None:
         return {**state, "error": "the device's memory is unknown (no NVML)"}
     launch = Launch({"prefill_chunk": int(os.environ.get("PREFILL_CHUNK", 2048)), "engine_python": str(ROOT / "engine/python")},
-                    env_settings())
+                    start_settings(request.get("settings") or {}))
     changes = dict(request.get("settings") or {})
     missing = changes.pop("weights") if changes.get("weights") not in (None, *launch.weights_list()) else None
     try:
