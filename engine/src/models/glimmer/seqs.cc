@@ -313,10 +313,13 @@ int GlimmerModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, int
     cstats_.hits++;
     cstats_.cached_tokens += P;
   }
-  // The checkpoints of the prefill that follows.
+  // The checkpoints of the prefill that follows, rounded down to multiples of 64 as in the other models: the plan
+  // cuts the prompt's chunks there, and a chunk's rows run on other kernels at 64 rows or fewer (and at 16), so cuts
+  // at the exact positions the server asks for (some depend on earlier requests) would make a prompt's KV, and its
+  // output, depend on the cache's history; rounded, nearby positions cut at the same place.
   std::vector<int32_t> plan;
   for (int i = 0; i < nat; i++)
-    if (at[i] > cached && at[i] < n) plan.push_back(at[i]);
+    if (const int32_t p = at[i] / kPageTokens * kPageTokens; p > cached && p < n) plan.push_back(p);
   std::sort(plan.begin(), plan.end());
   plan.erase(std::unique(plan.begin(), plan.end()), plan.end());
   // (and the last few CHECKPOINT_INTERVAL multiples more than 64 tokens away from those and from both ends)

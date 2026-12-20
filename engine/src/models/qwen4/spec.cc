@@ -238,17 +238,21 @@ int Qwen4Model::ext_plan(int D) {
     return uint32_t(h ^ (h >> 29)) & kMask;
   };
   if (ext_tab_[0].empty())
-    for (auto& t : ext_tab_) t.assign(size_t(1) << kExtTabBits, -1);
-  if (int64_t(ext_indexed_) > L) ext_indexed_ = 0;  // (a shorter history: indexed again; stale entries fail the check)
+    for (auto& t : ext_tab_) t.assign(size_t(1) << kExtTabBits, 0);
+  if (int64_t(ext_indexed_) > L) ext_indexed_ = 0;  // (a shorter history: indexed again)
+  if (ext_indexed_ == 0 && ++ext_gen_ == 0)  // (a new generation for each indexing from the start; wrapped: clear once)
+    for (auto& t : ext_tab_) std::fill(t.begin(), t.end(), 0), ext_gen_ = 1;
+  const uint64_t gen = uint64_t(ext_gen_) << 32;
   for (int64_t i = int64_t(ext_indexed_); i < L; i++)
     for (int t = 0; t < 2; t++)
-      if (i + 1 >= kKeys[t]) ext_tab_[t][key(i, kKeys[t])] = int32_t(i);
+      if (i + 1 >= kKeys[t]) ext_tab_[t][key(i, kKeys[t])] = gen | uint64_t(uint32_t(i));
   ext_indexed_ = size_t(L);
   int64_t best = -1;
   int bm = 0;
   for (int t = 1; t >= 0 && bm < kExtStartMatch; t--) {
     if (L + 1 < kKeys[t]) continue;
-    const int64_t p = ext_tab_[t][key(L, kKeys[t])];
+    const uint64_t v = ext_tab_[t][key(L, kKeys[t])];
+    const int64_t p = (v >> 32) == ext_gen_ ? int64_t(uint32_t(v)) : -1;
     if (p < 0 || p >= L) continue;
     int m = 0;
     while (m < kExtMatchMax && p - m >= 0 && S(p - m) == S(L - m)) m++;

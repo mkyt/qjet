@@ -6,7 +6,8 @@ so a crash of the engine (a CUDA error) leaves the server up: it answers 503 and
 Scheduling: up to MAX_SEQS requests run at once (the rest wait in arrival order). They take turns on the
 GPU: the engine parks the running sequence's state in a device area and resumes another one (~0.5 ms,
 Model::seq_swap), so a turn is a prefill chunk or a few decode steps. Prefills go first (shortest rest
-first: a short warm turn of an agent is not stuck behind a long cold prompt), but each second of prefill
+first: a short warm turn of an agent is not stuck behind a long cold prompt; the rest counts PREFILL_AGING
+tokens shorter per second waited, so a stream of short turns does not starve a long prompt), but each second of prefill
 gives the decoding requests DECODE_SHARE seconds, so their output does not stop during a long prompt.
 Decoding requests take turns of SCHED_QUANTUM_MS, or with BATCH_DECODE (P6-10, speculative decoding) step
 together: one batched step drafts and verifies all of them (Model::spec_step_lanes; each gets the tokens
@@ -45,6 +46,7 @@ ADMIT_RECHECK = 0.05  # s between checks of a request kept waiting by the admiss
 RATE_WINDOW = 10.0    # s of decoding the measured tok/s per request averages over
 STATS_INTERVAL = 0.5  # s between stats snapshots (the stats UI) while requests run
 STATS_IDLE = 5.0      # s between them while idle
+PREFILL_AGING = 2000  # tokens a waiting prompt's rest counts as shorter per second it has waited (no starvation)
 
 
 def step_ms(n):
@@ -526,7 +528,8 @@ class Scheduler:
         if not prefills:
             self.credit = 0.0
         if prefills and (not decodes or self.credit <= 0):
-            return ("prefill", min(prefills, key=lambda s: (s.rest(), s.arrival)))
+            now = time.time()  # (shortest rest first, aged: a long prompt overtakes after about rest / PREFILL_AGING s)
+            return ("prefill", min(prefills, key=lambda s: (s.rest() - PREFILL_AGING * (now - s.arrival), s.arrival)))
         if self.batch and len(decodes) >= 2:
             return ("batch", decodes)
         if decodes:

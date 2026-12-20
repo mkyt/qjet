@@ -258,8 +258,11 @@ class GlimmerModel {
   static constexpr int kExtStartMatch = 8, kExtMinMatch = 3, kExtMatchMax = 16, kExtTabBits = 21, kExtFirst = 8;
   int ext_max_ = 16;
   int32_t ext_tok_[kSpecMax] = {};
-  std::vector<int32_t> ext_tab_[2];
+  // (an entry: the indexing's generation << 32 | the end; entries of an earlier generation, another sequence's or
+  // before a shorter history, count as empty, so a step's rows depend on the running sequence's ids alone)
+  std::vector<uint64_t> ext_tab_[2];
   size_t ext_indexed_ = 0;
+  uint32_t ext_gen_ = 0;
   uint64_t ext_owner_ = 0, next_uid_ = 0;
   int ext_plan(Seq& q, int D, int left);  // the step's continuation rows (ext_tok_) after D drafts
   static void ext_result(Seq& q, int D, int E, int m);

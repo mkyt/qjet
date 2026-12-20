@@ -647,8 +647,11 @@ class Qwen4Model {
   // again (wider rows cost more on the MoE: partial hits on 24 rows lost about 1.5% on JSON, where 8 rows gained)
   static constexpr int kExtFirst = 8;
   int ext_win_ = kExtFirst;
-  std::vector<int32_t> ext_tab_[2];   // [2^kExtTabBits]: the 3- and 8-token keys' latest end in hist_ (-1: none)
+  // [2^kExtTabBits]: the 3- and 8-token keys' latest end in hist_, as ext_gen_ << 32 | end (an earlier generation's
+  // entry, from another sequence or a longer history, counts as none: a step's rows depend on hist_ alone)
+  std::vector<uint64_t> ext_tab_[2];
   size_t ext_indexed_ = 0;            // hist_[0..ext_indexed_) indexed
+  uint32_t ext_gen_ = 0;              // the indexing's generation (0: none yet)
   int ext_plan(int D);                // the next step's rows (ext_tok_) for D drafts
   void ext_result(int D, int E, int m);
   void ext_reset() {
