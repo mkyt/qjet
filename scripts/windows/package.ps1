@@ -1,5 +1,5 @@
 <#
-Builds the Windows package dist\qjet-<version>-windows-x64.zip: q27.dll and qwen4.dll, the embeddable Python (python.org) with the
+Builds the Windows package dist\qjet-<version>-windows-x64.zip: q27.dll, qwen4.dll and glimmer.dll, the embeddable Python (python.org) with the
 server's packages, the server, the tray app (windows\tray), start.cmd and update.cmd (scripts\windows). Like the serving image, it holds no compiler,
 CUDA toolkit or PyTorch: the GPU driver is the only requirement. The version in the zip's name is that of
 `git describe --tags --match v*` (v0.3.0 on a tag, v0.3.0-3-g6767c0c after it) unless -Version gives one; the folder
@@ -27,10 +27,11 @@ $dst = Join-Path $Out $name
 $ver = $PythonVersion.Split(".")
 $tag = $ver[0] + $ver[1]
 
-# The engines, where q27lib looks for them (engine\build\q27.dll: Qwen3.8-27B, qwen4.dll: Qwen4-35B-A3B)
+# The engines, where q27lib looks for them (engine\build\q27.dll: Qwen3.8-27B, qwen4.dll: Qwen4-35B-A3B, glimmer.dll:
+# Muse Glimmer 1.5 30B)
 cmake -S engine -B engine\build -G Ninja -DCMAKE_BUILD_TYPE=Release
 if ($LASTEXITCODE) { throw "cmake configure failed" }
-cmake --build engine\build --target q27 qwen4
+cmake --build engine\build --target q27 qwen4 glimmer
 if ($LASTEXITCODE) { throw "cmake build failed" }
 
 # The tray app
@@ -66,7 +67,7 @@ Remove-Item -Recurse -Force (Join-Path $app "frontend\tests")
 New-Item -ItemType Directory -Force "$app\reference\qwen27b", "$app\scripts", "$app\engine\build" | Out-Null
 foreach ($f in "__init__.py", "paths.py", "ggufmeta.py", "image_tokens.py") { Copy-Item "reference\qwen27b\$f" "$app\reference\qwen27b\" }
 Copy-Item scripts\download_weights.py, scripts\windows\start_package.py, scripts\windows\update.ps1 "$app\scripts\"
-Copy-Item engine\build\q27.dll, engine\build\qwen4.dll "$app\engine\build\"
+Copy-Item engine\build\q27.dll, engine\build\qwen4.dll, engine\build\glimmer.dll "$app\engine\build\"
 Copy-Item scripts\windows\package.toml $app  # (the package's defaults, under qjet.toml: frontend/config.py)
 Set-Content -Encoding ascii -NoNewline -Path (Join-Path $app "VERSION") -Value $Version  # (update.ps1 compares it with the release)
 Get-ChildItem -Recurse -Directory -Filter __pycache__ $app | Remove-Item -Recurse -Force

@@ -20,6 +20,7 @@ Contents:
 12. [API server](#12-api-server)
 13. [Correctness](#13-correctness)
 14. [Qwen4-35B-A3B](#14-qwen4-35b-a3b)
+15. [Muse Glimmer 1.5 30B](#15-muse-glimmer-15-30b)
 
 ## 1. Goals
 
@@ -399,7 +400,8 @@ parking area (about 1 ms).
   are bit-identical to running it alone (`scripts/batch_test.py check`), and the kernels of a single request are
   unchanged down to the SASS.
 - **Prefill and decode interleave by time**: prefills go first, shortest remaining first (so an agent's short warm
-  turn is not stuck behind a long cold prompt), one chunk at a time, and every second of prefill gives the decoding
+  turn is not stuck behind a long cold prompt; a prompt's rest counts 2,000 tokens shorter per second it has
+  waited, so a steady stream of short turns cannot starve a long prompt), one chunk at a time, and every second of prefill gives the decoding
   requests `DECODE_SHARE` (0.5) seconds.
 - **Admission** (P7-14): a waiting request starts only if fewer than `target_seqs` requests run (settable through
   `/admin/concurrency`), the KV pool has room for every running prompt plus `KV_RESERVE_TOKENS` (4,096) of output
@@ -655,3 +657,61 @@ GGUF (next-token distributions of a prefill and of decoding: KL 0.053 and 0.034 
 llama.cpp's own prefill and decode differ by 0.027) and each part with a reference written from the model's
 definition. The bit-for-bit invariants of [§13](#13-correctness) (speculative and plain decoding, a request in a
 batch and alone, parking) are tested by `scripts/qwen4_test.py`.
+
+## 15. Muse Glimmer 1.5 30B
+
+`engine/src/models/glimmer/` (`libglimmer.so`) runs meta-models' NVFP4 checkpoint of Muse Glimmer 1.5 30B. It shares
+the server, the scheduler, the memory planner, the NVFP4 kernels, sampling, the grammar masks and video decoding with
+Qwen3.8-27B, and builds Qwen3.8-27B's DFlash 2 drafter again with this model's dimensions; the forward pass, the KV
+layout, the prefix cache and the vision tower are its own.
+
+**The model.** Hidden size 6656, 52 layers: three with sliding-window attention (2,048 tokens, RoPE) and one with
+attention over the whole context (no position encoding), thirteen times. Attention has 32 query and 2 KV heads of
+128, normalized queries and keys without weights, and a sigmoid gate on its output; the norms sandwich attention and
+the MLP (SwiGLU, 19,968); the logits are scaled by 1/sqrt(26) and soft-capped at 20. Its native context is 1,048,576
+tokens.
+
+**Where it lives.**
+
+| Part | Format | Where |
+| --- | --- | --- |
+| MLP | NVFP4 weights and activations (W4A4: activations quantized with the checkpoint's static scales), FP4 tensor cores | 15.7 GB of VRAM with the rest of the language model |
+| Attention projections, embedding, LM head | NVFP4 weights, BF16 activations (W4A16): a GEMV on tensor cores for decode and verify rows, widened to BF16 for prefill GEMMs | |
+| KV cache, the 13 global layers | `KV_DTYPE` (FP8 by default): 6.5 KiB per token | the paged pool the prefix cache shares: 1.59M tokens with 8 requests and the drafter |
+| KV cache, the 39 sliding layers | BF16, a request's last 2,048 tokens only | a separate pool of pages; pages that leave the window go back |
+| Drafter | DFlash 2 (meta-models' `-assistant`), 5 layers, NVFP4 W4A16 | 1.8 GB of VRAM |
+| Vision tower | MXFP8 and NVFP4 matrices (1.6 GB), widened to BF16 a layer at a time | pinned host memory (`VISION=host`), copied a layer ahead |
+
+So the whole native context fits on the card: per token only the global layers keep KV, and the sliding layers'
+cost does not grow with the context.
+
+**Steps.** Each speculative step drafts 15 tokens in one pass over the drafter's context (the target's layers 1, 13,
+25, 37 and 49 over the last 2,048 positions) and verifies them in one forward of 16 rows; on text that repeats the
+prompt (a file being rewritten) a lookup in the request's own tokens extends the verify by up to 16 rows
+(`GLIMMER_SPEC_EXTEND`). Every row's token is drawn with its position's key, so the output is that of plain decoding,
+greedy or sampled. Up to eight requests run batched steps, each request's rows computed as in a step of its own.
+Prefill attention runs on tensor cores; with the FP8 KV cache it reads the keys and values in FP8 and multiplies in
+FP8 (`GLIMMER_ATTN_FP8`).
+
+**Prefix cache.** A checkpoint keeps the global layers' KV pages in the pool by reference and copies the sliding
+window (80 MiB) and the drafter's context (40 MiB) to pinned host memory (`STATE_HOST_CACHE`). Parking a request
+moves the same state. As in the other models, checkpoint positions are rounded down to multiples of 64: they cut the
+prompt's chunks, and chunks of 64 rows or fewer run on the decode GEMMs, so exact positions (some depend on what the
+server saw before) would make a prompt's output depend on the cache's history.
+
+**Images and video.** The vision tower (50 layers of width 1,536: window attention over 32 x 32 patches, every
+fourth layer over the whole image; 2D rotary positions, a 32 x 32 position table resampled to the grid) runs per layer
+with its matrices widened to BF16 in a scratch buffer; each block's output is rounded to BF16 as transformers'
+modules give it, but the residual stream stays in FP32. A 2 x 2 fold, a two-layer adapter, the projection to 6,656 and an RMSNorm without weights give the
+language model's rows. Images are resized as the checkpoint's processor does (at most 4,096 tokens of 28 x 28 pixels,
+Lanczos); a video's pairs of frames (2 per second) go through the tower as temporal patches, its output averaged over
+2 x 2 patches before the fold, at most 256 tokens per pair, each pair after its time as text.
+
+**Correctness.** The engine is compared with SGLang's Muse Glimmer branch on the same checkpoint, at the level of
+next-token distributions (KL 0.0367 over 23,040 prefill positions with the FP8 KV cache, where a PyTorch reference of
+the model differs from SGLang by 0.031) and of whole answers with images and videos (the same prompts to the token,
+the same greedy text up to near-ties). The vision tower is checked against a PyTorch reference in FP32
+(`reference/glimmer/vision.py`): it is closer to it than transformers' BF16 modules are. `scripts/glimmer_test.py` tests the bit-for-bit
+invariants: speculative steps (with and without the lookup extension) and plain decoding, a parked or checkpointed
+request and one that ran through, nearby checkpoint plans, and batched lanes and each request alone.
+

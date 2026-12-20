@@ -749,7 +749,7 @@ Images (`VISION=host` by default): the server resizes them as the checkpoint's p
 the image's aspect ratio with at most 4,096 tokens, Lanczos) and expands the template's `<|patch|>` to
 `<|image_start|>`, a token per 28 x 28 pixels and `<|image_end|>` (as transformers' and vLLM's processors). The vision
 tower (50 layers, window attention with a full-attention layer every fourth) runs its MXFP8 / NVFP4 matrices widened
-to BF16 per layer, the residual stream in BF16: a 1036x1036 image (1,369 tokens) takes 175 ms, 616x392 (308) 40 ms.
+to BF16 per layer, the residual stream in FP32: a 1036x1036 image (1,369 tokens) takes 175 ms, 616x392 (308) 40 ms.
 Its embeddings are closer to an FP32 run of the tower than transformers' BF16 modules are (relative error 0.13 against
 0.16), and with the same prompt the answers match SGLang's up to near-ties (log-probabilities within 0.05 on average).
 `scripts/vision_quality.py`: 69 of 70.

@@ -421,7 +421,9 @@ def main():
     ap.add_argument("--gen", type=int, default=1024)
     ap.add_argument("--label", default="")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--container", default=CONTAINER, help="the server's container (its memory and log)")
     args = ap.parse_args()
+    globals()["CONTAINER"] = args.container
     res = Soak(args).run() if args.mode == "soak" else longbatch(args)
     res["timestamp"] = datetime.now().isoformat(timespec="seconds")
     out = args.out or ROOT / "bench" / "results" / \
