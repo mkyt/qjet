@@ -429,7 +429,7 @@ The same engine and server also run on Windows itself, without WSL2 or Docker, a
 is bit-identical to Linux on the golden set. The package, `qjet-<version>-windows-x64.zip` (60 MB,
 attached to the [releases](https://github.com/mkyt/qjet/releases);
 `scripts/windows/package.ps1` builds it from a checkout), holds the engine libraries `q27.dll` (Qwen3.8-27B) and
-`qwen4.dll` (Qwen4-35B-A3B) and `glimmer.dll` (Muse Glimmer 1.5 30B; from the release after v0.12.1), the embeddable Python from python.org with the server's packages, and
+`qwen4.dll` (Qwen4-35B-A3B) and `glimmer.dll` (Muse Glimmer 1.5 30B; from v0.13.0), the embeddable Python from python.org with the server's packages, and
 the tray app `qjet-tray.exe`, `start.cmd` and `update.cmd`. It needs no VC++ redistributable, CUDA toolkit or administrator rights.
 
 Unzip it anywhere and run `qjet-tray.exe`: an icon appears in the notification area, its color and tooltip show
@@ -439,7 +439,7 @@ server then takes no VRAM until the first request and frees it after 30 minutes 
 ([docs/configuration.md](docs/configuration.md#tray-app)). The program is not signed, so Windows may warn about it at the
 first start. To check the download, compare the zip's SHA-256 with the release's, or check its signed
 build provenance with the [GitHub CLI](https://cli.github.com/): `gh attestation verify
-qjet-v0.12.1-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
+qjet-v0.13.0-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
 `app\engine\build\q27.dll`, `qwen4.dll` and `glimmer.dll` in it).
 
 Or run `start.cmd`, which keeps the server in a console window and loads the engine at once. The first start downloads

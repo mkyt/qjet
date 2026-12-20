@@ -17,6 +17,7 @@ development:
 | 6 | Serving: API server, scheduler, several requests at once |
 | 7 | Eight concurrent requests |
 | Q | Weights with more NVFP4 layers (`gdnfp4`) |
+| U | Muse Glimmer 1.5 30B |
 
 Unless noted, numbers are at a 400 W power limit with the configuration of the time; [benchmarks.md](benchmarks.md)
 has the current ones. "Bit-identical" means the outputs were compared bit for bit, not within a tolerance.
@@ -24,7 +25,7 @@ has the current ones. "Bit-identical" means the outputs were compared bit for bi
 Contents: [Foundations](#foundations) · [Quality gates](#quality-gates) · [Decode](#decode) · [Speculative decoding](#speculative-decoding) ·
 [Prefix cache and KV pages](#prefix-cache-and-kv-pages) · [KV cache precision](#kv-cache-precision) ·
 [Prefill](#prefill) · [Vision](#vision) · [Weights](#weights) · [Serving and concurrency](#serving-and-concurrency) ·
-[Not done](#not-done)
+[Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) · [Not done](#not-done)
 
 ## Foundations
 
@@ -656,6 +657,49 @@ gate without an explicit decision, recorded below with its numbers.
   there, and its events have the strings again. A stop string matches both forms. With it the same runs keep their
   reasoning, code and logs as text, and the model's real calls still parse. `/v1/completions` returns the text as
   it was.
+
+## Muse Glimmer 1.5 30B
+
+[architecture.md §15](architecture.md#15-muse-glimmer-15-30b) describes the result.
+
+- **PU-4: a PyTorch reference and SGLang as the external yardstick.** `reference/glimmer/` widens the NVFP4 weights
+  to BF16 a layer at a time; `golden.py --model glimmer` records its logits on the golden prompts. SGLang's Muse
+  Glimmer branch on the same checkpoint differs from the reference by KL 0.031, which sets the floor the engine is
+  judged against (W4A4 logits move with the order of the arithmetic).
+- **PU-5: its own library with the other models' C API.** `models/glimmer/` builds `libglimmer` with the same
+  sequence, speculative-step and lane calls as Qwen4-35B-A3B, so the server's worker runs it unchanged; the
+  frontend picks the library from the checkpoint's `model_type`.
+- **PU-7: the forward pass.** Against SGLang: KL 0.032, top-1 91.7% (floor 0.031 / 91.5%). The MLP's activations are
+  rounded to BF16 before they are quantized to NVFP4, as the checkpoint's runtime does; without it the first layer
+  already differs by 1.6%.
+- **PU-9: the server.** The chat format's messages are parsed per recipient (reasoning, answer, tool calls), grammar
+  masks apply to the answer's body only, and thinking off adds an empty reasoning message after the generation
+  prompt (the template has no switch).
+- **PU-14: decode on split-K attention and tensor-core GEMVs.** The prefill attention kernel gave one decode row two
+  blocks a layer (70 to 92% of a step's GPU time at 1K to 16K): splitting each row's keys into parts set by the row's
+  position alone took one-row decode from 25.6 to 76.7 tokens/s at 1K and 2.4 to 67.5 at 60K, with the same result
+  alone, in a verify or in a batch. The W4A16 GEMV on CUDA cores was instruction-bound from the second row; on tensor
+  cores (weights widened to BF16, which is exact for e2m1 x e4m3) a 16-row verify went from 32.1 to 17.5 ms. CUDA
+  graphs did not help then (the steps were GPU-bound); see PU-22.
+- **PU-17: the vision tower in host memory by default.** Its 1.6 GB of MXFP8 and NVFP4 matrices are widened to BF16
+  a layer at a time, copied a layer ahead from pinned memory (`VISION=host`): the same encode time as in VRAM
+  (175 ms for a 1036 x 1036 image), and the VRAM goes to the KV cache.
+- **PU-22: best-first verify trees for one request (`GLIMMER_SPEC_TREE`, 16 nodes) and CUDA graphs for its steps.**
+  The tree is grown from the drafter's top-k candidates, each node scored by its path's probability; every row takes
+  its depth's rotary position and key, so the output is bit-identical to chains and to plain decoding. 1.21 times
+  the speed of chains in-process, graphs +7.4%. Trees of 20 to 32 nodes accepted more but cost 1.4 to 2.7 ms a step
+  (0.93 to 0.96 times); a drafter with BF16 activations accepted 0 to 5% more and cost 0.6 ms a step.
+- **PU-23: decode attention on tensor cores (`GLIMMER_DEC_TC`) and fused post norms (`GLIMMER_FUSE_NORM`).** With
+  256 query rows per KV head in a tree step the CUDA-core kernel was compute-bound. A 16-node tree step: 16.2 to
+  14.8 ms at a short context, 32.2 to 17.3 ms at 64K; the KL of the decode tail and the acceptance stayed the same,
+  and tree, chain and plain decoding stay bit-identical. Not kept: PDL for these kernels, cluster GEMVs and a
+  64K-token draft vocabulary (JSON acceptance -27%).
+- **PU-25: W4A4 attention projections in prefill (`GLIMMER_PREFILL_W4A4`, `GLIMMER_PREFILL_X2`).** Prefill is
+  power-bound at 400 W, and the BF16 projection GEMMs were 40% of a chunk. With activations quantized per row the
+  KL to SGLang went from 0.0373 to 0.0538, nearly all from the o projection; a second NVFP4 term for its activations
+  gives 0.0445 (both projections in two terms: 0.0371, 13% slower). With the GLU fused into the gate | up GEMM's
+  epilogue, FP8 MMAs for the sliding layers' prefill attention and the drafter's context limited to its window, a
+  10K prompt goes from 8,000 to 12,600 tokens/s in-process. Decode, verify and batched rows stay W4A16.
 
 ## Not done
 
