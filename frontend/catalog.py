@@ -126,7 +126,12 @@ def schema_json(family=None):
     for s in config.SCHEMA:
         if family and not applies(s.key, family):
             continue
-        rows.append({"key": s.key, "env": s.env, "kind": s.kind, "choices": list(s.choices) if s.choices else None,
+        choices = list(s.choices) if s.choices else None
+        if family and s.key == "model.spec":  # (DSpine: Qwen3.8-27B's only)
+            choices = [c for c in choices if c in models().get(family, {}).get("specs", choices)]
+        if family and s.key == "model.drafter" and models().get(family, {}).get("drafters"):
+            choices = list(models()[family]["drafters"])  # (Qwen4-35B-A3B: DFlash 2 or MTP; another depth shows as itself)
+        rows.append({"key": s.key, "env": s.env, "kind": s.kind, "choices": choices,
                      "lo": s.lo, "hi": s.hi, "apply": s.apply, "family": s.family, "global": config.is_global(s),
                      "default": s.default_for(family) if family else s.default, "doc": s.doc, **setting_ui(s.key)})
     return rows

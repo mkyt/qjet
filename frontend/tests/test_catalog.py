@@ -48,3 +48,7 @@ def test_schema_json_for_a_model():
     assert rows["engine.max_seqs"]["default"] == 4 and rows["engine.max_seqs"]["level"] == "basic"
     rows = {r["key"]: r for r in catalog.schema_json("qwen3_5")}
     assert "engine.kv_ram_gib" not in rows and rows["engine.act_a4x2"]["group"] == "quality"
+    assert rows["model.spec"]["choices"] == ["dspine", "dflash2", "none"]
+    for fam in ("qwen4_moe", "muse_glimmer"):  # (DSpine is a drafter of Qwen3.8-27B only)
+        assert {r["key"]: r for r in catalog.schema_json(fam)}["model.spec"]["choices"] == ["dflash2", "none"]
+    assert {r["key"]: r for r in catalog.schema_json("qwen4_moe")}["model.drafter"]["choices"] == ["dflash:7", "mtp:3", "none"]

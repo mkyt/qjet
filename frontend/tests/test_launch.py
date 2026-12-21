@@ -268,3 +268,15 @@ def test_image_tokens_default(monkeypatch, tmp_path):
         env["VIDEO_MAX_FRAMES"] = bad
         with pytest.raises(ValueError):
             launch.set_engine_env(tmp_path)
+
+
+def test_dspine_is_qwen38_27bs_only(monkeypatch):
+    # Qwen4-35B-A3B and Muse Glimmer offer their own drafter or none; a dspine written before runs their drafter.
+    settings = {"weights": "w", "kv_dtype": "fp8", "spec": "dspine", "vision": "host", "max_seqs": 4, "max_tokens": 32768,
+                "vram_budget_gib": None, "act_a4x2": "off"}
+    monkeypatch.setattr(launch.Launch, "weights_list", lambda self: ["w"])
+    for model, want in (("qwen3_5", "dspine"), ("qwen4_moe", "dflash2"), ("muse_glimmer", "dflash2")):
+        lc = launch.Launch.__new__(launch.Launch)
+        lc.model, lc.tokenizer = model, None
+        assert lc.validate({}, base=settings)["spec"] == want
+        assert ("dspine" in launch.spec_choices(model)) == (model == "qwen3_5")

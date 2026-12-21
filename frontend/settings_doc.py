@@ -63,7 +63,9 @@ DETAILS = {
         "directory inside the container. From Python: `qwen27b.weights.engine_target(...)`; scripts take `--weights`"),
     "model.spec": (
         "`dspine` (speculative decoding with the DSpine draft, `tencent/Qwen3.8-27B-DSpine-b16`: blocks of up to 16, "
-        "adaptive width), `dflash2` (the DFlash2 draft, blocks of 8) or `none`. Unset with only DFlash2 downloaded "
+        "adaptive width; Qwen3.8-27B only), `dflash2` (the DFlash2 draft, blocks of 8; Qwen4-35B-A3B: the drafter "
+        "`drafter` names, Muse Glimmer: its DFlash 2 drafter) or `none`. A `dspine` of a Qwen4-35B-A3B or Muse Glimmer "
+        "profile counts as `dflash2`. Unset with only DFlash2 downloaded "
         "(a checkout from before DSpine became the default), the server uses DFlash2 and logs a warning; "
         "`scripts/download-weights.sh` gets DSpine"),
     "model.drafter": (

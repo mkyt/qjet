@@ -8,9 +8,9 @@ import * as api from "../api.js";
 import {pill, banner, loading, option, details, hardware, needs, estimate, progress, settingGroups} from "../components.js";
 import {gb} from "../format.js";
 import {defaultCheckpoint, requiresMet} from "../logic.js";
-import {model, weights, pending, chooseFamily, loadModels, setValue, startDownload, job} from "../actions.js";
+import {model, pending, chooseFamily, loadModels, setValue, startDownload, job} from "../actions.js";
 import {wantBlock} from "./want.js";
-import {others} from "./others.js";
+import {others, current} from "./others.js";
 import {ready, enterReady} from "./ready.js";
 
 const STEPS = ["Where to keep models", "Model", "Download", "Ready"];
@@ -78,7 +78,7 @@ function stepModel() {
     <p class="muted small">You can add others later from <b>Models</b>, without stopping this one.</p>
     <div class="cards">${S.models.models.map(card)}</div>
     ${m ? html`
-      <div class="row chosen"><b>${m.name}</b> · <span class="mono small">${weights()}</span> ${needs(S.files, S.rate)}</div>
+      <div class="row chosen"><b>${m.name}</b> ${needs(S.files, S.rate)}</div>${current(m)}
       ${details(S.ui.customOpen, open => { S.ui.customOpen = open; }, "Customize", "context, requests, images, and this model's settings", html`
         ${wantBlock(m)}${estimate(S.plan)}
         ${details(S.ui.modelSettingsOpen, open => { S.ui.modelSettingsOpen = open; }, `${m.name} settings`, null, modelSettings())}

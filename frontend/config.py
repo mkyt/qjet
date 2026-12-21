@@ -191,8 +191,8 @@ SCHEMA = [
       "nvidia, quasar), ORG/NAME[@REVISION] of a checkpoint, a GGUF as llama.cpp names it (ORG/NAME[@REVISION]:QUANT "
       "or a .gguf file), or a model directory"),
     S("model.spec", "SPEC", "choice", {"qwen3_5": None, QWEN4: "dflash2", GLIMMER: None}, "engine", "Speculative "
-      "decoding: dspine, dflash2 or none (Qwen4-35B-A3B: on, with the drafter of model.drafter, or none; Muse Glimmer: "
-      "on, with its DFlash 2 drafter, or none)",
+      "decoding: dspine, dflash2 or none (DSpine is Qwen3.8-27B's only; Qwen4-35B-A3B: dflash2, on with the drafter of "
+      "model.drafter, or none; Muse Glimmer: dflash2, on with its DFlash 2 drafter, or none; dspine there means dflash2)",
       choices=("dspine", "dflash2", "none"), auto="dspine (dflash2 when only DFlash2 is downloaded); Muse Glimmer: "
       "dflash2 when its drafter is downloaded, else none"),
     S("model.drafter", "QWEN4_SPEC", "str", None, "engine", "Qwen4-35B-A3B: the drafter, loaded alone: dflash:D (D 1..7) "
@@ -666,7 +666,7 @@ def write_settings(path, request):
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("# QJet's settings (docs/configuration.md). The configurator writes the values it changes.\n",
-                        encoding="utf-8")
+                        encoding="utf-8", newline="")
     cfg = Config(environ={}, path=path)  # (the files only: the environment does not choose what is written)
     if values and profile:
         if profile not in cfg.users:
@@ -802,7 +802,7 @@ def write_checked(path, text, check):
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
+    tmp.write_text(text, encoding="utf-8", newline="")  # (as read: Windows' text mode would make a CRLF "\r\r\n")
     try:
         check(tmp)
     except ConfigError:

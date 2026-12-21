@@ -13,14 +13,34 @@ import {setValue, weights} from "../actions.js";
 
 const checks = {};  // weights -> /api/check, or {loading}
 
+// (the chosen row: an accent bar and "Selected"; a green row elsewhere means "in this folder")
 function row(name, meta, action, chosen, more) {
-  return html`<div class="ck ${chosen ? "have" : ""}"><div><div class="nm">${name}</div><div class="meta">${meta}</div>${more || nothing}</div>
+  return html`<div class="ck ${chosen ? "on" : ""}"><div><div class="nm">${name}</div><div class="meta">${meta}</div>${more || nothing}</div>
     <div class="act">${action}</div></div>`;
 }
 
 function choose(w) {
-  const chosen = w === weights();
-  return html`<button class="btn" ?disabled=${chosen} @click=${() => setValue("model.weights", w)}>${chosen ? "Chosen" : "Choose"}</button>`;
+  return w === weights() ? html`<span class="selected">✓ Selected</span>`
+    : html`<button class="btn" @click=${() => setValue("model.weights", w)}>Choose</button>`;
+}
+
+// The checkpoint the settings use, always in sight: its name, what is known of it, and whether it changed here.
+export function current(m) {
+  const w = weights();
+  const known = m.checkpoints.find(c => c.weights === w);
+  const local = (m.others || []).find(o => o.weights === w);
+  const name = known?.label || local?.label || w;
+  const changed = !S.st?.first_run && S.settings?.values && S.values["model.weights"] != null
+    && S.values["model.weights"] !== S.settings.values["model.weights"];  // (Settings only: the first run saves everything)
+  const facts = known ? html`${known.measured ? pill("ok", "measured") : pill("info", "not measured")}
+      ${known.present ? pill("ok", "in this folder") : known.size_gb ? html`<span>${known.size_gb} GB to download</span>` : nothing}
+      ${known.quality ? html`<span>${known.quality}</span>` : nothing}`
+    : local ? pill("ok", "in this folder") : pill("info", "not in the list known to the engine");
+  return html`<div class="current"><div><div class="small muted">Checkpoint</div>
+      <div class="nm">${name}${known && known === defaultCheckpoint(m) ? html` <span class="muted">(default)</span>` : nothing}</div>
+      <div class="meta">${facts}${changed ? pill("warn", "changed here: Apply to use it") : nothing}</div>
+      ${name !== w ? html`<div class="mono small muted">${w}</div>` : nothing}</div>
+    <button class="btn" @click=${() => { S.ui.othersOpen = !S.ui.othersOpen; update(); }}>${S.ui.othersOpen ? "Hide others" : "Change"}</button></div>`;
 }
 
 async function check(w, allQuants = false) {

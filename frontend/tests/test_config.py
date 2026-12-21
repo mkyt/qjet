@@ -327,3 +327,26 @@ def test_a_variable_over_the_file_is_noted(tmp_path):
 def test_the_image_pins_the_address_inside_the_container():
     text = (ROOT / "Dockerfile").read_text()
     assert "HOST=0.0.0.0" in text and "PORT=8000" in text and "HF_HOME=/hf" in text
+
+
+def test_writing_on_windows_keeps_the_files_readable(tmp_path, monkeypatch):
+    # Windows' text mode writes "\n" as "\r\n": the first run's header came back as "\r\n" and the next write made it
+    # "\r\r\n" (qjet.toml.tmp: Found invalid character '\r'). The files are written as read, without translation.
+    write_text = pathlib.Path.write_text
+
+    def windows(self, data, encoding=None, errors=None, newline=None):
+        if newline is None:
+            data = data.replace("\n", "\r\n")
+        return write_text(self, data, encoding=encoding, errors=errors, newline="")
+
+    monkeypatch.setattr(pathlib.Path, "write_text", windows)
+    path = tmp_path / "qjet.toml"
+    config.write_settings(path, {"profile": "qwen4-35b", "server": {"port": 8011}})
+    # (a value removed that is not there: the text is written back as read, the first run's API key)
+    config.write_settings(path, {"server": {"idle_unload_s": 60, "api_key": None}})
+    assert b"\r" not in path.read_bytes()
+    # A file saved with CRLF (Notepad) stays readable through a change.
+    path.write_bytes(path.read_bytes().replace(b"\n", b"\r\n"))
+    config.write_settings(path, {"server": {"port": 8012}})
+    assert b"\r\r" not in path.read_bytes()
+    assert config.Config(environ={}, path=path).resolve().values["server.port"] == 8012

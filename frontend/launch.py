@@ -139,6 +139,12 @@ def default_max_tokens(weights):
     return QWEN4_MAX_CONTEXT if is_glimmer(weights) else MAX_CONTEXT
 
 
+def spec_choices(model):
+    """The SPEC values of a model family: DSpine is a drafter of Qwen3.8-27B only (Qwen4-35B-A3B and Muse Glimmer:
+    their own drafter, dflash2, or none)."""
+    return CHOICES["spec"] if model in (None, "qwen3_5") else ("dflash2", "none")
+
+
 def default_spec_of(weights):
     """SPEC when unset for weights: Qwen4-35B-A3B dflash2, Muse Glimmer dflash2 when its drafter is downloaded (else
     none), else default_spec()."""
@@ -271,7 +277,10 @@ class Launch:
             why = self.weights_choices()[s["weights"]]
             if why and ("tokenizer" in why or "another model" in why):
                 raise ValueError(f"weights: {why}")
-        for k, values in CHOICES.items():
+        model = getattr(self, "model", None)
+        if s["spec"] == "dspine" and "dspine" not in spec_choices(model):
+            s["spec"] = "dflash2"  # (a file from before DSpine was Qwen3.8-27B's only: these models ran their drafter)
+        for k, values in dict(CHOICES, spec=spec_choices(model)).items():
             if s[k] not in values:
                 raise ValueError(f"{k}: one of {', '.join(values)}")
         top = QWEN4_MAX_CONTEXT if getattr(self, "model", None) in ("qwen4_moe", "muse_glimmer") else MAX_CONTEXT
@@ -366,7 +375,7 @@ class Launch:
 
     def plans(self, s, device):
         """The plan of settings s and, for each setting, the plans with one value changed (the page's choices)."""
-        variants = {"weights": self.weights_list(), **CHOICES, **VARIANTS}
+        variants = {"weights": self.weights_list(), **CHOICES, "spec": spec_choices(self.model), **VARIANTS}
         if self.model in ("qwen4_moe", "muse_glimmer"):
             variants["max_tokens"] = VARIANTS["max_tokens"] + (524288, QWEN4_MAX_CONTEXT)
         listed = [s]
