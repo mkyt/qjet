@@ -12,6 +12,14 @@ kv_dtypes = ["nvfp4", "fp8k_nvfp4v", "fp8", "bf16"]
 specs = ["dspine", "dflash2", "none"]
 host_ram = false                       # no KV or weights in host RAM (besides the prefix cache and the vision tower)
 quality_mode = true                    # engine.act_a4x2
+# The tokenizer and chat templates a checkpoint is compared with (download_weights.py --check): digests of
+# qwen27b/ggufmeta.py's vocabulary_digest and template_digest.
+vocabulary = "ba662deb2fb7e41c"
+added_tokens = "79b5241ba45633e3"
+
+[templates]                            # chat templates by digest
+c3cf9e34abf4f9e3 = "Qwen's original"
+12827f24b742ea4e = "unsloth's GGUF (measured)"
 
 [files]                                # what else a choice downloads (GB)
 dspine = 4.1

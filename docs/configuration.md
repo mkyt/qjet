@@ -229,8 +229,10 @@ is not read). What a change takes depends on the setting (the "Applies" column o
   that the same change needs waits with it. At its start, the server takes the last settings that applied
   (`state/last-good/`) when the weights of the files are missing, and the files' settings wait the same way; with no
   such copy it stops and names the weights.
-- A variable of the environment wins over the file (`.env` with Docker): a change of the file is then not applied, and
-  `GET /admin/config` says which variable wins.
+- A variable of the environment wins over the file (`.env` with Docker): a change of the file is then not applied. The
+  server's log says so when the file changes, `GET /admin/config` and `qjet.state.json` (`settings.env`,
+  `settings.shadowed`) say which variables win, and the configurator marks those settings ("fixed by MAX_SEQS") and
+  warns before **Apply** saves a change that would do nothing.
 - `state/` next to `qjet.toml` holds `qjet.state.json` (the server's state, the applied settings and any error, for
   the tray app and the configurator) and `last-good/`, a copy of the settings that last applied.
 
@@ -698,8 +700,10 @@ WEIGHTS=unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL docker compose up -d serve
 The download takes the two files of the quantization (the second holds the n-gram table), the repository's
 `mmproj-BF16.gguf` (the vision tower; not with `VISION=off`), RadixArk's DFlash 2 drafter (0.8 GB; not with
 `SPEC=none`) and, with `QWEN4_SPEC=mtp:D`, llama.cpp's MTP GGUF of the repository (2 GB; of unsloth's repository the updated MTP layer of 2026-12-07, at its own commit, whichever commit the model files are at): 37.9 GB by default. Before
-that it checks the headers: the engine reads unsloth's `UD-IQ1_S` to `UD-Q4_K_XL` (the token embedding and the
-n-gram table in IQ4_NL), not `UD-Q5_*` and above, and nothing else is needed. The tokenizer is made from the GGUF's
+that it checks the headers: the engine reads the quantizations whose token embedding and n-gram table are IQ4_NL,
+of unsloth's `UD-IQ1_S` to `UD-IQ2_M`, `UD-IQ3_XXS`, `UD-Q2_K_XL`, `UD-Q3_K_XL`, `UD-IQ4_NL`, `UD-Q4_K_S` and
+`UD-Q4_K_XL` (not `UD-IQ3_S`, `UD-IQ4_XS`, `UD-Q4_K_M`, `UD-Q5_*` and above; `scripts/download_weights.py --check
+--all-quants --weights unsloth/Qwen4-35B-A3B-GGUF` reads every header and says), and nothing else is needed. The tokenizer is made from the GGUF's
 vocabulary (the same ids as Qwen3.8-27B's), with the GGUF's chat template (the compatible Jinja template of Qwen4's
 chat protocol), into `$HF_HOME/qjet/gguf/`. A path to the first `.gguf` file works too, with the second next to it.
 The server serves one model at a time: a profile switch (`POST /admin/engine` with `profile`) changes it with an
@@ -869,14 +873,22 @@ a token that every request must send, so other pages in the browser cannot use i
   Windows cannot read are named, with the `--fix-links` command), the model (the ones in the folder are marked; the
   download size and an estimate of the context it leaves), its settings (context, requests at once, images, quality,
   and the model's own settings), other checkpoints (in the folder, a list known to work, and a search of Hugging Face
-  that checks a checkpoint's headers only), the download (it goes on if the window closes), then the address, port
+  that checks a checkpoint's headers only: whether it runs, its size, whether its tokenizer and chat template are the
+  model's, and for a GGUF repository its quantizations with their sizes, each one's header read on request:
+  `scripts/download_weights.py --check [--all-quants] --weights ...` from the command line), the download (it goes on if the window closes), then the address, port
   and API key, and **Start**.
 - **Settings**: the preset in use or another one, the same choices, the server's settings, and every setting with where
-  its value comes from. **Apply** says first what it takes (at once, an engine restart, a server restart). A change
+  its value comes from (a setting an environment variable fixes, of the configurator or of the running server, says
+  so). The choices this PC or these weights cannot take are off, with the reason (Qwen3.8-27B's context is at most
+  262,144 tokens; Qwen4-35B-A3B's 1M keeps the KV cache in host RAM, sized from the KV's bytes per token: 12 GiB in
+  FP8, and a PC with too little RAM cannot take it). **Apply** says first what it takes (at once, an engine restart, a server restart). A change
   that needs files (another checkpoint, a draft model, the vision tower) downloads them first, and the server keeps
   its settings meanwhile. A value set in the file that none of the choices has shows as **Custom** and stays when
   another choice changes. Changes to the files while the page is open (the stats page, an editor) show at once; with
-  changes of its own not applied yet, the page says so, and **Apply** does not overwrite the files.
+  changes of its own not applied yet, the page says so, and **Apply** does not overwrite the files. **Try it** sends
+  three short requests to the running server and shows whether the answer comes out apart from the reasoning with no
+  control tokens left in it, the decode speed, and the draft model's tokens a step (from the responses' `timings`);
+  below 1.5 it suggests **Speculative decoding: none**, and a broken split points at the checkpoint's template.
 - **Models**: every model's checkpoints, which are in the folder, and their downloads. **Use** opens Settings with the
   model's preset and that checkpoint (Apply saves it as a preset of yours). **Remove** says first what it deletes
   (the repository's folder, or one quantization's files of a GGUF repository that holds others; the draft model

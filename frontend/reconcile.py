@@ -12,6 +12,8 @@ work").
   and tries again, so a download that ends applies them.
 - The settings that applied are copied to state/last-good/; the server starts with that copy when the files have an
   error at its start.
+- Settings the server's environment fixes win over the files: a change of one in a file does nothing, so the log says
+  so, and the state lists them (settings.env: the configurator marks their rows).
 - The state is also in state/qjet.state.json, for the tray and the configurator (no HTTP needed).
 """
 
@@ -59,6 +61,19 @@ def diff(old, new):
 
 
 effect = config.effect  # (what a change takes: the same function as the configurator's)
+
+
+def env_fixed(resolved):
+    """[{key, env, value}] of the settings the environment sets (secret values masked)."""
+    if resolved is None:
+        return []
+    return [{"key": k, "env": config.BY_KEY[k].env, "value": config.masked(k, resolved.values.get(k))}
+            for k, src in sorted(resolved.sources.items()) if src == "environment" and k in config.BY_KEY]
+
+
+def env_over(resolved):
+    """The lines of config.Resolved.notes that say a variable wins over a file's value."""
+    return [n for n in resolved.notes if " of the environment over " in n]
 
 
 def snapshot(path, profile):
@@ -111,6 +126,10 @@ class Reconciler:
         self.tried = 0.0
         self.written = (None, 0.0)
         self.stopping = False
+        try:                   # the files' values the environment wins over (config.Resolved.notes; logged at the start)
+            self.shadowed = env_over(hooks["resolved"]())
+        except (KeyError, AttributeError, TypeError):
+            self.shadowed = []
 
     def start(self):
         threading.Thread(target=self.run, daemon=True, name="settings-watch").start()
@@ -149,6 +168,11 @@ class Reconciler:
                 self.error, self.applied = str(e), digest
                 return
             self.error = None
+            shadowed = env_over(new)
+            if shadowed != self.shadowed:
+                self.shadowed = shadowed
+                for line in shadowed:
+                    self.h["log"](f"settings: the environment wins over the file: {line}", "warn")
             changes = diff(self.h["resolved"](), new)
             kind = effect(changes)
             if not changes:
@@ -199,7 +223,8 @@ class Reconciler:
     def state(self):
         """The state file's content."""
         settings = {"file": str(self.path), "applied": self.applied, "error": self.error, "pending": self.pending,
-                    "waiting": {"keys": self.waiting[0], "why": self.waiting[1]} if self.waiting else None}
+                    "waiting": {"keys": self.waiting[0], "why": self.waiting[1]} if self.waiting else None,
+                    "env": env_fixed(self.h["resolved"]()), "shadowed": self.shadowed}
         return {"pid": os.getpid(), **self.h["status"](), "settings": settings}
 
     def write_state(self, force=False, state=None):

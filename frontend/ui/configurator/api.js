@@ -28,11 +28,13 @@ export const search = (base, text) => call("/api/search?" + q({base, q: text}));
 
 // POST. `values` are a preset's settings by key ({"engine.max_tokens": 131072}); null means "the default".
 export const plan = (profile, values, folder) => call("/api/plan", {profile, values, folder});
+export const want = (profile, values, change) => call("/api/want", {profile, values, change});
 export const files = (profile, values, folder) => call("/api/files", {profile, values, folder});
-export const check = (weights, folder) => call("/api/check", {weights, folder});
+export const check = (weights, folder, allQuants) => call("/api/check", {weights, folder, all_quants: !!allQuants});
 export const download = (label, profile, values, folder) => call("/api/download", {label, profile, values, folder}).then(r => r.id);
 export const stopDownload = id => call("/api/download/stop", {id});
 export const remove = (weights, folder, dry) => call("/api/remove", {weights, folder, dry});
 export const save = request => call("/api/save", request);
 export const port = (host, number) => call("/api/port", {host, port: number}).then(r => r.state);
+export const tryServer = () => call("/api/try", {});
 export const newKey = () => call("/api/key", {}).then(r => r.key);

@@ -12,6 +12,22 @@ specs = ["dflash2", "none"]
 drafters = ["dflash:7", "mtp:3", "none"]   # model.drafter
 host_ram = true                        # engine.experts_ram_gib, engine.kv_ram_gib
 quality_mode = false
+# The tokenizer and chat templates a checkpoint is compared with (download_weights.py --check): digests of
+# qwen27b/ggufmeta.py's vocabulary_digest and template_digest.
+vocabulary = "ba662deb2fb7e41c"
+added_tokens = "79b5241ba45633e3"
+
+# KV bytes per token of each engine.kv_dtype with engine.idx_dtype = "fp8" (plan.py sizes engine.kv_ram_gib past the
+# VRAM's context from it): K and V of the 10 global layers, 2 heads x 256 (10,240 values; NVFP4 4.5 bits a value) and
+# about 2 KB of indexer keys. fp8's 12 KiB makes 1M tokens the shipped qwen4-35b-1m's 12 GiB.
+[kv_bytes_per_token]
+fp8 = 12288
+fp8k_nvfp4v = 10048
+nvfp4 = 7808
+bf16 = 22528
+
+[templates]                            # chat templates by digest
+50383841da44f207 = "unsloth's GGUF (measured)"
 
 [files]
 dflash2 = 0.8

@@ -10,6 +10,13 @@ kv_dtypes = ["fp8", "nvfp4", "bf16"]
 specs = ["dflash2", "none"]
 host_ram = false
 quality_mode = false
+# The tokenizer and chat templates a checkpoint is compared with (download_weights.py --check): digests of
+# qwen27b/ggufmeta.py's vocabulary_digest and template_digest.
+vocabulary = "a15967ab52cb49be"
+added_tokens = "7a3e64a98a2feb3f"
+
+[templates]                            # chat templates by digest
+ea996e9c9830d740 = "the original"
 
 [files]
 dflash2 = 1.9

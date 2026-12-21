@@ -326,13 +326,18 @@ profile of `config/qjet.toml` (or `QJET_PROFILE`), with `WEIGHTS` and `SPEC` of 
   its profile (an engine restart).
 - **Other GGUF files.** A GGUF is named as llama.cpp's `-hf` names it: `ORG/NAME:QUANT`, `ORG/NAME@REVISION:QUANT`, or
   a path to a `.gguf` file. Every unsloth quantization of Qwen3.8-27B runs except `UD-Q8_K_XL`, and fine-tunes of it
-  as GGUF too; of Qwen4-35B-A3B, `UD-IQ1_S` to `UD-Q4_K_XL`
+  as GGUF too; of Qwen4-35B-A3B, those whose token embedding is IQ4_NL (`UD-IQ1_S` to `UD-IQ2_M`, `UD-IQ3_XXS`,
+  `UD-Q2_K_XL`, `UD-Q3_K_XL`, `UD-IQ4_NL`, `UD-Q4_K_S`, `UD-Q4_K_XL`; `download_weights.py --check --all-quants` lists them)
   ([GGUF files](docs/configuration.md#gguf-files), [Qwen4-35B-A3B](docs/configuration.md#qwen4-35b-a3b)).
 - **Other NVFP4 checkpoints** of Qwen3.8-27B, such as fine-tunes: [Other checkpoints](#other-checkpoints).
 - **No draft.** `SPEC=none` downloads and loads no draft model (slower decode, a little more KV cache).
 - **Removing weights.** **Remove** in the configurator's Models view, or `scripts/download_weights.py --remove WEIGHTS`
   (`--dry-run` first lists what it deletes): the repository's folder, or for one quantization of a GGUF repository
   that holds others, only its files. The draft model stays. `--list` prints what the folder holds.
+- **Checking a checkpoint first.** `scripts/download_weights.py --check --weights ORG/NAME[:QUANT]` reads only the
+  headers (a few MB) and says whether the server runs it, its size, whether its tokenizer and chat template are the
+  model's, and a GGUF repository's quantizations (`--all-quants` reads each one's header); the configurator's
+  **Check** shows the same.
 - **A repository that changes.** A name without `@REVISION` stays at the commit downloaded first, so a newer upload
   to the repository is never downloaded by itself. `--update` on
   `scripts/download-weights.sh` or `scripts/download_weights.py` moves to the newest commit. One exception: unsloth

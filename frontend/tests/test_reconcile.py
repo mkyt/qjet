@@ -133,3 +133,26 @@ def test_a_server_restart_waits_for_files(tmp_path):
     why[0] = None
     rec.poll(now=12 + reconcile.RETRY_S)
     assert fake.calls == [("restart", "restarting")]
+
+
+def test_environment_wins_over_the_file(tmp_path):
+    # A variable of the server's environment fixes a setting: a change of it in the file does nothing, the log says
+    # so once, and the state file lists the setting (the configurator marks its row).
+    path = tmp_path / "qjet.toml"
+    path.write_text('profile = "qwen3.8-27b"\n', encoding="utf-8")
+    own = {"QJET_CONFIG": str(path), "MAX_SEQS": "8"}  # (the shipped preset's value: nothing shadowed yet)
+    fake = Fake(path)
+    fake.resolved = config.Config(environ=own, path=path).resolve()
+    rec = reconcile.Reconciler(path, type("E", (), {"own": own})(), fake.hooks())
+    rec.poll(now=0)
+    state = json.loads((reconcile.state_dir(path) / "qjet.state.json").read_text())
+    assert {"key": "engine.max_seqs", "env": "MAX_SEQS", "value": 8} in state["settings"]["env"]
+    assert state["settings"]["shadowed"] == []
+    config.write_settings(path, {"profile": "qwen3.8-27b", "values": {"engine.max_seqs": 4}, "save_as": "mine"})
+    settle(rec, 10)
+    shadowed = [t for lvl, t in fake.logs if "environment wins" in t]
+    assert len(shadowed) == 1 and "MAX_SEQS=8" in shadowed[0] and "over 4" in shadowed[0]
+    state = json.loads((reconcile.state_dir(path) / "qjet.state.json").read_text())
+    assert state["settings"]["shadowed"] and fake.resolved.values["engine.max_seqs"] == 8
+    settle(rec, 20)  # (no change: not logged again)
+    assert len([t for lvl, t in fake.logs if "environment wins" in t]) == 1

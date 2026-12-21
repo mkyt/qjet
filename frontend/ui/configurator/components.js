@@ -4,6 +4,7 @@ import {html, nothing} from "./vendor/lit-html/lit-html.js";
 import {live} from "./vendor/lit-html/directives/live.js";
 import {gb, gib, grouped, duration, rate as mbps, oneLine} from "./format.js";
 import {parse} from "./logic.js";
+import {S} from "./store.js";
 
 export const pill = (kind, text) => html`<span class="pill ${kind || ""}">${text}</span>`;
 export const banner = (kind, body) => html`<div class="banner ${kind || ""}">${body}</div>`;
@@ -109,4 +110,12 @@ export function hardware(h, lineRate) {
     <span>GPU <b>${h.gpu || "not found"}</b>${h.vram_total ? `, ${gib(h.vram_total)}` : ""}</span>
     <span>RAM <b>${h.ram_total ? gib(h.ram_total) : "?"}</b></span>
     ${lineRate ? html`<span>Line ≈ <b>${mbps(lineRate)}</b></span>` : nothing}</div>`;
+}
+
+// A setting an environment variable fixes (/api/settings' env: this program's or the running server's): the files'
+// value does nothing while it is set.
+export function envNote(key) {
+  const e = S.settings?.env?.[key];
+  if (!e) return nothing;
+  return html`<span class="why env">fixed by ${e.env}=${e.value ?? ""}${e.where === "server" ? " in the server's environment" : ""}</span>`;
 }

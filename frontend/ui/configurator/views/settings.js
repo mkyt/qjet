@@ -15,9 +15,17 @@ import {others} from "./others.js";
 
 const SOURCES = {default: "default", environment: "fixed by an environment variable"};
 function source(key) {
-  if (key in S.values || key in S.serverChanges) return "changed here";
+  const e = S.settings?.env?.[key];
+  const fixed = e && `fixed by ${e.env}${e.where === "server" ? " (the server's environment)" : ""}`;
+  if (key in S.values || key in S.serverChanges) return fixed ? `changed here, but ${fixed}` : "changed here";
+  if (fixed) return fixed;
   const s = S.settings?.sources?.[key];
   return SOURCES[s || "default"] || s;
+}
+
+// Changes to settings an environment variable fixes: saved, but they do nothing while the variable is set.
+function envFixedChanges() {
+  return keys().filter(k => S.settings?.env?.[k]).map(k => ({key: k, ...S.settings.env[k]}));
 }
 
 function presets() {
@@ -71,7 +79,11 @@ function applyNote() {
   const what = {now: html`<b>Applies at once.</b>`,
                 engine: html`<b>Apply reloads the engine</b> when the running requests finish (the prefix cache is emptied).`,
                 server: html`<b>Apply restarts the server</b> when the running requests finish.`}[effect(keys(), S.settings.rows, newPreset() ? "engine" : "now")];
-  return banner("warn", html`${what}${S.files?.bytes ? html` It needs a download first (<b>${gb(S.files.bytes)}</b>); the server keeps the current settings meanwhile.` : nothing}`);
+  const fixed = envFixedChanges();
+  return banner("warn", html`${what}${S.files?.bytes ? html` It needs a download first (<b>${gb(S.files.bytes)}</b>); the server keeps the current settings meanwhile.` : nothing}
+    ${fixed.length ? html`<br><b>Environment variables win over the file:</b> ${fixed.map((f, i) => html`${i ? ", " : ""}<span class="mono">${f.env}</span>`)}
+      ${fixed.some(f => f.where === "server") ? "(set where the server starts: Docker's compose file, the shell or the service)" : "(set where this program started)"}.
+      ${fixed.length === 1 ? "This change is saved but does nothing" : "These changes are saved but do nothing"} until the variable is removed.` : nothing}`);
 }
 
 async function apply() {
@@ -106,6 +118,29 @@ async function fetchMissing() {
   }
 }
 
+// A short try of what the server runs now (the configurator's /api/try): the output's split, tok/s, the draft's
+// acceptance length, and what to change when they look wrong.
+async function tryIt() {
+  ui({trying: {loading: true}});
+  ui({trying: await api.tryServer().catch(e => ({error: e.message}))});
+}
+
+function tryBlock() {
+  const t = S.ui.trying;
+  const running = S.st?.server?.state === "qjet";
+  const body = !t ? nothing : t.loading ? html`<p>${loading("Sending three short requests")}</p>` : t.error ? banner("bad", t.error) : html`
+    <table><tr><th>Request</th><th>Tokens</th><th>tok/s</th><th>Tokens a step</th><th>Output</th></tr>${t.results.map(r => html`
+      <tr><td>${r.name}</td><td>${r.tokens ?? ""}</td><td>${r.tok_s ? r.tok_s.toFixed(0) : ""}</td>
+        <td>${r.acceptance ? r.acceptance.toFixed(2) : "—"}</td>
+        <td>${r.error ? r.error : r.problems?.length ? html`<span class="bad">${r.problems.join("; ")}</span>` : `ok${r.reasoning ? ", reasoning apart" : ""}`}</td></tr>`)}</table>
+    <p class="small">${t.model}: ${t.tok_s ? `${t.tok_s.toFixed(0)} tok/s` : ""}${t.acceptance ? `, ${t.acceptance.toFixed(2)} tokens a step with the draft model` : ", no draft model"}</p>
+    ${t.advice.map(a => banner("warn", a))}`;
+  return details(S.ui.tryOpen, o => { S.ui.tryOpen = o; }, "Try it", "three short requests to the running server", html`
+    <p class="small muted">What the server runs now (apply a change first). It shows whether the answer comes out apart from the
+      reasoning, the speed, and how many tokens the draft model gets a step (below 1.5 it is better off: Speculative decoding none).</p>
+    <button class="btn" ?disabled=${!running || t?.loading} @click=${tryIt}>${running ? "Try it" : "The server is not running"}</button>${body}`);
+}
+
 function downloading() {
   const j = job(S.ui.applying);
   if (!j) return nothing;
@@ -135,6 +170,7 @@ export function settingsView(show) {
       ${details(S.ui.advOpen, o => { S.ui.advOpen = o; }, `${m?.name || "Model"} settings`, "only this model's",
                 settingGroups(modelRows, values, source, setValue))}
       ${details(S.ui.srvOpen, o => { S.ui.srvOpen = o; }, "Server", "address, port, folder, API key", serverSettings())}
+      ${tryBlock()}
       ${details(S.ui.allOpen, o => { S.ui.allOpen = o; }, "All settings", "with where each value comes from", html`<div class="scroll">${allSettings()}</div>`)}
       ${S.settings.shipped && Object.keys(pending()).length ? banner("", html`<b>${S.profile} is a shipped preset.</b> Your changes are saved as a new preset
         <input type="text" class="name" .value=${live(S.ui.saveAs || S.settings.own_name)} @input=${e => { S.ui.saveAs = e.target.value.trim(); }}>

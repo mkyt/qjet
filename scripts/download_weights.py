@@ -34,6 +34,10 @@ where paths.py looks for them. Files already there with the right size are kept;
 .incomplete file (also on network errors, retried), and every LFS file is checked against its SHA-256 before it takes
 its final name. HF_TOKEN, if set, is sent (needed for gated repositories).
 
+--check only checks --weights (from its headers, nothing downloaded) and prints what it found: the model, the format, the
+size, for a GGUF repository its quantizations (sizes; the named one's header checked, every one's with --all-quants),
+and whether its tokenizer and chat template are those of the model (the digests in frontend/models/*.toml).
+
 --list prints the checkpoints in $HF_HOME as JSON (as the configurator lists them). --remove WEIGHTS deletes one: its
 repository's folder, or for one quantization of a GGUF repository that holds others, only its files and their blobs.
 Its draft model and other repositories stay. With --dry-run it lists what it would delete.
@@ -328,6 +332,213 @@ def fix_links():
     return {"fixed": fixed, "failed": failed}
 
 
+# ------------------------------------------------------------ compatibility (--check)
+
+
+def listing_of(repo, rev):
+    """(commit, [(path, size, sha256 or None)], offline) of a repository: the commit downloaded before (refs/), else
+    the Hub's; without the Hub, the downloaded snapshot's files."""
+    base = paths.HF_HUB / f"models--{repo.replace('/', '--')}"
+    commit = rev if re.fullmatch(r"[0-9a-f]{40}", rev) else None
+    ref = base / "refs" / rev
+    if commit is None and ref.is_file() and (base / "snapshots" / ref.read_text(encoding="utf-8").strip()).is_dir():
+        commit = ref.read_text(encoding="utf-8").strip()
+    try:
+        commit = commit or commit_of(repo, rev)
+        return commit, files_of(repo, commit), False
+    except OSError:
+        snap = paths.repo_snapshot(repo, rev)  # (FileNotFoundError: neither the Hub nor a download)
+        return snap.name, [(str(f.relative_to(snap)).replace(os.sep, "/"), f.stat().st_size, None)
+                           for f in snap.rglob("*") if f.is_file()], True
+
+
+def small_file(repo, commit, name, snap):
+    """A small file of a repository (config, tokenizer): the downloaded one, else from the Hub."""
+    local = snap / name
+    return local.read_bytes() if local.is_file() else get(f"{HF}/{repo}/resolve/{commit}/{urllib.parse.quote(name)}")
+
+
+def model_info(family):
+    """The model's file of the configurator (frontend/models/*.toml), {} for none."""
+    import catalog
+
+    return catalog.models().get(family) or {}
+
+
+def compare_tokenizer(family, tok):
+    """How a checkpoint's tokenizer (tokenizer.json as a dict) compares with its model's (the digests in the model's
+    file): {same, vocabulary, added_tokens, text}."""
+    m = model_info(family)
+    vocab, added = ggufmeta.vocabulary_digest(tok)
+    if not m.get("vocabulary"):
+        return {"same": None, "text": "no tokenizer of the model to compare with"}
+    same_vocab, same_added = vocab == m["vocabulary"], added == m.get("added_tokens")
+    if same_vocab and same_added:
+        text = f"the same as {m['name']}'s"
+    elif same_vocab:
+        text = f"{m['name']}'s vocabulary with other added tokens (special tokens): the reasoning and tool call marks " \
+               "may differ"
+    else:
+        text = f"another vocabulary than {m['name']}'s: the model's draft models do not fit it (spec = none)"
+    return {"same": same_vocab and same_added, "vocabulary": same_vocab, "added_tokens": same_added, "text": text}
+
+
+def compare_template(family, text):
+    """How a checkpoint's chat template compares with those the model's file knows: {same_as, chars, text}."""
+    d = ggufmeta.template_digest(text)
+    if d is None:
+        return {"same_as": None, "chars": 0, "text": "no chat template"}
+    known = model_info(family).get("templates") or {}
+    if d in known:
+        return {"same_as": known[d], "chars": len(text), "text": f"the same as {known[d]}"}
+    return {"same_as": None, "chars": len(text), "digest": d,
+            "text": f"its own ({len(text):,} characters): prompts are rendered with it"}
+
+
+def missing_bytes(snap, files, sizes):
+    return sum(sizes.get(f, 0) for f in files if not ((snap / f).is_file() and (snap / f).stat().st_size == sizes.get(f)))
+
+
+def gguf_compat(repo, commit, snap, names, sizes, quant, all_quants):
+    """compat() of a repository of GGUF files: every quantization with its size, and the chosen one's header checked
+    (all of them with all_quants: a few MB each)."""
+    files = ggufmeta.model_files(names)
+    quants = [{"tag": ggufmeta.file_tag(f), "file": f, "bytes": sum(sizes.get(p, 0) for p in ggufmeta.parts(f)),
+               "checked": False} for f in files]
+    out = {"format": "gguf", "quants": quants}
+    try:
+        chosen = ggufmeta.pick(names, quant)
+    except ValueError as e:
+        return {**out, "why": str(e)}
+    kv_chosen = None
+    for q in quants:
+        if q["file"] != chosen and not all_quants:
+            continue
+        kv, model = None, None
+        try:
+            kv, tensors = gguf_header(repo, commit, q["file"], snap / q["file"])
+            model = ggufmeta.model_type(kv)
+            why = check_gguf(kv, tensors)
+            if not why and model == "qwen4_moe":
+                second = ggufmeta.parts(q["file"])[1]
+                why = ggufmeta.check_table(gguf_header(repo, commit, second, snap / second)[1])
+        except (OSError, ValueError, KeyError, IndexError, struct.error) as e:
+            why = str(e)
+        q.update(checked=True, ok=why is None, why=why, family=model)
+        if q["file"] == chosen:
+            kv_chosen = kv
+    q = next(x for x in quants if x["file"] == chosen)
+    wanted = ggufmeta.parts(chosen)
+    extra = ggufmeta.companions(names, chosen, mmproj=True, mtp=False)
+    out.update(quant=q["tag"], file=chosen, family=q["family"], ok=q["ok"], why=q["why"], bytes=q["bytes"],
+               download=missing_bytes(snap, wanted, sizes), mmproj=extra[0] if extra else None,
+               mmproj_bytes=sizes.get(extra[0]) if extra else None)
+    if kv_chosen is not None and q["family"]:
+        try:
+            out["tokenizer"] = compare_tokenizer(q["family"], ggufmeta.tokenizer_json(kv_chosen))
+        except (ValueError, KeyError) as e:
+            out["tokenizer"] = {"same": False, "text": str(e)}
+        out["template"] = compare_template(q["family"], kv_chosen.get("tokenizer.chat_template"))
+    return out
+
+
+def safetensors_compat(repo, commit, snap, names, sizes, listing):
+    """compat() of a repository of safetensors files: config.json says the model and the format, the engine's plan of
+    the headers whether it runs (without the engine library: not checked), tokenizer.json and the template how they
+    compare."""
+    if "config.json" not in names:
+        return {"format": None, "why": "no config.json and no GGUF model file: not a checkpoint the server reads"}
+    cfg = json.loads(small_file(repo, commit, "config.json", snap))
+    mt = cfg.get("model_type")
+    family = mt if mt in config.FAMILIES else None
+    qc = cfg.get("quantization_config") or {}
+    method = str(qc.get("quant_method") or "")
+    fmt = "nvfp4" if method == "modelopt" or "fp4" in json.dumps(qc).lower() else (method or "bf16")
+    shards = [p for p in names if p.endswith(".safetensors")]
+    out = {"format": fmt, "family": family, "bytes": sum(sizes.get(p, 0) for p in shards),
+           "download": missing_bytes(snap, [p for p in names if p.endswith(".safetensors") or p in SERVER_FILES], sizes)}
+    if family is None:
+        return {**out, "why": f"model_type {mt}: not a model the server runs ({', '.join(config.FAMILIES)})"}
+    why = check_remote(repo, commit, listing)
+    out.update(ok=why is None, why=why, checked=not (why or "").startswith("skipped"))
+    if out["checked"] is False:
+        out.update(ok=None, why=None, note=why)
+    if "tokenizer.json" in names:
+        out["tokenizer"] = compare_tokenizer(family, json.loads(small_file(repo, commit, "tokenizer.json", snap)))
+    template = None
+    if "chat_template.jinja" in names:
+        template = small_file(repo, commit, "chat_template.jinja", snap).decode("utf-8")
+    elif "tokenizer_config.json" in names:
+        template = json.loads(small_file(repo, commit, "tokenizer_config.json", snap)).get("chat_template")
+    out["template"] = compare_template(family, template if isinstance(template, str) else None)
+    return out
+
+
+def compat(weights, all_quants=False):
+    """Whether the server runs a checkpoint, from its headers only (nothing else is downloaded): {weights, repo, commit,
+    format, family, ok, why, bytes (its model files), download (what is not here yet), tokenizer and template (how
+    they compare with the model's), quants (a GGUF repository's quantizations: tag, file, bytes, and for those checked
+    ok and why), mmproj}."""
+    out = {"weights": weights, "ok": False, "why": None}
+    spec = ggufmeta.parse(weights)
+    if spec and spec[0] == "file":
+        f = spec[1]
+        if not f.is_file():
+            return {**out, "why": f"{f}: no such file"}
+        snap, name = f.parent, f.name
+        names = paths.gguf_files(snap)
+        sizes = {n: (snap / n).stat().st_size for n in names}
+        return {**out, **gguf_compat(None, None, snap, names, sizes, ggufmeta.file_tag(name), all_quants)}
+    quant = None
+    if weights in VARIANT_PINS:
+        repo, rev = VARIANT_PINS[weights][0][:2]
+    elif weights == "glimmer":
+        repo, rev = paths.GLIMMER
+    elif spec:
+        repo, rev, quant = spec[1], spec[2] or "main", spec[3]
+    elif r := paths.hf_repo(weights):
+        repo, rev = r[0], r[1] or "main"
+    else:
+        return {**out, "why": f"not a weight variant ({', '.join(VARIANT_PINS)}), ORG/NAME[@REVISION] or "
+                              "ORG/NAME[@REVISION]:QUANT"}
+    try:
+        commit, listing, offline = listing_of(repo, rev)
+    except (OSError, FileNotFoundError) as e:
+        return {**out, "repo": repo, "why": f"cannot reach {HF} and not downloaded ({e})"}
+    snap = paths.HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots" / commit
+    names = [p for p, _, _ in listing]
+    sizes = {p: s for p, s, _ in listing}
+    out.update(repo=repo, commit=commit, offline=offline)
+    gguf = ggufmeta.model_files(names)
+    if quant and not gguf:
+        return {**out, "why": f"{repo} has no GGUF model files (no {quant})"}
+    if gguf and (quant or not any(p.endswith(".safetensors") for p in names)):  # (unsloth's have a config.json too)
+        return {**out, **gguf_compat(repo, commit, snap, names, sizes, quant, all_quants)}
+    try:
+        return {**out, **safetensors_compat(repo, commit, snap, names, sizes, listing)}
+    except (OSError, ValueError) as e:
+        return {**out, "why": str(e)}
+
+
+def say_compat(c):
+    """compat()'s answer: one "compat" event, or text lines."""
+    if JSON:
+        say(f"{c['weights']}: " + ("the server runs it" if c.get("ok") else c.get("why") or c.get("note") or "not checked"),
+            "compat", **c)
+        return
+    print(f"{c['weights']}: {c.get('repo') or ''}{'@' + c['commit'][:7] if c.get('commit') else ''} "
+          f"{c.get('format') or ''} {model_info(c.get('family')).get('name', c.get('family') or '')}".rstrip())
+    print("  " + ("runs: yes" if c.get("ok") else f"runs: no ({c['why']})" if c.get("why") else f"runs: {c.get('note') or 'not checked'}"))
+    if c.get("bytes"):
+        print(f"  size: {c['bytes'] / 1e9:.1f} GB, {c.get('download', 0) / 1e9:.1f} GB to download")
+    for k in ("tokenizer", "template"):
+        if c.get(k):
+            print(f"  {k}: {c[k]['text']}")
+    for q in c.get("quants") or ():
+        state = "" if not q["checked"] else " ok" if q["ok"] else f" no: {q['why']}"
+        print(f"  {q['tag']:<14} {q['bytes'] / 1e9:6.1f} GB{state}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--weights", default=os.environ.get("WEIGHTS") or "gdnfp4",
@@ -347,14 +558,22 @@ def main():
     ap.add_argument("--list", action="store_true", help="list the checkpoints in the models folder (HF_HOME), as JSON")
     ap.add_argument("--remove", metavar="WEIGHTS", help="delete a checkpoint from the models folder (with --dry-run: "
                     "list what it deletes); its draft model and other repositories stay")
+    ap.add_argument("--check", action="store_true", help="only check whether the server runs --weights, from its "
+                    "headers (nothing downloaded): the model, the format, the size, a GGUF repository's quantizations, "
+                    "how the tokenizer and the chat template compare with the model's")
+    ap.add_argument("--all-quants", action="store_true", help="with --check: read every quantization's header (a few MB "
+                    "each), not only the named one's")
     ap.add_argument("--json", action="store_true", help="one JSON object per line: events repo, plan, start, progress, "
-                    "retry, note, done, error (the configurator)")
+                    "retry, note, done, error, compat (the configurator)")
     args = ap.parse_args()
     global JSON
     JSON = args.json
 
     if args.fix_links:
         print(json.dumps(fix_links()))
+        return
+    if args.check:
+        say_compat(compat(args.weights, args.all_quants))
         return
     if args.list:
         import configurator

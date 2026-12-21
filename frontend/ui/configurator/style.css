@@ -118,3 +118,11 @@ h4.first { margin-top: 4px; }
 .tight { margin: 8px 0 0; }
 .spaced { margin-top: 8px; }
 .ck .progress { margin-top: 5px; }
+.compat { margin-top: 6px; font-size: 12px; display: flex; flex-direction: column; gap: 3px; }
+.compat .quants { margin-top: 4px; }
+.compat .quants table { margin: 4px 0; }
+.compat .quants tr.on td { font-weight: 600; }
+.why.env { color: var(--yellow); }
+details.why-not { margin: 4px 0 8px; }
+details.why-not ul { margin: 4px 0 0; padding-left: 18px; }
+td .bad { color: var(--red); }

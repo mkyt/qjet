@@ -14,7 +14,9 @@ vision tower is the repository's mmproj GGUF (companions). Qwen4-35B-A3B comes a
 n-gram table).
 """
 
+import hashlib
 import io
+import json
 import pathlib
 import re
 import struct
@@ -225,6 +227,15 @@ def model_type(kv):
     return ARCHS.get(kv.get("general.architecture"))
 
 
+# unsloth's quantizations of Qwen4-35B-A3B whose token embedding and n-gram table are IQ4_NL (download_weights.py
+# --check --all-quants, 2026-12-21; UD-IQ3_S, UD-IQ4_XS, UD-Q4_K_M and up are not).
+IQ4_NL_QUANTS = "of unsloth's: UD-IQ1_S to UD-IQ2_M, UD-IQ3_XXS, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_NL, UD-Q4_K_S, UD-Q4_K_XL"
+
+
+def type_name(t):
+    return ENGINE_TYPES.get(t) or GGML_NAMES.get(t) or f"type {t}"
+
+
 def check(kv, tensors):
     """None if a GGUF header is of a model the server runs (Qwen3.8-27B's text model, or the first part of
     Qwen4-35B-A3B) with block types the engine runs, else why not (the engine checks the same, and every shape, when
@@ -239,8 +250,8 @@ def check(kv, tensors):
         if split != 2 or kv.get("split.no", 0) != 0:
             return "expected the first of two files, the second holding the n-gram table (as unsloth's GGUF of " \
                    f"Qwen4-35B-A3B; this file is {kv.get('split.no', 0) + 1} of {split})"
-        if tensors.get("token_embd.weight", (None,))[0] != 20:
-            return "the engine reads the token embedding in IQ4_NL (unsloth's UD-IQ1_S to UD-Q4_K_XL)"
+        if (t := tensors.get("token_embd.weight", (None,))[0]) != 20:
+            return f"the token embedding is {type_name(t)}; the engine reads it in IQ4_NL only ({IQ4_NL_QUANTS})"
         skip = "blk.40."  # (the MTP layer, if any, is read from llama.cpp's MTP file)
         floats = QWEN4_FLOATS
     elif arch == "qwen35" and dims[0] == 5120 and dims[1] in (64, 65):
@@ -266,8 +277,7 @@ def check_table(tensors):
     if t is None:
         return "the second file has no n-gram table (per_layer_token_embd.weight)"
     if t[0] != 20:
-        return f"the n-gram table is {GGML_NAMES.get(t[0], t[0])}; the engine reads it in IQ4_NL (unsloth's UD-IQ1_S " \
-               "to UD-Q4_K_XL)"
+        return f"the n-gram table is {type_name(t[0])}; the engine reads it in IQ4_NL only ({IQ4_NL_QUANTS})"
     return None
 
 
@@ -343,3 +353,20 @@ def tokenizer_json(kv):
             "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": "",
                       "end_of_word_suffix": "", "fuse_unk": False, "byte_fallback": False, "ignore_merges": False,
                       "vocab": vocab, "merges": [m.split(" ", 1) for m in merges]}}
+
+
+def vocabulary_digest(tok):
+    """(vocabulary, added tokens) of a tokenizer.json (dict, also tokenizer_json's) as two short digests: the first of
+    what gives the normal token ids their meaning (model type, vocabulary, merges), the second of the added tokens'
+    ids and texts. Qwen's tokenizer.json and a GGUF of Qwen's vocabulary give the same digests; the models' files
+    (frontend/models/*.toml) hold their own."""
+    model = tok["model"]
+    merges = [m if isinstance(m, str) else " ".join(m) for m in model.get("merges", ())]
+    vocab = json.dumps([model.get("type"), model.get("vocab"), merges], sort_keys=True)
+    added = json.dumps(sorted((a["id"], a["content"]) for a in tok.get("added_tokens", ())))
+    return hashlib.sha256(vocab.encode()).hexdigest()[:16], hashlib.sha256(added.encode()).hexdigest()[:16]
+
+
+def template_digest(text):
+    """A chat template's text as a short digest (the models' files name the templates they know by it)."""
+    return hashlib.sha256(text.encode()).hexdigest()[:16] if isinstance(text, str) and text.strip() else None

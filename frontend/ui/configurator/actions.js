@@ -2,7 +2,7 @@
 
 import * as api from "./api.js";
 import {S, update} from "./store.js";
-import {defaultCheckpoint, wantChange, want, changed} from "./logic.js";
+import {defaultCheckpoint, changed} from "./logic.js";
 
 export const model = (family = S.family) => (S.models?.models || []).find(m => m.family === family);
 export const weights = () => S.values["model.weights"] ?? S.settings?.values?.["model.weights"] ?? defaultCheckpoint(model()).weights;
@@ -16,7 +16,7 @@ export async function loadModels() {
 // A model chosen (first run): its shipped preset, no changes.
 export async function chooseFamily(family) {
   if (family === S.family) return;
-  update({family, profile: model(family).default_profile, settings: null, values: {}});
+  update({family, profile: model(family).default_profile, settings: null, values: {}, want: null});
   try {
     S.settings = await api.settings(S.profile);
   } catch (e) {
@@ -28,7 +28,7 @@ export async function chooseFamily(family) {
 // A preset to change (Settings): the saved values, no changes.
 export async function loadPreset(profile) {
   S.ui.stale = false;
-  update({settings: null, values: {}, serverChanges: {}});
+  update({settings: null, values: {}, serverChanges: {}, want: null});
   const [models, settings] = await Promise.all([api.models(S.folder), api.settings(profile).catch(e => ({error: e.message}))]);
   update({models, settings, profile: settings.profile, family: settings.family});
   changed_();
@@ -39,17 +39,34 @@ export function setValue(key, value) {
   changed_();
 }
 
-export function setWant(name, value) {
-  const m = model();
-  const w = want(m, S.values, S.settings?.values);
-  S.values = {...S.values, ...wantChange(m, w, name, value)};
-  changed_();
+// A choice of "what you want": the settings it changes come from the configurator (plan.py's want_change).
+export async function setWant(name, value) {
+  const n = ++wantAsked;
+  try {
+    const r = await api.want(S.profile, S.values, {name, value});
+    if (n !== wantAsked) return;
+    S.values = {...S.values, ...r.changes};
+    S.want = r;
+  } catch (e) {
+    S.want = {error: e.message};
+  }
+  changed_(false);
 }
 
-// After a change: the files it needs and the estimate, a moment later (the last change wins).
+// "What you want" of the preset and the changes, with the choices this PC and these weights take (/api/want).
+let wantAsked = 0;
+export async function refreshWant() {
+  if (!S.profile || !S.settings || S.settings.error) return;
+  const n = ++wantAsked;
+  const r = await api.want(S.profile, S.values).catch(e => ({error: e.message}));
+  if (n === wantAsked) update({want: r});
+}
+
+// After a change: "what you want" at once, the files it needs and the estimate a moment later (the last change wins).
 let timer = null, asked = 0;
-function changed_() {
+function changed_(want = true) {
   update();
+  if (want) refreshWant();
   clearTimeout(timer);
   timer = setTimeout(refreshNeeds, 350);
 }

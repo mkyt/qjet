@@ -6,9 +6,8 @@ import {live} from "../vendor/lit-html/directives/live.js";
 import {S, ui, update} from "../store.js";
 import * as api from "../api.js";
 import {seg, field, pill, banner} from "../components.js";
-import {want, API_NAME} from "../logic.js";
+import {API_NAME} from "../logic.js";
 import {duration} from "../format.js";
-import {model} from "../actions.js";
 
 export async function enterReady() {
   ui({step: 4});
@@ -52,7 +51,7 @@ export function ready() {
   const lan = host !== LOCAL;
   const shown = host === "0.0.0.0" ? (S.ui.addresses || []).find(a => ![LOCAL, "0.0.0.0"].includes(a.address))?.address || "this-pc" : host;
   const base = `http://${shown}:${port}`;
-  const all = snippets(base, key, want(model(), S.values, S.settings?.values).ctx);
+  const all = snippets(base, key, (S.want?.want?.ctx ?? S.values["engine.max_tokens"] ?? S.settings?.values?.["engine.max_tokens"]));
   const tab = S.ui.snippet || "Claude Code";
   const addresses = S.ui.addresses || [{address: LOCAL, what: "this PC only"}, {address: "0.0.0.0", what: "all network adapters"}];
   const portPill = {free: pill("ok", "free"), qjet: pill("info", "QJet is there"), "in use": pill("bad", "in use"),

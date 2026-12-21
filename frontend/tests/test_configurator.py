@@ -139,3 +139,44 @@ def test_page_logic():
     test = pathlib.Path(__file__).with_name("configurator_logic.test.mjs")
     r = subprocess.run(["node", "--test", str(test)], capture_output=True, text=True, timeout=60)
     assert r.returncode == 0, r.stdout + r.stderr
+
+
+def test_try_server_reads_the_timings(monkeypatch):
+    # /api/try: the output's split, tok/s and the draft's tokens a step from the responses (a fake server).
+    import io
+    import json as _json
+
+    answers = {
+        "code": {"content": "def fib(n):\n    ...", "reasoning_content": None},
+        "prose": {"content": "Rayleigh scattering.<|im_end|>", "reasoning_content": None},
+        "reasoning": {"content": "391", "reasoning_content": "17*23 = 391"},
+    }
+
+    def urlopen(req, timeout=None):
+        if req.full_url.endswith("/v1/models"):
+            body = {"data": [{"id": "m"}]}
+        else:
+            prompt = _json.loads(req.data)["messages"][0]["content"]
+            name = "code" if "Python" in prompt else "prose" if "sky" in prompt else "reasoning"
+            body = {"choices": [{"message": answers[name], "finish_reason": "stop"}],
+                    "timings": {"predicted_n": 100, "predicted_ms": 500.0, "draft_n": 300, "draft_n_accepted": 20}}
+
+        class R(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        return R(_json.dumps(body).encode())
+
+    monkeypatch.setattr(configurator.urllib.request, "urlopen", urlopen)
+    out = configurator.try_server(8000)
+    by = {r["name"]: r for r in out["results"]}
+    assert by["code"]["problems"] == [] and by["reasoning"]["reasoning"] > 0 and by["code"]["tok_s"] == 200
+    assert by["prose"]["problems"] == ["<|im_end|> left in the answer"]
+    assert abs(out["acceptance"] - 1.25) < 1e-9 and out["tok_s"] == 200
+    assert any("Speculative decoding: none" in a for a in out["advice"]) and any("not split" in a for a in out["advice"])
+
+
+def test_try_server_without_a_server():
+    assert "no QJet server" in configurator.try_server(1, timeout=1)["error"]

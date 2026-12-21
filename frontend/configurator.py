@@ -13,15 +13,20 @@ The page asks (all JSON; GET without a body, POST with one):
   GET  /api/state            the settings file, first run or not, the hardware, the server's state
   GET  /api/folders          folders that may hold weights, with the models in each (?path=... adds one)
   GET  /api/models?folder=   the models (catalog), the presets, and the checkpoints in that folder
-  GET  /api/settings?profile=   a preset's settings with where each comes from, and the rows to show them
+  GET  /api/settings?profile=   a preset's settings with where each comes from (env: those an environment variable
+                             fixes, this program's or the running server's), and the rows to show them
   POST /api/plan             {profile, values, folder}: the estimates (frontend/plan.py) for these settings
+  POST /api/want             {profile, values, change: {name, value}}: what you want of these settings, its choices
+                             with why some cannot be taken, and the settings a changed choice changes (plan.py)
   POST /api/files            {profile, values, folder}: the files these settings need and what is missing
-  POST /api/check            {weights, folder}: whether a checkpoint runs, from its headers only (nothing downloaded)
+  POST /api/check            {weights, folder, all_quants}: whether a checkpoint runs, from its headers only (nothing
+                             downloaded): download_weights.py --check
   GET  /api/search?base=&q=  derivatives of a model on Hugging Face (only when the page asks)
   POST /api/download         {profile, values, folder}: start downloading what these settings need
   GET  /api/downloads        the downloads and their progress; POST /api/download/stop {id}
   POST /api/save             {profile, values, server, save_as, base}: write the settings (base: the files' hash as
                              read, so a change made meanwhile by hand is not overwritten)
+  POST /api/try              a few short requests to the running server: output split, tok/s, the draft's acceptance
   POST /api/port             {host, port}: whether the port is free
   GET  /api/addresses        the addresses this PC can listen on
   POST /api/key              a new API key
@@ -49,6 +54,7 @@ sys.path[:0] = [str(ROOT / "frontend"), str(ROOT / "reference")]
 
 import catalog  # noqa: E402
 import config  # noqa: E402
+import plan as planner  # noqa: E402  (what you want → settings: plain functions, nothing of the engine imported)
 from qwen27b import paths  # noqa: E402
 
 UI_DIR = ROOT / "frontend/ui/configurator"  # (the page: index.html, ES modules, style.css, vendor/)
@@ -326,6 +332,98 @@ def files(cfg_path, profile, values, folder, weights=None):
     return out
 
 
+def check(cfg_path, weights, folder, all_quants=False):
+    """download_weights.py --check: whether the server runs a checkpoint, from its headers (compat() there: the model,
+    the format, the size and what is not here yet, a GGUF repository's quantizations, the tokenizer and the chat
+    template compared with the model's), or {error}. Answers are kept for the configurator's run (by folder)."""
+    key = (str(folder), weights, all_quants)
+    if key in CHECKS:
+        return CHECKS[key]
+    env = settings_env(cfg_path, None, {}, folder)
+    args = [str(ROOT / "scripts/download_weights.py"), "--check", "--json", "--weights", weights]
+    lines, code, err = run_json(args + (["--all-quants"] if all_quants else []), env, timeout=600)
+    found = [x for x in lines if x.get("event") == "compat"]
+    if not found:
+        errors = [x["text"] for x in lines if x.get("event") == "error"]
+        return {"weights": weights, "error": errors[-1] if errors else (err or f"exit code {code}")}
+    out = {k: v for k, v in found[-1].items() if k not in ("event", "text")}
+    if not out.get("ok") and out.get("why"):
+        out["error"] = out["why"]  # (the page's "not supported")
+    if not out.get("offline"):
+        CHECKS[key] = out
+    return out
+
+
+CHECKS = {}
+
+
+# ------------------------------------------------------------ a short try of the running server
+
+TRY_PROMPTS = (  # (name, prompt, thinking, max_tokens)
+    ("code", "Write a Python function that returns the n-th Fibonacci number iteratively, with a docstring.", False, 256),
+    ("prose", "Explain in four sentences why the sky is blue.", False, 200),
+    ("reasoning", "What is 17 times 23? Answer with the number.", True, 600),
+)
+LEFTOVER_MARKS = ("<|im_end|>", "<|im_start|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>")
+LOW_ACCEPTANCE = 1.5  # tokens a step below which the draft model costs more than it saves (spec = none)
+
+
+def try_server(port, key=None, timeout=180):
+    """A few short requests to the running server (what it serves now): whether the output is split into reasoning
+    and answer with no control tokens left in it, the decode speed, and the draft model's acceptance length (tokens a
+    step, from the responses' timings: predicted_n / (predicted_n - draft_n_accepted)); below LOW_ACCEPTANCE it says
+    to try spec = none. {model, results: [...], acceptance, tok_s, advice: [...]} or {error}."""
+    base = f"http://127.0.0.1:{port}"
+    headers = {"Content-Type": "application/json", **({"Authorization": f"Bearer {key}"} if key else {})}
+
+    def call(path, body=None):
+        req = urllib.request.Request(base + path, data=json.dumps(body).encode() if body is not None else None,
+                                     headers=headers)
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return json.loads(r.read())
+
+    try:
+        model = call("/v1/models")["data"][0]["id"]
+    except Exception as e:  # noqa: BLE001  (not running, another program, a key)
+        return {"error": f"no QJet server answers on port {port} ({e})"}
+    results, predicted, accepted, seconds = [], 0, 0, 0.0
+    for name, prompt, thinking, max_tokens in TRY_PROMPTS:
+        body = {"model": model, "messages": [{"role": "user", "content": prompt}], "max_tokens": max_tokens,
+                "temperature": 0, "chat_template_kwargs": {"enable_thinking": thinking}}
+        try:
+            r = call("/v1/chat/completions", body)
+        except Exception as e:  # noqa: BLE001
+            results.append({"name": name, "error": str(e)})
+            continue
+        choice = r["choices"][0]
+        msg = choice.get("message") or {}
+        content, reasoning = msg.get("content") or "", msg.get("reasoning_content") or ""
+        t = r.get("timings") or {}
+        n, ms, acc = t.get("predicted_n") or 0, t.get("predicted_ms") or 0, t.get("draft_n_accepted")
+        problems = [f"{m} left in the answer" for m in LEFTOVER_MARKS if m in content]
+        if not content.strip() and choice.get("finish_reason") != "length":
+            problems.append("no answer")
+        if thinking and not reasoning and "</think>" not in content:
+            problems.append("no reasoning apart from the answer")
+        results.append({"name": name, "tokens": n, "tok_s": n * 1000 / ms if ms else None,
+                        "acceptance": n / (n - acc) if acc is not None and n > acc else None,
+                        "finish": choice.get("finish_reason"), "reasoning": len(reasoning), "answer": content[:200],
+                        "problems": problems})
+        if ms:
+            predicted, seconds = predicted + n, seconds + ms / 1000
+        if acc is not None:
+            accepted += acc
+    out = {"model": model, "results": results, "tok_s": predicted / seconds if seconds else None,
+           "acceptance": predicted / (predicted - accepted) if accepted and predicted > accepted else None, "advice": []}
+    if any(r.get("problems") for r in results):
+        out["advice"].append("The output is not split as expected: the chat template or the tokenizer may not be the "
+                             "model's (Check the checkpoint).")
+    if out["acceptance"] is not None and out["acceptance"] < LOW_ACCEPTANCE:
+        out["advice"].append(f"The draft model gets {out['acceptance']:.2f} tokens a step: it costs more than it saves "
+                             "with these weights. Try Speculative decoding: none.")
+    return out
+
+
 # ------------------------------------------------------------ downloads
 
 
@@ -477,6 +575,53 @@ class App:
     def config(self):
         return config.Config(path=self.path)
 
+    def want(self, profile, changes, change=None):
+        """What you want of a preset with changes (plan.want_options: the choices, and why some cannot be taken), and
+        with change {name, value} the settings that choice changes ("changes")."""
+        r = self.config().resolve(profile or None)
+        model = catalog.models().get(r.family)
+        if model is None:
+            return {"error": f"no model file for {r.family}"}
+        values = dict(r.values)
+        for key, v in changes.items():
+            s = config.BY_KEY.get(key)
+            values[key] = v if v is not None or s is None else s.default_for(r.family)
+        out = {}
+        if change:
+            out["changes"] = planner.want_change(model, values, change["name"], change["value"])
+            values.update({k: (v if v is not None else config.BY_KEY[k].default_for(r.family)) for k, v in out["changes"].items()})
+        if self.hw is None:
+            self.hw = hardware()
+        return {**out, **planner.want_options(model, values, self.hw)}
+
+    def server_state(self):
+        """The server's state file (reconcile.py), when the server wrote it lately; else None."""
+        import reconcile
+
+        f = reconcile.state_dir(self.path) / "qjet.state.json"
+        try:
+            st = json.loads(f.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        return st if time.time() - float(st.get("updated") or 0) < 3 * reconcile.HEARTBEAT_S else None
+
+    def env_fixed(self, resolved):
+        """({key: {env, value, where}}, notes) of the settings an environment variable fixes: this program's (the
+        resolve's sources) and the running server's (its state file: under Docker or another shell its environment
+        differs). A change of one in the files does nothing while the variable is set; the notes say which file
+        values the variables win over."""
+        out = {k: {"env": config.BY_KEY[k].env, "value": config.masked(k, resolved.values.get(k)), "where": "here"}
+               for k, src in resolved.sources.items() if src == "environment" and k in config.BY_KEY}
+        notes = list(resolved.notes)
+        st = self.server_state()
+        for e in ((st or {}).get("settings") or {}).get("env") or ():
+            if e.get("key") in config.BY_KEY:
+                out[e["key"]] = {"env": e["env"], "value": e["value"], "where": "server"}
+        for line in ((st or {}).get("settings") or {}).get("shadowed") or ():
+            if line not in notes:
+                notes.append(f"the server's {line}")
+        return out, notes
+
     def get(self, route, q):
         if route == "/api/state":
             if self.hw is None:
@@ -522,7 +667,8 @@ class App:
             r = cfg.resolve(profile)
             values = {k: v for k, v in r.values.items() if k != "server.api_key"}
             values["server.api_key"] = "set" if r.values.get("server.api_key") else None
-            return {"profile": profile, "family": r.family, "values": values, "sources": r.sources, "notes": r.notes,
+            env, notes = self.env_fixed(r)
+            return {"profile": profile, "family": r.family, "values": values, "sources": r.sources, "notes": notes, "env": env,
                     "shipped": profile in cfg.shipped, "own_name": cfg.own_name(profile),
                     "rows": catalog.schema_json(r.family), "hash": files_hash(self.path, profile)}
         if route == "/api/hash":  # (the page asks every few seconds: a change by another page or an editor)
@@ -540,13 +686,15 @@ class App:
     def post(self, route, b):
         if route == "/api/plan":
             return plan(self.path, b.get("profile"), b.get("values"), b.get("folder"))
+        if route == "/api/want":
+            return self.want(b.get("profile"), b.get("values") or {}, b.get("change"))
         if route == "/api/files":
             return files(self.path, b.get("profile"), b.get("values"), b.get("folder"))
         if route == "/api/check":
             weights = b.get("weights", "").strip()
             for prefix in (HF + "/", "hf.co/", "huggingface.co/"):
                 weights = weights.removeprefix(prefix)
-            return dict(files(self.path, None, {}, b.get("folder"), weights=weights.strip("/")), weights=weights)
+            return check(self.path, weights.strip("/"), b.get("folder"), bool(b.get("all_quants")))
         if route == "/api/download":
             env = settings_env(self.path, b.get("profile"), b.get("values"), b.get("folder"))
             args = ["--weights", b["weights"]] if b.get("weights") else []
@@ -559,6 +707,9 @@ class App:
                                      dry=b.get("dry", True) is not False)
         if route == "/api/save":
             return save(self.path, b)
+        if route == "/api/try":
+            r = self.config().resolve()
+            return try_server(r.values["server.port"], r.values.get("server.api_key"))
         if route == "/api/port":
             port = int(b.get("port") or 0)
             if not 1 <= port <= 65535:
