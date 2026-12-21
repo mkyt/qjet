@@ -101,3 +101,34 @@ def test_every_model_with_host_ram_has_kv_sizes():
     for m in MODELS.values():
         if m.get("host_ram") and m.get("vram_max_tokens"):
             assert set(m["kv_dtypes"]) <= set(m.get("kv_bytes_per_token", {})), m["family"]
+
+
+def test_the_configurator_needs_only_the_standard_library():
+    # The configurator and plan.py run with any Python (the Linux host's): tokenizer.py's jinja2 and tokenizers are
+    # imported only where a server renders prompts.
+    import subprocess
+    code = ("import sys; sys.modules.update(jinja2=None, tokenizers=None, numpy=None, torch=None); "
+            f"sys.path[:0] = [{str(ROOT / 'frontend')!r}, {str(ROOT / 'reference')!r}, {str(ROOT / 'engine/python')!r}]; "
+            "import configurator, plan, launch, stats, q27lib")
+    p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+
+
+def test_the_planner_says_when_there_is_no_engine_library(monkeypatch, tmp_path):
+    import multiprocessing as mp
+    import threading
+    parent, child = mp.Pipe()
+    monkeypatch.setenv("QJET_LIB", str(tmp_path))  # (no library there)
+    (tmp_path / "model").mkdir()
+    (tmp_path / "model/config.json").write_text('{"model_type": "qwen3_5"}')
+    t = threading.Thread(target=launch.planner, args=(child, str(ROOT / "engine/python")), daemon=True)
+    saved = __import__("os").dup(2)
+    try:
+        t.start()
+        parent.send([{"env": {}, "model": str(tmp_path / "model"), "free": 1 << 34, "total": 1 << 35, "max_tokens": 4096,
+                      "prefill_chunk": 2048, "kv_dtype": 0, "draft": None}])
+        answer = parent.recv()
+    finally:
+        parent.close()
+        __import__("os").dup2(saved, 2)
+    assert "no engine library here" in answer[0]["error"] and "scripts/configurator.sh" in answer[0]["error"]

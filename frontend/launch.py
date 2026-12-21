@@ -15,8 +15,6 @@ import threading
 
 from qwen27b.paths import (DFLASH2, DRAFTS, DSPINE, GLIMMER_DFLASH2, WEIGHT_VARIANTS, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem,
                            model_type, qwen4_spec_drafts, snapshot, unreadable_repos)
-from tokenizer import fingerprint
-
 CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16"), "spec": ("dspine", "dflash2", "none"), "vision": ("host", "fp8", "bf16", "off"),
            "act_a4x2": ("off", "decode", "all")}
 # Q27_ACT_A4X2, the quality mode (two-term NVFP4 activations): off = one term (the default, fastest), decode = in the
@@ -237,6 +235,8 @@ class Launch:
 
     def weights_choices(self):
         """{weights: None if they can be loaded, else why not}."""
+        if self.tokenizer:
+            from tokenizer import fingerprint  # (here: tokenizer.py needs jinja2 and tokenizers; plan.py and the configurator do not)
         out = {}
         for w in self.weights_list():
             try:
@@ -440,6 +440,10 @@ def planner(conn, engine_python):
                                 prefill_chunk=job["prefill_chunk"], kv_dtype=job["kv_dtype"], draft=job["draft"])
             except RuntimeError as err:
                 out.append({"error": str(err).removeprefix("q27_plan: ")})
+                continue
+            except OSError as err:  # (no engine library here: the configurator run with Python alone)
+                out.append({"error": f"no engine library here, which the estimates need ({err}); on Linux, "
+                                     "scripts/configurator.sh runs the configurator in the serving image, which has it"})
                 continue
             try:
                 pools = e.memory_report()["pools"]

@@ -293,6 +293,10 @@ or in `shell:startup` (`serve.cmd idle` there, to start with the logon without t
 container in the WSL distro the checkout is in, opens the stats page, and keeps the distro running while the
 container runs (WSL shuts an idle distro down, and Docker with it).
 
+`scripts/configurator.sh` opens the settings and the models in the browser ([the
+configurator](docs/configuration.md#configurator)): it runs in the serving image, which has the engine library its
+estimates of the context and the memory need, and writes `config/qjet.toml`; the server follows the file.
+
 ## Models and downloads
 
 `WEIGHTS` names the weights for both the download and the server. Put it in `.env` next to `compose.yaml` so that

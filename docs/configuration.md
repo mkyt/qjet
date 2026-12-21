@@ -239,7 +239,7 @@ is not read). What a change takes depends on the setting (the "Applies" column o
 | | Docker (`serve`, `serve.sh`, `serve.cmd`) | Windows package: `start.cmd` | Windows package: tray app |
 | --- | --- | --- | --- |
 | The file | `config/qjet.toml` and `config/profiles/`, and `.env` next to `compose.yaml` (its variables win) | `qjet.toml` and `profiles\` next to the program | the same files |
-| Changing the file | The configurator (`python frontend/configurator.py --open`), the stats page, an editor, `frontend/config.py set` | The configurator (`python\python.exe app\frontend\configurator.py --open`), an editor | **Settings** in the tray menu ([the configurator](#configurator)), or an editor |
+| Changing the file | The configurator (`scripts/configurator.sh`), the stats page, an editor, `frontend/config.py set` | The configurator (`python\python.exe app\frontend\configurator.py --open`), an editor | **Settings** in the tray menu ([the configurator](#configurator)), or an editor |
 | Order | The defaults, `qjet.toml`, then the shell's variables and `.env` | The defaults, the package's (`app\package.toml`), `qjet.toml`, then the environment | the same as `start.cmd` |
 | Address and port | `HOST`, `PORT` in `.env`: the address published on the host | `server.host`, `server.port` | the same as `start.cmd` |
 | Where the weights are | `./hf` (a symlink moves them; `HF_HOME` is `/hf` in the container) | `server.hf_home`, by default `huggingface\` in the folder | the same as `start.cmd` |
@@ -863,8 +863,11 @@ path if the folder moved.
 ### Configurator
 
 `frontend/configurator.py` is a page for the settings and the models, separate from the server, so it works while the
-server is stopped or failing. The tray app opens it in an Edge app window; elsewhere `python frontend/configurator.py
---open` opens it in the browser (Linux too). It listens on `127.0.0.1` on a free port, and the address it opens carries
+server is stopped or failing. The tray app opens it in an Edge app window; on Linux `scripts/configurator.sh` runs it
+in the serving image (the estimates of the context and the memory come from the engine library, which is in the image
+and the Windows package only; the code is the checkout's, the settings `config/` and the weights `hf/`, seen as
+`/config` and `/hf`) and opens it in the browser (`--no-open`: the address only). `python frontend/configurator.py
+--open` runs it with any Python 3.11 or later, without the estimates. It listens on `127.0.0.1` on a free port, and the address it opens carries
 a token that every request must send, so other pages in the browser cannot use it. It writes only `qjet.toml` and
 `profiles\`, and only when they are still as it read them; the server then applies the change
 ([How settings work](#how-settings-work)).
