@@ -41,7 +41,7 @@ std::vector<Qwen4Model::Region> Qwen4Model::seq_regions() const {
     r.push_back({mtp_tok_d_, size_t(kSpecMax) * 4});
   }
   if (dflash_) {
-    const size_t ring = size_t(DF::kLayers) * DF::kRing * DF::kKvHeads * DF::kHeadDim * 4;
+    const size_t ring = size_t(DF::kLayers) * DF::kRing * DF::kKvHeads * DF::kHeadDim * df_ring_elem_bytes();
     r.push_back({df_ring_k_, ring});
     r.push_back({df_ring_v_, ring});
   }
@@ -110,6 +110,10 @@ void Qwen4Model::alloc_areas() {
   lane_lp_d_ = dalloc_t<Logprobs>(L);
   lane_lp_h_ = static_cast<Logprobs*>(pinned(size_t(L) * sizeof(Logprobs)));
   lane_top_h_ = static_cast<int32_t*>(pinned(batch_rows_ * sizeof(int32_t)));
+  if (dflash_) {
+    dfdesc_h_ = static_cast<DfDraftDesc*>(pinned(sizeof(DfDraftDesc)));
+    dfdesc_d_ = dalloc_t<DfDraftDesc>(1);
+  }
 }
 
 // The running sequence's host state <-> h.

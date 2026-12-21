@@ -117,14 +117,65 @@ void Qwen4Model::load_dflash(const std::string& dir) {
     Q27_CUDA(cudaMemcpy(p, v.data(), count * 4, cudaMemcpyHostToDevice));
     return p;
   };
+  if (const char* e = getenv("QWEN4_DF_RING"); e && *e) {
+    if (!strcmp(e, "fp8") || !strcmp(e, "e4m3")) df_ring_type_ = qw4::DfRingType::kF8;
+    else if (!strcmp(e, "fp16") || !strcmp(e, "f16")) df_ring_type_ = qw4::DfRingType::kF16;
+    else if (!strcmp(e, "fp32") || !strcmp(e, "f32")) df_ring_type_ = qw4::DfRingType::kF32;
+    else Q27_CHECK(false, "QWEN4_DF_RING must be fp32, fp16, or fp8");
+  }
+  df_splits_ = df_ring_type_ == qw4::DfRingType::kF32 ? 64 : 16;
+  if (const char* e = getenv("QWEN4_DF_SPLITS"); e && *e)
+    df_splits_ = std::clamp(atoi(e), 1, 64);
+  if (const char* e = getenv("QWEN4_DF_KPROJ_Q8"); e && *e)
+    df_kproj_q8_ = atoi(e) != 0;
   q8_cat({"fc.weight"}, DF::kCtxIn, df_fc_);
   df_hnorm_ = f32("hidden_norm.weight", kD);
   df_norm_ = f32("norm.weight", kD);
-  df_hproj_ = bf_cat({"candidate_selector.hidden_projection.weight"}, kD);
+  if (df_kproj_q8_)
+    q8_cat({"candidate_selector.hidden_projection.weight"}, kD, df_hproj_q8_);
+  else
+    df_hproj_ = bf_cat({"candidate_selector.hidden_projection.weight"}, kD);
   info("candidate_selector.predecessor_codebook", M::kVocab, DF::kSelRank);
-  df_pred_ = bf_cat({"candidate_selector.predecessor_codebook"}, DF::kSelRank);
   info("candidate_selector.successor_codebook", M::kVocab, DF::kSelRank);
-  df_succ_ = bf_cat({"candidate_selector.successor_codebook"}, DF::kSelRank);
+  if (!vocab_ids_h_.empty()) {
+    // Compact both codebooks to the 64K draft vocab in VRAM (-177 MiB VRAM total).
+    // Keep the full predecessor codebook in mapped pinned host RAM as a rare anchor fallback (100% bit-exact).
+    const size_t full_elems = size_t(M::kVocab) * DF::kSelRank;
+    void* host_pred = nullptr;
+    Q27_CUDA(cudaHostAlloc(&host_pred, full_elems * 2, cudaHostAllocMapped));
+    host_allocs_.push_back(host_pred);
+    f.read("candidate_selector.predecessor_codebook", host_pred);
+    void* dev_fallback = nullptr;
+    Q27_CUDA(cudaHostGetDevicePointer(&dev_fallback, host_pred, 0));
+    df_pred_fallback_ = static_cast<const bf16*>(dev_fallback);
+    const uint16_t* full_p = static_cast<const uint16_t*>(host_pred);
+    std::vector<uint16_t> sub_p(vocab_ids_h_.size() * DF::kSelRank);
+    std::vector<int32_t> inv(M::kVocab, -1);
+    for (size_t i = 0; i < vocab_ids_h_.size(); i++) {
+      const int32_t id = vocab_ids_h_[i];
+      if (inv[id] < 0) inv[id] = int32_t(i);
+      memcpy(sub_p.data() + i * DF::kSelRank, full_p + size_t(id) * DF::kSelRank, size_t(DF::kSelRank) * 2);
+    }
+    bf16* dp = dalloc_t<bf16>(sub_p.size());
+    Q27_CUDA(cudaMemcpy(dp, sub_p.data(), sub_p.size() * 2, cudaMemcpyHostToDevice));
+    df_pred_ = dp;
+    int32_t* dinv = dalloc_t<int32_t>(inv.size());
+    Q27_CUDA(cudaMemcpy(dinv, inv.data(), inv.size() * 4, cudaMemcpyHostToDevice));
+    df_pred_inv_d_ = dinv;
+
+    std::vector<uint16_t> full_s(full_elems);
+    f.read("candidate_selector.successor_codebook", full_s.data());
+    std::vector<uint16_t> sub_s(vocab_ids_h_.size() * DF::kSelRank);
+    for (size_t i = 0; i < vocab_ids_h_.size(); i++)
+      memcpy(sub_s.data() + i * DF::kSelRank, full_s.data() + size_t(vocab_ids_h_[i]) * DF::kSelRank,
+             size_t(DF::kSelRank) * 2);
+    bf16* ds = dalloc_t<bf16>(sub_s.size());
+    Q27_CUDA(cudaMemcpy(ds, sub_s.data(), sub_s.size() * 2, cudaMemcpyHostToDevice));
+    df_succ_ = ds;
+  } else {
+    df_pred_ = bf_cat({"candidate_selector.predecessor_codebook"}, DF::kSelRank);
+    df_succ_ = bf_cat({"candidate_selector.successor_codebook"}, DF::kSelRank);
+  }
   std::vector<std::string> ctx_kv;
   for (int l = 0; l < DF::kLayers; l++) {
     const std::string p = "layers." + std::to_string(l) + ".";
@@ -137,8 +188,13 @@ void Qwen4Model::load_dflash(const std::string& dir) {
     L.mlp_base = f32(p + "mlp_conv.base_kernel", 4 * kD);
     info(p + "attention_conv.kernel_projection.weight", DF::kCoef, kD);
     info(p + "mlp_conv.kernel_projection.weight", DF::kCoef, kD);
-    L.attn_kproj = bf_cat({p + "attention_conv.kernel_projection.weight"}, kD);
-    L.mlp_kproj = bf_cat({p + "mlp_conv.kernel_projection.weight"}, kD);
+    if (df_kproj_q8_) {
+      q8_cat({p + "attention_conv.kernel_projection.weight"}, kD, L.attn_kproj_q8);
+      q8_cat({p + "mlp_conv.kernel_projection.weight"}, kD, L.mlp_kproj_q8);
+    } else {
+      L.attn_kproj = bf_cat({p + "attention_conv.kernel_projection.weight"}, kD);
+      L.mlp_kproj = bf_cat({p + "mlp_conv.kernel_projection.weight"}, kD);
+    }
     info(p + "self_attn.q_proj.weight", DF::kHeads * DF::kHeadDim, kD);
     info(p + "self_attn.k_proj.weight", DF::kKvHeads * DF::kHeadDim, kD);
     info(p + "self_attn.v_proj.weight", DF::kKvHeads * DF::kHeadDim, kD);
@@ -158,16 +214,19 @@ void Qwen4Model::load_dflash(const std::string& dir) {
   for (int i = 0; i < DF::kTargets; i++) df_tap_[DF::kTargetLayers[i] + 1] = i;
   f.drop_cache_all();
   dflash_ = true;
-  log("qwen4: DFlash 2 drafter loaded from %s", dir.c_str());
+  static const char* kRingNames[] = {"fp32", "fp16", "fp8"};
+  log("qwen4: DFlash 2 drafter loaded from %s (ring %s, splits %d%s%s)", dir.c_str(),
+      kRingNames[int(df_ring_type_)], df_splits_, df_kproj_q8_ ? ", kproj q8" : "",
+      !vocab_ids_h_.empty() ? ", cb compact" : "");
 }
 
 void Qwen4Model::df_alloc() {
   df_rows_ = std::max(int(kSpecMax), std::min(chunk_, DF::kWindow));
-  const size_t ring = size_t(DF::kLayers) * DF::kRing * DF::kKvHeads * DF::kHeadDim;
-  df_ring_k_ = dalloc_t<float>(ring);
-  df_ring_v_ = dalloc_t<float>(ring);
-  Q27_CUDA(cudaMemset(df_ring_k_, 0, ring * 4));
-  Q27_CUDA(cudaMemset(df_ring_v_, 0, ring * 4));
+  const size_t ring_bytes = size_t(DF::kLayers) * DF::kRing * DF::kKvHeads * DF::kHeadDim * df_ring_elem_bytes();
+  df_ring_k_ = dalloc(ring_bytes);
+  df_ring_v_ = dalloc(ring_bytes);
+  Q27_CUDA(cudaMemset(df_ring_k_, 0, ring_bytes));
+  Q27_CUDA(cudaMemset(df_ring_v_, 0, ring_bytes));
   df_taps_ = dalloc_t<float>(size_t(df_rows_) * DF::kCtxIn);
   df_ctx_ = dalloc_t<float>(size_t(df_rows_) * kD);
   df_kv_ = dalloc_t<float>(size_t(df_rows_) * DF::kLayers * DF::kKv);
@@ -194,12 +253,14 @@ void Qwen4Model::df_alloc() {
   df_ci_ = dalloc_t<int32_t>(ND * DF::kSelK);
   df_lat_ = dalloc_t<float>(size_t(nlanes_) * DF::kDraft * DF::kSelK * DF::kSelK);
   df_out_ = dalloc_t<int32_t>(ND);
-  df_ws_ = dalloc_t<float>(std::max(size_t(nlanes_) * qw4::df_attn_ws_floats(), qw4::df_top16_ws_floats(ND)));
+  df_ws_ = dalloc_t<float>(
+      std::max(size_t(nlanes_) * qw4::df_attn_ws_floats(df_splits_), qw4::df_top16_ws_floats(ND)));
 }
 
-void Qwen4Model::df_mm(const LinearGg& l, const float* x, int64_t ld, int T, float* y) {
-  quant_q8_1(x, ld, T, l.in, df_xq_, df_xds_, s_);
-  mm(l, df_xq_, df_xds_, T, y);
+void Qwen4Model::df_mm(const LinearGg& l, const float* x, int64_t ld, int T, float* y, cudaStream_t st) {
+  cudaStream_t stream = st ? st : s_;
+  quant_q8_1(x, ld, T, l.in, df_xq_, df_xds_, stream);
+  mm(l, df_xq_, df_xds_, T, y, stream);
 }
 
 // Layer i's attention input x_ (its last df_rows_ rows) -> context feature df_tap_[i] of those rows.
@@ -209,20 +270,22 @@ void Qwen4Model::df_tap(int i, int T) {
                              size_t(kD) * 4, size_t(kD) * 4, n, cudaMemcpyDeviceToDevice, s_));
 }
 
-void Qwen4Model::df_ctx_proj(int n) {
+void Qwen4Model::df_ctx_proj(int n, cudaStream_t st) {
   if (n <= 0) return;
-  df_mm(df_fc_, df_taps_, DF::kCtxIn, n, df_ctx_);
-  qw4::df_rms_rows(df_ctx_, kD, n, kD, df_hnorm_, DF::kEps, df_ctx_, s_);
-  df_mm(df_ctx_kv_, df_ctx_, kD, n, df_kv_);
+  cudaStream_t stream = st ? st : s_;
+  df_mm(df_fc_, df_taps_, DF::kCtxIn, n, df_ctx_, stream);
+  qw4::df_rms_rows(df_ctx_, kD, n, kD, df_hnorm_, DF::kEps, df_ctx_, stream);
+  df_mm(df_ctx_kv_, df_ctx_, kD, n, df_kv_, stream);
 }
 
 void Qwen4Model::df_ctx_store(int r0, int n) {
   if (n <= 0) return;
   constexpr int KV = DF::kLayers * DF::kKv;
-  const size_t ring = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim;
+  const size_t ring_bytes = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim * df_ring_elem_bytes();
   for (int l = 0; l < DF::kLayers; l++)
     qw4::df_qk(df_kv_ + size_t(r0) * KV + l * DF::kKv, KV, 0, 0, DF::kKvHeads * DF::kHeadDim, nullptr, df_l_[l].k_norm,
-               pos_d_, -n, n, nullptr, df_ring_k_ + l * ring, df_ring_v_ + l * ring, s_);
+               pos_d_, -n, n, nullptr, static_cast<char*>(df_ring_k_) + l * ring_bytes,
+               static_cast<char*>(df_ring_v_) + l * ring_bytes, s_, df_ring_type_);
 }
 
 // The first n rows of df_taps_ at positions *pos_d_ - n .. *pos_d_ - 1: fc, hidden_norm, every layer's k / v, the
@@ -231,7 +294,6 @@ void Qwen4Model::df_ctx(int n) {
   if (n <= 0) return;
   df_mm(df_fc_, df_taps_ + size_t(lrow_) * DF::kCtxIn, DF::kCtxIn, n, df_ctx_);  // (a lane: its rows)
   qw4::df_rms_rows(df_ctx_, kD, n, kD, df_hnorm_, DF::kEps, df_ctx_, s_);
-  constexpr int KV = DF::kLayers * DF::kKv;
   df_mm(df_ctx_kv_, df_ctx_, kD, n, df_kv_);
   df_ctx_store(0, n);
 }
@@ -243,23 +305,29 @@ void Qwen4Model::df_draft_body() {
   const size_t wsb = lin_ws_bytes_;
   Q27_CUDA(cudaMemcpyAsync(df_ids_, h_io_, 4, cudaMemcpyHostToDevice, s_));
   qw4::gg_rows(embed_type_, embed_, embed_row_bytes_, df_ids_, B, kD, df_x_, s_);
-  const size_t ring = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim;
+  const size_t ring_bytes = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim * df_ring_elem_bytes();
   for (int l = 0; l < DF::kLayers; l++) {
     const DfLayer& L = df_l_[l];
-    float *rk = df_ring_k_ + l * ring, *rv = df_ring_v_ + l * ring;
+    void *rk = static_cast<char*>(df_ring_k_) + l * ring_bytes, *rv = static_cast<char*>(df_ring_v_) + l * ring_bytes;
     // attention between the two halves of its convolution (coefficients from the normed input)
     qw4::df_rms_rows(df_x_, kD, B, kD, L.in_norm, DF::kEps, df_hn_, s_);
-    qw4::linear_bf16w(df_hn_, kD, L.attn_kproj, B, DF::kCoef, kD, df_coef_, ws, wsb, s_);
+    if (df_kproj_q8_)
+      df_mm(L.attn_kproj_q8, df_hn_, kD, B, df_coef_);
+    else
+      qw4::linear_bf16w(df_hn_, kD, L.attn_kproj, B, DF::kCoef, kD, df_coef_, ws, wsb, s_);
     qw4::df_conv(df_hn_, df_coef_, 0, L.attn_base, B, df_hc_, false, s_);
     df_mm(L.qkv, df_hc_, kD, B, df_qkv_);
     qw4::df_qk(df_qkv_, DF::kQkv, DF::kHeads, AQ, AQ + DF::kKvHeads * DF::kHeadDim, L.q_norm, L.k_norm, pos_d_, 0, B,
-               df_q_, rk, rv, s_);
-    qw4::df_attn(df_q_, rk, rv, pos_d_, B, df_ao_, df_ws_, s_);
+               df_q_, rk, rv, s_, df_ring_type_);
+    qw4::df_attn(df_q_, rk, rv, pos_d_, B, df_ao_, df_ws_, s_, df_ring_type_, df_splits_);
     df_mm(L.o, df_ao_, AQ, B, df_y_);
     qw4::df_conv(df_y_, df_coef_, 1, L.attn_base, B, df_x_, true, s_);
     // the MLP, likewise
     qw4::df_rms_rows(df_x_, kD, B, kD, L.post_norm, DF::kEps, df_hn_, s_);
-    qw4::linear_bf16w(df_hn_, kD, L.mlp_kproj, B, DF::kCoef, kD, df_coef_, ws, wsb, s_);
+    if (df_kproj_q8_)
+      df_mm(L.mlp_kproj_q8, df_hn_, kD, B, df_coef_);
+    else
+      qw4::linear_bf16w(df_hn_, kD, L.mlp_kproj, B, DF::kCoef, kD, df_coef_, ws, wsb, s_);
     qw4::df_conv(df_hn_, df_coef_, 0, L.mlp_base, B, df_hc_, false, s_);
     df_mm(L.gate_up, df_hc_, kD, B, df_gu_);
     qw4::df_silu_mul(df_gu_, B, df_act_, s_);
@@ -272,9 +340,12 @@ void Qwen4Model::df_draft_body() {
   const LinearGg& head = vocab_lm_.out ? vocab_lm_ : lm_head_;
   mm(head, ND, logits_);
   qw4::df_top16(logits_, ND, head.out, df_cv_, df_ci_, df_ws_, s_);  // (logits: the walk is the same as on log-probs)
-  if (vocab_lm_.out) qw4::map_ids(df_ci_, ND * DF::kSelK, vocab_ids_d_, s_);
-  qw4::linear_bf16w(df_hn_, kD, df_hproj_, ND, DF::kSelRank, kD, df_hp_, ws, wsb, s_);
-  qw4::df_select(df_cv_, df_ci_, df_hp_, df_pred_, df_succ_, df_ids_, df_lat_, df_out_, s_);
+  if (df_kproj_q8_)
+    df_mm(df_hproj_q8_, df_hn_, kD, ND, df_hp_);
+  else
+    qw4::linear_bf16w(df_hn_, kD, df_hproj_, ND, DF::kSelRank, kD, df_hp_, ws, wsb, s_);
+  qw4::df_select(df_cv_, df_ci_, df_hp_, df_pred_, df_succ_, df_ids_, df_lat_, df_out_, s_, DF::kDraft,
+                 vocab_lm_.out ? vocab_ids_d_ : nullptr, df_pred_inv_d_, df_pred_fallback_);
 }
 
 // The blocks of the lanes_ (all DFlash 2, n of them) in one pass, block z in rows B z ..: the anchor from lane z's
@@ -296,27 +367,38 @@ int Qwen4Model::df_draft_lanes_body(int nd) {
   Q27_CUDA(cudaMemcpyAsync(lane_anc_d_, lane_anc_h_, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
   qw4::df_lanes_ids(lane_anc_d_, n, B, DF::kMaskId, df_lids_, s_);
   qw4::gg_rows(embed_type_, embed_, embed_row_bytes_, df_lids_, R, kD, df_x_, s_);
-  const size_t ring = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim;
+  const size_t ring_bytes = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim * df_ring_elem_bytes();
   for (int l = 0; l < DF::kLayers; l++) {
     const DfLayer& L = df_l_[l];
     qw4::df_rms_rows(df_x_, kD, R, kD, L.in_norm, DF::kEps, df_hn_, s_);
-    qw4::linear_bf16w(df_hn_, kD, L.attn_kproj, R, DF::kCoef, kD, df_coef_, ws, wsb, s_, true);
+    if (df_kproj_q8_)
+      df_mm(L.attn_kproj_q8, df_hn_, kD, R, df_coef_);
+    else
+      qw4::linear_bf16w(df_hn_, kD, L.attn_kproj, R, DF::kCoef, kD, df_coef_, ws, wsb, s_, true);
     qw4::df_conv(df_hn_, df_coef_, 0, L.attn_base, R, df_hc_, false, s_, B);
     df_mm(L.qkv, df_hc_, kD, R, df_qkv_);
     qw4::DfLanes dl{};
-    each_lane([&](int z, int, int) {
-      dl.n = z + 1;
-      dl.pos[z] = pos_d_;
-      dl.rk[z] = df_ring_k_ + l * ring;
-      dl.rv[z] = df_ring_v_ + l * ring;
-    });
+    if (dfdesc_d_) {
+      dl.n = n;
+      dl.dev = &dfdesc_d_->lanes[l];
+    } else {
+      each_lane([&](int z, int, int) {
+        dl.n = z + 1;
+        dl.pos[z] = pos_d_;
+        dl.rk[z] = static_cast<char*>(df_ring_k_) + l * ring_bytes;
+        dl.rv[z] = static_cast<char*>(df_ring_v_) + l * ring_bytes;
+      });
+    }
     qw4::df_qk_lanes(df_qkv_, DF::kQkv, DF::kHeads, AQ, AQ + DF::kKvHeads * DF::kHeadDim, L.q_norm, L.k_norm, dl, B,
-                     df_q_, s_);
-    qw4::df_attn_lanes(df_q_, dl, B, df_ao_, df_ws_, s_);
+                     df_q_, s_, df_ring_type_);
+    qw4::df_attn_lanes(df_q_, dl, B, df_ao_, df_ws_, s_, df_ring_type_, df_splits_);
     df_mm(L.o, df_ao_, AQ, R, df_y_);
     qw4::df_conv(df_y_, df_coef_, 1, L.attn_base, R, df_x_, true, s_, B);
     qw4::df_rms_rows(df_x_, kD, R, kD, L.post_norm, DF::kEps, df_hn_, s_);
-    qw4::linear_bf16w(df_hn_, kD, L.mlp_kproj, R, DF::kCoef, kD, df_coef_, ws, wsb, s_, true);
+    if (df_kproj_q8_)
+      df_mm(L.mlp_kproj_q8, df_hn_, kD, R, df_coef_);
+    else
+      qw4::linear_bf16w(df_hn_, kD, L.mlp_kproj, R, DF::kCoef, kD, df_coef_, ws, wsb, s_, true);
     qw4::df_conv(df_hn_, df_coef_, 0, L.mlp_base, R, df_hc_, false, s_, B);
     df_mm(L.gate_up, df_hc_, kD, R, df_gu_);
     qw4::df_silu_mul(df_gu_, R, df_act_, s_);
@@ -328,9 +410,12 @@ int Qwen4Model::df_draft_lanes_body(int nd) {
   const LinearGg& head = vocab_lm_.out ? vocab_lm_ : lm_head_;
   mm(head, n * ND, logits_);
   qw4::df_top16(logits_, n * ND, head.out, df_cv_, df_ci_, df_ws_, s_);
-  if (vocab_lm_.out) qw4::map_ids(df_ci_, n * ND * DF::kSelK, vocab_ids_d_, s_);
-  qw4::linear_bf16w(df_hn_, kD, df_hproj_, n * ND, DF::kSelRank, kD, df_hp_, ws, wsb, s_, true);
-  qw4::df_select_lanes(df_cv_, df_ci_, df_hp_, df_pred_, df_succ_, df_lids_, B, n, ND, df_lat_, df_out_, s_);
+  if (df_kproj_q8_)
+    df_mm(df_hproj_q8_, df_hn_, kD, n * ND, df_hp_);
+  else
+    qw4::linear_bf16w(df_hn_, kD, df_hproj_, n * ND, DF::kSelRank, kD, df_hp_, ws, wsb, s_, true);
+  qw4::df_select_lanes(df_cv_, df_ci_, df_hp_, df_pred_, df_succ_, df_lids_, B, n, ND, df_lat_, df_out_, s_,
+                       vocab_lm_.out ? vocab_ids_d_ : nullptr, df_pred_inv_d_, df_pred_fallback_);
   return B;
 }
 
