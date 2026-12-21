@@ -164,12 +164,16 @@ QWEN4_TENSORS = {"token_embd.weight": (20, (7, 2048)), "blk.0.ffn_down_exps.weig
 def test_qwen4_header_checks():
     assert ggufmeta.check(QWEN4_KV, QWEN4_TENSORS) is None and ggufmeta.model_type(QWEN4_KV) == "qwen4_moe"
     assert "BF16" in ggufmeta.check(QWEN4_KV, dict(QWEN4_TENSORS, **{"blk.0.attn_q.weight": (30, (1, 2048))}))
-    assert "IQ4_NL" in ggufmeta.check(QWEN4_KV, dict(QWEN4_TENSORS, **{"token_embd.weight": (8, (7, 2048))}))
+    for t in (13, 14, 8):  # (Q5_K, Q6_K, Q8_0: unsloth's UD-IQ3_S, UD-IQ4_XS, UD-Q4_K_M and up)
+        assert ggufmeta.check(QWEN4_KV, dict(QWEN4_TENSORS, **{"token_embd.weight": (t, (7, 2048))})) is None
+    assert "IQ4_NL" in ggufmeta.check(QWEN4_KV, dict(QWEN4_TENSORS, **{"token_embd.weight": (12, (7, 2048))}))
     assert "first of two files" in ggufmeta.check(dict(QWEN4_KV, **{"split.count": 1}), QWEN4_TENSORS)
     assert "first of two files" in ggufmeta.check(dict(QWEN4_KV, **{"split.no": 1}), QWEN4_TENSORS)
     assert "not Qwen4-35B-A3B" in ggufmeta.check(dict(QWEN4_KV, **{"qwen4exp.expert_count": 128}), QWEN4_TENSORS)
     assert ggufmeta.check_table({"per_layer_token_embd.weight": (20, (512, 128))}) is None
-    assert "Q8_0" in ggufmeta.check_table({"per_layer_token_embd.weight": (8, (512, 128))})
+    for t in (7, 8):  # (Q5_1, Q8_0)
+        assert ggufmeta.check_table({"per_layer_token_embd.weight": (t, (512, 128))}) is None
+    assert "Q5_1" in ggufmeta.check_table({"per_layer_token_embd.weight": (12, (512, 128))})
     assert "no n-gram table" in ggufmeta.check_table({})
 
 

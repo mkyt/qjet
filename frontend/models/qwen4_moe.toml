@@ -34,13 +34,179 @@ dflash2 = 0.8
 mtp = 2.0
 mmproj = 0.9
 
+# unsloth's other quantizations (85a5118): the engine reads each one's types (the header checks), not yet measured.
+# vram_gib: the first file's tensors but the MTP block's, tiled, plus the 0.54 GiB the measured UD-Q4_K_XL has besides
+# them (plan.py sizes the context the VRAM holds from it: UD-Q5_K_S and up need host RAM for 262K x 4). size_gb: both
+# files; the n-gram table (11.5 GB IQ4_NL, 15.4 GB Q5_1 for UD-Q5_*, 21.8 GB Q8_0 for UD-Q6_* and Q8_0) is one file
+# for all the quantizations that share it (download_weights.py links it rather than downloading it again).
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL"
 label = "GGUF UD-Q4_K_XL (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 36.2                         # the model file and the 11.5 GB n-gram table
+vram_gib = 23.04                       # (measured: the layers, lm_head and token_embd)
 decode = "669 / 729 / 411 tok/s (code / JSON / prose)"
 measured = true
 default = true
 profile = "qwen4-35b"
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ1_S"
+label = "GGUF UD-IQ1_S (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 21.3
+vram_gib = 9.15
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ1_M"
+label = "GGUF UD-IQ1_M (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 22.3
+vram_gib = 10.15
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XXS"
+label = "GGUF UD-IQ2_XXS (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 23.4
+vram_gib = 11.14
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XS"
+label = "GGUF UD-IQ2_XS (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 24.5
+vram_gib = 12.15
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_S"
+label = "GGUF UD-IQ2_S (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 25.5
+vram_gib = 13.13
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_M"
+label = "GGUF UD-IQ2_M (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 26.6
+vram_gib = 14.13
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q2_K_XL"
+label = "GGUF UD-Q2_K_XL (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 27.7
+vram_gib = 15.13
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ3_XXS"
+label = "GGUF UD-IQ3_XXS (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 28.7
+vram_gib = 16.11
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ3_S"
+label = "GGUF UD-IQ3_S (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 29.8
+vram_gib = 17.11
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q3_K_XL"
+label = "GGUF UD-Q3_K_XL (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 30.9
+vram_gib = 18.11
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS"
+label = "GGUF UD-IQ4_XS (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 32.0
+vram_gib = 19.08
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_NL"
+label = "GGUF UD-IQ4_NL (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 33.1
+vram_gib = 20.08
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_S"
+label = "GGUF UD-Q4_K_S (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 34.2
+vram_gib = 21.08
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
+label = "GGUF UD-Q4_K_M (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 35.2
+vram_gib = 22.03
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_S"
+label = "GGUF UD-Q5_K_S (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 41.3
+vram_gib = 24.05
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_M"
+label = "GGUF UD-Q5_K_M (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 42.4
+vram_gib = 25.11
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_XL"
+label = "GGUF UD-Q5_K_XL (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 43.2
+vram_gib = 25.91
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K"
+label = "GGUF UD-Q6_K (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 50.9
+vram_gib = 27.03
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K_XL"
+label = "GGUF UD-Q6_K_XL (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 52.2
+vram_gib = 28.27
+
+[[checkpoints]]
+weights = "unsloth/Qwen4-35B-A3B-GGUF:Q8_0"
+label = "GGUF Q8_0 (unsloth)"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+format = "gguf"
+size_gb = 60.0
+vram_gib = 35.28

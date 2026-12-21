@@ -58,18 +58,38 @@ def want_of(model, values):
             "quality": False if a4x2 in (None, "off") else True if a4x2 == "all" else a4x2}
 
 
-def host_ram(model, ctx, kv_dtype):
-    """(kv_ram_gib, experts_ram_gib) a context needs past what the VRAM holds (model.vram_max_tokens), else (None,
-    None): the KV pool fills the VRAM first, so the host part is sized for the whole context."""
-    if not (model.get("host_ram") and model.get("vram_max_tokens")) or ctx <= model["vram_max_tokens"]:
+def checkpoint_of(model, weights):
+    """The model file's checkpoint of these weights, else its default one (weights it does not list)."""
+    cps = model.get("checkpoints") or []
+    return next((c for c in cps if c["weights"] == weights), None) or next((c for c in cps if c.get("default")), {})
+
+
+def vram_tokens(model, kv_dtype, weights=None):
+    """The context the VRAM holds with these weights (model.vram_max_tokens is the default checkpoint's): the bytes
+    their vram_gib leaves besides the default's, as KV at kv_dtype's bytes per token. Negative: the weights alone
+    leave less than the default checkpoint's context."""
+    base, per_token = model["vram_max_tokens"], (model.get("kv_bytes_per_token") or {}).get(kv_dtype or model["kv_dtypes"][0])
+    mine, default = checkpoint_of(model, weights).get("vram_gib"), checkpoint_of(model, None).get("vram_gib")
+    if not (per_token and mine and default):
+        return base
+    return base + int((default - mine) * GIB / per_token)
+
+
+def host_ram(model, ctx, kv_dtype, weights=None):
+    """(kv_ram_gib, experts_ram_gib) a context needs past what the VRAM holds (vram_tokens), else (None, None): the
+    KV pool fills the VRAM first, so the host part is sized for the whole context. Weights larger than the default
+    checkpoint's move as many more GiB of experts to host RAM."""
+    if not (model.get("host_ram") and model.get("vram_max_tokens")) or ctx <= vram_tokens(model, kv_dtype, weights):
         return None, None
     per_token = (model.get("kv_bytes_per_token") or {}).get(kv_dtype or model["kv_dtypes"][0])
     if not per_token:
         raise ValueError(f"no KV size per token of {kv_dtype} for {model['name']}")
-    return math.ceil(ctx * per_token / GIB), EXPERTS_RAM_GIB
+    mine, default = checkpoint_of(model, weights).get("vram_gib"), checkpoint_of(model, None).get("vram_gib")
+    more = math.ceil(mine - default) if mine and default and mine > default else 0
+    return math.ceil(ctx * per_token / GIB), EXPERTS_RAM_GIB + more
 
 
-def want_values(model, want, kv_dtype=None):
+def want_values(model, want, kv_dtype=None, weights=None):
     """The settings of what you want (None: the default)."""
     out = {"engine.max_tokens": want["ctx"], "engine.max_seqs": want["seqs"],
            "model.vision": None if want["images"] else "off"}
@@ -77,7 +97,7 @@ def want_values(model, want, kv_dtype=None):
         q = want["quality"]
         out["engine.act_a4x2"] = "all" if q is True else (q or None)
     if model.get("host_ram") and model.get("vram_max_tokens"):
-        out["engine.kv_ram_gib"], out["engine.experts_ram_gib"] = host_ram(model, want["ctx"], kv_dtype)
+        out["engine.kv_ram_gib"], out["engine.experts_ram_gib"] = host_ram(model, want["ctx"], kv_dtype, weights)
     return out
 
 
@@ -85,8 +105,8 @@ def want_change(model, values, name, value):
     """One choice of what you want changed: only the settings it changes ({key: value or None}), so values set by
     hand for the others stay."""
     w = want_of(model, values)
-    kv = values.get("engine.kv_dtype")
-    before, after = want_values(model, w, kv), want_values(model, {**w, name: value}, kv)
+    kv, weights = values.get("engine.kv_dtype"), values.get("model.weights")
+    before, after = want_values(model, w, kv, weights), want_values(model, {**w, name: value}, kv, weights)
     return {k: v for k, v in after.items() if before.get(k) != v}
 
 
@@ -103,7 +123,7 @@ def want_options(model, values, hardware=None):
         if n > model["max_tokens"]:
             reason = f"{name} reads at most {model['max_tokens']:,} tokens"
         else:
-            kv_gib, experts = host_ram(model, n, kv)
+            kv_gib, experts = host_ram(model, n, kv, values.get("model.weights"))
             if kv_gib:
                 need = kv_gib + experts
                 note = f"keeps the KV cache in {kv_gib} GiB and {experts} GiB of experts in host RAM"

@@ -778,13 +778,15 @@ class Qwen4Model {
   int64_t cache_stats_[6] = {};  // prefix_begin: lookups, hits, prompt tokens, tokens reused; checkpoints saved, evicted
   std::vector<Layer> layers_;
   std::vector<State> st_;
-  const uint8_t* embed_ = nullptr;  // token_embd, IQ4_NL rows on the device
+  const uint8_t* embed_ = nullptr;  // token_embd, rows of ggml type embed_type_ on the device
   int64_t embed_row_bytes_ = 0;
+  int embed_type_ = 0;
   const float* out_norm_ = nullptr;
   LinearGg out_down_, out_up_, lm_head_;
   void* table_host_ = nullptr;      // the n-gram table, mapped pinned host memory
   const uint8_t* table_ = nullptr;  // its device pointer (QWEN4_PLE_IO=ssd: the rows of one forward, stage_host_)
   int64_t table_row_bytes_ = 0;
+  int table_type_ = 0;  // (the n-gram table's ggml type: IQ4_NL, Q5_1 or Q8_0)
   // QWEN4_PLE_IO=ssd: the table stays in its file (ple_io.h); the rows' decode reads the staging rows in order.
   std::unique_ptr<PleIo> ple_io_;
   std::string table_path_;  // (set by load_table)

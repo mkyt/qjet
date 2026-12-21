@@ -18,8 +18,12 @@ constexpr int kMaxLanes = 32;
 // out[r][d] = x[r][d] / rms(x[r]) * w[(r % wrows) * D + d], D a multiple of 32, rows ld floats apart (out: D apart).
 void rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, int wrows, float eps, float* out,
               cudaStream_t s);
-// out[i][k] = rows ids[i] of an IQ4_NL table (src: row_bytes apart, may be mapped host memory), K values each.
-void iq4nl_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int n, int K, float* out, cudaStream_t s);
+// Bytes of a row of K values in ggml type `type` if gg_rows reads it (IQ4_NL, Q5_1, Q8_0, Q5_K, Q6_K), else -1.
+int64_t gg_row_bytes(int type, int K);
+// out[i][k] = rows ids[i] of a table in ggml type `type` (src: row_bytes apart, may be mapped host memory), K values
+// each, decoded as ggml does.
+void gg_rows(int type, const uint8_t* src, int64_t row_bytes, const int32_t* ids, int n, int K, float* out,
+             cudaStream_t s);
 // Images: rows t with ids[t] >= V get out[t][:K] = mm[ids[t] - V][:K] (BF16, a UVA pointer to pinned host memory).
 void mm_rows(const bf16* mm, const int32_t* ids, int n, int V, int K, float* out, cudaStream_t s);
 // y[t][n] = x[t][k] . w[n][k] in fp32 for BF16 weights, x rows ldx apart (a multiple of 4), K a multiple of 16.

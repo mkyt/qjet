@@ -12,6 +12,33 @@ import download_weights as dw  # noqa: E402
 from qwen27b import paths  # noqa: E402
 
 
+def test_local_copy_finds_the_same_bytes_once(tmp_path, monkeypatch):
+    """The n-gram table of a second quantization: a hard link to the first's (its SHA-256 computed once, cached)."""
+    import hashlib
+
+    base = tmp_path / "models--a--b"
+    snap = base / "snapshots" / "c"
+    (snap / "Q4").mkdir(parents=True)
+    data = b"table" * 100
+    sha = hashlib.sha256(data).hexdigest()
+    (snap / "Q4" / "t2.gguf").write_bytes(data)
+    (snap / "Q4" / "other.gguf").write_bytes(b"x" * len(data))  # (the same size, other bytes)
+    dst = snap / "Q5" / "t2.gguf"
+    dst.parent.mkdir()
+    (dst.parent / "t2.gguf.incomplete").write_bytes(b"tab")
+    monkeypatch.setattr(dw, "say", lambda *a, **k: None)
+    cache = dw.sha_cache(base)
+    assert dw.local_copy(base, len(data), sha, dst, cache) == snap / "Q4" / "t2.gguf"
+    assert dw.local_copy(base, len(data) + 1, sha, dst, cache) is None
+    assert dw.sha_cache(base)["snapshots/c/Q4/t2.gguf"][2] == sha  # (kept: not hashed again)
+    assert dw.link_copy(snap / "Q4" / "t2.gguf", dst) == "linked"
+    assert dst.read_bytes() == data and dst.stat().st_ino == (snap / "Q4" / "t2.gguf").stat().st_ino
+    assert not (dst.parent / "t2.gguf.incomplete").exists()
+    (base / "blobs").mkdir()
+    (base / "blobs" / sha).write_bytes(data)  # (huggingface_hub's blobs are named by their SHA-256)
+    assert dw.local_copy(base, len(data), sha, dst, {}) == base / "blobs" / sha
+
+
 def test_link_to_blob_keeps_the_content_and_stays_in_the_repository(tmp_path):
     base = tmp_path / "models--a--b"
     (base / "blobs").mkdir(parents=True)

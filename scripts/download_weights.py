@@ -16,7 +16,8 @@ A GGUF is named as llama.cpp's -hf names it: ORG/NAME[@REVISION]:QUANT (ORG/NAME
 Q4_K_M, or its only model file). Before a download its header (a few MB) is checked, and says which model it is:
   - Qwen3.8-27B (llama.cpp's qwen35): one file, the repository's mmproj GGUF (the vision tower; not with VISION=off)
     and the draft of SPEC; block types the engine runs.
-  - Qwen4-35B-A3B (qwen4exp): its two files (the second holds the n-gram table, IQ4_NL), the repository's mmproj GGUF
+  - Qwen4-35B-A3B (qwen4exp): its two files (the second holds the n-gram table; a quantization
+    sharing it with one downloaded before links that file), the repository's mmproj GGUF
     (not with VISION=off), llama.cpp's MTP GGUF of the repository with QWEN4_SPEC=mtp:D (of unsloth's repository: the
     updated one, paths.QWEN4_MTP, at its own commit), and the DFlash 2 drafter
     (paths.QWEN4_DFLASH2) unless SPEC=none.
@@ -250,6 +251,77 @@ def fetch_retrying(repo, rev, path, size, sha, dst, progress):
             wait = min(120, 5 << attempt)
             say(f"  {path}: {e}; retrying in {wait} s", "retry")
             time.sleep(wait)
+
+
+SHA_CACHE = ".qjet-sha256.json"  # (in a repository's folder: the SHA-256 of its snapshot files, by path, size and mtime)
+
+
+def sha_cache(base):
+    try:
+        return json.loads((base / SHA_CACHE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def remember_sha(base, cache, path, sha):
+    """Records the SHA-256 of a snapshot file (a download checked it, or local_copy computed it)."""
+    st = path.stat()
+    cache[path.relative_to(base).as_posix()] = [st.st_size, st.st_mtime_ns, sha]
+    try:
+        (base / SHA_CACHE).write_text(json.dumps(cache), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def local_copy(base, size, sha, dst, cache):
+    """A file in the repository's folder with the bytes of an LFS file (size, SHA-256), other than dst, or None: the
+    blob named by its SHA-256 (huggingface_hub's layout), else a snapshot file of that size whose SHA-256 (computed
+    once, then kept in SHA_CACHE) matches. unsloth's GGUF repositories hold the same n-gram table under every
+    quantization of a family (Qwen4-35B-A3B: 11.5 GB for the 15 IQ4_NL ones)."""
+    blob = base / "blobs" / sha
+    if blob.is_file() and blob.stat().st_size == size:
+        return blob
+    for f in sorted(base.glob("snapshots/*/**/*")):
+        if f == dst or f.name.endswith(".incomplete") or not f.is_file():
+            continue
+        st = f.stat()
+        if st.st_size != size:
+            continue
+        key = f.relative_to(base).as_posix()
+        known = cache.get(key)
+        if known and known[:2] == [st.st_size, st.st_mtime_ns]:
+            digest = known[2]
+        else:
+            say(f"  {key}: computing its SHA-256 ({size / 1e9:.1f} GB) to see whether it is the same file")
+            h = hashlib.sha256()
+            with f.open("rb") as r:
+                while b := r.read(CHUNK):
+                    h.update(b)
+            digest = h.hexdigest()
+            remember_sha(base, cache, f, digest)
+        if digest == sha:
+            return f
+    return None
+
+
+def link_copy(src, dst):
+    """dst as a hard link to src (the real file behind a symlink), or a copy where the file system has no hard links
+    or src is on another drive."""
+    src = src.resolve()
+    temporary = dst.with_name(dst.name + ".link-tmp")
+    if os.path.lexists(temporary):
+        temporary.unlink()
+    try:
+        os.link(src, temporary)
+        how = "linked"
+    except OSError:
+        shutil.copyfile(src, temporary)
+        how = "copied"
+    os.replace(temporary, dst)
+    part = dst.with_name(dst.name + ".incomplete")
+    if part.exists():
+        part.unlink()
+    return how
 
 
 IO_REPARSE_TAG_LX_SYMLINK = 0xA000001D
@@ -684,6 +756,19 @@ def main():
                     fail(f"{repo}@{commit[:7]}/{only} cannot be served: {why}")
                 gguf_ok = True
         missing = [(p, s, h) for p, s, h in listing if not ((snap / p).is_file() and (snap / p).stat().st_size == s)]
+        cache, reuse = sha_cache(base), {}
+        for p, s, h in missing:  # (the same bytes already in the repository's folder: a hard link, not a download)
+            if h and (src := local_copy(base, s, h, snap / p, cache)):
+                reuse[p] = (src, h)
+        for p, (src, h) in reuse.items():
+            say(f"{repo}@{commit[:7]}/{p}: the same file as {src.relative_to(base).as_posix()}"
+                + (" (would link it)" if args.dry_run else ""))
+            if not args.dry_run:
+                (snap / p).parent.mkdir(parents=True, exist_ok=True)
+                how = link_copy(src, snap / p)
+                remember_sha(base, cache, snap / p, h)
+                say(f"  {p}: {how}")
+        missing = [m for m in missing if m[0] not in reuse]
         links = [p for p, _, _ in missing if os.path.lexists(snap / p) and not (snap / p).exists()]
         if links and os.name == "nt":  # (huggingface_hub under WSL: links Windows cannot follow; the files are there)
             fail(f"{repo}@{commit[:7]}: {', '.join(links)} are links Windows cannot read; "
@@ -733,6 +818,10 @@ def main():
         errors = [f.exception() for f in futures if f.exception()]
     if errors:
         fail("download failed: " + "; ".join(map(str, errors)))
+    for repo, commit, p, s, h, dst in todo:  # (local_copy then finds them without reading them again)
+        if h:
+            base = paths.HF_HUB / f"models--{repo.replace('/', '--')}"
+            remember_sha(base, sha_cache(base), dst, h)
     say(f"done in {time.time() - progress.t0:.0f} s", "done", bytes=total, seconds=time.time() - progress.t0)
 
 

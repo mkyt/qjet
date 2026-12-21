@@ -32,6 +32,11 @@ void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int k
 
 void q27_destroy(void* m) { delete static_cast<Qwen4Model*>(m); }
 
+// Test entry point (engine/tests/test_qwen4_rows.py): qw4::gg_rows, the token embedding's and the n-gram table's rows.
+int q4t_gg_rows(int type, const uint8_t* src, int64_t row_bytes, const int32_t* ids, int n, int K, float* out) {
+  return kernel([&] { qw4::gg_rows(type, src, row_bytes, ids, n, K, out, ts()); });
+}
+
 int q27_reset(void* m) {
   return guard([&] { static_cast<Qwen4Model*>(m)->reset(); });
 }

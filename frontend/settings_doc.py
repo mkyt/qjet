@@ -191,7 +191,8 @@ DETAILS = {
         "0.0525 / 0.0329 with `fp32`, 0.0528 / 0.0342 with `bf16`, 0.0532 / 0.0339 with `fp8`; the same prefill and "
         "decode speeds; 16 needles at 251K tokens: 14 found with `fp32` and `fp8`, 16 with `bf16`"),
     "engine.ple_io": (
-        "where the n-gram table's rows come from. `ram`: the whole table (11.5 GB) in pinned host memory, read by "
+        "where the n-gram table's rows come from. `ram`: the whole table (11.5 GB; 15.4 GB for `UD-Q5_*`, 21.8 GB "
+        "for `UD-Q6_*` and `Q8_0`) in pinned host memory, read by "
         "the GPU over PCIe. `ssd` (default: host RAM is better spent on `QWEN4_EXPERTS_RAM_GIB`): the table stays in "
         "its file and the 16 rows a token needs are read on demand (around the OS's file cache: Linux `O_DIRECT` "
         "with kernel AIO; Windows `FILE_FLAG_NO_BUFFERING` with IoRing for a step's rows, overlapped reads on a "

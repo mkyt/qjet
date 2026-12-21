@@ -97,6 +97,27 @@ def test_choices_that_cannot_be_taken_say_why():
     assert one_m(plan.want_options(GLIMMER, {"engine.max_tokens": 1048576}))["note"] is None  # (in VRAM)
 
 
+def test_qwen4_quantizations_size_the_vram_context():
+    """Larger quantizations than UD-Q4_K_XL hold less context in VRAM: 262K x 4 then needs host RAM, and weights
+    past the default's move more experts there."""
+    def need(quant, ctx=262144):
+        return plan.host_ram(Q4, ctx, "fp8", f"unsloth/Qwen4-35B-A3B-GGUF:{quant}")
+
+    assert need("UD-Q4_K_XL") == (None, None) and need("UD-IQ2_XXS") == (None, None)
+    assert plan.vram_tokens(Q4, "fp8", "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XXS") > 1_000_000
+    assert need("UD-IQ2_XXS", 1048576) == (None, None)  # (1M in VRAM: the weights leave 15 GiB)
+    assert 150_000 < plan.vram_tokens(Q4, "fp8", "unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_S") < 200_000
+    assert need("UD-Q5_K_S", 131072) == (None, None) and need("UD-Q5_K_S") == (3, 3 + 2)
+    assert need("UD-Q6_K_XL") == (3, 3 + 6)
+    assert need("someone/Other-GGUF:Q4") == (None, None)  # (unknown weights: as the default checkpoint)
+    values = {"engine.max_tokens": 262144, "engine.max_seqs": 4, "engine.kv_dtype": "fp8",
+              "model.weights": "unsloth/Qwen4-35B-A3B-GGUF:Q8_0"}
+    ctx = {c["value"]: c for c in plan.want_options(Q4, values, {"ram_total": 32 << 30})["ctx"]}
+    assert "16 GiB of experts" in ctx[32768]["note"] and ctx[262144]["reason"] is None  # (19 pinned + 12)
+    assert "this PC has 32 GiB" in ctx[1048576]["reason"]
+    assert plan.want_change(Q4, values, "ctx", 131072) == {"engine.max_tokens": 131072, "engine.kv_ram_gib": 2}
+
+
 def test_every_model_with_host_ram_has_kv_sizes():
     for m in MODELS.values():
         if m.get("host_ram") and m.get("vram_max_tokens"):

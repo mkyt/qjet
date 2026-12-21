@@ -317,10 +317,10 @@ const bf16* Qwen4Model::load_bf16(const SafeTensors& f, const std::string& name,
 void Qwen4Model::load_table(const SafeTensors& f, const std::string& path) {
   const std::string name = "per_layer_token_embd.weight";
   const TensorInfo& info = f.info(name);
-  Q27_CHECK(info.ggml == int(GgType::kIQ4NL) && info.shape.size() == 2 && info.shape[0] == M::kPleRows &&
-                info.shape[1] == M::kPleHeadDim,
-            name + ": expected IQ4_NL [160003584][128] (unsloth's table file)");
-  table_row_bytes_ = info.row_bytes;
+  Q27_CHECK(info.shape.size() == 2 && info.shape[0] == M::kPleRows && info.shape[1] == M::kPleHeadDim &&
+                qw4::gg_row_bytes(info.ggml, M::kPleHeadDim) == info.row_bytes && info.row_bytes % 8 == 0,
+            name + ": expected [160003584][128] in IQ4_NL, Q5_1 or Q8_0 (unsloth's table file)");
+  table_type_ = info.ggml, table_row_bytes_ = info.row_bytes;
   const char* io = getenv("QWEN4_PLE_IO");
   const std::string mode = io && *io ? io : "ssd";  // (host RAM goes to QWEN4_EXPERTS_RAM_GIB first)
   Q27_CHECK(mode == "ram" || mode == "ssd", "QWEN4_PLE_IO: ram or ssd");
@@ -329,6 +329,7 @@ void Qwen4Model::load_table(const SafeTensors& f, const std::string& path) {
     return;
   }
   const size_t bytes = size_t(info.nbytes);
+  host_ram_check(bytes, "QWEN4_PLE_IO=ram (the n-gram table; ssd reads it from its file)");  // (Q5_1 15.4, Q8_0 21.8 GB)
   Q27_CUDA(cudaHostAlloc(&table_host_, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
   table_bytes_ = bytes;
   const int nt = 8;
@@ -440,10 +441,10 @@ void Qwen4Model::load(const std::string& model_path, const std::string& table_pa
   Q27_CHECK(lm_head_.out == M::kVocab && out_down_.out == M::kHcRank, "output: unexpected shapes");
   {
     const TensorInfo& info = f.info("token_embd.weight");
-    Q27_CHECK(info.ggml == int(GgType::kIQ4NL) && info.shape.size() == 2 && info.shape[0] == M::kVocab &&
-                  info.shape[1] == kD,
-              "token_embd.weight: expected IQ4_NL [248320][2048]");
-    embed_row_bytes_ = info.row_bytes;
+    Q27_CHECK(info.shape.size() == 2 && info.shape[0] == M::kVocab && info.shape[1] == kD &&
+                  qw4::gg_row_bytes(info.ggml, kD) == info.row_bytes && info.row_bytes % 8 == 0,
+              "token_embd.weight: expected [248320][2048] in IQ4_NL, Q5_K, Q6_K or Q8_0");
+    embed_type_ = info.ggml, embed_row_bytes_ = info.row_bytes;
     std::vector<uint8_t> v(size_t(info.nbytes));
     f.read("token_embd.weight", v.data());
     uint8_t* d = dalloc_t<uint8_t>(v.size());
@@ -2131,10 +2132,10 @@ void Qwen4Model::ple_fetch(int T) {
   const int n = T * M::kPleHeads;
   if (ple_io_) {  // (the rows from the file: ple_exchange waits for PleIo's thread; graphs keep it)
     qw4::ple_exchange(prow_, n, ple_io_->rows_dev(), ple_io_->ctl_dev(), ple_io_->ctl_dev() + 32, ple_seq_d_, sp);
-    qw4::iq4nl_rows(table_, table_row_bytes_, iota_d_, n, M::kPleHeadDim, pemb_, sp);
+    qw4::gg_rows(table_type_, table_, table_row_bytes_, iota_d_, n, M::kPleHeadDim, pemb_, sp);
     return;
   }
-  qw4::iq4nl_rows(table_, table_row_bytes_, prow_, n, M::kPleHeadDim, pemb_, sp);
+  qw4::gg_rows(table_type_, table_, table_row_bytes_, prow_, n, M::kPleHeadDim, pemb_, sp);
 }
 
 // QWEN4_PLE_IO=ssd: the prompt about to run, for reading its rows ahead (the two tokens before it from hist_).
@@ -2406,7 +2407,7 @@ void Qwen4Model::forward(const int32_t* ids, int T) {
 }
 
 void Qwen4Model::run(int T) {
-  qw4::iq4nl_rows(embed_, embed_row_bytes_, ids_d_, T, kD, x_, s_);
+  qw4::gg_rows(embed_type_, embed_, embed_row_bytes_, ids_d_, T, kD, x_, s_);
   if (mm_chunk_) qw4::mm_rows(mm_, mm_ids_d_, T, M::kVocab, kD, x_, s_);
   qw4::hc_repeat(x_, T, h_, s_);
   ple_fetch(T);
@@ -2710,7 +2711,7 @@ void Qwen4Model::commit(int n) {
 
 void Qwen4Model::mtp_run(const float* hin, const int32_t* ids, int T, int row) {
   // input: h[t][s] = We enorm(embed(ids[t])) + Wh hnorm(hin[t])_s (hnorm: one RMS over the 4 streams)
-  qw4::iq4nl_rows(embed_, embed_row_bytes_, ids, T, kD, x_, s_);
+  qw4::gg_rows(embed_type_, embed_, embed_row_bytes_, ids, T, kD, x_, s_);
   qw4::rms_rows(x_, kD, T, kD, mtp_enorm_, 1, M::kEps, pemb_, s_);
   quant(pemb_, kD, T, kD);
   mm(mtp_we_, T, y_);

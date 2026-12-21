@@ -101,16 +101,59 @@ __global__ void mm_rows_kernel(const bf16* mm, const int32_t* ids, int V, int K,
   for (int c = threadIdx.x; c < K; c += blockDim.x) o[c] = __bfloat162float(src[c]);
 }
 
-// Rows ids[0..n) of an IQ4_NL table (row_bytes a multiple of 8, the table 8-byte aligned) to fp32. The table may be
-// in pinned host memory (the n-gram table, read over PCIe): a CTA first copies its rows to shared memory in 8-byte
-// words (one load per word, the warp's loads to consecutive words), then decodes from there. (Reading the blocks
-// byte by byte from host memory took a PCIe round trip per byte: 0.28 GB/s.)
-constexpr int kIq4StageBytes = 4608;
-__global__ void __launch_bounds__(256) iq4nl_rows_kernel(const uint8_t* src, int64_t row_bytes, const int32_t* ids,
-                                                         int n, int K, int rows_per_cta, float* out) {
+// Rows ids[0..n) of a table in a ggml block type (row_bytes a multiple of 8, the table 8-byte aligned) to fp32. The
+// table may be in pinned host memory (the n-gram table, read over PCIe): a CTA first copies its rows to shared memory
+// in 8-byte words (one load per word, the warp's loads to consecutive words), then decodes from there. (Reading the
+// blocks byte by byte from host memory took a PCIe round trip per byte: 0.28 GB/s.) The decodes follow ggml's
+// dequantize_row_* (IQ4_NL and Q5_1 / Q8_0 blocks of 32, Q5_K / Q6_K blocks of 256): the token embedding is IQ4_NL,
+// Q5_K, Q6_K or Q8_0 and the n-gram table IQ4_NL, Q5_1 or Q8_0 among unsloth's quantizations.
+constexpr int kRowStageBytes = 4608;
+__device__ __forceinline__ float ld_half(const uint8_t* p) { return __half2float(*reinterpret_cast<const __half*>(p)); }
+template <int kT>
+__device__ __forceinline__ float row_value(const uint8_t* row, int col) {
+  if constexpr (kT == int(GgType::kIQ4NL)) {
+    const int j = col % 32;
+    const uint8_t* p = row + (col / 32) * 18;
+    const float d = ld_half(p);
+    const uint8_t q = p[2 + j % 16];
+    return d * kIq4nl[j < 16 ? q & 15 : q >> 4];
+  } else if constexpr (kT == int(GgType::kQ8_0)) {
+    const uint8_t* p = row + (col / 32) * 34;
+    return ld_half(p) * float(int8_t(p[2 + col % 32]));
+  } else if constexpr (kT == 7) {  // Q5_1: d, m, 32 high bits, 16 bytes of low nibbles; d * q + m
+    const int j = col % 32;
+    const uint8_t* p = row + (col / 32) * 24;
+    const uint32_t qh = uint32_t(p[4]) | uint32_t(p[5]) << 8 | uint32_t(p[6]) << 16 | uint32_t(p[7]) << 24;
+    const uint8_t q = p[8 + j % 16];
+    const int v = (j < 16 ? q & 15 : q >> 4) | int((qh >> j) & 1) << 4;
+    return float(v) * ld_half(p) + ld_half(p + 2);
+  } else if constexpr (kT == int(GgType::kQ5K)) {  // d, dmin, 12 bytes of 6-bit scales / mins, qh[32], qs[128]
+    const uint8_t* p = row + (col / 256) * 176;
+    const int c = col % 256, sb = c / 32, l = c % 32;
+    const uint8_t* sc = p + 4;
+    int s, m;
+    if (sb < 4) s = sc[sb] & 63, m = sc[sb + 4] & 63;
+    else s = (sc[sb + 4] & 15) | (sc[sb - 4] >> 6) << 4, m = (sc[sb + 4] >> 4) | (sc[sb] >> 6) << 4;
+    const uint8_t q = p[48 + 32 * (sb / 2) + l];
+    const int v = ((sb & 1) ? q >> 4 : q & 15) | ((p[16 + l] >> sb) & 1) << 4;
+    const float d1 = ld_half(p) * float(s), m1 = ld_half(p + 2) * float(m);
+    return d1 * float(v) - m1;
+  } else {  // Q6_K: ql[128], qh[64], int8 scales[16], d
+    static_assert(kT == int(GgType::kQ6K), "row_value: unsupported type");
+    const uint8_t* p = row + (col / 256) * 210;
+    const int c = col % 256, n = c / 128, k = (c % 128) / 32, l = c % 32;
+    const uint8_t ql = p[64 * n + 32 * (k & 1) + l];
+    const int v = ((k < 2 ? ql & 15 : ql >> 4) | ((p[128 + 32 * n + l] >> (2 * k)) & 3) << 4) - 32;
+    return ld_half(p + 208) * float(int8_t(p[192 + 8 * n + l / 16 + 2 * k])) * float(v);
+  }
+}
+
+template <int kT>
+__global__ void __launch_bounds__(256) gg_rows_kernel(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int n,
+                                                      int K, int rows_per_cta, float* out) {
   pdl_trigger();
   pdl_wait();
-  __shared__ __align__(16) uint8_t st[kIq4StageBytes];
+  __shared__ __align__(16) uint8_t st[kRowStageBytes];
   const int r0 = blockIdx.x * rows_per_cta, rows = min(rows_per_cta, n - r0);
   const int wpr = int(row_bytes / 8);
   for (int w = threadIdx.x; w < rows * wpr; w += blockDim.x) {
@@ -119,11 +162,8 @@ __global__ void __launch_bounds__(256) iq4nl_rows_kernel(const uint8_t* src, int
   }
   __syncthreads();
   for (int o = threadIdx.x; o < rows * K; o += blockDim.x) {
-    const int r = o / K, col = o % K, j = col % 32;
-    const uint8_t* p = st + r * row_bytes + (col / 32) * 18;
-    const float d = __half2float(*reinterpret_cast<const __half*>(p));
-    const uint8_t q = p[2 + j % 16];
-    out[int64_t(r0 + r) * K + col] = d * kIq4nl[j < 16 ? q & 15 : q >> 4];
+    const int r = o / K, col = o % K;
+    out[int64_t(r0 + r) * K + col] = row_value<kT>(st + r * row_bytes, col);
   }
 }
 
@@ -2241,13 +2281,32 @@ void df_rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, fl
   Q27_CUDA(cudaGetLastError());
 }
 
-void iq4nl_rows(const uint8_t* src, int64_t row_bytes, const int32_t* ids, int n, int K, float* out, cudaStream_t s) {
-  Q27_CHECK(K % 32 == 0 && row_bytes == K / 32 * 18 && row_bytes % 8 == 0 && row_bytes <= kIq4StageBytes &&
+int64_t gg_row_bytes(int type, int K) {
+  switch (type) {
+    case int(GgType::kIQ4NL): return K % 32 ? -1 : K / 32 * 18;
+    case int(GgType::kQ8_0): return K % 32 ? -1 : K / 32 * 34;
+    case 7: return K % 32 ? -1 : K / 32 * 24;
+    case int(GgType::kQ5K): return K % 256 ? -1 : K / 256 * 176;
+    case int(GgType::kQ6K): return K % 256 ? -1 : K / 256 * 210;
+    default: return -1;
+  }
+}
+
+void gg_rows(int type, const uint8_t* src, int64_t row_bytes, const int32_t* ids, int n, int K, float* out,
+             cudaStream_t s) {
+  Q27_CHECK(gg_row_bytes(type, K) == row_bytes && row_bytes % 8 == 0 && row_bytes <= kRowStageBytes &&
                 reinterpret_cast<uintptr_t>(src) % 8 == 0,
-            "iq4nl_rows: K a multiple of 128, rows of K / 32 blocks, an 8-byte aligned table");
+            "gg_rows: a type of gg_row_bytes, rows a multiple of 8 bytes, an 8-byte aligned table");
   if (n == 0) return;
-  const int rpc = int(kIq4StageBytes / row_bytes);
-  launch_pdl(iq4nl_rows_kernel, dim3((n + rpc - 1) / rpc), dim3(256), 0, s, src, row_bytes, ids, n, K, rpc, out);
+  const int rpc = int(kRowStageBytes / row_bytes);
+  const dim3 g((n + rpc - 1) / rpc), b(256);
+  switch (type) {
+    case int(GgType::kIQ4NL): launch_pdl(gg_rows_kernel<int(GgType::kIQ4NL)>, g, b, 0, s, src, row_bytes, ids, n, K, rpc, out); break;
+    case int(GgType::kQ8_0): launch_pdl(gg_rows_kernel<int(GgType::kQ8_0)>, g, b, 0, s, src, row_bytes, ids, n, K, rpc, out); break;
+    case 7: launch_pdl(gg_rows_kernel<7>, g, b, 0, s, src, row_bytes, ids, n, K, rpc, out); break;
+    case int(GgType::kQ5K): launch_pdl(gg_rows_kernel<int(GgType::kQ5K)>, g, b, 0, s, src, row_bytes, ids, n, K, rpc, out); break;
+    case int(GgType::kQ6K): launch_pdl(gg_rows_kernel<int(GgType::kQ6K)>, g, b, 0, s, src, row_bytes, ids, n, K, rpc, out); break;
+  }
   Q27_CUDA(cudaGetLastError());
 }
 

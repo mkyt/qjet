@@ -39,7 +39,7 @@ const use = (m, weights) => weights === inUse() ? nothing
 
 function checkpointRow(m, c) {
   return html`<div class="ck ${c.present ? "have" : ""}"><div><div class="nm">${c.label}</div><div class="meta">
-      ${pill("ok", "measured")}${c.size_gb ? html`<span>${c.size_gb} GB</span>` : nothing}${c.quality ? html`<span>${c.quality}</span>` : nothing}
+      ${c.measured ? pill("ok", "measured") : pill("info", "not measured")}${c.size_gb ? html`<span>${c.size_gb} GB</span>` : nothing}${c.quality ? html`<span>${c.quality}</span>` : nothing}
       ${c.decode ? html`<span>${c.decode}</span>` : nothing}<span class="mono">${c.weights}</span></div>
     ${removePanel(c.weights)}</div>
     <div class="act">${c.present ? html`${pill("ok", "in this folder")} ${use(m, c.weights)} ${removeControls(c.weights)}`
@@ -55,7 +55,7 @@ export function modelsView(show) {
     ${S.ui.removed ? banner("ok", html`Deleted <span class="mono">${S.ui.removed.weights}</span> (${gb(S.ui.removed.bytes)}).`) : nothing}
     ${recent.length ? html`<h4 class="first">Downloads</h4><div class="grp">${recent.map(jobRow)}</div>` : nothing}
     ${S.models.models.map(m => html`<div class="grp"><div class="hd">${m.name} <span class="muted small">${(m.summary || []).join(" · ")}</span></div>
-      ${m.checkpoints.map(c => checkpointRow(m, c))}
+      ${m.checkpoints.filter(c => c.measured || c.present).map(c => checkpointRow(m, c))}
       ${(m.others || []).map(o => html`<div class="ck have"><div><div class="nm">${o.label}</div><div class="meta">${pill("info", "found in this folder")}</div>
         ${removePanel(o.weights)}</div>
         <div class="act">${pill("ok", "in this folder")} ${use(m, o.weights)} ${removeControls(o.weights)}</div></div>`)}</div>`)}

@@ -92,6 +92,7 @@ std::pair<int, int> ggml_block(int type) {
     case 1: return {1, 2};      // F16
     case 30: return {1, 2};     // BF16
     case 8: return {32, 34};    // Q8_0
+    case 7: return {32, 24};    // Q5_1 (the n-gram table of unsloth's UD-Q5_* of Qwen4-35B-A3B)
     case 20: return {32, 18};   // IQ4_NL
     case 11: return {256, 110}; // Q3_K
     case 12: return {256, 144}; // Q4_K

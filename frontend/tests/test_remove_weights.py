@@ -69,6 +69,20 @@ def test_split_file_goes_whole(hub):
     assert not plan["whole"] and plan["bytes"] == 110
 
 
+def test_a_table_shared_with_another_quantization_frees_nothing(hub):
+    """download_weights.py hard-links the second quantization's n-gram table to the first's (the same bytes)."""
+    q4 = "Q4/Qwen4-35B-A3B-Q4-0000{}-of-00002.gguf"
+    q5 = "Q5/Qwen4-35B-A3B-Q5-0000{}-of-00002.gguf"
+    base = repo(hub, GGUF_REPO, {q4.format(1): 100, q4.format(2): 70, q5.format(1): 120}, links=False)
+    snap = base / "snapshots" / COMMIT
+    os.link(snap / q4.format(2), snap / q5.format(2))
+    plan = paths.removal(f"{GGUF_REPO}:Q5")
+    assert not plan["whole"] and plan["bytes"] == 120
+    paths.remove(f"{GGUF_REPO}:Q5")
+    assert (snap / q4.format(2)).stat().st_size == 70 and not (snap / "Q5").exists() or not any((snap / "Q5").iterdir())
+    assert paths.removal(f"{GGUF_REPO}:Q4")["whole"]
+
+
 def test_a_repository_and_a_variant(hub):
     other = repo(hub, "someone/Qwen3.8-27B-NVFP4", {"config.json": 5, "model.safetensors": 300})
     assert paths.removal("someone/Qwen3.8-27B-NVFP4") == {"repo": "someone/Qwen3.8-27B-NVFP4", "paths": [str(other)],

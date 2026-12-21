@@ -11,8 +11,9 @@ A model's file:
   [kv_bytes_per_token] (by engine.kv_dtype: plan.py sizes the KV in host RAM from it), vocabulary and added_tokens
   (digests of the tokenizer: qwen27b/ggufmeta.py's vocabulary_digest), [templates] ({digest: name} of the chat
   templates known), [files] (GB another choice downloads: dspine, dflash2, mtp, mmproj) and [[checkpoints]]: weights
-  (the WEIGHTS value), label, repo, format (nvfp4, gguf), size_gb, quality, decode, measured (QJet measured it),
-  default, profile.
+  (the WEIGHTS value), label, repo, format (nvfp4, gguf), size_gb, vram_gib (GiB of VRAM the weights take: plan.py
+  sizes the context the VRAM holds from it, against the default checkpoint's), quality, decode, measured (QJet measured
+  it; the configurator's Models page lists the measured ones and those in the folder), default, profile.
 """
 
 import pathlib

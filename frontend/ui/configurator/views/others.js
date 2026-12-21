@@ -96,9 +96,9 @@ export function others(m) {
   const s = S.ui.search;
   const body = html`
     ${inFolder.length ? html`<h4 class="first">In this folder</h4><div class="grp">${inFolder.map(local)}</div>` : nothing}
-    <h4 class=${inFolder.length ? "" : "first"}>Known to work</h4><div class="grp">${m.checkpoints.map(c =>
+    <h4 class=${inFolder.length ? "" : "first"}>Known to the engine</h4><div class="grp">${m.checkpoints.map(c =>
       row(html`${c.label}${c === def ? html` <span class="muted">(default)</span>` : nothing}`,
-          html`${pill("ok", "measured")}${c.quality ? html`<span>${c.quality}</span>` : nothing}${c.present ? pill("ok", "in this folder") : nothing}`,
+          html`${c.measured ? pill("ok", "measured") : pill("info", "not measured")}${c.size_gb ? html`<span>${c.size_gb} GB</span>` : nothing}${c.vram_gib ? html`<span>${c.vram_gib} GiB of VRAM for the weights</span>` : nothing}${c.quality ? html`<span>${c.quality}</span>` : nothing}${c.present ? pill("ok", "in this folder") : nothing}`,
           choose(c.weights), c.weights === weights()))}</div>
     <h4>Hugging Face</h4>
     <div class="row nowrap"><input type="text" class="grow" .value=${live(S.ui.query || "")} @input=${e => { S.ui.query = e.target.value; }}

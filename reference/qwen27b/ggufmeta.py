@@ -227,9 +227,10 @@ def model_type(kv):
     return ARCHS.get(kv.get("general.architecture"))
 
 
-# unsloth's quantizations of Qwen4-35B-A3B whose token embedding and n-gram table are IQ4_NL (download_weights.py
-# --check --all-quants, 2026-12-21; UD-IQ3_S, UD-IQ4_XS, UD-Q4_K_M and up are not).
-IQ4_NL_QUANTS = "of unsloth's: UD-IQ1_S to UD-IQ2_M, UD-IQ3_XXS, UD-Q2_K_XL, UD-Q3_K_XL, UD-IQ4_NL, UD-Q4_K_S, UD-Q4_K_XL"
+# The ggml types of Qwen4-35B-A3B's token embedding and n-gram table the engine decodes (qw4::gg_rows): among
+# unsloth's quantizations the embedding is IQ4_NL, Q5_K, Q6_K or Q8_0 and the table IQ4_NL, Q5_1 or Q8_0.
+QWEN4_EMBED_TYPES = {20: "IQ4_NL", 13: "Q5_K", 14: "Q6_K", 8: "Q8_0"}
+QWEN4_TABLE_TYPES = {20: "IQ4_NL", 7: "Q5_1", 8: "Q8_0"}
 
 
 def type_name(t):
@@ -250,8 +251,9 @@ def check(kv, tensors):
         if split != 2 or kv.get("split.no", 0) != 0:
             return "expected the first of two files, the second holding the n-gram table (as unsloth's GGUF of " \
                    f"Qwen4-35B-A3B; this file is {kv.get('split.no', 0) + 1} of {split})"
-        if (t := tensors.get("token_embd.weight", (None,))[0]) != 20:
-            return f"the token embedding is {type_name(t)}; the engine reads it in IQ4_NL only ({IQ4_NL_QUANTS})"
+        if (t := tensors.get("token_embd.weight", (None,))[0]) not in QWEN4_EMBED_TYPES:
+            return f"the token embedding is {type_name(t)}; the engine reads it in " \
+                   f"{', '.join(QWEN4_EMBED_TYPES.values())}"
         skip = "blk.40."  # (the MTP layer, if any, is read from llama.cpp's MTP file)
         floats = QWEN4_FLOATS
     elif arch == "qwen35" and dims[0] == 5120 and dims[1] in (64, 65):
@@ -271,13 +273,13 @@ def check(kv, tensors):
 
 
 def check_table(tensors):
-    """None if the second file of a Qwen4-35B-A3B GGUF holds the n-gram table the engine reads (IQ4_NL), else why
-    not."""
+    """None if the second file of a Qwen4-35B-A3B GGUF holds the n-gram table the engine reads (QWEN4_TABLE_TYPES),
+    else why not."""
     t = tensors.get("per_layer_token_embd.weight")
     if t is None:
         return "the second file has no n-gram table (per_layer_token_embd.weight)"
-    if t[0] != 20:
-        return f"the n-gram table is {type_name(t[0])}; the engine reads it in IQ4_NL only ({IQ4_NL_QUANTS})"
+    if t[0] not in QWEN4_TABLE_TYPES:
+        return f"the n-gram table is {type_name(t[0])}; the engine reads it in {', '.join(QWEN4_TABLE_TYPES.values())}"
     return None
 
 

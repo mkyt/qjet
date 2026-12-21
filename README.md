@@ -330,8 +330,8 @@ profile of `config/qjet.toml` (or `QJET_PROFILE`), with `WEIGHTS` and `SPEC` of 
   its profile (an engine restart).
 - **Other GGUF files.** A GGUF is named as llama.cpp's `-hf` names it: `ORG/NAME:QUANT`, `ORG/NAME@REVISION:QUANT`, or
   a path to a `.gguf` file. Every unsloth quantization of Qwen3.8-27B runs except `UD-Q8_K_XL`, and fine-tunes of it
-  as GGUF too; of Qwen4-35B-A3B, those whose token embedding is IQ4_NL (`UD-IQ1_S` to `UD-IQ2_M`, `UD-IQ3_XXS`,
-  `UD-Q2_K_XL`, `UD-Q3_K_XL`, `UD-IQ4_NL`, `UD-Q4_K_S`, `UD-Q4_K_XL`; `download_weights.py --check --all-quants` lists them)
+  as GGUF too; of Qwen4-35B-A3B, every one from `UD-IQ1_S` to `Q8_0` except `UD-Q8_K_XL` (BF16 experts), those past
+  `UD-Q4_K_XL` with host RAM for the full context (only `UD-Q4_K_XL` is measured)
   ([GGUF files](docs/configuration.md#gguf-files), [Qwen4-35B-A3B](docs/configuration.md#qwen4-35b-a3b)).
 - **Other NVFP4 checkpoints** of Qwen3.8-27B, such as fine-tunes: [Other checkpoints](#other-checkpoints).
 - **No draft.** `SPEC=none` downloads and loads no draft model (slower decode, a little more KV cache).

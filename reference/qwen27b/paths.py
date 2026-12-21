@@ -421,7 +421,8 @@ def _tree_bytes(folder: pathlib.Path) -> int:
 def removal(weights: str) -> dict:
     """What removing a downloaded checkpoint deletes from HF_HUB: {"repo", "paths", "bytes", "whole"}. The
     repository's folder, unless it is a GGUF repository that keeps other quantizations: then only this one's files (all
-    parts) and the blobs no other file of the repository uses; its vision projector and MTP file stay with the others.
+    parts) and the blobs no other file of the repository uses; its vision projector and MTP file stay with the others,
+    and a file hard-linked from another quantization's (download_weights.py links the same bytes) frees no bytes.
     Draft models and other repositories stay. ValueError for a .gguf file outside the cache, FileNotFoundError when it
     is not downloaded."""
     spec = ggufmeta.parse(weights)
@@ -458,8 +459,8 @@ def removal(weights: str) -> dict:
              if b.is_file() and (("link", str(b.resolve())) in keys or _blob_key(b) in keys)
              and ("link", str(b.resolve())) not in kept and _blob_key(b) not in kept]
     seen, total = set(), 0
-    for p in gone + blobs:
-        if p.exists() and not p.is_symlink():
+    for p in gone + blobs:  # (a file another quantization's file links to frees nothing: the n-gram table)
+        if p.exists() and not p.is_symlink() and _blob_key(p) not in kept:
             st = p.stat()
             if (st.st_dev, st.st_ino) not in seen:
                 seen.add((st.st_dev, st.st_ino))

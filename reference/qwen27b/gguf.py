@@ -35,7 +35,7 @@ GGML_TYPES = {
     13: ("Q5_K", 256, 176), 14: ("Q6_K", 256, 210), 20: ("IQ4_NL", 32, 18), 23: ("IQ4_XS", 256, 136),
     30: ("BF16", 1, 2), 2: ("Q4_0", 32, 18), 3: ("Q4_1", 32, 20), 10: ("Q2_K", 256, 84), 16: ("IQ2_XXS", 256, 66),
     17: ("IQ2_XS", 256, 74), 22: ("IQ2_S", 256, 82), 18: ("IQ3_XXS", 256, 98), 21: ("IQ3_S", 256, 110),
-    19: ("IQ1_S", 256, 50), 29: ("IQ1_M", 256, 56),
+    19: ("IQ1_S", 256, 50), 29: ("IQ1_M", 256, 56), 7: ("Q5_1", 32, 24),
 }
 TYPE_IDS = {v[0]: k for k, v in GGML_TYPES.items()}
 
@@ -237,6 +237,16 @@ def _q4_1(b):
     return torch.cat((qs & 0xF, qs >> 4), -1).float() * d[..., None] + m[..., None]
 
 
+def _q5_1(b):
+    """ggml's Q5_1 (the n-gram table of unsloth's UD-Q5_* of Qwen4-35B-A3B): value j = d * (nibble | bit j << 4) + m."""
+    d, m = _f16(b[..., 0:2]), _f16(b[..., 2:4])
+    qh = _u32(b[..., 4:8])[..., 0]
+    qs = b[..., 8:24].to(torch.int64)
+    j = torch.arange(32, device=b.device)
+    hi = ((qh[..., None] >> j) & 1) << 4
+    return (torch.cat((qs & 0xF, qs >> 4), -1) | hi).float() * d[..., None] + m[..., None]
+
+
 def _q2_k(b):
     sc = b[..., 0:16].to(torch.int32)
     qs = b[..., 16:80].to(torch.int32)
@@ -399,7 +409,8 @@ def _iq1_m(b):
 
 _DECODERS = {"Q8_0": _q8_0, "IQ4_NL": _iq4_nl, "IQ4_XS": _iq4_xs, "Q4_K": _q4_k, "Q5_K": _q5_k, "Q6_K": _q6_k,
              "Q3_K": _q3_k, "Q4_0": _q4_0, "Q4_1": _q4_1, "Q2_K": _q2_k, "IQ2_XXS": _iq2_xxs, "IQ2_XS": _iq2_xs,
-             "IQ2_S": _iq2_s, "IQ3_XXS": _iq3_xxs, "IQ3_S": _iq3_s, "IQ1_S": _iq1_s, "IQ1_M": _iq1_m}
+             "IQ2_S": _iq2_s, "IQ3_XXS": _iq3_xxs, "IQ3_S": _iq3_s, "IQ1_S": _iq1_s, "IQ1_M": _iq1_m,
+             "Q5_1": _q5_1}
 
 
 def dequantize(raw: torch.Tensor, type_name: str) -> torch.Tensor:

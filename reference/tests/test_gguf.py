@@ -104,10 +104,21 @@ def ref_q8_0(b):
     return [np.float32(d) * int(v) for v in q]
 
 
+def ref_q5_1(b):
+    d, m = np.float32(f16(b, 0)), np.float32(f16(b, 2))
+    qh = int.from_bytes(bytes(b[4:8]), "little")
+    y = [0.0] * 32
+    for j in range(16):
+        y[j] = np.float32((b[8 + j] & 0xF) | (((qh >> j) << 4) & 0x10)) * d + m
+        y[j + 16] = np.float32((b[8 + j] >> 4) | ((qh >> (j + 12)) & 0x10)) * d + m
+    return y
+
+
 REFS = {"Q4_K": ref_q4_k, "Q5_K": ref_q5_k, "Q6_K": ref_q6_k, "Q3_K": ref_q3_k, "IQ4_XS": ref_iq4_xs,
-        "IQ4_NL": ref_iq4_nl, "Q8_0": ref_q8_0}
+        "IQ4_NL": ref_iq4_nl, "Q8_0": ref_q8_0, "Q5_1": ref_q5_1}
 # byte offsets of the f16 scales (kept finite and small; random bytes elsewhere)
-F16_AT = {"Q4_K": (0, 2), "Q5_K": (0, 2), "Q6_K": (208,), "Q3_K": (108,), "IQ4_XS": (0,), "IQ4_NL": (0,), "Q8_0": (0,)}
+F16_AT = {"Q4_K": (0, 2), "Q5_K": (0, 2), "Q6_K": (208,), "Q3_K": (108,), "IQ4_XS": (0,), "IQ4_NL": (0,), "Q8_0": (0,),
+          "Q5_1": (0, 2)}
 
 
 @pytest.mark.parametrize("name", sorted(REFS))

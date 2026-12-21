@@ -243,7 +243,7 @@ SCHEMA = [
     S("engine.idx_dtype", "QWEN4_IDX_DTYPE", "choice", "fp8", "engine", "Qwen4-35B-A3B: the indexer's keys in the KV",
       choices=("fp8", "bf16", "fp32"), family=QWEN4),
     S("engine.ple_io", "QWEN4_PLE_IO", "choice", None, "engine", "Qwen4-35B-A3B: the n-gram table read from its file "
-      "as needed (ssd) or held in pinned RAM (ram, 11.5 GB)", choices=("ssd", "ram"), family=QWEN4, auto="ssd"),
+      "as needed (ssd) or held in pinned RAM (ram, 11.5 to 21.8 GB by quantization)", choices=("ssd", "ram"), family=QWEN4, auto="ssd"),
     S("engine.experts_ram_gib", "QWEN4_EXPERTS_RAM_GIB", "float", None, "engine", "Qwen4-35B-A3B: GiB of experts in "
       "pinned host RAM instead of VRAM", lo=0, family=QWEN4, auto="0"),
     S("engine.experts_adapt", "QWEN4_EXPERTS_ADAPT", "str", None, "engine", "Qwen4-35B-A3B with experts in RAM: swap "
