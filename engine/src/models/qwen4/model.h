@@ -442,7 +442,7 @@ class Qwen4Model {
 
   // q8_1 activation x [T][K] (rows ld apart) into the shared buffer, then d [T][l.out] = x . W^T.
   void quant(const float* x, int64_t ld, int T, int K);
-  void mm(const LinearGg& l, const int8_t* a, const float2* ds, int T, float* d);
+  void mm(const LinearGg& l, const int8_t* a, const float2* ds, int T, float* d, cudaStream_t st = nullptr);
   void mm(const LinearGg& l, int T, float* d) { mm(l, xq_, xds_, T, d); }
 
   void forward(const int32_t* ids, int T);  // one chunk; leaves the mixed hidden states in x_
@@ -466,6 +466,11 @@ class Qwen4Model {
   bool lanes_select_all_ = false;  // all verify rows fit the sparse attention selection budget
   bool lanes_in_place_ = false;    // all lanes have D=0 (k=1): update GDN/conv in place, skip commit replay
   bool lanes_drafted_ = false;     // spec_draft_lanes drafted lanes_ (spec_step_lanes verifies them)
+  struct DfDraftDesc {
+    qw4::DfLanes lanes[Qwen4DFlash2::kLayers];
+    qw4::DfLaneRows rows;
+  };
+  DfDraftDesc *dfdesc_h_ = nullptr, *dfdesc_d_ = nullptr;
   // A batched step's SSM commit runs on s2_ beside the next step's draft: s_ waits for it (join) before anything
   // that reads or writes the lanes' states (the next verify, a park / unpark / swap / drop / reset, a graph capture).
   bool ssm_commit_pending_ = false;
@@ -702,6 +707,7 @@ class Qwen4Model {
   LinearGg mtp_head_down_, mtp_head_up_;
   LinearGg vocab_lm_;              // the draft vocabulary's rows of the lm_head (QWEN4_MTP_VOCAB; out 0: the full lm_head)
   int32_t* vocab_ids_d_ = nullptr;  // [vocab_lm_.out]: the token id of each row
+  std::vector<int32_t> vocab_ids_h_;
   std::string model_file_;
   const float *mtp_enorm_ = nullptr, *mtp_hnorm_ = nullptr, *mtp_head_norm_ = nullptr;
   float* mtp_hin_ = nullptr;     // [max(chunk_, kSpecMax)][8192]: the kept rows' main hidden streams
@@ -722,22 +728,32 @@ class Qwen4Model {
     const float *in_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *attn_base = nullptr, *mlp_base = nullptr;  // [2][2][2048]
     const bf16 *attn_kproj = nullptr, *mlp_kproj = nullptr;  // [512][2048] (BF16 as stored)
+    LinearGg attn_kproj_q8, mlp_kproj_q8;  // optional Q8_0 (QWEN4_DF_KPROJ_Q8=1)
     LinearGg qkv, o, gate_up, down;  // Q8_0 (rounded at load): [2560][2048], [2048][2048], [12288][2048], [2048][6144]
   };
   bool dflash_ = false;
+  qw4::DfRingType df_ring_type_ = qw4::DfRingType::kF32;
+  bool df_kproj_q8_ = false;
+  int df_splits_ = 64;
+  size_t df_ring_elem_bytes() const {
+    return df_ring_type_ == qw4::DfRingType::kF32 ? 4 : df_ring_type_ == qw4::DfRingType::kF16 ? 2 : 1;
+  }
   DfLayer df_l_[DF::kLayers];
   LinearGg df_fc_, df_ctx_kv_;          // Q8_0: [2048][10240], [5 x 512][2048] (the layers' k | v)
   const bf16* df_hproj_ = nullptr;      // [256][2048]
-  const bf16 *df_pred_ = nullptr, *df_succ_ = nullptr;                       // codebooks [vocab][256]
+  LinearGg df_hproj_q8_;                // optional Q8_0 (QWEN4_DF_KPROJ_Q8=1)
+  const bf16 *df_pred_ = nullptr, *df_succ_ = nullptr;  // codebooks (compacted to draft vocab when loaded)
+  const bf16* df_pred_fallback_ = nullptr;              // pinned UVA full predecessor codebook for rare non-64K anchors
+  const int32_t* df_pred_inv_d_ = nullptr;              // [kVocab]: full token id -> draft-vocab index (or -1)
   const float *df_hnorm_ = nullptr, *df_norm_ = nullptr;
   int df_tap_[M::kLayers + 1] = {};  // layer i's attention input is context feature df_tap_[i] (-1: none)
   int df_rows_ = 0;                  // rows of the context buffers: max(kSpecMax, min(chunk_, kWindow))
-  float *df_ring_k_ = nullptr, *df_ring_v_ = nullptr;  // [layer][kRing][2][128]
+  void *df_ring_k_ = nullptr, *df_ring_v_ = nullptr;  // [layer][kRing][2][128] (FP32, FP16, or FP8)
   float *df_taps_ = nullptr;  // [df_rows_][10240]: the context features of the rows still to write
   float *df_ctx_ = nullptr, *df_kv_ = nullptr;  // [df_rows_][2048], [df_rows_][2560]
   int8_t* df_xq_ = nullptr;   // q8_1 activations of the drafter's products ([df_rows_][10240] at most)
   float2* df_xds_ = nullptr;
-  void df_mm(const LinearGg& l, const float* x, int64_t ld, int T, float* y);  // q8_1 of x, then y = x . W^T
+  void df_mm(const LinearGg& l, const float* x, int64_t ld, int T, float* y, cudaStream_t st = nullptr);  // q8_1 of x, then y = x . W^T
   int32_t* df_ids_ = nullptr;  // [8]: the anchor, mask x 7
   int32_t* df_lids_ = nullptr;  // a batched step's blocks (df_draft_lanes_body: nd + 1 rows each when trimmed)
   float *df_x_ = nullptr, *df_hn_ = nullptr, *df_hc_ = nullptr, *df_coef_ = nullptr, *df_qkv_ = nullptr, *df_q_ = nullptr,
@@ -749,7 +765,7 @@ class Qwen4Model {
   void df_alloc();
   void df_tap(int i, int T);  // in run(): layer i's attention input as a context feature (the last df_rows_ rows)
   void df_ctx(int n);
-  void df_ctx_proj(int n);
+  void df_ctx_proj(int n, cudaStream_t st = nullptr);
   void df_ctx_store(int r0, int n);         // the context of n kept rows (positions *pos_d_ - n ..)
   void df_draft_body();
   int df_draft_lanes_body(int nd);    // (lanes.cc's batched step: every lane's block)

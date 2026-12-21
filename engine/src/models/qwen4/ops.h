@@ -264,22 +264,26 @@ void df_conv(const float* h, const float* coef, int side, const float* base, int
              cudaStream_t s, int blk = 0);
 // Rows x [T] (ld apart): heads 0..nq-1 RMSNorm + RoPE into q [T][nq][128]; the 2 key heads at koff RMSNorm + RoPE and
 // the values at voff into the ring cells of positions *pos_d + pos_add + t.
+enum class DfRingType : int { kF32 = 0, kF16 = 1, kF8 = 2 };
 struct DfLanes {
   int n;
   const int* pos[kMaxLanes];
-  float* rk[kMaxLanes];
-  float* rv[kMaxLanes];
+  void* rk[kMaxLanes];
+  void* rv[kMaxLanes];
+  const DfLanes* dev = nullptr;
 };
 void df_qk(const float* x, int64_t ld, int nq, int koff, int voff, const float* q_norm, const float* k_norm,
-           const int* pos_d, int pos_add, int T, float* q, float* ring_k, float* ring_v, cudaStream_t s);
+           const int* pos_d, int pos_add, int T, float* q, void* ring_k, void* ring_v, cudaStream_t s,
+           DfRingType rt = DfRingType::kF32);
 void df_qk_lanes(const float* x, int64_t ld, int nq, int koff, int voff, const float* q_norm, const float* k_norm,
-                 const DfLanes& L, int B, float* q, cudaStream_t s);
+                 const DfLanes& L, int B, float* q, cudaStream_t s, DfRingType rt = DfRingType::kF32);
 // Causal sliding-window attention of the T (<= 8) rows at positions *pos_d + t over the ring: out [T][16][128]
-// (ws: df_attn_ws_floats(), the key splits' partials).
-void df_attn(const float* q, const float* ring_k, const float* ring_v, const int* pos_d, int T, float* out, float* ws,
-             cudaStream_t s);
-void df_attn_lanes(const float* q, const DfLanes& L, int B, float* out, float* ws, cudaStream_t s);
-size_t df_attn_ws_floats();
+// (ws: df_attn_ws_floats(splits), the key splits' partials).
+void df_attn(const float* q, const void* ring_k, const void* ring_v, const int* pos_d, int T, float* out, float* ws,
+             cudaStream_t s, DfRingType rt = DfRingType::kF32, int splits = 64);
+void df_attn_lanes(const float* q, const DfLanes& L, int B, float* out, float* ws, cudaStream_t s,
+                   DfRingType rt = DfRingType::kF32, int splits = 64);
+size_t df_attn_ws_floats(int splits = 64);
 // The 16 largest values of each row of logits [rows][V] (descending, ties: the lower index) -> vals / ids [rows][16].
 // ws: df_top16_ws_floats(rows).
 void df_top16(const float* logits, int rows, int V, float* vals, int32_t* ids, float* ws, cudaStream_t s);
@@ -290,19 +294,23 @@ void df_silu_mul(const float* gu, int T, float* out, cudaStream_t s);
 // logits (log-probs or logits: a row's constant does not change its walk), cand_i their ids, hp [7][256] the hidden
 // projection), then the walk -> out [7].
 void df_select(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb, const bf16* succ_cb,
-               const int32_t* anchor, float* lattice, int32_t* out, cudaStream_t s, int nd = 7);
+               const int32_t* anchor, float* lattice, int32_t* out, cudaStream_t s, int nd = 7,
+               const int32_t* vocab_ids = nullptr, const int32_t* pred_inv = nullptr,
+               const bf16* pred_fallback = nullptr);
 // A batched step's blocks of B rows: lids[z B] = anc[z], the other rows mask (mask: the mask token's id).
 void df_lanes_ids(const int32_t* anc, int n, int B, int32_t mask, int32_t* lids, cudaStream_t s);
 // The verify's tokens of a batched step: ids[r[z]] = lids[z B] (the anchor), ids[r[z] + 1 + i] = drafts[z nd + i] for
 // i < D[z].
 struct DfLaneRows {
   int r[kMaxLanes], D[kMaxLanes];
+  const DfLaneRows* dev = nullptr;
 };
 void df_lanes_rows(const int32_t* lids, int B, const int32_t* drafts, int nd, const DfLaneRows& L, int n, int32_t* ids,
                    cudaStream_t s);
 void df_select_lanes(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb,
                      const bf16* succ_cb, const int32_t* ids, int B, int n, int nd, float* lattice, int32_t* out,
-                     cudaStream_t s);
+                     cudaStream_t s, const int32_t* vocab_ids = nullptr, const int32_t* pred_inv = nullptr,
+                     const bf16* pred_fallback = nullptr);
 struct PleRowsLanes {
   int n = 0;
   int r0[kMaxLanes], k[kMaxLanes];
@@ -357,15 +365,16 @@ struct CommitPleLanes {
 struct CommitDfLanes {
   int n;
   int r0[kMaxLanes], m[kMaxLanes], pos0[kMaxLanes];
-  float* rk[kMaxLanes];
-  float* rv[kMaxLanes];
+  void* rk[kMaxLanes];
+  void* rv[kMaxLanes];
   const float* k_norm[8];  // (>= Qwen4DFlash2::kLayers)
 };
 void gdn_recurrent_commit_lanes(const float* q, const float* k, const float* v, const float* g, const float* beta,
                                 int64_t in_stride, int64_t stride, int layers, const CommitSsmLanes& L, cudaStream_t s);
 void gdn_conv_commit_lanes(const float* raw, int rs, int layers, const CommitConvLanes& L, cudaStream_t s);
 void ple_commit_lanes(const int32_t* ids, const float* normed, const CommitPleLanes& L, cudaStream_t s);
-void df_ctx_store_lanes(const float* df_kv, int max_m, const CommitDfLanes& L, cudaStream_t s);
+void df_ctx_store_lanes(const float* df_kv, int max_m, const CommitDfLanes& L, cudaStream_t s,
+                        DfRingType rt = DfRingType::kF32);
 
 // Fast split-V argmax over logits [rows, V] -> out_i [rows] (ties: smaller index, matching logsoftmax_topk k=1).
 // ws needs at least rows * 16 * 8 bytes.
