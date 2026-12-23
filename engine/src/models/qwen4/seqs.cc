@@ -123,7 +123,6 @@ void Qwen4Model::seq_exchange(SeqHost& h) {
   std::swap(mtp_cell_, h.mtp_cell);
   std::swap(mtp_rows_, h.mtp_rows);
   std::swap(mtp_keep_, h.mtp_keep);
-  std::swap(mtp_lane_, h.mtp_lane);
   std::swap(smp_, h.smp);
   std::swap(spec_last_, h.spec_last);
   std::swap(spec_left_, h.spec_left);

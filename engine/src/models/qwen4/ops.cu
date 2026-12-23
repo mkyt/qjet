@@ -945,14 +945,6 @@ __global__ void ple_exchange_kernel(const int32_t* rows, int n, int32_t* host_ro
   __threadfence_system();
   r[0] = q;
   __threadfence_system();
-  if (!done) return;  // replay runs before the matching ple_wait_kernel
-  const volatile unsigned* d = done;
-  while (d[0] != q) __nanosleep(500);
-  __threadfence_system();
-}
-
-__global__ void ple_wait_kernel(const unsigned* done, const unsigned* seq) {
-  const unsigned q = *seq;
   const volatile unsigned* d = done;
   while (d[0] != q) __nanosleep(500);
   __threadfence_system();
@@ -2565,11 +2557,6 @@ void ple_commit(const int32_t* ids, int n, const int32_t* prev, int32_t* prev_ou
 void ple_exchange(const int32_t* rows, int n, int32_t* host_rows, unsigned* req, const unsigned* done,
                   unsigned* seq, cudaStream_t s) {
   ple_exchange_kernel<<<1, 1024, 0, s>>>(rows, n, host_rows, req, done, seq);
-  Q27_CUDA(cudaGetLastError());
-}
-
-void ple_wait(const unsigned* done, const unsigned* seq, cudaStream_t s) {
-  ple_wait_kernel<<<1, 1, 0, s>>>(done, seq);
   Q27_CUDA(cudaGetLastError());
 }
 

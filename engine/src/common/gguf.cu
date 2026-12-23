@@ -1814,7 +1814,7 @@ void moe_launch_grouped_vec(int ref_slot, int max_tiles, int rows, int chunks, c
   // Qwen4 35B routed down: two K chunks reduce in the same order with
   // four warps, leaving room for three smaller blocks on SM 120.
   if constexpr (!kGateUp && kT == GgType::kQ6K) {
-    static const bool use_small = [] { const char* e = getenv("QWEN4_MOE_Q6_SMALL"); return e && atoi(e); }();
+    static const bool use_small = [] { const char* e = getenv("QWEN4_MOE_Q6_SMALL"); return !(e && !atoi(e)); }();
     if (use_small && chunks == 2 && rows == 2048) nw = 4;
   }
   const int slot = 32 * gg_unit_bytes(kT);
@@ -1823,7 +1823,7 @@ void moe_launch_grouped_vec(int ref_slot, int max_tiles, int rows, int chunks, c
   bool smem_act = (base_smem <= kHalf) ? (base_smem + act_bytes <= kHalf) : (base_smem + act_bytes <= kMax);
   // Trade occupancy for activation reuse in the 2048 -> 512 projections.
   if constexpr (kGateUp && kT == GgType::kQ5K) {
-    static const bool stage = [] { const char* e = getenv("QWEN4_MOE_Q5_STAGE"); return e && atoi(e); }();
+    static const bool stage = [] { const char* e = getenv("QWEN4_MOE_Q5_STAGE"); return !(e && !atoi(e)); }();
     if (stage && chunks == 8 && rows == 512 && base_smem + act_bytes <= kMax) smem_act = true;
   }
   const int dyn = nw * slot + (smem_act ? act_bytes : 0);

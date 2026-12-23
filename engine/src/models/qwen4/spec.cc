@@ -156,7 +156,6 @@ int32_t Qwen4Model::spec_begin(const int32_t* ids, int n, const Sampling& smp, i
   std::fill(std::begin(adapt_lh_), std::end(adapt_lh_), 0);
   ad_ = Adapt{}, adapt_last_sync_ = 0.0;  // (a new request: the prior depth estimate)
   ext_reach_ = false, ext_prev_ = ext_wait_ = ext_fails_ = 0, ext_win_ = kExtFirst;
-  mtp_lane_ = {};
   mtp_keep_ = spec_kind_ == kMtp;
   smp_set(smp);
   const int32_t first = sample_next(ids, n);

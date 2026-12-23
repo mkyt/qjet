@@ -469,15 +469,7 @@ class Qwen4Model {
   // A batched step's SSM commit runs on s2_ beside the next step's draft: s_ waits for it (join) before anything
   // that reads or writes the lanes' states (the next verify, a park / unpark / swap / drop / reset, a graph capture).
   bool ssm_commit_pending_ = false;
-  // SSD + MTP can instead keep the commit descriptor until draft IDs are
-  // known. All state users still flush it before reusing verification data.
-  qw4::CommitSsmLanes deferred_ssm_{};
-  bool ple_fetched_ = false;  // verification graph excludes the fetch and stream join
   void flush_ssm_commit() {
-    if (deferred_ssm_.n) {
-      qw4::gdn_recurrent_commit_lanes(vq_, vk_, vv_, vg_, vb_, vrows_, int64_t(kSsmSt), M::kGdnLayers, deferred_ssm_, s_);
-      deferred_ssm_.n = 0;
-    }
     if (!ssm_commit_pending_) return;
     join();
     ssm_commit_pending_ = false;
@@ -487,8 +479,6 @@ class Qwen4Model {
   int lrow_ = 0;              // sample_launch / df_ctx: the lane's first row
   int lmask_ = 0;             // sample_launch: the lane's first mask row (kLaneSlot z)
   int batch_rows_ = kMaxBatchRows;  // Qwen4 verification budget, independent of the shared 64-row kernels
-  qw4::MtpLane mtp_lane_;
-  bool mtp_split_ = false;
   bool auto_mtp_ = false, mtp_observe_ = false, lane_graph_new_ = false;
   double mtp_start_ms_ = 0, mtp_draft_ms_ = 0;
   qw4::MtpWidth mtp_width_[kMaxLanes + 1];
@@ -560,8 +550,7 @@ class Qwen4Model {
   int32_t sample_next(const int32_t* ids, int n);  // runs ids, the next token by the sampling set
   // MTP: T rows (hidden streams hin [T][8192], tokens ids [T], cells from *mtp_pos_d_); row >= 0: then the head mixer,
   // the lm_head and the greedy draft of that row into top_i_[0], its output streams into mtp_hprev_.
-  void mtp_run(const float* hin, const int32_t* ids, int T, int row, const qw4::Rows* batch = nullptr,
-               int draft_lanes = -1);
+  void mtp_run(const float* hin, const int32_t* ids, int T, int row, const qw4::Rows* batch = nullptr);
   bool mtp_draft_lanes(int depth, bool expose);
   void mtp_flush(int32_t next);  // fills the kept rows (eager), `next` the token after the last one
   void mtp_draft_body(int T, int D);
@@ -582,10 +571,10 @@ class Qwen4Model {
   float* ym_ = nullptr;  // one token's expert sum (gg_moe_down_sum)
   bool pre_done_ = false;  // the next layer's attention hc_pre already ran (fused into the MoE's update)
   void up_mix(const LinearGg& up, const float* norm, int T);
-  void ple_fetch(int T, bool replay = false);
+  void ple_fetch(int T);
   void ple(const Layer& L, int T);
   void gdn(int i, int T);
-  void qsa(const Layer& L, State& S, const int* pos, int T, const qw4::Rows* batch = nullptr, int query_lanes = -1);
+  void qsa(const Layer& L, State& S, const int* pos, int T, const qw4::Rows* batch = nullptr);
   void moe(const Layer& L, int T, int layer = -1);  // (layer: the routing statistics' row; -1 the MTP's)
   void moe_out(const int32_t* slot, int T);  // the MoE's residual update (+ rms_quant with next_norm_)
   const float* next_norm_ = nullptr;
@@ -831,7 +820,6 @@ class Qwen4Model {
     std::vector<MmSpan> spans;
     std::vector<int32_t> plan;  // (the checkpoints its prefill still has to save)
     int mtp_cell = 0, mtp_rows = 0;
-    qw4::MtpLane mtp_lane;
     bool mtp_keep = true;
     Sampling smp;
     int32_t spec_last = -1;

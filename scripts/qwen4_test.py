@@ -471,40 +471,27 @@ def suite_wide(eng, n, adaptive=False):
     inputs = [ps[i % 3][:32 + i] for i in range(31)] + [(sum(ps, []) * 2)[:2100]]
     pool = eng.cache_stats()["pool_pages"]
     reference = None
-    per_lane = adaptive and int(os.environ.get("QWEN4_MTP_LANES", "0"))
     for depth in (0, 1, 2, 3):
         eng.reset()
         eng.spec_set_drafter("mtp" if depth else "none", depth)
         out, parked = [], {}
         for i, ids in enumerate(inputs):
-            temp = 0 if per_lane and i % 2 else 0.7
-            out.append([eng.spec_begin(ids, temperature=temp, seed=100 + i, ignore_eos=True)])
+            out.append([eng.spec_begin(ids, temperature=0.7, seed=100 + i, ignore_eos=True)])
             if i < 31:
                 parked[i] = eng.seq_park()
         lanes = [*parked.values(), None]
         widths = set()
-        ordered = out.copy()
-        split = per_lane and depth
         for step in range(max(n - 1, 3)):
-            if per_lane and step in (24, 48):
-                # Keep the output buffers paired with their sequences as slots change.
-                lanes.reverse()
-                ordered.reverse()
             if adaptive and depth and step % 4 == 1:
                 chains = eng.spec_draft_lanes(lanes)
-                assert all(chain[0] == seq[-1] for chain, seq in zip(chains, ordered, strict=True))
-            for seq, block in zip(ordered, eng.spec_step_lanes(lanes), strict=True):
+                assert all(chain[0] == seq[-1] for chain, seq in zip(chains, out, strict=True))
+            for seq, block in zip(out, eng.spec_step_lanes(lanes), strict=True):
                 seq.extend(block)
             blocks = [eng.last_lane_block(z) for z in range(32)]
-            if split:
-                assert all(1 <= k <= depth + 1 for k in blocks)
             widths.add(sum(blocks))
             if all(len(seq) >= n for seq in out):
                 break
-        minimum = 32 if int(os.environ.get("QWEN4_MTP_ZERO", "0")) else 64
-        allowed = set(range(minimum, 32 * (depth + 1) + 1, 32)) if adaptive and depth else {32 * (depth + 1)}
-        if split:
-            allowed = set(range(32, 32 * (depth + 1) + 1))
+        allowed = set(range(64, 32 * (depth + 1) + 1, 32)) if adaptive and depth else {32 * (depth + 1)}
         check(widths <= allowed, f"MTP depth cap {depth} verified widths {sorted(widths)}")
         if reference is None:
             reference = out

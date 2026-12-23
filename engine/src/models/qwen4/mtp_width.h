@@ -6,42 +6,21 @@
 
 namespace q27::qw4 {
 
-// Per-request trials. Hold the layout for a full window so graph captures
-// are amortized. Re-probe even workers that stopped verifying drafts.
-struct MtpLane {
-  int trials = 0, accepted = 0;
-  int depth(int limit) const {
-    if (trials < 16) return 1;
-    return accepted <= 6 ? 0 : accepted >= 14 ? std::min(limit, 2) : 1;
-  }
-  void record(bool hit) {
-    if (trials < 16 && hit) ++accepted;
-    if (++trials == 80) *this = {};
-  }
-};
-
 // One controller per active lane count. Depth d costs one anchor and d drafts
 // per lane. Only observations from completed target steps affect the choice.
 class MtpWidth {
  public:
   static constexpr int kMaxDepth = 3;
 
-  int choose(int limit, bool allow_zero = false) const {
+  int choose(int limit) const {
     const int cap = std::min(limit, kMaxDepth);
-    if (cap <= 0 || (!allow_zero && cap == 1)) return cap;
-    if (!allow_zero && !current_) return 1;
+    if (cap <= 1) return cap;
     if (current_ > cap) return cap;
     if (held_ < 5) return current_;
 
-    // Estimate the cost of anchor-only steps from real trials (including KV upkeep).
-    // Probe drafting again after 32 plain steps since acceptance is invisible at depth zero.
-    if (!current_ && age_[1] >= 32) return 1;
-    if (allow_zero && current_ == 1 && accept_[1] < 0.75f && times_[1].ready() && !times_[0].ready())
-      return 0;
-
     // Sample a deeper chain when first-token agreement rises, or periodically
     // to observe tail acceptance that the current depth cannot measure.
-    if (current_ > 0 && current_ < cap && (age_[cap] >= kProbeInterval ||
+    if (current_ < cap && (age_[cap] >= kProbeInterval ||
         (accept_[1] > 0.77f && accept_[1] > last_probe_[cap] + 0.10f))) {
       // Measure the intermediate width on the way up if it is still unknown.
       if (current_ == 1 && cap == 3 && !times_[2].ready()) return 2;
@@ -60,10 +39,6 @@ class MtpWidth {
     float rate[kMaxDepth + 1] = {};
     float tokens = 1.f, survival = 1.f;
     int best = 1;
-    if (allow_zero && times_[0].ready()) {
-      rate[0] = 1.f / times_[0].median();
-      best = 0;
-    }
     for (int d = 1; d <= cap; d++) {
       survival *= accept_[d];
       tokens += survival;

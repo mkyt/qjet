@@ -19,20 +19,6 @@ def test_mtp_width(tmp_path):
 #include "mtp_width.h"
 
 int main() {
-  for (int hits : {0, 6, 7, 13, 14, 16}) {
-    q27::qw4::MtpLane lane;
-    for (int i = 0; i < 16; ++i) {
-      assert(lane.depth(3) == 1);
-      lane.record(i < hits);
-    }
-    int expected = hits <= 6 ? 0 : hits >= 14 ? 2 : 1;
-    for (int i = 0; i < 64; ++i) {
-      assert(lane.depth(3) == expected);
-      assert(lane.depth(1) == std::min(expected, 1));
-      lane.record(i % 2 == 0);
-    }
-    assert(lane.trials == 0 && lane.accepted == 0 && lane.depth(3) == 1);
-  }
   q27::qw4::MtpWidth policy;
   assert(policy.choose(0) == 0);
   assert(policy.choose(3) == 1);
@@ -54,23 +40,6 @@ int main() {
   assert(run(3, false, 60) == 1);
   assert(run(2, true, 31) == 2);
   assert(policy.choose(1) == 1);
-  for (int cap : {1, 3}) {
-    q27::qw4::MtpWidth adaptive;
-    int32_t count = 1;
-    for (int i = 0; i < 20; ++i) {
-      int d = adaptive.choose(cap, true);
-      adaptive.record(d, &count, 1, d ? 20.f : 12.f);
-    }
-    assert(adaptive.choose(cap, true) == 0);
-    assert(adaptive.choose(cap, false) == 1);
-    // A changed workload must be detected even after switching drafting off.
-    for (int i = 0; i < 50; ++i) {
-      int d = adaptive.choose(cap, true);
-      count = d + 1;
-      adaptive.record(d, &count, 1, 12.f + 8.f * d);
-    }
-    assert(adaptive.choose(cap, true) > 0);
-  }
 }
 ''')
     binary = tmp_path / ("width.exe" if os.name == "nt" else "width")

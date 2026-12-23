@@ -452,12 +452,11 @@ python scripts/bench_qwen4_lanes.py --workers 32 32 --steps 96 --workload switch
 python scripts/qwen4_test.py --suites adaptive --kv-dtype nvfp4 --n 160
 ```
 
-#### Graph cache and zero-draft trials
+#### Graph cache
 
 The lane graph cache holds 128 layouts. A first visit runs eagerly, a second captures the graph,
-and subsequent visits replay it. Capacity misses now evict the least recently used layout.
-Set `QWEN4_GRAPH_STATS=1` for counts on shutdown. The latency percentiles time the Python
-`spec_step_lanes` call, including any graph setup after warmup. To alternate a hot layout with
+and subsequent visits replay it. Capacity misses evict the least recently used layout.
+Set `QWEN4_GRAPH_STATS=1` for counts on shutdown. To alternate a hot layout with
 seeded permutations of the same workers, run
 
 ```sh
@@ -465,128 +464,22 @@ python scripts/bench_qwen4_lanes.py --no-draft --workers 8 --steps 320 --churn
 ```
 
 On Windows RTX 5090 this synthetic stress test reached 810 tokens/s with whole-cache clearing
-and 889 with selective eviction. The 95th percentile step took 16.43 and 12.00 ms respectively.
-The full token hashes matched. The new build saw 161 first uses, one capture, 166 replays and 33
-evictions including warmup. These were one-off layouts evicted from the cache. A regular 4–32
-worker sweep saw no evictions. The stress result does not predict a gain for fixed layouts.
+and 889 with selective eviction (95th percentile step 16.43 and 12.00 ms), with the same full token
+hashes. A regular 4–32 worker sweep saw no evictions, so the stress result does not predict a gain
+for fixed layouts.
 
-For adaptive MTP, `QWEN4_MTP_ZERO=1` lets the controller test anchor-only steps at 16 or more
-workers when first-draft acceptance falls below 75% at depth one. It times the remaining MTP
-cache updates along with target evaluation. This differs from loading without a draft model.
-At zero depth a new trial of depth one starts after 32 steps. Compare with the variable unset
-using the same prompts, seeds and temperature, for example
+#### Single-row lanes and n-gram read-ahead
 
-```sh
-python scripts/bench_qwen4_lanes.py --mtp builtin --batch-rows auto --workers 16 24 32 32 --steps 128
-python scripts/bench_qwen4_lanes.py --no-draft --workers 16 24 32 32 --steps 128
-```
+A worker that verifies only its anchor always commits that row, so its recurrent state is
+updated during verification even when other workers have drafts; only workers verifying
+several rows enter the recurrent replay kernel.
 
-The warm 32-worker mixed run at temperature 0.7 reached 2,820 tokens/s without a drafter,
-2,713 with the previous adaptive build, and 2,762 with zero trials enabled (39 out of
-128 measured steps at depth zero). The first 128 tokens per worker agreed. In a separate
-switching test at temperature 1.3 with greedy JSON, the second cycle used identical draft
-width histograms and returned identical token hashes with zero trials enabled and disabled.
-No zero steps were selected in that cycle. Small timing differences there are not evidence
-of a speedup. Zero trials remain opt-in.
-
-#### Per-request MTP
-
-Set `QWEN4_MTP_LANES=1` before startup to test per-request verification at 16–32 active workers
-with automatic MTP. Each request tries one draft for 16 eligible steps. With six or fewer
-accepted first drafts it verifies only the anchor for the next 64 steps. With 14 or more
-it tries two drafts if the depth cap permits. Other requests keep one draft. This cycle
-repeats. The first MTP pass still runs for all workers to maintain their KV state. The second
-pass runs only for requests using two drafts, with results mapped back to the original slots.
-
-The normal sampled path now reuses the accepted tokens for host history. Only greedy
-verification and explicit draft requests need the batched MTP drafts copied back to the host.
-The GPU saves retained MTP token IDs during the position update. The host still waits for the
-result of each verified step.
-
-```sh
-python scripts/bench_qwen4_lanes.py --workers 32 32 --steps 192 --batch-rows auto --mtp builtin --workload blend --temperature 1.3
-python scripts/qwen4_test.py --suites adaptive --kv-dtype nvfp4 --n 160
-```
-
-The blend alternates 16 mixed prompts at temperature 1.3 and 16 JSON prompts at 0.1.
-On the Windows RTX 5090 with NVFP4 KV, the same DLL gave these aggregate decode rates:
-
-| Setting | First run (tokens/s) | Warm repeat (tokens/s) |
-|---|---:|---:|
-| Shared adaptive depth | 2,755 | 2,850 |
-| Per-request depth | 2,651 | 2,886 |
-
-The first 192 tokens per worker matched across runs. Workers used different block lengths
-in 151 of the 192 measured steps with the feature enabled. Step counts are fixed, so the
-total number of generated tokens differs. The warm difference is small and the first run
-regressed. Leave the feature disabled by default.
-
-#### Mixed-depth GDN updates and n-gram reads
-
-A worker that verifies only the anchor always commits that row. Its recurrent
-state can be updated during verification even if other workers have drafts.
-Only workers verifying multiple rows enter the recurrent replay kernel.
-Convolution history still follows the batch commit path. This optimization
-is automatic and has no effect on a uniform batch with drafts in every lane.
-
-On the Windows RTX 5090, the 32-worker blend with per-request MTP and SSD
-anchor read-ahead went from 3,050.7 to 3,076.6 tokens/s (median of three warm
-repeats after the first run). Of 192 steps, 87 had both single-row and
-multi-row workers. Both DLLs returned the same 11,905 measured tokens and
-full hash `7579be6a3bec295a`. A separate experiment storing deltas during
-verification and replaying them for all workers provided no measurable
-gain on the mixed prompts and was removed.
-
-For the SSD n-gram table, the next anchor is known as soon as the sampler
-returns. With `QWEN4_PLE_ANCHORS=1`, QJet uses each request's last two
-committed tokens and its new anchor to start reading the next set of rows
-while the GPU updates recurrent state. Only the GPU's actual request decides
-which rows are used. With `QWEN4_PLE_WAYS=4`, four rows sharing a hash prefix
-can coexist in the same cache set. Both settings are optional.
-
-To compare the settings, restart the benchmark for each combination of
-`QWEN4_PLE_WAYS` (1 or 4) and `QWEN4_PLE_ANCHORS` (0 or 1). The mixed test
-uses the default 1,048,576 cache slots, Q5 staging and smaller Q6 blocks.
-
-```powershell
-$env:QWEN4_MOE_Q5_STAGE = "1"
-$env:QWEN4_MOE_Q6_SMALL = "1"
-$env:QJET_ROW_READ_STATS = "1"
-$env:QWEN4_PLE_WAYS = "4"
-$env:QWEN4_PLE_ANCHORS = "1"
-python scripts/bench_qwen4_lanes.py --workers 32 32 32 32 --steps 128 --mtp builtin --batch-rows 64
-$env:QWEN4_MTP_LANES = "1"
-python scripts/qwen4_test.py --suites adaptive --kv-dtype nvfp4 --n 192
-```
-
-On the same final DLL, each setting produced 6,710 measured tokens per run
-and full hash `54f147551a5f2672`. Rates are the median of the three warm
-128-step runs. Misses count rows requested on demand over the whole process,
-including the initial run, prompt processing and warmup. Read-ahead moves
-some reads earlier, so fewer misses need not mean fewer SSD reads.
-
-| Mapping | Anchor read-ahead | Warm tokens/s | On-demand misses | Rows read ahead |
-|---|---|---:|---:|---:|
-| Direct | Off | 2,940.8 | 134,393 | 1,576 |
-| Direct | On | 2,997.3 | 66,034 | 69,209 |
-| Four-way | Off | 2,986.5 | 104,256 | 1,291 |
-| Four-way | On | 2,993.0 | 51,251 | 53,487 |
-
-With direct mapping, the first run's 95th percentile step time fell from
-78.06 to 19.66 ms with anchor read-ahead. SSD stalls varied between runs,
-so this single first-run comparison is less reliable than the warm median.
-Direct mapping with read-ahead is the simpler option for this workload.
-
-The adaptive suite matched plain decoding for 192 tokens in every lane
-at depth caps 1, 2 and 3, including greedy and sampled requests with two
-changes in worker order. With direct mapping and read-ahead, the wide
-suite matched plain decoding at 64, 96 and 128 rows for 160 tokens per lane.
-
-An additional scaling sweep used direct mapping, built-in MTP, a 64-row
-budget and 96 measured steps on mixed prompts at temperature 0.7. Each
-process ran 8, 16, 24 and 32 workers in sequence four times with row
-statistics disabled. Warm medians below exclude the first cycle. Full
-token hashes matched across all eight runs at each worker count.
+With the SSD n-gram table, the next anchor is known as soon as the sampler returns. QJet
+uses each request's last two committed tokens and its new anchor to start reading the next
+step's rows while the GPU updates recurrent state (`QWEN4_PLE_ANCHORS`, on by default).
+Only the GPU's actual request decides which rows are used. On the Windows RTX 5090 (built-in
+MTP, 64 verification rows, 96 measured steps, mixed prompts at temperature 0.7, warm medians
+of three cycles per process, full token hashes matching across all runs):
 
 | Workers | Read-ahead off (tok/s) | Read-ahead on (tok/s) | Change |
 |---:|---:|---:|---:|
@@ -595,82 +488,18 @@ token hashes matched across all eight runs at each worker count.
 | 24 | 2,634.0 | 2,699.2 | +2.48% |
 | 32 | 2,989.0 | 3,053.0 | +2.14% |
 
-The off sweep ran first. OS file caching may have helped the second
-process. These rates exclude prefill and HTTP overhead.
+The off sweep ran first, so OS file caching may have helped the second process. At 32 workers
+the first run's 95th percentile step time fell from 78.06 to 19.66 ms (a single comparison;
+SSD stalls vary between runs). On WSL2 (in-process, FP8 KV, greedy, mean of three rounds), MTP
+at 8 / 16 / 32 workers gained 4.0 / 2.8 / 2.4% and DFlash 2 0.3–1.4%, with identical outputs.
 
-#### Overlapping SSD reads with GDN replay
+#### Grouped MoE tile shapes
 
-The original 12-step RTX 5090 trace showed no overlap between the GPU
-n-gram exchange and GDN commit. Replaying a cached MTP draft alongside
-commit saved about 0.5% on warm runs. Moving the exchange to a separate
-stream before commit still let the large commit grid run first.
-
-With `QWEN4_PLE_REPLAY=1`, the main stream posts the exact row request
-after a cached MTP draft, runs GDN commit, then checks the host completion
-counter before reading the rows. The trace showed a median 2.32 microseconds
-to post, 2.54 ms in commit and 0.81 ms waiting. The original exchange
-alone took 2.03 ms at the median and overlapped part of the first layer.
-Kernel times therefore cannot be added to predict the throughput gain.
-
-Run the following command in four fresh processes with the replay switch
-set to 0, 1, 1 and 0 respectively. Use NVFP4 KV, direct mapping, anchor
-read-ahead, Q5 staging and smaller Q6 blocks. Disable row statistics.
-
-```sh
-python scripts/bench_qwen4_lanes.py --workers 32 32 32 32 --steps 128 --mtp builtin --batch-rows 64
-```
-
-| Mixed prompts, 32 workers | Replay off (tok/s) | Replay on (tok/s) | Change |
-|---|---:|---:|---:|
-| First run per process, median of two | 2,717.2 | 2,779.8 | +2.30% |
-| Repeated prompts, median of six | 2,995.25 | 3,009.50 | +0.48% |
-
-All 16 runs produced 6,710 measured tokens and full hash
-`54f147551a5f2672`. First runs start with a fresh engine row cache,
-but the operating system file cache was not cleared. Results cover
-decode only. The first-run sample is small.
-
-#### Trimming MTP work
-
-With per-request MTP, drafting workers already occupy a contiguous prefix.
-`QWEN4_MTP_TRIM=1` restricts query processing, attention output, expert
-computation and vocabulary scoring to that prefix. All workers still run
-the input projections, fused QKV projection and KV and index writes.
-Workers can resume drafting on the next probe without rebuilding state.
-
-On the RTX 5090 with NVFP4 KV, enable Q5 staging, smaller Q6 blocks,
-anchor read-ahead, PLE replay and `QWEN4_MTP_LANES=1`. Run each command
-in four fresh processes. Set trimming to 0, 1, 1, 0 for the blend and
-1, 0, 0, 1 for the high-temperature stress test.
-
-```sh
-python scripts/bench_qwen4_lanes.py --workers 32 32 32 32 --steps 192 --mtp builtin --batch-rows auto --workload blend --temperature 1.3
-python scripts/bench_qwen4_lanes.py --workers 32 32 32 32 --steps 160 --mtp builtin --batch-rows auto --workload mixed --temperature 2.0 --lane-stats
-```
-
-| 32 workers, warm median (tok/s) | Off | On | Change | Full token hash |
-|---|---:|---:|---:|---|
-| Blend | 3,077.55 | 3,082.00 | +0.14% | `7579be6a3bec295a` |
-| Mixed at 2.0 | 2,502.90 | 2,508.95 | +0.24% | `a2391198d4fe4ed2` |
-
-Each median uses six runs after dropping the first run of each process.
-All 16 runs per workload matched its hash. In the stress test, 4 workers
-used only anchors for 64 steps and 16 did so for another 64. That covers
-25% of all worker positions. Both gains were small enough to leave the
-switch off by default.
-
-Replacing `--mtp builtin` with `--no-draft` in the stress test gave
-2,807.2 tok/s (three warm runs in one process), 11.9% above trimmed MTP.
-The first 160 tokens per worker matched (prefix hash `8f47e93cd492d67e`).
-This result applies to the low-acceptance workload at temperature 2.0.
-With trimming enabled, both the wide and adaptive suites matched plain
-decoding across 32 workers at 160 and 192 tokens per worker respectively.
-
-#### Grouped MoE tile switches
-
-On the 32-worker mixed test (64 verification rows, 128 steps, NVFP4 KV), the
-median warm throughput across the opt-in grouped MoE tile switches in the same
-build was:
+Two shapes of the grouped routed-expert kernels are tuned for the tested GGUF: the Q5_K
+gate / up projection stages its activations in shared memory (`QWEN4_MOE_Q5_STAGE`) and the
+Q6_K down projection runs four warps per block (`QWEN4_MOE_Q6_SMALL`). Both are on by default
+and keep the outputs identical. On the 32-worker mixed test on Windows (64 verification rows,
+128 steps, NVFP4 KV, median warm throughput, same build):
 
 ```sh
 python scripts/bench_qwen4_lanes.py --workers 32 32 32 32 --steps 128 --mtp builtin --batch-rows 64
@@ -678,14 +507,14 @@ python scripts/bench_qwen4_lanes.py --workers 32 32 32 32 --steps 128 --mtp buil
 
 | Grouped projection settings | Aggregate tokens/s |
 |---|---:|
-| Default | 2,799.8 |
-| `QWEN4_MOE_Q5_STAGE=1` | 2,822.7 |
-| `QWEN4_MOE_Q6_SMALL=1` | 2,826.2 |
-| Both | 2,846.0 |
+| Both off | 2,799.8 |
+| `QWEN4_MOE_Q5_STAGE` only | 2,822.7 |
+| `QWEN4_MOE_Q6_SMALL` only | 2,826.2 |
+| Both (default) | 2,846.0 |
 
-All four settings returned the same 6,710 measured tokens and full hash
-`54f147551a5f2672`. Both switches are opt-in and apply to matching projection
-shapes and quantization types only.
+All four settings returned the same 6,710 measured tokens. On WSL2 (in-process, FP8 KV,
+greedy, mean of three rounds), both together gave DFlash 2 at 8 / 16 / 32 workers +1.7 / +2.0 /
++1.7% and MTP at 16 / 32 workers +2.9 / +1.2%.
 
 ### Qwen4-35B-A3B quality
 
