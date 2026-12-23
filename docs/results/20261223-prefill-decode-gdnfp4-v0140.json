@@ -1,0 +1,32 @@
+{
+ "weights": "gdnfp4",
+ "kv_dtype": "nvfp4",
+ "tokens": 64,
+ "sampling": [
+  0.0,
+  20,
+  0.95
+ ],
+ "rows": [
+  {
+   "ctx": 73000,
+   "prefill_tok_s": 9280.0,
+   "prefill_s": [
+    7.866
+   ],
+   "decode_ms": 11.48,
+   "decode_tok_s": 87.11,
+   "decode_ms_p90": 11.623
+  },
+  {
+   "ctx": 194000,
+   "prefill_tok_s": 6149.2,
+   "prefill_s": [
+    31.549
+   ],
+   "decode_ms": 13.011,
+   "decode_tok_s": 76.86,
+   "decode_ms_p90": 13.122
+  }
+ ]
+}

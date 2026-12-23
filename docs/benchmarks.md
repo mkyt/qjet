@@ -11,6 +11,7 @@ numbers are in [results/](results/).
   and power limit sections keep their own dates.
 - **Qwen3.8-27B from a GGUF** (unsloth's `UD-Q4_K_XL`, `UD-Q4_K_M`, `UD-IQ3_XXS`): [GGUF weights](#gguf-weights).
 - **Qwen4-35B-A3B** (unsloth's `UD-Q4_K_XL`), measured on 2026-12-08: [Qwen4-35B-A3B](#qwen4-35b-a3b).
+- The README's numbers of all four models were measured again on v0.14.0 (2026-12-23): [v0.14.0, all models](#v0140-all-models).
 
 ## Conditions
 
@@ -25,6 +26,31 @@ Prefill is power-bound at 400 W: the FP4 / FP8 GEMMs and attention all run at th
 575 W limit and the energy per token at both limits are in [Power limit and energy](#power-limit-and-energy).
 
 ## Speed
+
+### v0.14.0, all models
+
+The numbers the README shows, measured again on 2026-12-23 on v0.14.0 (the serving image built from the tagged code),
+each model's shipped profile (`QJET_PROFILE=qwen3.8-27b`, `qwen3.8-27b-gguf`, `qwen4-35b`, `muse-glimmer-30b`), the
+same GPU, power limit and host as above, with the commands of [Reproduce](#reproduce): decode with `--decode-reps 3`
+(the median of the three runs), concurrent requests with `--reps 1`, the prefill commands as they are.
+
+| Through the server | Qwen3.8-27B (`gdnfp4`) | Qwen3.8-27B GGUF `UD-Q4_K_XL` | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
+| --- | ---: | ---: | ---: | ---: |
+| Decode, one request: code / JSON / prose (tok/s, median of 3) | 487 / 691 / 255 | 341 / 559 / 224 | 602 / 713 / 435 | 321 / 548 / 244 |
+| ... range | 373–527 / 643–693 / 254–269 | 337–399 / 554–576 / 210–234 | 578–605 / 669–733 / 413–447 | 307–344 / 520–587 / 230–246 |
+| Concurrent, sum at C=1 / 4 / 8 (tok/s; reasoning prompt, 4,096 tokens each) | 283 / 852 / 1,306 | 223 / 683 / 974 | 683 / 1,626 / (4 at most) | 373 / 700 / 1,038 |
+| Prefill of 19.5K / 73K / 152K tokens (tok/s, cold) | 11,565 / 9,049 / 6,831 | 3,893 / 3,586 / 3,184 | 14,559 / 14,563 / 13,835 | 11,820 / 9,924 / 8,047 |
+| Time to first token, 19.5K / 73K / 152K | 1.68 / 8.06 / 22.2 s | 5.00 / 20.3 / 47.7 s | 1.34 / 5.01 / 11.0 s | 1.54 / 6.84 / 17.6 s |
+
+Muse Glimmer's prompts are 18.2K / 67.9K / 141K tokens of its own tokenizer. In-process, Qwen3.8-27B (`gdnfp4`,
+`bench_decode.py`, the command in [Reproduce](#reproduce)) prefills 73K / 194K tokens at 9,280 / 6,149 tok/s and decodes
+after them at 87.1 / 76.9 tok/s without speculation, the same as on v0.7.0. Qwen4-35B-A3B with 32 requests decoding at
+once: [Qwen4 batched decode](#qwen4-batched-decode-through-32-workers).
+
+The three decode runs of a prompt differ by up to 40% (the first one after the start is the slowest), but each run
+gives the same rate again in another process. The serving images of v0.13.1 and v0.14.0, alternated twice, gave the
+same rates within 1% (Qwen3.8-27B and Muse Glimmer). Muse Glimmer's lower JSON rate than on 2026-12-20 (591) is the
+same on v0.13.1 today. Results: [results/](results/) `20261223-*-v0140.json`.
 
 ### One request
 
@@ -355,6 +381,9 @@ With the engine built and `HF_HOME` pointing to the tested GGUF and DFlash 2 dow
 ```sh
 python scripts/bench_qwen4_lanes.py --workers 4 8 12 16 24 32 32 --steps 128
 ```
+
+On v0.14.0 under WSL2 (2026-12-23), 32 workers and 96 measured steps: 2,418 tokens/s with DFlash 2 and 2,512
+with the standalone MTP GGUF (`--mtp` with its path; one draft per worker in the default 64 rows).
 
 This measures aggregate output tokens/s for a fixed number of active sequences, excluding prefill,
 eight warmup steps and HTTP overhead. The benchmark uses distinct short prompts, fixed seeds,

@@ -12,10 +12,13 @@ these models, chosen with one setting, `WEIGHTS`:
 
 | Model | `WEIGHTS` | Download | Context | Decode, one request: code / JSON / prose (tok/s) | Prefill of a 152K-token prompt (time to first token) |
 | --- | --- | ---: | --- | ---: | ---: |
-| [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), NVFP4 (default) | `gdnfp4` | 23 GB | 262,144 tokens, KV cache for 601,856 | 407 / 742 / 250 | 6,852 (22.2 s) |
-| Qwen3.8-27B, GGUF | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` (or another quantization) | 22.7 GB | 262,144 tokens, KV cache for 521,600 | 380 / 552 / 213 | 3,203 (47.4 s) |
-| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | 37.9 GB | 262,144 tokens with 4 requests at once; **1,048,576** with the KV cache in host RAM | 669 / 729 / 411 | 14,097 (10.8 s) |
-| [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), NVFP4 | `glimmer` | 19.3 GB | **1,048,576** tokens in VRAM, KV cache for 1,491,520 | 339 / 591 / 231 | 7,910 (17.9 s; 141K tokens of its tokenizer) |
+| [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B), NVFP4 (default) | `gdnfp4` | 23 GB | 262,144 tokens, KV cache for 601,856 | 487 / 691 / 255 | 6,831 (22.2 s) |
+| Qwen3.8-27B, GGUF | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` (or another quantization) | 22.7 GB | 262,144 tokens, KV cache for 521,600 | 341 / 559 / 224 | 3,184 (47.7 s) |
+| [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | 37.9 GB | 262,144 tokens with 4 requests at once; **1,048,576** with the KV cache in host RAM | 602 / 713 / 435 | 13,835 (11.0 s) |
+| [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), NVFP4 | `glimmer` | 19.3 GB | **1,048,576** tokens in VRAM, KV cache for 1,491,520 | 321 / 548 / 244 | 8,047 (17.6 s; 141K tokens of its tokenizer) |
+
+Measured on 2026-12-23 on v0.14.0, each model's defaults, through the server (decode: the median of 3 runs;
+[benchmarks](docs/benchmarks.md#v0140-all-models)).
 
 All of them serve up to eight requests at once (four by default for Qwen4-35B-A3B), speculative decoding (each model's
 draft is downloaded with it), a prefix cache for agents' growing conversations, images, videos, tool calls,
@@ -30,8 +33,8 @@ and Muse Glimmer 1.5 30B its 1M-token context with the KV cache in VRAM ([below]
 - **Qwen3.8-27B from a GGUF** is the closest to the BF16 original (golden KL 0.0071 for unsloth's `UD-Q4_K_XL`, the
   same as llama.cpp on the same file), at about 0.85 times the decode and 0.35–0.5 times the prefill of `gdnfp4`. Fine-tunes
   published as GGUF load the same way, and smaller files leave more room for the KV cache.
-- **Qwen4-35B-A3B** is a mixture of experts with 3B active parameters: the fastest of the three, 2.1x `gdnfp4`'s prefill at
-  152K tokens and 1.6x its decode on code and prose (level on JSON).
+- **Qwen4-35B-A3B** is a mixture of experts with 3B active parameters: the fastest of the three, 2.0x `gdnfp4`'s prefill at
+  152K tokens and 1.2–1.7x its decode on code and prose (level on JSON).
   Its 11.5 GB n-gram embedding table is read from the SSD as tokens need it (`QWEN4_PLE_IO=ram` pins it in host RAM
   instead, with 32 GB of RAM: decode 2–3% faster on Windows, 5–9% under WSL2); it is a little weaker
   than Qwen3.8-27B at parallel tool calls and Japanese ([Quality](docs/benchmarks.md#qwen4-35b-a3b-quality)).
@@ -146,27 +149,32 @@ Needle retrieval finds 16 of 16 facts at 190K tokens and 58 of 64 at 256K.
 
 | On one RTX 5090 at 400 W, through the server | Qwen4-35B-A3B | Qwen3.8-27B (`gdnfp4`) |
 | --- | ---: | ---: |
-| Decode, one request: code / JSON / prose (tok/s) | **669 / 729 / 411** | 407 / 742 / 250 |
-| Concurrent requests, total: 1 / 4 (tok/s) | **632 / 1,275–1,277** | 318 / 872–899 |
-| Prefill of 19K / 73K / 152K tokens (tok/s) | **15,868 / 15,012 / 14,097** | 11,669 / 9,135 / 6,852 |
-| Time to first token for a 152K-token prompt | **10.8 s** | 22.2 s |
+| Decode, one request: code / JSON / prose (tok/s) | **602 / 713 / 435** | 487 / 691 / 255 |
+| Concurrent requests, total: 1 / 4 (tok/s) | **683 / 1,626** | 283 / 852 |
+| Prefill of 19K / 73K / 152K tokens (tok/s) | **14,559 / 14,563 / 13,835** | 11,565 / 9,049 / 6,831 |
+| Time to first token for a 152K-token prompt | **11.0 s** | 22.2 s |
 | Requests at once, at the full 262,144-token context | 4 by default (8: 243,712 tokens) | 8 |
 
-Measured on 2026-12-08 (Qwen4-35B-A3B on `c3c1c3c`, its defaults; Qwen3.8-27B: the 2026-11-23 runs above), the same
-scripts and settings ([benchmarks](docs/benchmarks.md#qwen4-35b-a3b)).
+Measured on 2026-12-23 on v0.14.0 (each model's defaults), the same scripts and settings
+([benchmarks](docs/benchmarks.md#v0140-all-models)).
 
 - **Weights.** 24.7 GB on the GPU as unsloth's `UD-Q4_K_XL` stores them (the experts in Q4_K to Q6_K, the other
-  projections in Q8_0), run on int8 tensor cores without requantizing.
+  projections in Q8_0), run on int8 tensor cores without requantizing. unsloth's other quantizations, from `UD-IQ1_S`
+  to `Q8_0`, run too ([Models and downloads](#models-and-downloads)).
 - **The n-gram table stays on the SSD.** Of its 11.5 GB (IQ4_NL) a token needs 16 rows: a kernel hands the row ids to
   a host thread that reads them with direct I/O (kernel AIO on Linux, IoRing on Windows) behind the first layer, with a
-  row cache and read-ahead of the prompt. With `QWEN4_PLE_IO=ram` the table is pinned in RAM instead and the GPU reads
+  row cache and read-ahead of the prompt (and, when requests decode together, of each one's next step). With
+  `QWEN4_PLE_IO=ram` the table is pinned in RAM instead and the GPU reads
   the rows over PCIe itself, inside the CUDA graph (the same outputs, a few percent faster;
   [configuration](docs/configuration.md)). Host RAM is better spent on experts moved out of VRAM
   (`QWEN4_EXPERTS_RAM_GIB`).
 - **A small KV cache.** Only the 10 attention layers keep one, in FP8 with FP8 indexer keys: 12,160 bytes per token,
   so the full 262K context fits next to the weights with four requests, the vision tower and the drafter.
 - **Speculative decoding** with RadixArk's [DFlash 2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter
-  (`QWEN4_SPEC=mtp:3`: the model's own MTP layer, better on English prose), batched across requests like Qwen3.8-27B's.
+  (`QWEN4_SPEC=mtp:3`: the model's own MTP layer, better on English prose), batched across requests like Qwen3.8-27B's;
+  MTP drafts for all of them in one pass per draft depth. `MAX_SEQS` goes up to 32: with 32 requests decoding at once,
+  2,512 tok/s in all with MTP and 2,418 with DFlash 2 (in-process, without HTTP;
+  [benchmarks](docs/benchmarks.md#qwen4-batched-decode-through-32-workers)).
 - **The same prefix cache** as Qwen3.8-27B's, with checkpoints inside a prompt (the end of the system prompt, of a
   document) as well as after each request: a later agent turn starts in 0.52 s (four agents at once: 0.21 s), and a
   new question on a 73K-token document in 0.10 s instead of 4.8 s.
@@ -219,14 +227,14 @@ tokens and 13 to the whole context, a sigmoid gate on attention, NVFP4 MLPs and 
 
 | On one RTX 5090 at 400 W, through the server | Muse Glimmer 1.5 30B | Qwen3.8-27B (`gdnfp4`) |
 | --- | ---: | ---: |
-| Decode, one request: code / JSON / prose (tok/s) | 339 / 591 / 231 | **407 / 742 / 250** |
-| Concurrent requests, total: 1 / 4 / 8 (tok/s) | **389** / 696 / 1,023 | 318 / **872–899 / 1,339–1,399** |
-| Time to first token for the 152K-token document (141K of its tokens) | **17.9 s** | 22.2 s |
+| Decode, one request: code / JSON / prose (tok/s) | 321 / 548 / 244 | **487 / 691 / 255** |
+| Concurrent requests, total: 1 / 4 / 8 (tok/s) | **373** / 700 / 1,038 | 283 / **852 / 1,306** |
+| Time to first token for the 152K-token document (141K of its tokens) | **17.6 s** | 22.2 s |
 | Context of one request, KV cache in VRAM | **1,048,576 tokens** | 262,144 tokens |
 | BFCL v3, all 1,000 | **93.6%** | 90.1% (GGUF `UD-Q4_K_XL`) |
 
-Measured on 2026-12-20 (v0.13.0, its defaults; Qwen3.8-27B: the 2026-11-23 runs above), the same scripts and
-settings ([benchmarks](docs/benchmarks.md#muse-glimmer-15-30b)).
+Measured on 2026-12-23 on v0.14.0 (each model's defaults), the same scripts and settings
+([benchmarks](docs/benchmarks.md#v0140-all-models)).
 
 - **Weights.** 15.7 GB on the GPU as the checkpoint stores them: NVFP4 weights and activations in the MLPs (FP4 tensor
   cores), NVFP4 weights in attention, with BF16 activations in decode and NVFP4 activations in prefill.
