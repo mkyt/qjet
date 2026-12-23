@@ -256,6 +256,7 @@ def test_qwen4_mtp_pinned(tmp_path, monkeypatch):
 
 def test_qwen4_builtin_mtp(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "HF_HUB", tmp_path / "hub")
+    monkeypatch.setattr(paths, "LOCAL_COPIES", tmp_path / "none")
     gg = tmp_path / "weights" / "q4.gguf"
     gg.parent.mkdir()
     write_gguf(gg, QWEN4_KV, QWEN4_TENSORS)
