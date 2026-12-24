@@ -316,6 +316,10 @@ class Scheduler:
         except ValueError:  # (the decode reports it)
             return 0, -1
         loan = self.engine.kv_lend(need)
+        if loan < 0 and self.cur is not None and self.cur.dead:
+            self.engine.reset()
+            self.cur = None
+            loan = self.engine.kv_lend(need)
         if loan < 0 and sessions > 1:
             need, sessions = videoproc.memory(raw, plan, 1)
             loan = self.engine.kv_lend(need)
@@ -843,11 +847,14 @@ class Scheduler:
             new = self.engine.spec_step_lanes(lanes)
             self.m["q27:spec_verify_calls_total"] += len(seqs)
             self.m["q27:batched_steps_total"] += 1
+            blocks = ([max(1, self.engine.last_lane_block(z) or 8) - 1 for z in range(len(seqs))]
+                      if self.spec else None)
+            lps = [self.engine.logprobs(z) if s.logprobs >= 0 else None for z, s in enumerate(seqs)]
             for z, (s, toks) in enumerate(zip(seqs, new)):
                 s.steps += 1
                 if self.spec:
-                    self.count_draft(s, toks, max(1, self.engine.last_lane_block(z) or 8) - 1)
-                self.emit(s, toks, self.engine.logprobs(z) if s.logprobs >= 0 else None)
+                    self.count_draft(s, toks, blocks[z])
+                self.emit(s, toks, lps[z])
             if (any(s.dead or s.phase != DECODE for s in seqs) or time.time() >= t0 + turn or self.conn.poll(0)
                     or self.returns):
                 break
@@ -976,8 +983,12 @@ class Scheduler:
         if s.area is not None:
             (self.engine.seq_suspend if end else self.engine.seq_drop)(s.area)
             s.area = None
-        elif s is self.cur and end:
-            self.engine.checkpoint()
+        elif s is self.cur:
+            if end:
+                self.engine.checkpoint()
+            if not end or self.alive or self.waiting:
+                self.engine.reset()
+                self.cur = None
         if s.started or s.out:
             self.history.append(array.array("i", s.prompt + s.out).tobytes())
         now = time.time()

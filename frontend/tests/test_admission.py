@@ -228,3 +228,50 @@ def test_prefill_pick_ages_waiting_requests():
     # After waiting enough for aging to overcome the 7.5K difference, the older prompt goes first.
     long_old.arrival = now - 5.0
     assert sch.pick() == ("prefill", long_old)
+
+
+def _finish_scheduler():
+    class ResetEngine(FakeEngine):
+        def __init__(self):
+            super().__init__(free=100)
+            self.calls = []
+
+        def checkpoint(self):
+            self.calls.append("checkpoint")
+
+        def reset(self):
+            self.calls.append("reset")
+
+    eng = ResetEngine()
+    sch = scheduler(eng)
+    sch.cur = None
+    sch.by_id = {}
+    sch.history = collections.deque(maxlen=64)
+    sch.decoder = None
+    sch.returns = collections.deque()
+    return sch, eng
+
+
+def test_finish_cur_resets_when_other_requests_alive_or_cancelled():
+    # When another request stays alive (e.g. continuing in batch_turn), finishing self.cur must reset it so its KV
+    # pages are freed instead of staying pinned.
+    sch, eng = _finish_scheduler()
+    a, b = seq(1, 64, started=True, fed=64), seq(2, 64, started=True, fed=64, area=0)
+    sch.alive, sch.by_id, sch.cur = [a, b], {1: a, 2: b}, a
+    sch.finish(a, "stop")
+    assert eng.calls == ["checkpoint", "reset"] and sch.cur is None
+
+    # Cancelled running request must always reset even when idle.
+    sch, eng = _finish_scheduler()
+    a = seq(1, 64, started=True, fed=64)
+    sch.alive, sch.by_id, sch.cur = [a], {1: a}, a
+    sch.finish(a, "cancelled", save=False)
+    assert eng.calls == ["reset"] and sch.cur is None
+
+    # Normal finish when idle keeps self.cur for zero-copy multi-turn continuation (prefix_begin fast path).
+    sch, eng = _finish_scheduler()
+    a = seq(1, 64, started=True, fed=64)
+    sch.alive, sch.by_id, sch.cur = [a], {1: a}, a
+    sch.finish(a, "stop")
+    assert eng.calls == ["checkpoint"] and sch.cur is a
+
