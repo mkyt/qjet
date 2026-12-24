@@ -1523,9 +1523,15 @@ class Handler(BaseHTTPRequestHandler):
         lps = (lambda: completion_logprobs(self.srv.tok, gen.take_logprobs())) if nlp >= 0 else (lambda: None)
         if stream:
             self._sse_start()
-            for piece in gen:
-                self._sse({"id": rid, "object": "text_completion", "created": created, "model": model,
-                           "choices": [{"index": 0, "text": piece, "finish_reason": None, "logprobs": lps()}]})
+            try:
+                for piece in gen:
+                    self._sse({"id": rid, "object": "text_completion", "created": created, "model": model,
+                               "choices": [{"index": 0, "text": piece, "finish_reason": None, "logprobs": lps()}]})
+            except ApiError as e:
+                self._sse({"error": {"message": str(e), "type": e.kind, "code": e.code}})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+                return
             include_usage = (body.get("stream_options") or {}).get("include_usage")
             self._sse({"id": rid, "object": "text_completion", "created": created, "model": model,
                        "choices": [{"index": 0, "text": "", "finish_reason": gen.finish, "logprobs": lps()}],
