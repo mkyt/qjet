@@ -54,6 +54,7 @@ struct Qwen4_35B_A3B {
   static constexpr int kPleConvK = 4;
   static constexpr int kPleHist = (kPleConvK - 1) * kPleNgram;  // 9 past positions of the dilated conv
   static constexpr int kPleEos = 248044;    // <|endoftext|>: n-grams do not reach across it
+  static constexpr int32_t kImagePad = 248056;  // <|image_pad|>: multimodal positions' token id for PLE / MTP
   static constexpr int64_t kPleRows = 160003584;
   static constexpr int kPleSeed = 1234;
   static constexpr int64_t kPleVocabBase = 10000000;

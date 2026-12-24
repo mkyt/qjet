@@ -508,6 +508,7 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
       o[na] = res[na];
       m = na + 1;
     }
+    const int raw_m = m;
     m = std::min(m, spec_left_);
     bool eos = false;
     for (int i = 0; i < m; i++) {
@@ -515,6 +516,11 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
         m = i + 1;
         break;
       }
+    }
+    // sample_launch counted all raw_m accepted tokens (topk_mode == 0 whenever penalized); undo discarded tokens.
+    if (smp_dev() && penalized() && m < raw_m) {
+      Q27_CUDA(cudaMemcpyAsync(spec_out_d_, io_ti() + 1 + m, size_t(raw_m - m) * 4, cudaMemcpyHostToDevice, s_));
+      count_tokens(counts_d_, spec_out_d_, raw_m - m, -1, s_);
     }
     // the commit of the block's first m tokens (the anchor, then the drafts)
     hist_.push_back(spec_last_);
