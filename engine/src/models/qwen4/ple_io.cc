@@ -89,13 +89,17 @@ void PleIo::hint(const int32_t* ids, int n, const int32_t* prev, bool independen
   const int take = int(std::min<int64_t>(n, 3 * lookahead_ / 2 / M::kPleHeads));  // (three chunks)
   std::vector<int32_t> rows(size_t(take) * M::kPleHeads);
   const int64_t eos = M::kPleEos;
+  // Synthetic image ids (>= kVocab) map to kImagePad, matching upload_ids() and preventing int64 overflow in c * mult.
+  auto sanitize = [](int32_t id) -> int64_t {
+    return (id < 0 || id >= M::kVocab) ? int64_t(M::kImagePad) : int64_t(id);
+  };
   for (int t = 0; t < take; t++) {
     auto prior = [&](int distance) -> int64_t {
-      if (!independent && t >= distance) return ids[t - distance];
+      if (!independent && t >= distance) return sanitize(ids[t - distance]);
       const int32_t id = prev[(independent ? 2 * t : t) + 2 - distance];
-      return id < 0 ? eos : id;
+      return id < 0 ? eos : sanitize(id);
     };
-    const int64_t c0 = ids[t];
+    const int64_t c0 = sanitize(ids[t]);
     int64_t c1 = prior(1);
     bool cut = c1 == eos;
     c1 = cut ? eos : c1;
