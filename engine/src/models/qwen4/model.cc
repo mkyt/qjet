@@ -1442,6 +1442,7 @@ void Qwen4Model::kvs_copy(State& S, int T) {
 
 void Qwen4Model::kvs_prefetch(const State& S) {
   if (!stage_on_ || !kvs_all_ || kvs_runs_.empty()) return;
+  flush_conv_commit();
   Q27_CUDA(cudaEventRecord(ev_sfree_, s_));  // (the range's last reader, the previous attention, is on s_)
   Q27_CUDA(cudaStreamWaitEvent(ss_, ev_sfree_, 0));
   const size_t kb = qw4::kPageTokens * M::kKvHeads * kv_row_bytes<M>(kv_type_, true),
@@ -1602,10 +1603,14 @@ void Qwen4Model::alloc_buffers() {
   }
   vraw_ = dalloc_t<float>(size_t(GL) * V * M::kConvDim);
   vq_ = dalloc_t<float>(size_t(GL) * V * M::kKHeads * M::kKDim);
-  vk_ = dalloc_t<float>(size_t(GL) * V * M::kKHeads * M::kKDim);
-  vv_ = dalloc_t<float>(size_t(GL) * V * M::kVHeads * M::kVDim);
-  vg_ = dalloc_t<float>(size_t(GL) * V * M::kVHeads);
-  vb_ = dalloc_t<float>(size_t(GL) * V * M::kVHeads);
+  const int vcopies = nlanes_ > 1 ? 2 : 1;
+  for (int b = 0; b < vcopies; b++) {
+    vk_[b] = dalloc_t<float>(size_t(GL) * V * M::kKHeads * M::kKDim);
+    vv_[b] = dalloc_t<float>(size_t(GL) * V * M::kVHeads * M::kVDim);
+    vg_[b] = dalloc_t<float>(size_t(GL) * V * M::kVHeads);
+    vb_[b] = dalloc_t<float>(size_t(GL) * V * M::kVHeads);
+  }
+  if (vcopies == 1) vk_[1] = vk_[0], vv_[1] = vv_[0], vg_[1] = vg_[0], vb_[1] = vb_[0];
   dtag(kPoolAct, "draft buffers");
   if (dflash_) df_alloc();
   dtag(kPoolAct, "work buffers");
@@ -2029,6 +2034,7 @@ void Qwen4Model::route_stats_dump() {
 }
 
 void Qwen4Model::reset() {
+  flush_conv_commit();
   flush_ssm_commit();  // (a batched step's SSM commit on s2_ writes the states cleared and copied below)
   Q27_CUDA(cudaStreamSynchronize(s_));  // (the work using the pages and pt_host_ done)
   route_stats_dump();
@@ -2159,13 +2165,19 @@ void Qwen4Model::ple_fetch(int T) {
   if (lanes_on_) {  // (each lane from its own last two ids; the updated ones are not kept: commit replays them)
     qw4::PleRowsLanes pl{};
     int max_k = 0;
-    each_lane([&](int z, int r0, int k) {
-      pl.n = z + 1;
-      pl.r0[z] = r0;
-      pl.k[z] = k;
-      pl.prev[z] = ple_prev_[par_];
-      max_k = std::max(max_k, k);
-    });
+    if (vdesc_d_) {
+      pl.n = int(lanes_.size());
+      pl.dev = &vdesc_d_->ple_rows;
+      max_k = lane_max_k_;
+    } else {
+      each_lane([&](int z, int r0, int k) {
+        pl.n = z + 1;
+        pl.r0[z] = r0;
+        pl.k[z] = k;
+        pl.prev[z] = ple_prev_[par_];
+        max_k = std::max(max_k, k);
+      });
+    }
     qw4::ple_rows_lanes(ids_d_, pl, ple_ids_, prow_, max_k, sp);
   } else
     qw4::ple_rows(ids_d_, T, ple_prev_[par_], ple_prev_[spec_ ? 1 - par_ : par_], ple_ids_, prow_, sp);
@@ -2214,13 +2226,19 @@ void Qwen4Model::ple(const Layer& L, int T) {
   if (lanes_on_) {
     qw4::PleLanes pl{};
     int max_k = 0;
-    each_lane([&](int z, int r0, int k) {
-      pl.n = z + 1;
-      pl.r0[z] = r0;
-      pl.k[z] = k;
-      pl.hist[z] = ple_hist_[par_];
-      max_k = std::max(max_k, k);
-    });
+    if (vdesc_d_) {
+      pl.n = int(lanes_.size());
+      pl.dev = &vdesc_d_->ple_out;
+      max_k = lane_max_k_;
+    } else {
+      each_lane([&](int z, int r0, int k) {
+        pl.n = z + 1;
+        pl.r0[z] = r0;
+        pl.k[z] = k;
+        pl.hist[z] = ple_hist_[par_];
+        max_k = std::max(max_k, k);
+      });
+    }
     qw4::ple_out_lanes(h_, gated, normed, pl, L.ple_conv, max_k, s_);
   } else
     qw4::ple_out(h_, gated, normed, ple_hist_[par_], ple_hist_[spec_ ? 1 - par_ : par_], L.ple_conv, T, s_);
@@ -2234,9 +2252,9 @@ void Qwen4Model::gdn(int i, int T) {
   // the inputs kept per layer for the commit's replay (rows r0 ..), the states into the other copy
   auto keep = [&](int r0, int k) {
     const size_t V = size_t(vrows_), r = size_t(r0);
-    float *q = vq_ + (gi * V + r) * M::kKHeads * M::kKDim, *kk = vk_ + (gi * V + r) * M::kKHeads * M::kKDim,
-          *v = vv_ + (gi * V + r) * M::kVHeads * M::kVDim, *g = vg_ + (gi * V + r) * M::kVHeads,
-          *b = vb_ + (gi * V + r) * M::kVHeads;
+    float *q = vq_ + (gi * V + r) * M::kKHeads * M::kKDim, *kk = vk_[0] + (gi * V + r) * M::kKHeads * M::kKDim,
+          *v = vv_[0] + (gi * V + r) * M::kVHeads * M::kVDim, *g = vg_[0] + (gi * V + r) * M::kVHeads,
+          *b = vb_[0] + (gi * V + r) * M::kVHeads;
     qw4::gdn_prep(qkvz_ + r * kGdnIn, kGdnIn, conv_st(gi, c), conv_st(gi, 1 - c), vraw_ + (gi * V + r) * M::kConvDim,
                   L.conv_w, qkvz_ + r * kGdnIn + kQkvz, kGdnIn, L.ssm_a, L.dt, k, q, kk, v, g, b, s_);
     gdn_recurrent_to<M>(q, kk, v, g, b, k, 0, ssm_st(gi, c), lanes_on_ ? nullptr : ssm_st(gi, 1 - c), 0, 1,
@@ -2244,16 +2262,31 @@ void Qwen4Model::gdn(int i, int T) {
   };
   if (lanes_on_) {  // Single-row lanes update SSM in place. Conv is in place only for an all-anchor batch.
     qw4::GdnLanes gl{};
-    each_lane([&](int z, int r0, int k) {
-      gl.n = z + 1, gl.r0[z] = r0, gl.k[z] = k;
-      gl.conv[z] = conv_st(gi, c), gl.conv_out[z] = conv_st(gi, lanes_in_place_ ? c : 1 - c), gl.ssm[z] = ssm_st(gi, c);
-    });
+    if (vdesc_d_) {
+      gl.n = int(lanes_.size());
+      gl.dev = &vdesc_d_->gdn;
+      gl.layer = gi;
+    } else {
+      each_lane([&](int z, int r0, int k) {
+        gl.n = z + 1, gl.r0[z] = r0, gl.k[z] = k;
+        gl.conv[z] = conv_st(gi, c), gl.conv_out[z] = conv_st(gi, lanes_in_place_ ? c : 1 - c), gl.ssm[z] = ssm_st(gi, c);
+      });
+    }
     const size_t V = size_t(vrows_);
-    float *q = vq_ + gi * V * M::kKHeads * M::kKDim, *kk = vk_ + gi * V * M::kKHeads * M::kKDim,
-          *v = vv_ + gi * V * M::kVHeads * M::kVDim, *g = vg_ + gi * V * M::kVHeads, *b = vb_ + gi * V * M::kVHeads;
-    qw4::gdn_prep_lanes(qkvz_, kGdnIn, gl, lanes_in_place_ ? nullptr : vraw_ + gi * V * M::kConvDim, L.conv_w,
-                        qkvz_ + kQkvz, kGdnIn, L.ssm_a, L.dt, q, kk, v, g, b, s_);
-    qw4::gdn_recurrent_lanes(q, kk, v, g, b, gl, go_, s_, lanes_in_place_);
+    float* q = vq_ + gi * V * M::kKHeads * M::kKDim;
+    const size_t ko = gi * V * M::kKHeads * M::kKDim, vo = gi * V * M::kVHeads * M::kVDim, go = gi * V * M::kVHeads;
+    if (nlanes_ > 1) {
+      qw4::gdn_prep_lanes_par(qkvz_, kGdnIn, gl, lanes_in_place_ ? nullptr : vraw_ + gi * V * M::kConvDim, L.conv_w,
+                              qkvz_ + kQkvz, kGdnIn, L.ssm_a, L.dt, q, vk_[0] + ko, vk_[1] + ko, vv_[0] + vo,
+                              vv_[1] + vo, vg_[0] + go, vg_[1] + go, vb_[0] + go, vb_[1] + go, gdn_prev_d_, s_);
+      qw4::gdn_recurrent_lanes_fused(q, vk_[0] + ko, vk_[1] + ko, vv_[0] + vo, vv_[1] + vo, vg_[0] + go, vg_[1] + go,
+                                     vb_[0] + go, vb_[1] + go, gdn_prev_d_, gl, go_, s_, lanes_in_place_);
+    } else {
+      qw4::gdn_prep_lanes(qkvz_, kGdnIn, gl, lanes_in_place_ ? nullptr : vraw_ + gi * V * M::kConvDim, L.conv_w,
+                          qkvz_ + kQkvz, kGdnIn, L.ssm_a, L.dt, q, vk_[0] + ko, vv_[0] + vo, vg_[0] + go, vb_[0] + go,
+                          s_);
+      qw4::gdn_recurrent_lanes(q, vk_[0] + ko, vv_[0] + vo, vg_[0] + go, vb_[0] + go, gl, go_, s_, lanes_in_place_);
+    }
   } else if (spec_) {
     keep(0, T);
   } else if (T <= 4) {
@@ -2276,7 +2309,12 @@ void Qwen4Model::qsa(const Layer& L, State& S, const int* pos, int T, const qw4:
   qw4::Rows R;
   if (batch)
     R = *batch;
-  else if (lanes_on_)
+  else if (lanes_on_ && vdesc_d_) {
+    R.n = int(lanes_.size());
+    R.total_rows = T;
+    R.max_k = lane_max_k_;
+    R.dev = &vdesc_d_->qsa;
+  } else if (lanes_on_)
     each_lane([&](int z, int r0, int k) {
       R.n = z + 1, R.r0[z] = r0, R.k[z] = k, R.pos[z] = pos_d_, R.pt[z] = pt_d_;
       R.mr[z] = vision_ ? mrope() : qw4::Mrope{};
@@ -2494,11 +2532,16 @@ void Qwen4Model::run(int T) {
   qw4::mix_quant(h_, rinv_, out_norm_, gate8_, T, x_, xq_, xds_, s_);
   if (lanes_on_) {
     qw4::AddPosLanes ap{};
-    each_lane([&](int z, int, int k) {
-      ap.n = z + 1;
-      ap.k[z] = k;
-      ap.pos[z] = pos_d_;
-    });
+    if (vdesc_d_) {
+      ap.n = int(lanes_.size());
+      ap.dev = &vdesc_d_->add_pos;
+    } else {
+      each_lane([&](int z, int, int k) {
+        ap.n = z + 1;
+        ap.k[z] = k;
+        ap.pos[z] = pos_d_;
+      });
+    }
     qw4::add_pos_lanes(ap, s_);
   } else
     qw4::add_pos(pos_d_, T, s_);
@@ -2633,6 +2676,7 @@ void Qwen4Model::graph_run(std::map<int64_t, cudaGraphExec_t>& m, int64_t key, c
 // ---------------------------------------------------------------- speculative verify
 
 void Qwen4Model::drop_pending() {
+  flush_conv_commit();
   flush_ssm_commit();
   lanes_drafted_ = false;  // (any other call drops the lanes spec_draft_lanes drafted)
   if (!pending_) return;
@@ -2718,7 +2762,8 @@ void Qwen4Model::commit_body(int n) {
   const int GL = M::kGdnLayers, V = vrows_;
   Q27_CUDA(cudaMemcpyAsync(pos_d_, io_cpos(), sizeof(int), cudaMemcpyHostToDevice, s_));
   qw4::gdn_conv_commit(vraw_, V, n, conv_all_[c], conv_all_[1 - c], GL, s_);
-  gdn_recurrent_to<M>(vq_, vk_, vv_, vg_, vb_, n, V, ssm_all_[c], ssm_all_[1 - c], int64_t(kSsmSt), GL, nullptr, s_);
+  gdn_recurrent_to<M>(nullptr, vk_[0], vv_[0], vg_[0], vb_[0], n, V, ssm_all_[c], ssm_all_[1 - c],
+                      int64_t(kSsmSt), GL, nullptr, s_);
   qw4::ple_commit(ids_d_, n, ple_prev_[c], ple_prev_[1 - c], pkey_, ple_hist_[c], ple_hist_[1 - c], s_);
 }
 
@@ -2780,7 +2825,7 @@ void Qwen4Model::mtp_run(const float* hin, const int32_t* ids, int T, int row, c
     // The MoE scratch is free. Compact only the final real row of each
     // lane for the vocabulary projection and advance its private position.
     const int n = batch->n;
-    qw4::mtp_pick(mtp_meta_d_, n, batch->k[0], mtp_pos_d_, h_, xq_, xds_, mtp_hprev_, exq_, exds_, s_);
+    qw4::mtp_pick(mtp_meta_d_, n, batch->kmax(), mtp_pos_d_, h_, xq_, xds_, mtp_hprev_, exq_, exds_, s_);
     mm(head, exq_, exds_, n, logits_);
     qw4::argmax_rows(logits_, n, head.out, top_i_, lin_ws_[0], s_);
     if (vocab_lm_.out) qw4::map_ids(top_i_, n, vocab_ids_d_, s_);

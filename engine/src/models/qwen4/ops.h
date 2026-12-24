@@ -136,13 +136,19 @@ void gdn_prep(const float* qkv, int ld, const float* state, float* state_out, fl
 struct GdnLanes {
   int n;
   int r0[kMaxLanes], k[kMaxLanes];
-  const float* conv[kMaxLanes];  // conv state in
-  float* conv_out[kMaxLanes];    // conv state out
-  float* ssm[kMaxLanes];         // delta-rule state in (and out when inplace)
+  const float* conv[kMaxLanes];  // conv state in (or base conv_all_ when dev != nullptr)
+  float* conv_out[kMaxLanes];    // conv state out (or base conv_all_ when dev != nullptr)
+  float* ssm[kMaxLanes];         // delta-rule state in (or base ssm_all_ when dev != nullptr)
+  const GdnLanes* dev = nullptr;
+  int layer = 0;                 // GDN layer index when dev != nullptr
 };
+struct GdnPrev;
 void gdn_prep_lanes(const float* qkv, int ld, const GdnLanes& L, float* raw, const float* w, const float* ba, int ldb,
                     const float* a, const float* dt, float* q, float* k, float* v, float* g, float* beta,
                     cudaStream_t s);
+void gdn_prep_lanes_par(const float* qkv, int ld, const GdnLanes& L, float* raw, const float* w, const float* ba,
+                        int ldb, const float* a, const float* dt, float* q, float* k0, float* k1, float* v0, float* v1,
+                        float* g0, float* g1, float* b0, float* b1, const GdnPrev* prev, cudaStream_t s);
 void gdn_recurrent_lanes(const float* q, const float* k, const float* v, const float* g, const float* beta,
                          const GdnLanes& L, float* o, cudaStream_t s, bool inplace = false);
 // Speculative verify: the conv states of `layers` layers after n of their raw inputs raw [layer][rs][kConvDim]
@@ -175,9 +181,12 @@ struct Rows {
   const int* pt[kMaxLanes] = {};
   Mrope mr[kMaxLanes] = {};
   bool steps = false;  // every row as a decode step's (a verify): the few-token kernels whatever kmax()
+  const Rows* dev = nullptr;  // optional device copy holding r0/k/pos/pt/mr (area-invariant CUDA graphs)
+  int total_rows = 0, max_k = 0;
   static Rows one(int T, const int* pos, const int* pt = nullptr, Mrope mr = {});
-  int rows() const { return n ? r0[n - 1] + k[n - 1] : 0; }
+  int rows() const { return dev ? total_rows : (n ? r0[n - 1] + k[n - 1] : 0); }
   int kmax() const {
+    if (dev) return max_k;
     int m = 0;
     for (int i = 0; i < n; i++) m = k[i] > m ? k[i] : m;
     return m;
@@ -245,7 +254,15 @@ void hc_combine_moe(float* h, const float* ey, const int32_t* slot, const float*
 struct MtpLanes {
   const float* h[kMaxLanes];
   const int32_t* ids[kMaxLanes];
+  const MtpLanes* dev = nullptr;
 };
+struct MtpHinLanes {
+  int n = 0;
+  int r0[kMaxLanes], k[kMaxLanes];
+  float* dst[kMaxLanes];
+  const MtpHinLanes* dev = nullptr;
+};
+void mtp_copy_hin_lanes(const float* h, const MtpHinLanes& L, int max_k, cudaStream_t s);
 void mtp_pack(const MtpLanes& lanes, const int4* meta, int n, int width, int* pos, float* h, int32_t* ids,
               cudaStream_t s);
 void mtp_pick(const int4* meta, int n, int width, int* pos, const float* h, const int8_t* q, const float2* ds,
@@ -315,6 +332,7 @@ struct PleRowsLanes {
   int n = 0;
   int r0[kMaxLanes], k[kMaxLanes];
   const int32_t* prev[kMaxLanes];
+  const PleRowsLanes* dev = nullptr;
 };
 void ple_rows_lanes(const int32_t* ids, const PleRowsLanes& L, const PleIds& p, int32_t* rows, int max_k,
                     cudaStream_t s);
@@ -322,12 +340,14 @@ struct AddPosLanes {
   int n = 0;
   int k[kMaxLanes];
   int* pos[kMaxLanes];
+  const AddPosLanes* dev = nullptr;
 };
 void add_pos_lanes(const AddPosLanes& L, cudaStream_t s);
 struct PleLanes {
   int n;
   int r0[kMaxLanes], k[kMaxLanes];
   const float* hist[kMaxLanes];
+  const PleLanes* dev = nullptr;
 };
 void ple_out_lanes(float* h, const float* gated, const float* normed, const PleLanes& L, const float* w, int max_k,
                    cudaStream_t s);
@@ -369,6 +389,15 @@ struct CommitDfLanes {
   void* rv[kMaxLanes];
   const float* k_norm[8];  // (>= Qwen4DFlash2::kLayers)
 };
+struct GdnPrev {
+  int32_t cur_par;
+  int32_t prev_par;
+  int32_t r0[kMaxLanes];
+  int32_t m[kMaxLanes];  // 0: no pending SSM commit for this lane
+};
+void gdn_recurrent_lanes_fused(const float* q, const float* k0, const float* k1, const float* v0, const float* v1,
+                               const float* g0, const float* g1, const float* b0, const float* b1, const GdnPrev* prev,
+                               const GdnLanes& L, float* o, cudaStream_t s, bool inplace = false);
 void gdn_recurrent_commit_lanes(const float* q, const float* k, const float* v, const float* g, const float* beta,
                                 int64_t in_stride, int64_t stride, int layers, const CommitSsmLanes& L, cudaStream_t s);
 void gdn_conv_commit_lanes(const float* raw, int rs, int layers, const CommitConvLanes& L, cudaStream_t s);
