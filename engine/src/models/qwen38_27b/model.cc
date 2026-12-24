@@ -1731,9 +1731,10 @@ int32_t Model::spec_begin(const int32_t* ids, int n, const SpecSampling& smp, ui
   const int32_t budget = max_new > 0 ? max_new - 1 : (1 << 30);  // (the first token is out already)
   Q27_CUDA(cudaMemcpyAsync(budget_, &budget, 4, cudaMemcpyHostToDevice, s_));
   Q27_CUDA(cudaMemcpyAsync(sbuf_, &sbuf_host_, 4, cudaMemcpyHostToDevice, s_));
-  // The token history for lookup: the whole sequence so far (this call may follow earlier tokens).
-  Q27_CHECK(pos_ >= n, "spec_begin: inconsistent position");
-  copy_hist(hist_ + (pos_ - n), ids, n);
+  // The token history for lookup and lookup extension: the whole sequence so far (including chunks prefilled before
+  // spec_begin).
+  Q27_CHECK(pos_ >= n && int(seq_ids_.size()) == pos_, "spec_begin: inconsistent position");
+  if (hist_ && pos_ > 0) copy_hist(hist_, seq_ids_.data(), pos_);
   int32_t blk[kSpecBlock];
   for (int i = 0; i < kSpecBlock; i++) blk[i] = i == 0 ? first : ddims::kMaskId;
   Q27_CUDA(cudaMemcpyAsync(block_ids_, blk, sizeof blk, cudaMemcpyHostToDevice, s_));
@@ -2060,6 +2061,7 @@ void Model::spec_set_masked(int area) {
   Q27_CHECK(area < 0 || parked_[area].used, "spec_set_masked: no such sequence");
   if (area < 0) spec_flush();
   smp.masked = true, smp.paths = 1, smp.tree = 0;
+  smp.extend = smp.ext = smp.ext_next = smp.ext_due = smp.ext_prev = smp.ext_wait = smp.ext_fails = 0;
   smp.block = smp.block_next = smp.block_due = draft_->block();  // (a masked chain keeps the full block: the host masks its rows)
   smp.stop[2] = -1;  // (the reasoning has ended)
 }
@@ -2476,7 +2478,7 @@ void Model::batch_exit() {
         Q27_CUDA(cudaMemcpyAsync(cp[i].first, cp[i].second, bytes[i], cudaMemcpyDeviceToDevice, s_));
       if (!seq_pages_.empty())
         upload_pages(page_table_, seq_pages_.data(), seq_pages_.size());
-      if (hist_ && lookup_.on && pos_ > 0) copy_hist(hist_, seq_ids_.data(), pos_);  // (not kept by batched steps)
+      if (hist_ && pos_ > 0) copy_hist(hist_, seq_ids_.data(), pos_);  // (not kept by batched steps)
     } else {
       SeqState& st = parked_[a];
       Q27_CUDA(cudaMemcpyAsync(st.scalars + kScBudget, b_budget_ + z, 4, cudaMemcpyDeviceToHost, s_));
@@ -2832,7 +2834,11 @@ void Model::spec_draft_lanes(const int32_t* lanes, int n, int32_t* chain) {
 }
 
 void Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts) {
-  batch_prepare(lanes, n);
+  const bool same_draft = b_drafted_ && int(blanes_.size()) == n && std::equal(lanes, lanes + n, blanes_.begin());
+  if (!same_draft) {
+    b_drafted_ = false;
+    batch_prepare(lanes, n);
+  }
   static const char* trace = getenv("Q27_TRACE");  // debug timeline (build with -DQ27_TRACE)
   if (trace) trace_step_begin(s_);
   cudaGraphExec_t exec = nullptr;
