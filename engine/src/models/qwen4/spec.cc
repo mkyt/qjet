@@ -259,11 +259,17 @@ int Qwen4Model::ext_plan(int D) {
     if (m > bm) bm = m, best = p;
   }
   if (bm < (ext_prev_ > 0 ? kExtMinMatch : kExtStartMatch)) return 0;
-  // S[best + 1 ..] continues S[.. L]: past the drafts' D positions, the rows (at most S's end)
+  // S[best + 1 ..] continues S[.. L]: past the drafts' D positions, the rows (at most S's end; stop before any
+  // synthetic image token id >= kVocab, matching Glimmer's ext_plan).
   const int64_t c0 = best + 1 + D;
-  const int n = int(std::min<int64_t>(E, L + 1 - c0));
-  for (int i = 0; i < n; i++) ext_tok_[i] = S(c0 + i);
-  return std::max(n, 0);
+  const int lim = int(std::min<int64_t>(E, L + 1 - c0));
+  int n = 0;
+  for (; n < lim; n++) {
+    const int32_t tok = S(c0 + n);
+    if (tok < 0 || tok >= M::kVocab) break;
+    ext_tok_[n] = tok;
+  }
+  return n;
 }
 
 // The step's result: D drafts and E continuation rows verified, m tokens accepted (the bonus included).
@@ -436,6 +442,7 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
     out[na] = res[na];
     m = na + 1;
   }
+  const int raw_m = m;
   if (!smp_.masked) ext_result(Dd, E, m);
   m = std::min(m, spec_left_);
   bool eos = false, until = false;
@@ -444,6 +451,11 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
       m = i + 1;
       break;
     }
+  }
+  // sample_launch counted all raw_m accepted tokens; undo any tokens discarded after spec_left_ / EOS / until.
+  if (smp_dev() && penalized() && m < raw_m) {
+    Q27_CUDA(cudaMemcpyAsync(spec_out_d_, io_ti() + 1 + m, size_t(raw_m - m) * 4, cudaMemcpyHostToDevice, s_));
+    count_tokens(counts_d_, spec_out_d_, raw_m - m, -1, s_);
   }
   const bool adapt = adapt_on_ && spec_kind_ == kDFlash && !smp_.masked;
   const double now = adapt ? std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count()

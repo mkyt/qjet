@@ -174,7 +174,7 @@ class Qwen4Model {
   // rows take the embeddings from the image table (mm_encode), their n-gram (PLE) and MTP ids the image pad token
   // (as llama.cpp), their rotary positions M-RoPE's (t, h, w); the positions after the last image are shifted by the
   // images' delta (max(gh, gw) - gh * gw each). mm_place / mm_encode / mm_embeds / mm_put as Qwen3.8-27B's Model.
-  static constexpr int32_t kImagePad = 248056;
+  static constexpr int32_t kImagePad = M::kImagePad;
   bool has_vision() const { return vision_; }
   void mm_set(const int32_t* spans, int n);
   void mm_place(int i, int n, int row);

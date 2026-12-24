@@ -2809,7 +2809,8 @@ void Qwen4Model::mtp_trim() {
   if (!mtp_ || mtp_rows_ <= kSpecMax) return;
   const int T = mtp_rows_;
   int32_t last_tok = 0;  // (the token of row T - 2 is the one after it: kept already)
-  Q27_CUDA(cudaMemcpy(&last_tok, mtp_tok_d_ + T - 2, 4, cudaMemcpyDeviceToHost));
+  Q27_CUDA(cudaMemcpyAsync(&last_tok, mtp_tok_d_ + T - 2, 4, cudaMemcpyDeviceToHost, s_));
+  Q27_CUDA(cudaStreamSynchronize(s_));
   mtp_rows_ = T - 1;
   mtp_flush(last_tok);
   Q27_CUDA(cudaMemcpyAsync(mtp_hin_, mtp_hin_ + size_t(T - 1) * kHD, kHD * 4, cudaMemcpyDeviceToDevice, s_));
