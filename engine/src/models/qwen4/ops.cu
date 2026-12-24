@@ -1469,7 +1469,7 @@ __device__ int block_scan(int v, int* total) {
 // Block per token (row t0 + blockIdx.x of the call), kSelThreads threads. ws: a row of `stride` floats per block.
 // Grid (groups / 64, T): warp w of a CTA scores groups 64 x + 8 w .. + 7 of token t (those it has complete):
 // order_key(sum_h relu(q[t][h] . pooled[g]) / sqrt(D)) -> keys row t (ws + t * stride).
-template <int PF>
+template <int PF, bool Strided = false>
 __global__ void __launch_bounds__(256) qsa_score_kernel(const float* q, const void* pooled, int t0,
                                                         const __grid_constant__ Rows R, float* ws, int64_t stride) {
   pdl_trigger();
@@ -1486,16 +1486,21 @@ __global__ void __launch_bounds__(256) qsa_score_kernel(const float* q, const vo
 #pragma unroll
   for (int h = 0; h < M::kIdxHeads; h++) qv[h] = *reinterpret_cast<const float4*>(q + (int64_t(t) * M::kIdxHeads + h) * D + lane * 4);
   uint32_t* keys = reinterpret_cast<uint32_t*>(ws + int64_t(blockIdx.y) * stride);
+  // Graph launches know the pool size, but the live length is per row.
+  // A bounded grid must still cover every complete group of longer rows.
+  for (int base = g0; base < n; base += int(gridDim.x) * 64) {
 #pragma unroll 2
-  for (int g = g0; g < min(n, g0 + 8); g++) {
-    const float4 k4 = pooled4<PF>(pooled, pgroup(pt, g) * D + lane * 4);
-    float score = 0.f;
+    for (int g = base; g < min(n, base + 8); g++) {
+      const float4 k4 = pooled4<PF>(pooled, pgroup(pt, g) * D + lane * 4);
+      float score = 0.f;
 #pragma unroll
-    for (int h = 0; h < M::kIdxHeads; h++) {
-      const float dd = warp_sum(k4.x * qv[h].x + k4.y * qv[h].y + k4.z * qv[h].z + k4.w * qv[h].w);
-      score += fmaxf(dd, 0.f);
+      for (int h = 0; h < M::kIdxHeads; h++) {
+        const float dd = warp_sum(k4.x * qv[h].x + k4.y * qv[h].y + k4.z * qv[h].z + k4.w * qv[h].w);
+        score += fmaxf(dd, 0.f);
+      }
+      if (lane == 0) keys[g] = order_key(score / sqrtf(float(D)));
     }
-    if (lane == 0) keys[g] = order_key(score / sqrtf(float(D)));
+    if constexpr (!Strided) break;
   }
 }
 
@@ -1670,7 +1675,7 @@ constexpr int kAttnSplitMax = 16;  // tokens up to which qsa_attention splits
 constexpr int kAttnTile = 32;
 constexpr int kKRow = M::kHeadDim + 8;  // K tile row in halves (padded: lanes reading rows j are conflict-free)
 
-template <int KF, int VF, bool kAll>
+template <int KF, int VF, bool kAll, bool WarpLoad = false>
 __global__ void __launch_bounds__(256) qsa_attn_split_kernel(const float* q, const uint8_t* kc, const uint8_t* vc,
                                                              const int32_t* sel, const int32_t* nsel,
                                                              const __grid_constant__ Rows R, int splits, float* part) {
@@ -1693,47 +1698,68 @@ __global__ void __launch_bounds__(256) qsa_attn_split_kernel(const float* q, con
   float acc[8] = {};
   float m = -INFINITY, l = 0.f;
   for (int i0 = c0; i0 < c1; i0 += kAttnTile) {
+    const int ntile = min(kAttnTile, c1 - i0);
     __syncthreads();  // (the previous tile is read; qs written)
-    if (threadIdx.x < kAttnTile) {
-      const int i = i0 + threadIdx.x;
-      int cell = -1;
-      if (i < c1) {
-        const int logical = kAll ? i : (i < nsc ? st[i / G] * G + i % G : n * G + (i - nsc));
-        cell = int(pcell(pt, logical));
-      }
-      cid[threadIdx.x] = cell;
-    }
-    __syncthreads();
-    for (int i = threadIdx.x; i < 2 * kAttnTile * (D / 8); i += 256) {
-      const int isv = i / (kAttnTile * (D / 8)), j = (i / (D / 8)) % kAttnTile, piece = i % (D / 8);
-      const int c = cid[j];
-      uint4 v = make_uint4(0, 0, 0, 0);
-      if (c >= 0) v = isv ? kv_load8<VF>(kv_at<VF>(vc, c, kvh), piece * 8) : kv_load8<KF>(kv_at<KF>(kc, c, kvh), piece * 8);
-      *reinterpret_cast<uint4*>(isv ? &vs[j][piece * 8] : &ks[j][piece * 8]) = v;
-    }
-    __syncthreads();
-    float sc = 0.f;
-#pragma unroll 4
-    for (int piece = 0; piece < D / 8; piece++) {
-      const uint4 kr = *reinterpret_cast<const uint4*>(&ks[lane][piece * 8]);
-      const __half2* k2 = reinterpret_cast<const __half2*>(&kr);
+    auto physical = [&](int i) {
+      const int logical = kAll ? i : (i < nsc ? st[i / G] * G + i % G : n * G + (i - nsc));
+      return int(pcell(pt, logical));
+    };
+    if constexpr (WarpLoad) {
+      // One warp owns four rows. Resolve their page indices together, then
+      // broadcast within the warp and fetch both planes for each row.
+      static_assert(D == 256 && kAttnTile == 32);
+      const int j0 = warp * 4;
+      const int cell = lane < 4 && j0 + lane < ntile ? physical(i0 + j0 + lane) : 0;
 #pragma unroll
-      for (int i = 0; i < 4; i++) {
-        const float2 kf = __half22float2(k2[i]);
-        sc += qs[warp][piece * 8 + 2 * i] * kf.x + qs[warp][piece * 8 + 2 * i + 1] * kf.y;
+      for (int u = 0; u < 4; ++u) {
+        const int j = j0 + u;
+        if (j < ntile) {
+          const int c = __shfl_sync(0xffffffffu, cell, u);
+          const uint4 k = kv_load8<KF>(kv_at<KF>(kc, c, kvh), lane * 8);
+          const uint4 v = kv_load8<VF>(kv_at<VF>(vc, c, kvh), lane * 8);
+          *reinterpret_cast<uint4*>(&ks[j][lane * 8]) = k;
+          *reinterpret_cast<uint4*>(&vs[j][lane * 8]) = v;
+        }
+      }
+    } else {
+      if (threadIdx.x < kAttnTile) {
+        const int i = i0 + threadIdx.x;
+        cid[threadIdx.x] = i < c1 ? physical(i) : -1;
+      }
+      __syncthreads();
+      for (int i = threadIdx.x; i < 2 * kAttnTile * (D / 8); i += 256) {
+        const int isv = i / (kAttnTile * (D / 8)), j = (i / (D / 8)) % kAttnTile, piece = i % (D / 8);
+        const int c = cid[j];
+        uint4 v = make_uint4(0, 0, 0, 0);
+        if (c >= 0) v = isv ? kv_load8<VF>(kv_at<VF>(vc, c, kvh), piece * 8) : kv_load8<KF>(kv_at<KF>(kc, c, kvh), piece * 8);
+        *reinterpret_cast<uint4*>(isv ? &vs[j][piece * 8] : &ks[j][piece * 8]) = v;
       }
     }
-    sc = cid[lane] >= 0 ? sc * scale : -INFINITY;
+    __syncthreads();
+    float sc = -INFINITY;
+    if (!WarpLoad || lane < ntile) {
+      float dot = 0.f;
+#pragma unroll 4
+      for (int piece = 0; piece < D / 8; piece++) {
+        const uint4 kr = *reinterpret_cast<const uint4*>(&ks[lane][piece * 8]);
+        const __half2* k2 = reinterpret_cast<const __half2*>(&kr);
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+          const float2 kf = __half22float2(k2[i]);
+          dot += qs[warp][piece * 8 + 2 * i] * kf.x + qs[warp][piece * 8 + 2 * i + 1] * kf.y;
+        }
+      }
+      if (WarpLoad || cid[lane] >= 0) sc = dot * scale;
+    }
     float mt = sc;
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) mt = fmaxf(mt, __shfl_xor_sync(0xffffffffu, mt, o));
     const float mn = fmaxf(m, mt), corr = expf(m - mn);
-    const float pr = expf(sc - mn);
+    const float pr = (!WarpLoad || lane < ntile) ? expf(sc - mn) : 0.f;
     l = l * corr + warp_sum(pr);
 #pragma unroll
     for (int k = 0; k < 8; k++) acc[k] *= corr;
-#pragma unroll 8
-    for (int j = 0; j < kAttnTile; j++) {
+    auto accum_v = [&](int j) {
       const float pj = __shfl_sync(0xffffffffu, pr, j);
       const uint4 vr = *reinterpret_cast<const uint4*>(&vs[j][lane * 8]);
       const __half2* v2 = reinterpret_cast<const __half2*>(&vr);
@@ -1742,6 +1768,12 @@ __global__ void __launch_bounds__(256) qsa_attn_split_kernel(const float* q, con
         const float2 vf = __half22float2(v2[i]);
         acc[2 * i] += pj * vf.x, acc[2 * i + 1] += pj * vf.y;
       }
+    };
+    if (!WarpLoad || ntile == kAttnTile) {
+#pragma unroll 8
+      for (int j = 0; j < kAttnTile; j++) accum_v(j);
+    } else {
+      for (int j = 0; j < ntile; j++) accum_v(j);
     }
     m = mn;
   }
@@ -2692,9 +2724,16 @@ void qsa_select_t(const float* q, const void* pooled, const Rows& R, int L, int3
   if (R.kmax() <= kAttnSplitMax || R.steps) {
     // At long contexts a wide batch can exceed the score workspace. Keep
     // global row indices for lane lookup but reuse the workspace per chunk.
+    static const int cap = [] {
+      const char* e = getenv("QWEN4_QSA_SCORE_BLOCKS");
+      return e ? atoi(e) : 0;
+    }();
+    const int blocks = (L / M::kGroup + 63) / 64;
     for (int t0 = 0; t0 < T; t0 += rows) {
       const int n = std::min(rows, T - t0);
-      launch_pdl(qsa_score_kernel<PF>, dim3(unsigned((L / M::kGroup + 63) / 64), unsigned(n)), dim3(256), 0, s, q,
+      const int grid = cap > 0 && n >= 16 ? std::min(cap, blocks) : blocks;
+      auto score = grid < blocks ? qsa_score_kernel<PF, true> : qsa_score_kernel<PF>;
+      launch_pdl(score, dim3(unsigned(grid), unsigned(n)), dim3(256), 0, s, q,
                  pooled, t0, R, ws, stride);
       launch_pdl(qsa_select_kernel<PF>, dim3(n), dim3(kSelThreads), 0, s, q, pooled, t0, R, sel, nsel, ws, stride, true);
     }
@@ -2728,6 +2767,13 @@ void qsa_attention(const float* q, const float* qg, int ldg, const uint8_t* kc, 
   if (splits > 1) {
     kv_dispatch(kv, [&](auto KF, auto VF) {
       auto kernel = sel ? qsa_attn_split_kernel<KF, VF, false> : qsa_attn_split_kernel<KF, VF, true>;
+      if constexpr (KF == kF4 && VF == kF4) {
+        static const bool warp_load = [] {
+          const char* e = getenv("QWEN4_QSA_WARP_LOAD");
+          return e && atoi(e) != 0;
+        }();
+        if (warp_load && sel) kernel = qsa_attn_split_kernel<KF, VF, false, true>;
+      }
       launch_pdl(kernel, dim3(T, M::kKvHeads, splits), dim3(256), 0, s, q, kc, vc, sel, nsel, R, splits, ws);
     });
   } else {

@@ -87,6 +87,10 @@ def main():
     parser.add_argument("--model", type=Path, help="Local Qwen4 GGUF")
     parser.add_argument("--workers", nargs="+", type=int, default=[4, 8, 16, 24, 32])
     parser.add_argument("--steps", type=int, default=64)
+    parser.add_argument("--context-budget", type=int,
+                        help="Split this many prompt tokens evenly across workers using independent synthetic filler")
+    parser.add_argument("--max-tokens", type=int, default=65536, help="Shared KV capacity")
+    parser.add_argument("--prefill-chunk", type=int, default=768)
     parser.add_argument("--lane-stats", action="store_true", help="Count anchor-only workers on each measured step")
     parser.add_argument("--profile", action="store_true", help="Mark measured steps for Nsight cudaProfilerApi capture")
     parser.add_argument("--churn", action="store_true",
@@ -102,6 +106,8 @@ def main():
     args = parser.parse_args()
     if args.steps < 1 or not all(1 <= n <= 32 for n in args.workers):
         parser.error("Use positive steps and 1 to 32 workers")
+    if args.context_budget is not None and not 0 < args.context_budget < args.max_tokens:
+        parser.error("--context-budget must be positive and leave space in --max-tokens for generated tokens")
     os.environ["MAX_SEQS"] = str(max(args.workers))
     if args.batch_rows is not None:
         if args.batch_rows != "auto" and args.batch_rows not in {str(i) for i in range(64, 129)}:
@@ -133,13 +139,21 @@ def main():
                "blend": [json_texts[i] if i % 2 else texts[i // 2] for i in range(32)]}
     prompts = {w: [tok.prompt_ids([{"role": "user", "content": text}])
                    for text in sources[w]] for w in set(workloads)}
-    engine = Engine(model, max_tokens=65536, prefill_chunk=768, kv_dtype="nvfp4", draft=draft)
+    engine = Engine(model, max_tokens=args.max_tokens, prefill_chunk=args.prefill_chunk, kv_dtype="nvfp4", draft=draft)
     try:
         for n in args.workers:
             for w in workloads:
+                batch = prompts[w][:n]
+                if args.context_budget:
+                    length = args.context_budget // n
+                    if length < max(map(len, batch)):
+                        parser.error("--context-budget is too small for the prompts")
+                    batch = [random.Random(42 + i).choices(range(100, 30000), k=length - len(ids)) + ids
+                             for i, ids in enumerate(batch)]
+                    print(f"prompt tokens per lane={length}", flush=True)
                 temperature = 0 if args.workload == "switch" and w == "json" else args.temperature
                 print(f"{w} T={temperature}", end="  ")
-                run(engine, prompts[w][:n], args.steps, temperature, args.churn, w == "blend", args.profile,
+                run(engine, batch, args.steps, temperature, args.churn, w == "blend", args.profile,
                     args.lane_stats)
     finally:
         engine.close()
