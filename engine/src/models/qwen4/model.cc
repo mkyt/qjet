@@ -114,19 +114,25 @@ Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chun
   const std::string mf = model_file(gguf);
   model_file_ = mf;
   load(mf, table_file(mf));
+  std::vector<std::string> draft_paths;
   for (size_t at = 0; at < drafts.size();) {  // a directory with a config.json: DFlash 2; else the MTP GGUF
     size_t end = drafts.find(',', at);
     if (end == std::string::npos) end = drafts.size();
     const std::string d = drafts.substr(at, end - at);
     at = end + 1;
-    if (d.empty()) continue;
+    if (!d.empty()) draft_paths.push_back(d);
+  }
+  if (!draft_paths.empty()) {
+    dtag(kPoolWeights, "draft model");
+    load_draft_vocab();
+  }
+  for (const std::string& d : draft_paths) {
     dtag(kPoolWeights, "draft model");
     if (std::filesystem::exists(fs_path(d) / "config.json"))
       load_dflash(d);
     else
       load_mtp(d);
   }
-  if (mtp_ || dflash_) load_draft_vocab();
   dtag(kPoolWeights, "vision tower");
   load_vision(mf);
   alloc_buffers();
@@ -551,6 +557,7 @@ void Qwen4Model::load_draft_vocab() {
     for (int64_t i = 0; i < n; i++) fm.read_range("output.weight", ids[i] * rb, rb, rows.data() + i * rb);
     tile_host(rows.data(), n, kD, rb, GgType(info.ggml), vocab_lm_);
     fm.drop_cache_all();
+    vocab_ids_h_ = ids;
     vocab_ids_d_ = dalloc_t<int32_t>(ids.size());
     Q27_CUDA(cudaMemcpy(vocab_ids_d_, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
     log("qwen4: draft vocabulary of %d tokens (%s)", int(n), vf.c_str());
@@ -2063,19 +2070,20 @@ void Qwen4Model::join() {
 
 void Qwen4Model::quant(const float* x, int64_t ld, int T, int K) { quant_q8_1(x, ld, T, K, xq_, xds_, s_); }
 
-void Qwen4Model::mm(const LinearGg& l, const int8_t* a, const float2* ds, int T, float* d) {
+void Qwen4Model::mm(const LinearGg& l, const int8_t* a, const float2* ds, int T, float* d, cudaStream_t st) {
   if (T == 0) return;
+  cudaStream_t stream = st ? st : s_;
   if (T <= kMaxBatchRows || lanes_on_) {
     // Keep decode arithmetic for wide verifies and the MTP stream projection.
     // Each chunk reuses the same split-K scratch in stream order.
     for (int i = 0; i < T; i += kMaxBatchRows) {
       const size_t off = size_t(i) * l.in;
       skinny_gg(l.type, std::min(kMaxBatchRows, T - i), l.out, l.in, a + off, ds + off / 32, l.w, nullptr, 0.f,
-                d + size_t(i) * l.out, skinny_ws_, skinny_ws_bytes_, s_);
+                d + size_t(i) * l.out, skinny_ws_, skinny_ws_bytes_, stream);
     }
   } else
     gemm_gg_split(l.type, T, l.out, l.in, a, ds, l.w, nullptr, 0.f, d, static_cast<float*>(skinny_ws_),
-                  skinny_ws_bytes_, s_);
+                  skinny_ws_bytes_, stream);
 }
 
 // The gated residual's read: x_ = mean_s(xn * sigmoid(up(silu(down(xn) / 4)))), lo_ the down | inject logits.
