@@ -117,7 +117,19 @@ bool Qwen4Model::mtp_draft_lanes(int depth, bool expose) {
   std::vector<int> key = {-3, n, depth, width, select_all, expose};
   for (int z = 0; z < n; ++z) {
     mtp_meta_h_[z] = metadata[z];
-    key.push_back(lanes_[z].area);
+    if (!mdesc_d_) key.push_back(lanes_[z].area);
+  }
+  if (mdesc_d_) {
+    MtpDraftDesc& md = *mdesc_h_;
+    md = {};
+    md.rows_w.n = n;
+    md.rows_1.n = n;
+    each_lane([&](int z, int, int) {
+      md.mtp.h[z] = mtp_hin_, md.mtp.ids[z] = mtp_tok_d_;
+      md.rows_w.r0[z] = z * width, md.rows_w.k[z] = width, md.rows_w.pt[z] = pt_d_, md.rows_w.pos[z] = mtp_pos_d_ + z;
+      md.rows_1.r0[z] = z, md.rows_1.k[z] = 1, md.rows_1.pt[z] = pt_d_, md.rows_1.pos[z] = mtp_pos_d_ + z;
+      if (vision_) md.rows_w.mr[z] = md.rows_1.mr[z] = mrope();
+    });
   }
   if (ssm_commit_pending_) flush_ssm_commit();  // MTP also uses the side stream
   lanes_on_ = true, lanes_select_all_ = select_all, moe_vec_max_ = batch_rows_;
@@ -126,17 +138,28 @@ bool Qwen4Model::mtp_draft_lanes(int depth, bool expose) {
       qw4::MtpLanes src{};
       qw4::Rows rows{};
       rows.n = n;
-      each_lane([&](int z, int, int) {
-        const int i = z;
-        src.h[i] = mtp_hin_, src.ids[i] = mtp_tok_d_;
-        rows.pt[i] = pt_d_, rows.pos[i] = mtp_pos_d_ + i;
-        if (vision_) rows.mr[i] = mrope();
-      });
+      if (mdesc_d_) {
+        Q27_CUDA(cudaMemcpyAsync(mdesc_d_, mdesc_h_, sizeof(MtpDraftDesc), cudaMemcpyHostToDevice, s_));
+        src.dev = &mdesc_d_->mtp;
+      } else {
+        each_lane([&](int z, int, int) {
+          const int i = z;
+          src.h[i] = mtp_hin_, src.ids[i] = mtp_tok_d_;
+          rows.pt[i] = pt_d_, rows.pos[i] = mtp_pos_d_ + i;
+          if (vision_) rows.mr[i] = mrope();
+        });
+      }
       Q27_CUDA(cudaMemcpyAsync(mtp_meta_d_, mtp_meta_h_, size_t(n) * sizeof(int4), cudaMemcpyHostToDevice, s_));
       qw4::mtp_pack(src, mtp_meta_d_, n, width, mtp_pos_d_, mtp_hprev_, mtp_chain_d_, s_);
       for (int j = 0; j < depth; j++) {
         const int k = j ? 1 : width;
-        for (int z = 0; z < n; z++) rows.r0[z] = z * k, rows.k[z] = k;
+        if (mdesc_d_) {
+          rows.dev = j ? &mdesc_d_->rows_1 : &mdesc_d_->rows_w;
+          rows.total_rows = n * k;
+          rows.max_k = k;
+        } else {
+          for (int z = 0; z < n; z++) rows.r0[z] = z * k, rows.k[z] = k;
+        }
         mtp_run(mtp_hprev_, j ? top_i_ : mtp_chain_d_, n * k, 0, &rows);
         qw4::mtp_emit(mtp_meta_d_, rows.n, depth, j, top_i_, mtp_out_d_, ids_d_, s_);
       }
@@ -228,6 +251,10 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n, bool expose) {
   const int lane_dmax = (adaptive_d && batch && n > 1)
                             ? std::min(spec_dmax_, n <= 3 ? spec_dmax_ : n == 4 ? 4 : n <= 8 ? 3 : n <= 16 ? 2 : 1)
                             : spec_dmax_;
+  if (!batch) {
+    flush_conv_commit();
+    flush_ssm_commit();
+  }
   int r0 = 0, max_d = 0;
   for (int z = 0; z < n; z++) {
     lane_bind(z);
@@ -278,7 +305,6 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n, bool expose) {
           Q27_CUDA(cudaMemcpyAsync(ids_d_ + lanes_[z].r0, lane_anc_h_ + z, 4, cudaMemcpyHostToDevice, s_));
       }
     }
-    flush_ssm_commit();
     return;
   }
   const int nd = std::clamp(max_d, 1, DF::kDraft);
@@ -350,6 +376,7 @@ void Qwen4Model::lanes_graph(const std::vector<int>& key, const std::function<vo
   if (!exec) {
     lane_graph_new_ = true;
     ++lane_captures_;
+    flush_conv_commit();
     flush_ssm_commit();
     cudaGraph_t g = nullptr;
     Q27_CUDA(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
@@ -369,10 +396,18 @@ void Qwen4Model::lanes_verify_body(int R, int topk_mode) {
   const bool df_par = dflash_ && R <= 64 && gg_splits(lm_head_.out, lm_head_.in) == 1;
   if (mtp_ || df_par) {
     fork();
-    if (mtp_)
-      each_lane([&](int, int r0, int k) {
-        Q27_CUDA(cudaMemcpyAsync(mtp_hin_, h_ + size_t(r0) * kHD, size_t(k) * kHD * 4, cudaMemcpyDeviceToDevice, s2_));
-      });
+    if (mtp_) {
+      if (vdesc_d_) {
+        qw4::MtpHinLanes mh{};
+        mh.n = int(lanes_.size());
+        mh.dev = &vdesc_d_->mtp_hin;
+        qw4::mtp_copy_hin_lanes(h_, mh, lane_max_k_, s2_);
+      } else {
+        each_lane([&](int, int r0, int k) {
+          Q27_CUDA(cudaMemcpyAsync(mtp_hin_, h_ + size_t(r0) * kHD, size_t(k) * kHD * 4, cudaMemcpyDeviceToDevice, s2_));
+        });
+      }
+    }
     if (df_par) df_ctx_proj(R, s2_);
   }
   mm(lm_head_, R, logits_);
@@ -397,9 +432,9 @@ void Qwen4Model::lane_commit_body(int n) {
   const int c = par_;
   Q27_CUDA(cudaMemcpyAsync(pos_d_, io_cpos(), sizeof(int), cudaMemcpyHostToDevice, s_));
   qw4::gdn_conv_commit(vraw_ + r * M::kConvDim, V, n, conv_all_[c], conv_all_[c], GL, s_);
-  gdn_recurrent_to<M>(vq_ + r * M::kKHeads * M::kKDim, vk_ + r * M::kKHeads * M::kKDim, vv_ + r * M::kVHeads * M::kVDim,
-                      vg_ + r * M::kVHeads, vb_ + r * M::kVHeads, n, V, ssm_all_[c], ssm_all_[c], int64_t(kSsmSt), GL,
-                      nullptr, s_);
+  gdn_recurrent_to<M>(nullptr, vk_[vpar_] + r * M::kKHeads * M::kKDim, vv_[vpar_] + r * M::kVHeads * M::kVDim,
+                      vg_[vpar_] + r * M::kVHeads, vb_[vpar_] + r * M::kVHeads, n, V, ssm_all_[c], ssm_all_[c],
+                      int64_t(kSsmSt), GL, nullptr, s_);
   qw4::ple_commit(ids_d_ + r, n, ple_prev_[c], ple_prev_[c], pkey_ + r * kHD, ple_hist_[c], ple_hist_[c], s_);
   if (dflash_) df_ctx_store(lrow_, n);
   if (mtp_ && mtp_keep_ && n > 1)
@@ -451,15 +486,76 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
     return (pos + l.k) / M::kGroup <= M::kSelGroups;
   });
   lanes_in_place_ = std::all_of(lanes_.begin(), lanes_.end(), [](const Lane& l) { return l.D == 0 && l.k == 1; });
-  // The verify graph also depends on whether the indexer must rank any groups and whether GDN updates in place.
-  std::vector<int> key = {par_, R, topk_mode, lanes_select_all_, lanes_in_place_};
-  for (const Lane& l : lanes_) key.insert(key.end(), {l.area, l.k});
+  // Populate area-invariant per-step device descriptor (vdesc_d_) and GDN prev descriptor (gdn_prev_d_).
+  lane_max_k_ = 0;
+  for (const Lane& l : lanes_) lane_max_k_ = std::max(lane_max_k_, l.k);
+  if (vdesc_d_) {
+    VerifyDesc& vd = *vdesc_h_;
+    vd = {};
+    vd.ple_rows.n = vd.ple_out.n = vd.gdn.n = vd.qsa.n = vd.add_pos.n = vd.mtp_hin.n = n;
+    vd.qsa.total_rows = R;
+    vd.qsa.max_k = lane_max_k_;
+    const int c = par_, co = lanes_in_place_ ? c : 1 - c;
+    each_lane([&](int z, int r0, int k) {
+      vd.ple_rows.r0[z] = r0, vd.ple_rows.k[z] = k, vd.ple_rows.prev[z] = ple_prev_[c];
+      vd.ple_out.r0[z] = r0, vd.ple_out.k[z] = k, vd.ple_out.hist[z] = ple_hist_[c];
+      vd.gdn.r0[z] = r0, vd.gdn.k[z] = k, vd.gdn.conv[z] = conv_all_[c], vd.gdn.conv_out[z] = conv_all_[co],
+      vd.gdn.ssm[z] = ssm_all_[c];
+      vd.qsa.r0[z] = r0, vd.qsa.k[z] = k, vd.qsa.pos[z] = pos_d_, vd.qsa.pt[z] = pt_d_;
+      if (vision_) vd.qsa.mr[z] = mrope();
+      vd.add_pos.k[z] = k, vd.add_pos.pos[z] = pos_d_;
+      vd.mtp_hin.r0[z] = r0, vd.mtp_hin.k[z] = k, vd.mtp_hin.dst[z] = mtp_hin_;
+    });
+    Q27_CUDA(cudaMemcpyAsync(vdesc_d_, vdesc_h_, sizeof(VerifyDesc), cudaMemcpyHostToDevice, s_));
+  }
+  {
+    qw4::GdnPrev prev{};
+    prev.cur_par = vpar_;
+    prev.prev_par = fused_vpar_;
+    if (fused_ssm_.n) {
+      qw4::CommitSsmLanes leftover{};
+      float* cur_ssm[kMaxLanes];
+      each_lane([&](int z, int, int) { cur_ssm[z] = ssm_all_[par_]; });
+      for (int i = 0; i < fused_ssm_.n; i++) {
+        int match = -1;
+        for (int z = 0; z < n; z++) {
+          if (cur_ssm[z] == fused_ssm_.ssm[i]) {
+            match = z;
+            break;
+          }
+        }
+        if (match >= 0) {
+          prev.r0[match] = fused_ssm_.r0[i];
+          prev.m[match] = fused_ssm_.m[i];
+        } else {
+          const int j = leftover.n++;
+          leftover.r0[j] = fused_ssm_.r0[i];
+          leftover.m[j] = fused_ssm_.m[i];
+          leftover.ssm[j] = fused_ssm_.ssm[i];
+        }
+      }
+      if (leftover.n) {
+        qw4::gdn_recurrent_commit_lanes(nullptr, vk_[fused_vpar_], vv_[fused_vpar_], vg_[fused_vpar_],
+                                        vb_[fused_vpar_], vrows_, int64_t(kSsmSt), M::kGdnLayers, leftover, s_);
+      }
+      fused_ssm_.n = 0;
+    }
+    if (nlanes_ > 1) {
+      *gdn_prev_h_ = prev;
+      Q27_CUDA(cudaMemcpyAsync(gdn_prev_d_, gdn_prev_h_, sizeof(qw4::GdnPrev), cudaMemcpyHostToDevice, s_));
+    }
+  }
+  // With vdesc_d_ (nlanes_ > 1), verify graphs are par-, area-, and per-lane-depth-invariant: one graph per (n, R, max_k).
+  std::vector<int> key = {vdesc_d_ ? 0 : par_, n, R, lane_max_k_, topk_mode, lanes_select_all_, lanes_in_place_};
+  if (!vdesc_d_)
+    for (const Lane& l : lanes_) key.insert(key.end(), {l.area, l.k});
   static const int lane_moe_max = [] {
     if (const char* e = getenv("QWEN4_MOE_VEC_MAX"); e && *e) return atoi(e);
     return INT_MAX;
   }();
   lanes_on_ = true, moe_vec_max_ = std::min(batch_rows_, lane_moe_max);
   try {
+    flush_conv_commit();
     flush_ssm_commit();
     lanes_graph(key, [&] { lanes_verify_body(R, topk_mode); });
   } catch (...) {
@@ -594,10 +690,25 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
   if (dflash_) qw4::df_ctx_store_lanes(df_kv_, max_m, cdf, s_, df_ring_type_);
   qw4::ple_commit_lanes(ids_d_, pkey_, cple, s_);
   if (!lanes_in_place_) {
-    qw4::gdn_conv_commit_lanes(vraw_, vrows_, M::kGdnLayers, cconv, s_);
-    fork();
-    qw4::gdn_recurrent_commit_lanes(vq_, vk_, vv_, vg_, vb_, vrows_, int64_t(kSsmSt), M::kGdnLayers, cssm, s2_);
-    ssm_commit_pending_ = true;
+    // s_ was just synchronized after accept, so vraw_ is ready on device; run conv commit on ss_ beside host return
+    // and the next step's draft (joined before verify / state access via flush_conv_commit).
+    qw4::gdn_conv_commit_lanes(vraw_, vrows_, M::kGdnLayers, cconv, ss_);
+    Q27_CUDA(cudaEventRecord(ev_sready_, ss_));
+    conv_commit_pending_ = true;
+    static const bool fuse_gdn = [] {
+      const char* e = getenv("QWEN4_FUSE_GDN_COMMIT");
+      return !(e && atoi(e) == 0);
+    }();
+    if (fuse_gdn && nlanes_ > 1 && cssm.n > 0) {
+      fused_ssm_ = cssm;
+      fused_vpar_ = vpar_;
+      vpar_ ^= 1;
+    } else {
+      fork();
+      qw4::gdn_recurrent_commit_lanes(nullptr, vk_[vpar_], vv_[vpar_], vg_[vpar_], vb_[vpar_], vrows_,
+                                      int64_t(kSsmSt), M::kGdnLayers, cssm, s2_);
+      ssm_commit_pending_ = true;
+    }
   }
   // Overlap file reads with replay. The next GPU request still verifies every cache tag.
   if (nanchors) ple_io_->hint(anchors, nanchors, previous, true);

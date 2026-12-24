@@ -479,7 +479,41 @@ class Qwen4Model {
   // A batched step's SSM commit runs on s2_ beside the next step's draft: s_ waits for it (join) before anything
   // that reads or writes the lanes' states (the next verify, a park / unpark / swap / drop / reset, a graph capture).
   bool ssm_commit_pending_ = false;
+  bool conv_commit_pending_ = false;
+  void flush_conv_commit() {
+    if (!conv_commit_pending_) return;
+    Q27_CUDA(cudaStreamWaitEvent(s_, ev_sready_, 0));
+    conv_commit_pending_ = false;
+  }
+  // Fused next-step SSM commit (QWEN4_FUSE_GDN_COMMIT): keeps pending lane SSM commits
+  // from vbuf fused_vpar_ and folds them into the next batched verify's gdn_recurrent_lanes_fused.
+  qw4::CommitSsmLanes fused_ssm_{};
+  int vpar_ = 0, fused_vpar_ = 0;
+  qw4::GdnPrev* gdn_prev_h_ = nullptr;
+  qw4::GdnPrev* gdn_prev_d_ = nullptr;
+  // Per-step device descriptors for area- and parity-invariant CUDA graphs (batched verify and MTP draft).
+  struct VerifyDesc {
+    qw4::PleRowsLanes ple_rows;
+    qw4::PleLanes ple_out;
+    qw4::GdnLanes gdn;
+    qw4::Rows qsa;
+    qw4::AddPosLanes add_pos;
+    qw4::MtpHinLanes mtp_hin;
+  };
+  struct MtpDraftDesc {
+    qw4::MtpLanes mtp;
+    qw4::Rows rows_w;
+    qw4::Rows rows_1;
+  };
+  VerifyDesc *vdesc_h_ = nullptr, *vdesc_d_ = nullptr;
+  MtpDraftDesc *mdesc_h_ = nullptr, *mdesc_d_ = nullptr;
+  int lane_max_k_ = 0;
   void flush_ssm_commit() {
+    if (fused_ssm_.n) {
+      qw4::gdn_recurrent_commit_lanes(nullptr, vk_[fused_vpar_], vv_[fused_vpar_], vg_[fused_vpar_],
+                                      vb_[fused_vpar_], vrows_, int64_t(kSsmSt), M::kGdnLayers, fused_ssm_, s_);
+      fused_ssm_.n = 0;
+    }
     if (!ssm_commit_pending_) return;
     join();
     ssm_commit_pending_ = false;
@@ -702,7 +736,7 @@ class Qwen4Model {
   // The verify block's GDN inputs per GDN layer (replayed by commit): raw conv inputs [gl][vrows_][8192],
   // q / k [gl][vrows_][16][128], v [gl][vrows_][32][128], g / beta [gl][vrows_][32] (a batched step: lane z's rows
   // from its r0).
-  float *vraw_ = nullptr, *vq_ = nullptr, *vk_ = nullptr, *vv_ = nullptr, *vg_ = nullptr, *vb_ = nullptr;
+  float *vraw_ = nullptr, *vq_ = nullptr, *vk_[2] = {}, *vv_[2] = {}, *vg_[2] = {}, *vb_[2] = {};
   std::map<int64_t, cudaGraphExec_t> vgraphs_, cgraphs_;  // verify graphs by (k, topk, copy), commit graphs by (n, copy)
   // MTP
   bool mtp_ = false;

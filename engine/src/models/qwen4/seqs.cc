@@ -116,6 +116,12 @@ void Qwen4Model::alloc_areas() {
     dfdesc_h_ = static_cast<DfDraftDesc*>(pinned(sizeof(DfDraftDesc)));
     dfdesc_d_ = dalloc_t<DfDraftDesc>(1);
   }
+  gdn_prev_h_ = static_cast<qw4::GdnPrev*>(pinned(sizeof(qw4::GdnPrev)));
+  gdn_prev_d_ = dalloc_t<qw4::GdnPrev>(1);
+  vdesc_h_ = static_cast<VerifyDesc*>(pinned(sizeof(VerifyDesc)));
+  vdesc_d_ = dalloc_t<VerifyDesc>(1);
+  mdesc_h_ = static_cast<MtpDraftDesc*>(pinned(sizeof(MtpDraftDesc)));
+  mdesc_d_ = dalloc_t<MtpDraftDesc>(1);
 }
 
 // The running sequence's host state <-> h.
@@ -287,11 +293,13 @@ void Qwen4Model::seq_swap(int a) {
 }
 
 void Qwen4Model::seq_drop(int a) {
+  flush_conv_commit();
   flush_ssm_commit();
   area_free(parked(a), true);
 }
 
 void Qwen4Model::seq_suspend(int a) {
+  flush_conv_commit();
   flush_ssm_commit();
   Area& A = parked(a);
   if (A.h.pos > 0 && A.h.hist.size() == size_t(A.h.pos)) save_ckpt(A.dev, A.h);  // (the parked state as it is)

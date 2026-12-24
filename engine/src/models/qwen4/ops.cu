@@ -893,10 +893,11 @@ __global__ void hc_combine_kernel(float* h, const float* y, const float* lo, int
 __global__ void ple_rows_lanes_kernel(const int32_t* ids, PleRowsLanes L, PleIds p, int32_t* rows) {
   pdl_trigger();
   pdl_wait();
+  const PleRowsLanes& D = L.dev ? *L.dev : L;
   const int z = blockIdx.y, t = blockIdx.x * blockDim.x + threadIdx.x;
-  if (t >= L.k[z]) return;
-  const int32_t* lids = ids + L.r0[z];
-  const int32_t* prev = L.prev[z];
+  if (t >= D.k[z]) return;
+  const int32_t* lids = ids + D.r0[z];
+  const int32_t* prev = D.prev[z];
   auto tok = [&](int j) -> int64_t { return j >= 0 ? lids[j] : prev[2 + j]; };
   const int64_t eos = M::kPleEos;
   const int64_t c0 = lids[t];
@@ -908,7 +909,7 @@ __global__ void ple_rows_lanes_kernel(const int32_t* ids, PleRowsLanes L, PleIds
   c2 = cut ? eos : c2;
   const int64_t v2 = (c0 * p.mult[0]) ^ (c1 * p.mult[1]);
   const int64_t v3 = v2 ^ (c2 * p.mult[2]);
-  int32_t* out = rows + int64_t(L.r0[z] + t) * M::kPleHeads;
+  int32_t* out = rows + int64_t(D.r0[z] + t) * M::kPleHeads;
   for (int h = 0; h < M::kPleHeads; h++) {
     const int64_t v = h < M::kPleHeadsPerNgram ? v2 : v3;
     out[h] = int32_t(v % p.vocab[h] + p.offset[h]);
@@ -918,8 +919,9 @@ __global__ void ple_rows_lanes_kernel(const int32_t* ids, PleRowsLanes L, PleIds
 __global__ void add_pos_lanes_kernel(AddPosLanes L) {
   pdl_trigger();
   pdl_wait();
+  const AddPosLanes& D = L.dev ? *L.dev : L;
   const int z = threadIdx.x;
-  if (z < L.n) *L.pos[z] += L.k[z];
+  if (z < L.n) *D.pos[z] += D.k[z];
 }
 
 __global__ void ple_rows_kernel(const int32_t* ids, int T, const int32_t* prev, PleIds p, int32_t* rows) {
@@ -1276,6 +1278,25 @@ __global__ void __launch_bounds__(256) gdn_prep_lanes_kernel(const float* qkv, i
                 v + r * M::kVHeads * M::kVDim, g + r * M::kVHeads, beta + r * M::kVHeads);
 }
 
+// Parity-indexed gdn_prep_lanes: selects k/v/g/beta ping-pong slot via prev->cur_par so CUDA graphs stay parity-invariant.
+__global__ void __launch_bounds__(256) gdn_prep_lanes_par_kernel(const float* qkv, int ld, GdnLanes L, float* raw,
+                                                                 const float* w, const float* ba, int ldb,
+                                                                 const float* a, const float* dt, float* q, float* k0,
+                                                                 float* k1, float* v0, float* v1, float* g0, float* g1,
+                                                                 float* b0, float* b1, const GdnPrev* prev) {
+  pdl_trigger();
+  pdl_wait();
+  const GdnLanes& D = L.dev ? *L.dev : L;
+  const int z = blockIdx.y;
+  const int64_t r = D.r0[z];
+  const int p = prev->cur_par;
+  const int64_t coff = L.dev ? int64_t(L.layer) * M::kConvDim * (M::kConvK - 1) : 0;
+  gdn_prep_body(qkv + r * ld, ld, D.conv[z] + coff, D.conv_out[z] + coff, raw ? raw + r * M::kConvDim : nullptr, w,
+                ba + r * ldb, ldb, a, dt, D.k[z], q + r * M::kKHeads * M::kKDim,
+                (p ? k1 : k0) + r * M::kKHeads * M::kKDim, (p ? v1 : v0) + r * M::kVHeads * M::kVDim,
+                (p ? g1 : g0) + r * M::kVHeads, (p ? b1 : b0) + r * M::kVHeads);
+}
+
 // Block per (t, tiled value head), 128 threads; the output as q8_1 (a warp: one block of 32).
 __global__ void gdn_out_norm_kernel(const float* o, const float* z, int ldz, const float* w, float eps, int8_t* q,
                                     float2* ds) {
@@ -1319,9 +1340,10 @@ struct RowAt {
   const int* pt;
 };
 __device__ __forceinline__ RowAt row_at(const Rows& R, int t) {
+  const Rows& D = R.dev ? *R.dev : R;
   int z = 0;
-  for (int i = 1; i < R.n; i++) z = t >= R.r0[i] ? i : z;
-  return {z, *R.pos[z] + t - R.r0[z], R.pt[z]};
+  for (int i = 1; i < R.n; i++) z = t >= D.r0[i] ? i : z;
+  return {z, *D.pos[z] + t - D.r0[z], D.pt[z]};
 }
 
 // Block per (t, head), D threads.
@@ -1332,11 +1354,12 @@ __global__ void norm_rope_kernel(const float* x, int64_t ldx, int hstride, int H
   __shared__ float xs[256];
   const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
   const RowAt ra = row_at(R, t);
+  const Rows& RD = R.dev ? *R.dev : R;
   const float v = x[int64_t(t) * ldx + int64_t(h) * hstride + d];
   const float inv = rsqrtf(block_sum(v * v) / D + eps);
   xs[d] = v * inv * w[d];
   __syncthreads();
-  out[(int64_t(t) * H + h) * D + d] = rope_at(xs, d, ra.p, R.mr[ra.z]);
+  out[(int64_t(t) * H + h) * D + d] = rope_at(xs, d, ra.p, RD.mr[ra.z]);
 }
 
 // The paged KV (pt: the sequence's page table, kPageTokens cells a page; null: cell = position): the cell of a
@@ -1439,10 +1462,11 @@ __global__ void idx_pool_kernel(const void* raw, const __grid_constant__ Rows R,
   pdl_trigger();
   pdl_wait();
   __shared__ float xs[M::kIdxDim];
-  const int z = blockIdx.y, pos0 = *R.pos[z], g = pos0 / M::kGroup + blockIdx.x, d = threadIdx.x;
-  const int* pt = R.pt[z];
-  const Mrope& mr = R.mr[z];
-  if (g >= (pos0 + R.k[z]) / M::kGroup) return;
+  const Rows& D = R.dev ? *R.dev : R;
+  const int z = blockIdx.y, pos0 = *D.pos[z], g = pos0 / M::kGroup + blockIdx.x, d = threadIdx.x;
+  const int* pt = D.pt[z];
+  const Mrope& mr = D.mr[z];
+  if (g >= (pos0 + D.k[z]) / M::kGroup) return;
   const int64_t r = pcell(pt, g * M::kGroup) * M::kIdxDim + d;  // (a group's cells are consecutive)
   float s = 0.f;
 #pragma unroll
@@ -2308,19 +2332,31 @@ void rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, int w
 }
 
 namespace {
+__global__ void mtp_copy_hin_lanes_kernel(const float* h, MtpHinLanes L) {
+  pdl_trigger();
+  pdl_wait();
+  const MtpHinLanes& D = L.dev ? *L.dev : L;
+  const int t = blockIdx.x, z = blockIdx.y;
+  if (t >= D.k[z]) return;
+  const float4* src = reinterpret_cast<const float4*>(h + int64_t(D.r0[z] + t) * kHD);
+  float4* dst = reinterpret_cast<float4*>(D.dst[z] + int64_t(t) * kHD);
+  for (int i = threadIdx.x; i < kHD / 4; i += blockDim.x) dst[i] = src[i];
+}
+
 __global__ void mtp_pack_kernel(const __grid_constant__ MtpLanes lanes, const int4* meta, int* pos, float* h,
                                 int32_t* ids) {
   pdl_trigger();
   pdl_wait();
+  const MtpLanes& D = lanes.dev ? *lanes.dev : lanes;
   const int z = blockIdx.y, t = blockIdx.x, r = z * gridDim.x + t;
   const int4 m = meta[z];
   // Repeat the last input for padding. Causal attention cannot see the
   // trailing cells, and the next draft overwrites them before reading them.
-  const float* src = lanes.h[z] + min(t, m.x - 1) * kHD;
+  const float* src = D.h[z] + min(t, m.x - 1) * kHD;
   for (int i = threadIdx.x; i < kHD / 4; i += blockDim.x)
     reinterpret_cast<float4*>(h + r * kHD)[i] = reinterpret_cast<const float4*>(src)[i];
   if (!threadIdx.x) {
-    ids[r] = t < m.x - 1 ? lanes.ids[z][t] : m.z;
+    ids[r] = t < m.x - 1 ? D.ids[z][t] : m.z;
     if (!t) pos[z] = m.y;
   }
 }
@@ -2350,6 +2386,12 @@ __global__ void mtp_emit_kernel(const int4* meta, int n, int depth, int j, const
   if (j < (layout & 15)) ids[r + j + 1] = drafts[lane * depth + j] = top[z];
 }
 }  // namespace
+
+void mtp_copy_hin_lanes(const float* h, const MtpHinLanes& L, int max_k, cudaStream_t s) {
+  if (L.n == 0 || max_k <= 0) return;
+  launch_pdl(mtp_copy_hin_lanes_kernel, dim3(max_k, L.n), dim3(256), 0, s, h, L);
+  Q27_CUDA(cudaGetLastError());
+}
 
 void mtp_pack(const MtpLanes& lanes, const int4* meta, int n, int width, int* pos, float* h, int32_t* ids,
               cudaStream_t s) {
@@ -2647,6 +2689,15 @@ void gdn_prep_lanes(const float* qkv, int ld, const GdnLanes& L, float* raw, con
   if (L.n == 0) return;
   launch_pdl(gdn_prep_lanes_kernel, dim3(M::kKHeads + M::kVHeads, L.n), dim3(256), 0, s, qkv, ld, L, raw, w, ba, ldb,
              a, dt, q, k, v, g, beta);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void gdn_prep_lanes_par(const float* qkv, int ld, const GdnLanes& L, float* raw, const float* w, const float* ba,
+                        int ldb, const float* a, const float* dt, float* q, float* k0, float* k1, float* v0, float* v1,
+                        float* g0, float* g1, float* b0, float* b1, const GdnPrev* prev, cudaStream_t s) {
+  if (L.n == 0) return;
+  launch_pdl(gdn_prep_lanes_par_kernel, dim3(M::kKHeads + M::kVHeads, L.n), dim3(256), 0, s, qkv, ld, L, raw, w, ba, ldb,
+             a, dt, q, k0, k1, v0, v1, g0, g1, b0, b1, prev);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -3833,12 +3884,13 @@ __global__ void __launch_bounds__(DF::kHeadDim) df_ctx_store_lanes_kernel(const 
 __global__ void ple_out_lanes_kernel(float* h, const float* gated, const float* normed, PleLanes L, const float* w) {
   pdl_trigger();
   pdl_wait();
+  const PleLanes& D = L.dev ? *L.dev : L;
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
   if (c >= kHD) return;
   const int t = blockIdx.y, z = blockIdx.z;
-  if (t >= L.k[z]) return;
-  const int r0 = L.r0[z];
-  const float* hist = L.hist[z];
+  if (t >= D.k[z]) return;
+  const int r0 = D.r0[z];
+  const float* hist = D.hist[z];
   float acc = 0.f;
 #pragma unroll
   for (int k = 0; k < M::kPleConvK; k++) {
