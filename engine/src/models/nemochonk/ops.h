@@ -49,6 +49,7 @@ void add_norm(const Part& a, const Part& b, const Part& c, const float* w, float
 // ---- decode steps: up to kMaxLanes sequences ("lanes") of up to 1 + kDrafts rows each, rows of a lane next to each
 // other. A lane's state lives in a slot; the kernels find it through the step's map, on the device, so a captured step
 // does not depend on which sequences it runs. Row r's results are those of the lane decoded alone, a token at a time.
+// (A single lane's step may be longer: tokens guessed from the sequence itself, lookup.h.)
 constexpr int kLaneRows = 1 + M::kDrafts;
 constexpr int kStepRows = kMaxLanes * kLaneRows;
 struct LaneMap {
@@ -60,7 +61,7 @@ struct LaneMap {
   int32_t end[kMaxLanes];          // the sequence's length after the lane's first row
 };
 // A slot: kSlotFloats values: each GDP layer's convolution inputs [kConvDim][3], then each one's state, then the hidden
-// rows the MTP block has not seen yet [kLaneRows][kHidden].
+// rows the MTP block has not seen yet [kStepRows][kHidden].
 constexpr int64_t kConvState = int64_t(M::kConvDim) * (M::kConvK - 1);
 constexpr int64_t kSsmState = int64_t(M::kVHeads) * M::kKDim * M::kVDim;
 
@@ -221,7 +222,9 @@ void mtp_input(const bf16* table, const bf16* mm, const int32_t* ids, const floa
                const Out& out, cudaStream_t s);
 // The hidden rows of a step into their lanes' slots (to_slot; row t: the slot's row depth[t]) or back. at0: slot 0's.
 void lane_hidden(float* rows, const LaneMap* lm, int T, float* at0, int64_t stride, bool to_slot, cudaStream_t s);
-// ids[row] = the lane's last token (row depth 0), else its draft: drafts[(depth - 1) * kMaxLanes + z].
-void verify_ids(const LaneMap* lm, int lanes, const int32_t* last, const int32_t* drafts, int32_t* ids, cudaStream_t s);
+// ids[row] = the lane's last token (row depth 0), else its draft: drafts[(depth - 1) * kMaxLanes + z]. After them, with one
+// lane, the guesses more[0 ..] from row `drafted` on (0: none).
+void verify_ids(const LaneMap* lm, int lanes, const int32_t* last, const int32_t* drafts, const int32_t* more, int drafted,
+                int32_t* ids, cudaStream_t s);
 
 }  // namespace q27::nc

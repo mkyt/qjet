@@ -45,6 +45,8 @@ NemoChonkModel::NemoChonkModel(const Options& opt)
   drafts_ = std::clamp(nd && *nd ? atoi(nd) : M::kDrafts, 0, M::kDrafts);
   if (drafts_ > 0) w_->add_mtp(opt_.path);
   if (!w_->has(mb + "nextn.eh_proj.weight")) drafts_ = 0;
+  const char* lk = getenv("NEMOCHONK_LOOKUP");
+  lookup_on_ = drafts_ > 0 && (!lk || !*lk || atoi(lk) != 0);
   const int blocks = M::kLayers + (drafts_ > 0);
   layers_.resize(size_t(blocks));
   for (int i = 0; i < blocks; i++) load_layer(i);
@@ -215,7 +217,7 @@ void NemoChonkModel::load_layer(int i) {
 
 void NemoChonkModel::alloc_buffers() {
   const size_t T = size_t(chunk_);
-  stride_ = int64_t(gdps_) * (nc::kConvState + nc::kSsmState) + int64_t(nc::kLaneRows) * kD;
+  stride_ = int64_t(gdps_) * (nc::kConvState + nc::kSsmState) + int64_t(nc::kStepRows) * kD;
   slots_ = static_cast<float*>(dalloc(state_bytes() * size_t(opt_.max_seqs), "GDP states"));
   areas_.resize(size_t(opt_.max_seqs - 1));
   max_slots_ = int(opt_.state_cache_gib * kGiB / double(state_bytes()));
@@ -239,7 +241,7 @@ void NemoChonkModel::alloc_buffers() {
   Q27_CUDA(cudaMemset(counters_, 0, size_t(kCounters) * 4));
   flow_ctl_ = dalloc_t<int32_t>(size_t(kFlows) * nc::Flow::kCtl, "decode steps");
   draft_d_ = dalloc_t<int32_t>(size_t(M::kDrafts) * kMaxLanes, "decode steps");
-  rep_rows_ = max_lanes() * (1 + drafts_);
+  rep_rows_ = lookup_on_ ? nc::kStepRows : max_lanes() * (1 + drafts_);
   const size_t rr = size_t(gdps_) * size_t(rep_rows_), rs = rr * M::kUpdates;
   rep_x_ = dalloc_t<float>(rr * M::kGdpIn, "decode steps");
   rep_k_ = dalloc_t<float>(rs * M::kQ, "decode steps"), rep_v_ = dalloc_t<float>(rs * M::kGv, "decode steps");
@@ -832,7 +834,7 @@ void NemoChonkModel::run_chunk(const int32_t* ids, int n) {
     });
     expect_model(1);
     step_graph(kGraphStep, v, [&] {
-      nc::verify_ids(&io_d_->ver, 1, io_d_->last, draft_d_, ids_d_, s_);
+      nc::verify_ids(&io_d_->ver, 1, io_d_->last, draft_d_, nullptr, 0, ids_d_, s_);
       forward(v);
       if (mtp_) keep_hidden(v);
     });

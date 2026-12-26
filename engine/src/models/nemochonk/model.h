@@ -15,6 +15,7 @@
 
 #include "nemochonk.h"
 #include "expert_tier.h"
+#include "lookup.h"
 #include "memory.h"
 #include "ops.h"
 #include "sift.h"
@@ -92,7 +93,10 @@ class NemoChonkModel {
   int spec_block() const { return has_draft() ? 1 + drafts_ : 1; }
   int max_lanes() const { return std::min(opt_.max_seqs, kMaxLanes); }
   int32_t spec_begin(const int32_t* ids, int n, const Sampling& smp, int max_new, int until, bool ignore_eos);
-  void spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts);
+  void spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts) { step_lanes(lanes, n, out, counts, false); }
+  // The running sequence's step: up to kStepRows tokens (guesses from the sequence itself after or instead of the MTP
+  // block's, NEMOCHONK_LOOKUP).
+  int spec_step(int32_t* out);
   void spec_draft_lanes(const int32_t* lanes, int n, int32_t* chain);  // a masked step's first part: its verify tokens
   void spec_set_masked(int area);
   int last_lane_block(int z) const { return z >= 0 && z < kMaxLanes ? lane_block_[z] : 0; }
@@ -130,6 +134,7 @@ class NemoChonkModel {
     // Speculative decoding: the last token (not yet run), the tokens left, the step's end token
     int32_t last = -1;
     int left = 0, until = -1;
+    uint64_t uid = 0;            // of its spec_begin (lookup_)
     bool ignore_eos = false;
     Sampling smp;
   };
@@ -250,12 +255,13 @@ class NemoChonkModel {
   };
   // Fills m; returns the view of its rows.
   View lane_view(const std::vector<LaneRow>& lanes, nc::LaneMap* host, const nc::LaneMap* dev);
-  enum { kGraphStep, kGraphCtx, kGraphDraft };
+  enum { kGraphStep, kGraphGuess, kGraphMore, kGraphCtx, kGraphDraft };  // (steps with guesses alone, after drafts)
   void keep_hidden(const View& v);   // the rows' normed hidden states into their slots
   void step_graph(int kind, const View& v, const std::function<void()>& ops);
   void commit(const View& v);        // the first io_->keep[z] rows of each lane into its slot
   void flush_pending(Seq& s);        // the pending hidden rows but the last into the MTP block's cache
-  void plan_step(const int32_t* lanes, int n, bool masked_drafts);
+  void step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts, bool more);
+  void plan_step(const int32_t* lanes, int n, bool masked_drafts, bool more);
   void draft_step();
   int plan_lane(int row) const;      // the planned step's lane of a row
   void sample_rows(const float* logits, int r0, int T, const Seq& q, int lane, uint64_t* keys, int32_t* out);
@@ -265,9 +271,14 @@ class NemoChonkModel {
     int n = 0, drafted = 0, maxd = 0;       // the drafted lanes come first
     int32_t lanes[kMaxLanes], at[kMaxLanes];  // the caller's lanes; the step's lane z is the caller's at[z]
     int D[kMaxLanes];
+    int more = 0;                           // rows of guesses after the drafts (one lane)
     View ver;
   } plan_;
   int lane_block_[kMaxLanes] = {};
+  nc::Lookup lookup_;
+  int32_t guess_[nc::kStepRows] = {};
+  bool lookup_on_ = true;          // NEMOCHONK_LOOKUP
+  uint64_t uid_ = 0;
   int chunk_cut(int n) const;  // the next chunk's tokens of n left: to a multiple of 64, a planned checkpoint
   void clear_graphs();
 
@@ -356,7 +367,7 @@ class NemoChonkModel {
     nc::LaneMap ver, ctx, dr[M::kDrafts];
     int32_t pos, mpos, end;                 // a chunk's position, the MTP block's, the length after it
     int32_t pad;
-    int32_t last[kMaxLanes], ctx_ids[nc::kStepRows];
+    int32_t last[kMaxLanes], ctx_ids[nc::kStepRows], more[nc::kStepRows];
     uint64_t keys[nc::kStepRows], dkeys[M::kDrafts][kMaxLanes];
   };
   Io *io_ = nullptr, *io_d_ = nullptr;

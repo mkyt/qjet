@@ -111,7 +111,7 @@ int32_t NemoChonkModel::spec_begin(const int32_t* ids, int n, const Sampling& sm
                                    bool ignore_eos) {
   const int32_t t = forward_sample(ids, n, smp);
   Seq& q = seq_;
-  q.smp = smp, q.until = until, q.ignore_eos = ignore_eos, q.last = t;
+  q.smp = smp, q.until = until, q.ignore_eos = ignore_eos, q.last = t, q.uid = ++uid_;
   q.left = max_new > 0 ? max_new - 1 : INT_MAX;
   if (!ignore_eos && t == M::kEos) q.left = 0;
   return t;
@@ -125,7 +125,7 @@ void NemoChonkModel::spec_set_masked(int area) {
 }
 
 // The step's lanes and rows, their pages, everything the device reads, uploaded.
-void NemoChonkModel::plan_step(const int32_t* lanes, int n, bool masked_drafts) {
+void NemoChonkModel::plan_step(const int32_t* lanes, int n, bool masked_drafts, bool more) {
   Q27_CHECK(n >= 1 && n <= max_lanes(), "spec_step_lanes: 1 .. MAX_SEQS lanes");
   Plan p;
   p.n = n;
@@ -139,19 +139,27 @@ void NemoChonkModel::plan_step(const int32_t* lanes, int n, bool masked_drafts) 
     const Sampling& s = q.smp;
     const bool one = !has_draft() || s.biased || s.logprobs >= 0 || s.presence != 0.f || s.frequency != 0.f || (s.masked && !masked_drafts);
     D[i] = one ? 0 : std::max(0, std::min({drafts_, q.left - 1, max_tokens_ - q.pos - 1}));
+    if (more && lookup_on_ && D[i] == drafts_) {
+      const nc::Lookup::Guess g = lookup_.guess(q.ids, q.last, q.uid, D[i], std::min({nc::Lookup::kMost, q.left - 1, max_tokens_ - q.pos - 1}), guess_);
+      if (g.sure) D[i] = 0;
+      // (few lengths of steps: few graphs)
+      for (int T : {5, 6, 8, 12, 16, 24, 32})
+        if (T <= 1 + D[i] + g.n) p.more = T - 1 - D[i];
+    }
   }
   for (int pass = 0, z = 0; pass < 2; pass++)
     for (int i = 0; i < n; i++)
       if ((D[i] > 0) == (pass == 0)) p.at[z] = i, p.lanes[z] = lanes[i], p.D[z] = D[i], p.drafted += D[i] > 0, p.maxd = std::max(p.maxd, D[i]), z++;
-  for (int z = 0; z < n; z++) ensure_pages(lane_seq(p.lanes[z]), lane_seq(p.lanes[z]).pos + 1 + p.D[z]);
+  for (int z = 0; z < n; z++) ensure_pages(lane_seq(p.lanes[z]), lane_seq(p.lanes[z]).pos + 1 + p.D[z] + p.more);
   sync();
+  std::copy(guess_, guess_ + p.more, io_->more);
   std::vector<LaneRow> ver;
   int r = 0;
   for (int z = 0; z < n; z++) {
     const Seq& q = lane_seq(p.lanes[z]);
-    ver.push_back({q.slot, q.pos, 1 + p.D[z], 0});
+    ver.push_back({q.slot, q.pos, 1 + p.D[z] + p.more, 0});
     io_->last[z] = q.last;
-    for (int d = 0; d <= p.D[z]; d++) io_->keys[r++] = sample_key(q.smp.seed, q.pos + 1 + d);
+    for (int d = 0; d <= p.D[z] + p.more; d++) io_->keys[r++] = sample_key(q.smp.seed, q.pos + 1 + d);
     for (int d = 0; d < p.maxd; d++) io_->dkeys[d][z] = sample_key(q.smp.seed, q.pos + 1 + d);
   }
   p.ver = lane_view(ver, &io_->ver, &io_d_->ver);
@@ -218,7 +226,7 @@ void NemoChonkModel::draft_step() {
 
 void NemoChonkModel::spec_draft_lanes(const int32_t* lanes, int n, int32_t* chain) {
   std::fill(chain, chain + size_t(n) * kSpecBlock, -1);
-  plan_step(lanes, n, true);
+  plan_step(lanes, n, true, false);
   draft_step();
   Q27_CUDA(cudaMemcpyAsync(draft_, draft_d_, size_t(M::kDrafts) * kMaxLanes * 4, cudaMemcpyDeviceToHost, s_));
   sync();
@@ -229,10 +237,17 @@ void NemoChonkModel::spec_draft_lanes(const int32_t* lanes, int n, int32_t* chai
   }
 }
 
-void NemoChonkModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts) {
+int NemoChonkModel::spec_step(int32_t* out) {
+  const int32_t lane = -1;
+  int32_t n = 0;
+  step_lanes(&lane, 1, out, &n, true);
+  return n;
+}
+
+void NemoChonkModel::step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts, bool more) {
   bool ready = plan_.ready && plan_.n == n;
   for (int z = 0; ready && z < n; z++) ready = lanes[plan_.at[z]] == plan_.lanes[z];
-  if (!ready) plan_step(lanes, n, false), draft_step();
+  if (!ready) plan_step(lanes, n, false, more), draft_step();
   plan_.ready = false;
   const Plan& p = plan_;
   for (int z = 0; z < n; z++)
@@ -242,8 +257,8 @@ void NemoChonkModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, 
     }
   const View& v = p.ver;
   expect_model(v.T);
-  step_graph(kGraphStep, v, [&] {
-    nc::verify_ids(&io_d_->ver, v.lanes, io_d_->last, draft_d_, ids_d_, s_);
+  step_graph(!p.more ? kGraphStep : p.D[0] ? kGraphMore : kGraphGuess, v, [&] {
+    nc::verify_ids(&io_d_->ver, v.lanes, io_d_->last, draft_d_, io_d_->more, p.more ? 1 + p.D[0] : 0, ids_d_, s_);
     forward(v);
     if (mtp_) keep_hidden(v);
   });
@@ -252,11 +267,11 @@ void NemoChonkModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, 
   for (int z = 0; z < n; z++) {
     const float m = sift_margin(lane_seq(p.lanes[z]).smp);
     sift = sift && m >= 0.f;
-    std::fill(margin + io_->ver.first[z], margin + io_->ver.first[z] + 1 + p.D[z], m);
+    std::fill(margin + io_->ver.first[z], margin + io_->ver.first[z] + 1 + p.D[z] + p.more, m);
   }
   head(0, v.T, logits_, sift ? margin : nullptr);
   for (int z = 0; z < n; z++)
-    sample_rows(logits_, io_->ver.first[z], 1 + p.D[z], lane_seq(p.lanes[z]), p.at[z], io_d_->keys, tok_d_);
+    sample_rows(logits_, io_->ver.first[z], 1 + p.D[z] + p.more, lane_seq(p.lanes[z]), p.at[z], io_d_->keys, tok_d_);
   Q27_CUDA(cudaMemcpyAsync(tok_, tok_d_, nc::kStepRows * 4, cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaMemcpyAsync(draft_, draft_d_, size_t(M::kDrafts) * kMaxLanes * 4, cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaMemcpyAsync(lp_, lp_dev_, kMaxLanes * sizeof(Logprobs), cudaMemcpyDeviceToHost, s_));
@@ -265,13 +280,15 @@ void NemoChonkModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, 
     Seq& q = lane_seq(p.lanes[z]);
     const int32_t* t = tok_ + io_->ver.first[z];
     int m = 0;
-    for (bool more = true; more;) {
+    for (bool go = true; go;) {
       const int32_t x = t[m++];
       out[p.at[z] * kSpecBlock + m - 1] = x;
-      more = m <= p.D[z] && draft_[(m - 1) * kMaxLanes + z] == x && x != q.until && (q.ignore_eos || x != M::kEos);
+      const int guess = m <= p.D[z] ? draft_[(m - 1) * kMaxLanes + z] : m <= p.D[z] + p.more ? io_->more[m - 1 - p.D[z]] : -1;
+      go = guess == x && x != q.until && (q.ignore_eos || x != M::kEos);
     }
     counts[p.at[z]] = keep_[z] = m;
-    lane_block_[p.at[z]] = 1 + p.D[z];
+    if (more && lookup_on_) lookup_.result(p.D[z], p.more, m);
+    lane_block_[p.at[z]] = 1 + p.D[z] + p.more;
     last_lp_[p.at[z]] = q.smp.logprobs >= 0 ? lp_[p.at[z]] : Logprobs{};
     q.ids.push_back(q.last);
     q.ids.insert(q.ids.end(), t, t + m - 1);

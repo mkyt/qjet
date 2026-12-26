@@ -24,6 +24,12 @@ sys.path[:0] = [str(ROOT / "engine/python"), str(ROOT / "reference")]
 os.environ.setdefault("MAX_SEQS", "8")
 os.environ.setdefault("STATE_HOST_CACHE", "0.2")
 EOS = 2
+# "Write a CSV table with the columns n, name, group and n*7 for n = 1 to 60: the name is row_n, the group cycles through
+# red, green and blue. Only the table." (reasoning_effort none): the steps continue its rows (NEMOCHONK_LOOKUP)
+TABLE = [1, 36, 3745, 69242, 1322, 7435, 1719, 1449, 1557, 1418, 19011, 23665, 37, 3, 19089, 1263, 62756, 5687, 1724, 1327,
+         18733, 1309, 1044, 2715, 1044, 5160, 1413, 1309, 1042, 1055, 1476, 1309, 1354, 1032, 1049, 1376, 1032, 2385, 1058,
+         1327, 2715, 1460, 7117, 3213, 1044, 1327, 5160, 30524, 4700, 6309, 1044, 16080, 1413, 18677, 1046, 21434, 1327,
+         5687, 1046, 4]
 SUITES = ("spec", "park", "ckpt", "lanes")
 
 
@@ -84,10 +90,10 @@ def main():
     names = ("ja-prose-512", "code-python-512", "en-prose-512", "code-cpp-512")
 
     if "spec" in suites:
-        for name in names[:3]:
+        for name, ids, n in [(k, prompts[k], N) for k in names[:3]] + [("table", TABLE, 8 * N)]:
             for tag, s in samplings:
-                a, ra = plain(prompts[name], N, **s)
-                b, steps, rb = spec(prompts[name], N, **s)
+                a, ra = plain(ids, n, **s)
+                b, steps, rb = spec(ids, n, **s)
                 check(b == a, f"spec {name} {tag}: == plain{same(b, a)}; {len(a)} tokens, {(len(b) - 1) / max(steps, 1):.2f} "
                               f"a step, {ra:.0f} -> {rb:.0f} tok/s")
         if args.graph_check:

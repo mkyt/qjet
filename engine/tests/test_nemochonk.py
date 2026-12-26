@@ -2,6 +2,7 @@
 residual read, and the sparse attention layer with its FP8 cache and indexer."""
 
 import ctypes
+import pathlib
 import os
 
 import pytest
@@ -290,3 +291,37 @@ def test_gdp(lib, chunks, chunked, tol):
     serr = (ssm - st.ssm[0]).norm() / st.ssm[0].norm()
     print(f"output error max {err.max():.2e} mean {err.mean():.2e}, state {serr:.2e}")
     assert err.max() < tol and serr < tol
+
+
+def test_lookup_continues_tables_and_copies(lib):
+    """The guesses of lookup.h: counters with a constant step, names in a cycle, plain repetitions; none without one."""
+    lib.nct_lookup.argtypes = [P, ctypes.c_int, ctypes.c_int, P, P]
+    table = {}
+    inc = (pathlib.Path(__file__).resolve().parents[1] / "src/models/nemochonk/numbers.inc").read_text()
+    ids = [int(x) for x in inc.split("\n", 1)[1].replace("\n", " ").split(",")]
+    for n, at in ((1, 0), (2, 10), (3, 110)):
+        for i in range(10**n):
+            table[str(i).zfill(n)] = ids[at + i]
+
+    def number(v):
+        s = str(v)
+        cut = len(s) % 3
+        return [table[g] for g in ([s[:cut]] if cut else []) + [s[i:i + 3] for i in range(cut, len(s), 3)]]
+
+    def row(i):  # 5000 .. 7000: tokens of words and separators
+        return number(i) + [5000 + i % 3, 5010] + number(i * 7) + [5011, 5012, 5013 + i % 2]
+
+    def guess(toks, most=15):
+        src, out, sure = (ctypes.c_int32 * len(toks))(*toks), (ctypes.c_int32 * 64)(), ctypes.c_int32()
+        n = lib.nct_lookup(src, len(toks), most, out, ctypes.byref(sure))
+        return list(out[:n]), bool(sure.value)
+
+    text = [t for i in range(80, 220) for t in row(i)]
+    start = len([t for i in range(80, 100) for t in row(i)])
+    for at in range(start, len(text) - 15):  # (wherever the step begins: in a number too, across 99 -> 100, 999 -> 1000)
+        toks, sure = guess(text[:at])
+        assert toks == text[at:at + 15] and sure, at
+    once = list(range(6000, 6100))
+    toks, sure = guess([1] + once + [7000] + once[:40])
+    assert toks == once[40:55] and sure
+    assert guess([1] + once)[0] == []

@@ -132,9 +132,8 @@ int q27_spec_set_masked(void* m, int area) {
   return guard([&] { G(m)->spec_set_masked(area); });
 }
 int q27_spec_step(void* m, int32_t* out) {
-  const int32_t lane = -1;
-  int32_t n = 0;
-  if (int rc = guard([&] { G(m)->spec_step_lanes(&lane, 1, out, &n); }); rc != 0) return rc;
+  int n = 0;
+  if (int rc = guard([&] { n = G(m)->spec_step(out); }); rc != 0) return rc;
   return n;
 }
 int q27_spec_step2(void* m, int32_t* out, int ahead) {
@@ -377,6 +376,13 @@ int nct_expert_stats(void* m, uint64_t* out) {
     const auto t = G(m)->expert_stats();
     out[0] = t.in_vram, out[1] = t.in_ram, out[2] = t.moved;
   });
+}
+// What lookup.h guesses to follow ids [n] (skip 0): out [most]; returns the tokens, *sure: whether they stand alone.
+int nct_lookup(const int32_t* ids, int n, int most, int32_t* out, int32_t* sure) {
+  nc::Lookup k;
+  const auto g = k.guess(std::vector<int32_t>(ids, ids + n - 1), ids[n - 1], 1, 0, most, out);
+  *sure = g.sure;
+  return g.n;
 }
 // Uses of the experts by the decode steps so far: out [n] = [layers with experts][512] (n: its size, else 0 are written).
 int64_t nct_expert_uses(void* m, uint64_t* out, int64_t n) {

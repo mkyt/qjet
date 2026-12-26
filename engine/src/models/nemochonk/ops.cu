@@ -598,12 +598,12 @@ __global__ void lane_hidden_kernel(float* rows, const LaneMap* lm, float* at0, i
   }
 }
 
-__global__ void verify_ids_kernel(const LaneMap* lm, int lanes, const int32_t* last, const int32_t* drafts, int32_t* ids) {
+__global__ void verify_ids_kernel(const LaneMap* lm, int lanes, const int32_t* last, const int32_t* drafts, const int32_t* more, int drafted, int32_t* ids) {
   pdl_trigger();
   pdl_wait();
-  const int z = threadIdx.x / kLaneRows, d = threadIdx.x % kLaneRows;
+  const int z = drafted ? 0 : threadIdx.x / kLaneRows, d = drafted ? threadIdx.x : threadIdx.x % kLaneRows;
   if (z >= lanes || lm->first[z] + d >= lm->first[z + 1]) return;
-  ids[lm->first[z] + d] = d ? drafts[(d - 1) * kMaxLanes + z] : last[z];
+  ids[lm->first[z] + d] = d == 0 ? last[z] : drafted && d >= drafted ? more[d - drafted] : drafts[(d - 1) * kMaxLanes + z];
 }
 
 inline dim3 per_item(int64_t n, int threads) { return dim3(unsigned((n + threads - 1) / threads)); }
@@ -775,8 +775,9 @@ void lane_hidden(float* rows, const LaneMap* lm, int T, float* at0, int64_t stri
   Q27_CUDA(cudaGetLastError());
 }
 
-void verify_ids(const LaneMap* lm, int lanes, const int32_t* last, const int32_t* drafts, int32_t* ids, cudaStream_t s) {
-  launch_pdl(verify_ids_kernel, dim3(1), dim3(kStepRows), 0, s, lm, lanes, last, drafts, ids);
+void verify_ids(const LaneMap* lm, int lanes, const int32_t* last, const int32_t* drafts, const int32_t* more, int drafted,
+                int32_t* ids, cudaStream_t s) {
+  launch_pdl(verify_ids_kernel, dim3(1), dim3(kStepRows), 0, s, lm, lanes, last, drafts, more, drafted, ids);
   Q27_CUDA(cudaGetLastError());
 }
 
