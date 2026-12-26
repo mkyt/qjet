@@ -13,46 +13,55 @@ constexpr int kE = NemoChonkModel::M::kExperts;
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 }  // namespace
 
-// What VRAM is left after everything else holds experts (the same share of every layer's), pinned host memory the rest.
-void NemoChonkModel::place_experts() {
-  w_->free_stage();
-  size_t fr = 0, tot = 0;
-  Q27_CUDA(cudaMemGetInfo(&fr, &tot));
+// What VRAM is left after everything else holds experts (the same share of every layer's), pinned host memory the rest;
+// `fr` bytes are left.
+NemoChonkModel::Split NemoChonkModel::split_experts(size_t fr) const {
   const char* mg = getenv("NEMOCHONK_VRAM_MARGIN_GIB");
   const double margin = mg && *mg ? atof(mg) : 0.6;
   const char* vb = getenv("NEMOCHONK_EXPERTS_VRAM_GIB");
-  std::vector<size_t> eb(layers_.size(), 0);
-  size_t all = 0, widest = 0;
+  Split p;
+  p.eb.assign(layers_.size(), 0);
   for (size_t i = 0; i < layers_.size(); i++) {
     if (!layers_[i].moe) continue;
-    moe_.push_back(int(i));
-    eb[i] = size_t(layers_[i].ex[0].bytes() + layers_[i].ex[1].bytes());
-    all += eb[i] * kE, widest = std::max(widest, eb[i]);
+    p.eb[i] = size_t(layers_[i].ex[0].bytes() + layers_[i].ex[1].bytes());
+    p.all += p.eb[i] * kE, p.widest = std::max(p.widest, p.eb[i]);
   }
   // (load-time staging: a batch of experts as stored, and tiled)
   // MXFP4 experts in host memory are the CPU's in a step (expert_tier.h); with a few slots free in both memories, for moves.
   const char* ce = getenv("NEMOCHONK_CPU_EXPERTS");
   bool tier = (!ce || !*ce || atoi(ce) != 0) && nc::CpuExperts::supported();
-  for (int i : moe_)
-    for (const nc::Linear& x : layers_[size_t(i)].ex) tier = tier && x.mx && x.f == nc::Mx::W4;
+  for (const Layer& L : layers_)
+    for (const nc::Linear& x : L.ex) tier = tier && (!L.moe || (x.mx && x.f == nc::Mx::W4));
   constexpr int kSpare = nc::ExpertMoves::kMost;
-  const size_t staging = 2 * widest * nc::Weights::kExpertBatch + (size_t(64) << 20);
+  const size_t staging = 2 * p.widest * nc::Weights::kExpertBatch + (size_t(64) << 20);
   double room = double(fr) - margin * kGiB - double(staging);
   if (vb && *vb) room = std::min(room, atof(vb) * kGiB);
   if (const char* b = getenv("VRAM_BUDGET_GIB"); b && *b)  // (of the whole engine: what the rest took is gone)
     room = std::min(room, atof(b) * kGiB - double(free_at_start_ - std::min(fr, free_at_start_)) - double(staging));
-  if (tier && room < double(all)) room -= double(widest * kSpare);
+  if (tier && room < double(p.all)) room -= double(p.widest * kSpare);
   room = std::max(room, 0.0);
-  const double share = std::min(1.0, room / double(all));
-  std::vector<int> nv(layers_.size(), 0);
-  size_t vram = 0;
-  for (int i : moe_) nv[size_t(i)] = std::min(kE, int(share * kE)), vram += eb[size_t(i)] * size_t(nv[size_t(i)]);
-  const size_t ram = all - vram;
+  const double share = std::min(1.0, room / double(p.all));
+  p.nv.assign(layers_.size(), 0);
+  for (size_t i = 0; i < layers_.size(); i++)
+    if (layers_[i].moe) p.nv[i] = std::min(kE, int(share * kE)), p.vram += p.eb[i] * size_t(p.nv[i]);
+  p.ram = p.all - p.vram;
+  p.tier = tier && p.ram && p.vram;
+  p.spare = p.tier ? p.widest * kSpare : 0;
+  return p;
+}
+
+void NemoChonkModel::place_experts() {
+  w_->free_stage();
+  size_t fr = 0, tot = 0;
+  Q27_CUDA(cudaMemGetInfo(&fr, &tot));
+  for (size_t i = 0; i < layers_.size(); i++)
+    if (layers_[i].moe) moe_.push_back(int(i));
+  const Split split = split_experts(fr);
+  const auto& [eb, nv, all, widest, vram, ram, spare, tier] = split;
+  constexpr int kSpare = nc::ExpertMoves::kMost;
   expert_vram_ = vram, expert_ram_ = ram;
   log("nemochonk: %.2f GiB of routed experts: %.2f GiB in VRAM, %.2f GiB in pinned host memory", all / kGiB, vram / kGiB,
       ram / kGiB);
-  tier = tier && ram && vram;
-  const size_t spare = tier ? widest * kSpare : 0;
   if (ram) {
     host_ram_check(ram + spare, "the routed experts outside VRAM");
     Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&ex_host_), ram + spare, cudaHostAllocMapped));

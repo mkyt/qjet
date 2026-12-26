@@ -216,8 +216,28 @@ void NemoChonkModel::load_layer(int i) {
   }
 }
 
+size_t NemoChonkModel::scratch_need(int chunk) const {
+  const size_t T = size_t(chunk);
+  // The largest phase: the experts' hidden rows of a chunk (fp32 products, then their activations), the GDP's steps, the
+  // cell selection, or the lm_head's partials.
+  const size_t A = T * kA;
+  const size_t experts = A * (size_t(M::kExpertInter) * 11 + size_t(M::kLatent) * 4) + T * kD * 24;
+  const size_t R = M::kUpdates, steps = T * R;
+  const size_t gdp = T * (size_t(M::kGdpIn) * 4 * 2 + size_t(kD) * 24 + 4096) +
+                     steps * (2 * size_t(M::kQ) + 2 * size_t(M::kGv) + 64) * 4 + gdn_chunk_ws_bytes<M>(int(steps));
+  const size_t mqa = T * (size_t(kD) * 40 + size_t(M::kIdxTopK) * 4 + 4608 * 8) + nc::select_ws_bytes(int(T), max_tokens_) +
+                     nc::attention_ws_bytes(int(T));
+  const size_t head = size_t(kHeadRows) * (size_t(M::kVocab) * 4 * 6 + size_t(kD) * 24);
+  return std::max({experts, gdp, mqa, head, tower_ ? nc::vision_ws_bytes(nc::pv::kMaxPatches) : 0}) + (size_t(16) << 20);
+}
+
+// VRAM of a chunk's buffers.
+size_t NemoChonkModel::chunk_bytes(int chunk) const {
+  const size_t T = size_t(chunk);
+  return scratch_need(chunk) + ((T + 1) * kD + T * M::kStreams * kD + T * kD + T) * 4;
+}
+
 void NemoChonkModel::alloc_buffers() {
-  const size_t T = size_t(chunk_);
   stride_ = int64_t(gdps_) * (nc::kConvState + nc::kSsmState) + int64_t(nc::kStepRows) * kD;
   slots_ = static_cast<float*>(dalloc(state_bytes() * size_t(opt_.max_seqs), "GDP states"));
   areas_.resize(size_t(opt_.max_seqs - 1));
@@ -249,7 +269,6 @@ void NemoChonkModel::alloc_buffers() {
   rep_x_ = dalloc_t<float>(rr * M::kGdpIn, "decode steps");
   rep_k_ = dalloc_t<float>(rs * M::kQ, "decode steps"), rep_v_ = dalloc_t<float>(rs * M::kGv, "decode steps");
   rep_g_ = dalloc_t<float>(rs * M::kKHeads, "decode steps"), rep_b_ = dalloc_t<float>(rs * M::kKHeads, "decode steps");
-  hid_ = dalloc_t<float>((T + 1) * kD, "MTP");
   mtp_x_ = dalloc_t<float>(size_t(kMaxLanes) * kD, "MTP"), mtp_r_ = dalloc_t<float>(size_t(kMaxLanes) * kD, "MTP");
   mtp_h_ = dalloc_t<float>(size_t(kMaxLanes) * kD, "MTP");
   pen_ = dalloc_t<uint32_t>(rows * M::kVocab, "sampling"), bias_ = dalloc_t<BiasList>(rows, "sampling");
@@ -260,22 +279,26 @@ void NemoChonkModel::alloc_buffers() {
   Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&lp_), kMaxLanes * sizeof(Logprobs), cudaHostAllocDefault));
   Q27_CUDA(cudaMemset(pen_, 0, rows * M::kVocab * 4));
   Q27_CUDA(cudaMemset(bias_, 0, rows * sizeof(BiasList)));
-  ids_d_ = dalloc_t<int32_t>(T, "token ids");
-  h_ = dalloc_t<float>(T * M::kStreams * kD, "residual"), routed_ = dalloc_t<float>(T * kD, "routed output");
   logits_ = dalloc_t<float>(size_t(kHeadRows) * M::kVocab, "logits");
   top_i_ = dalloc_t<int32_t>(size_t(kHeadRows) * 64, "top-k"), top_l_ = dalloc_t<float>(size_t(kHeadRows) * 64, "top-k");
+  // The prompt chunks'. When the experts would not fit in host memory beside them, shorter chunks leave them more VRAM.
+  w_->free_stage();
+  size_t fr = 0, tot = 0;
+  Q27_CUDA(cudaMemGetInfo(&fr, &tot));
+  auto fits = [&] {
+    const size_t n = chunk_bytes(chunk_);
+    return n < fr && host_ram_fits(split_experts(fr - n).host());
+  };
+  const int asked = chunk_;
+  while (chunk_ >= 512 && !fits()) chunk_ /= 2;
+  if (!fits()) chunk_ = asked;  // (place_experts says what is missing)
+  if (chunk_ != asked) log("nemochonk: prompt chunks of %d tokens instead of %d: host memory is short", chunk_, asked);
+  const size_t T = size_t(chunk_);
+  scratch_bytes_ = scratch_need(chunk_);
+  hid_ = dalloc_t<float>((T + 1) * kD, "MTP");
+  ids_d_ = dalloc_t<int32_t>(T, "token ids");
+  h_ = dalloc_t<float>(T * M::kStreams * kD, "residual"), routed_ = dalloc_t<float>(T * kD, "routed output");
   Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&ids_h_), T * 4, cudaHostAllocDefault));
-  // The largest phase: the experts' hidden rows of a chunk (fp32 products, then their activations), the GDP's steps, the
-  // cell selection, or the lm_head's partials.
-  const size_t A = T * kA;
-  const size_t experts = A * (size_t(M::kExpertInter) * 11 + size_t(M::kLatent) * 4) + T * kD * 24;
-  const size_t R = M::kUpdates, steps = T * R;
-  const size_t gdp = T * (size_t(M::kGdpIn) * 4 * 2 + size_t(kD) * 24 + 4096) +
-                     steps * (2 * size_t(M::kQ) + 2 * size_t(M::kGv) + 64) * 4 + gdn_chunk_ws_bytes<M>(int(steps));
-  const size_t mqa = T * (size_t(kD) * 40 + size_t(M::kIdxTopK) * 4 + 4608 * 8) + nc::select_ws_bytes(int(T), max_tokens_) +
-                     nc::attention_ws_bytes(int(T));
-  const size_t head = size_t(kHeadRows) * (size_t(M::kVocab) * 4 * 6 + size_t(kD) * 24);
-  scratch_bytes_ = std::max({experts, gdp, mqa, head, tower_ ? nc::vision_ws_bytes(nc::pv::kMaxPatches) : 0}) + (size_t(16) << 20);
   scratch_ = dalloc_t<uint8_t>(scratch_bytes_, "scratch");
   log("nemochonk: KV %.2f GiB (%d tokens), buffers %.2f GiB", double(mqas_) * pool * nc::kPageBytes / kGiB, (pool - 1) * kPageTokens,
       (scratch_bytes_ + T * kD * 16 + size_t(kHeadRows) * M::kVocab * 4) / kGiB);

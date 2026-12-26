@@ -188,6 +188,16 @@ class NemoChonkModel {
   void load_layer(int i);
   void place_experts();
   void alloc_buffers();
+  size_t scratch_need(int chunk) const;
+  size_t chunk_bytes(int chunk) const;
+  struct Split {                   // the routed experts between VRAM and host memory
+    std::vector<size_t> eb;        // an expert's bytes, by layer
+    std::vector<int> nv;           // the experts in VRAM, by layer
+    size_t all = 0, widest = 0, vram = 0, ram = 0, spare = 0;
+    bool tier = false;             // the CPU computes those in host memory
+    size_t host() const { return ram + spare; }
+  };
+  Split split_experts(size_t fr) const;
 
   // Scratch of one phase of a layer (reset at its start).
   void* scratch(size_t bytes);
