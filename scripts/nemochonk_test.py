@@ -1,0 +1,161 @@
+"""Engine tests of NemoChonk Nano 95B A7B (libnemochonk) that need the weights. Every check compares the engine with
+itself run another way, token for token, greedy and sampled (each token is drawn with its position's key).
+
+Suites (--suites, comma-separated; default all):
+  spec    spec_step with the MTP block's drafts == plain decode (forward_sample); tokens per step, tokens/s
+  park    a sequence parked mid-answer while another runs, then resumed == uninterrupted
+  ckpt    a request resuming from a checkpoint (prefix_begin) == the same request continuing the held sequence
+  lanes   batched steps (spec_step_lanes) of 2 .. MAX_SEQS sequences == each alone
+
+    docker compose --profile dev run --rm dev python scripts/nemochonk_test.py --model <directory or GGUF> [--suites ...]
+
+Weights load once; --graph-check also compares the captured steps with uncaptured ones (NEMOCHONK_GRAPH=0).
+"""
+
+import argparse
+import json
+import os
+import pathlib
+import sys
+import time
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "engine/python"), str(ROOT / "reference")]
+os.environ.setdefault("MAX_SEQS", "8")
+os.environ.setdefault("STATE_HOST_CACHE", "0.2")
+EOS = 2
+SUITES = ("spec", "park", "ckpt", "lanes")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--suites", default=",".join(SUITES))
+    ap.add_argument("--n", type=int, default=96, help="tokens per sequence")
+    ap.add_argument("--max-tokens", type=int, default=8192)
+    ap.add_argument("--prefill-chunk", type=int, default=1024)
+    ap.add_argument("--graph-check", action="store_true")
+    args = ap.parse_args()
+    suites = args.suites.split(",")
+    if set(suites) - set(SUITES):
+        sys.exit(f"suites: {', '.join(SUITES)}")
+
+    from q27lib import Engine
+
+    t0 = time.time()
+    eng = Engine(args.model, max_tokens=args.max_tokens, prefill_chunk=args.prefill_chunk)
+    mem = eng.device_memory()
+    print(f"loaded in {time.time() - t0:.0f} s, {mem['free'] / 2**30:.2f} GiB of VRAM free", flush=True)
+    prompts = {}
+    for line in open(ROOT / "bench/golden/prompts-nemochonk.jsonl"):
+        r = json.loads(line)
+        prompts[r["name"]] = r["ids"]
+    N, failed = args.n, []
+
+    def check(ok, what):
+        print(("PASS " if ok else "FAIL ") + what, flush=True)
+        if not ok:
+            failed.append(what)
+
+    def same(a, b):
+        k = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+        return "" if a == b else f" (first difference at token {k})"
+
+    def plain(ids, n, **s):
+        eng.reset()
+        out = [eng.forward_sample(ids, **s)]
+        t = time.time()
+        while len(out) < n and out[-1] != EOS:
+            out.append(eng.forward_sample([out[-1]], **s))
+        return out, (len(out) - 1) / max(time.time() - t, 1e-9)
+
+    def run(n, out):
+        steps, t, n0 = 0, time.time(), len(out)
+        while len(out) < n and out[-1] != EOS:
+            out += eng.spec_step(ahead=False)
+            steps += 1
+        return out, steps, (len(out) - n0) / max(time.time() - t, 1e-9)
+
+    def spec(ids, n, **s):
+        eng.reset()
+        return run(n, [eng.spec_begin(ids, max_new=n, **s)])
+
+    samplings = (("greedy", {}), ("T1", {"temperature": 1.0, "seed": 7}))
+    names = ("ja-prose-512", "code-python-512", "en-prose-512", "code-cpp-512")
+
+    if "spec" in suites:
+        for name in names[:3]:
+            for tag, s in samplings:
+                a, ra = plain(prompts[name], N, **s)
+                b, steps, rb = spec(prompts[name], N, **s)
+                check(b == a, f"spec {name} {tag}: == plain{same(b, a)}; {len(a)} tokens, {(len(b) - 1) / max(steps, 1):.2f} "
+                              f"a step, {ra:.0f} -> {rb:.0f} tok/s")
+        if args.graph_check:
+            a, *_ = spec(prompts[names[0]], N)
+            eng.configure(NEMOCHONK_GRAPH="0")
+            b, *_ = spec(prompts[names[0]], N)
+            eng.configure(NEMOCHONK_GRAPH="1")
+            check(a == b, f"graphs == uncaptured steps{same(a, b)}")
+
+    if "park" in suites:
+        A, B = prompts[names[0]], prompts[names[1]]
+        ref = spec(A, N)[0]
+        eng.reset()
+        a = run(N // 2, [eng.spec_begin(A, max_new=N)])[0]
+        area = eng.seq_park()
+        run(N // 2, [eng.spec_begin(B, max_new=N)])
+        eng.seq_swap(area)
+        a = run(N, a)[0]
+        eng.seq_drop(area)
+        check(a == ref, f"park: resumed == uninterrupted{same(a, ref)}")
+
+    if "ckpt" in suites:
+        A, B = prompts[names[0]], prompts[names[1]]
+        ref = spec(A, N)[0]
+        full = A + ref[:N // 2 + 8]
+        outs = []
+        for displace in (False, True):
+            eng.reset()
+            n0 = eng.prefix_begin(A)
+            got = run(N // 2, [eng.spec_begin(A[n0:], max_new=N)])[0]
+            held = len(A) + len(got) - 1
+            if displace:
+                eng.checkpoint()
+                eng.spec_begin(B[eng.prefix_begin(B):], max_new=1)
+                held = eng.prefix_begin(full)
+            outs.append((held, run(N // 2, [eng.spec_begin(full[held:], max_new=N // 2)])[0]))
+        check(outs[0] == outs[1], f"ckpt: resumed from the checkpoint ({outs[1][0]} of {len(full)} tokens) == the held "
+                                  f"sequence ({outs[0][0]}){same(outs[1][1], outs[0][1])}")
+
+    if "lanes" in suites:
+        for lanes_n, samp in ((2, False), (eng.max_lanes, False), (eng.max_lanes, True)):
+            opts = [dict(temperature=1.0, seed=11 + i) if samp else {} for i in range(lanes_n)]
+            if samp:
+                opts[1]["logprobs"] = 2  # (one row a step)
+            ids = [prompts[names[i % 4]][:200 + 40 * i] for i in range(lanes_n)]
+            ref = [spec(p, N, **o)[0] for p, o in zip(ids, opts)]
+            eng.reset()
+            outs, areas = [], []
+            for i, p in enumerate(ids):
+                if i:
+                    areas.append(eng.seq_park())
+                outs.append([eng.spec_begin(p, max_new=N, **opts[i])])
+            lanes, live, steps, t = areas + [None], list(range(lanes_n)), 0, time.time()
+            while live:
+                for z, toks in zip(live, eng.spec_step_lanes([lanes[z] for z in live])):
+                    outs[z] += toks
+                steps += 1
+                live = [z for z in live if len(outs[z]) < N and outs[z][-1] != EOS]
+            dt = time.time() - t
+            for a in areas:
+                eng.seq_drop(a)
+            bad = [f"lane {z}{same(o, r)}" for z, (o, r) in enumerate(zip(outs, ref)) if o != r]
+            check(not bad, f"lanes {lanes_n} {'T1' if samp else 'greedy'}: == alone {bad or ''} ({steps} steps, "
+                           f"{sum(map(len, outs)) / dt:.0f} tok/s)")
+
+    print("all passed" if not failed else f"{len(failed)} failed", flush=True)
+    sys.exit(bool(failed))
+
+
+if __name__ == "__main__":
+    main()
