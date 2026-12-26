@@ -123,9 +123,9 @@ class ReleaseWeights:
         blocks = re.findall(r"[M*][-E]?", p["hybrid_layer_pattern"])
         if "".join(blocks) != p["hybrid_layer_pattern"]:
             raise ValueError(f"layer pattern {p['hybrid_layer_pattern']!r}")
-        self.sub, at = [], 0   # block -> (its mixer's sublayer, its feed-forward's)
+        self.sub, at = [], 0   # block -> the layer numbers of its mixer and its feed-forward (an MoE has its mixer's)
         for b in blocks:
-            self.sub.append((at, at + 1))
+            self.sub.append((at, at + (b[1:] == "-")))
             at += len(b)
         ff = {"-": "mlp", "E": "moe", "": None}
         self.config = Config(
@@ -181,8 +181,8 @@ class ReleaseWeights:
     def kind(self, name):
         if name.endswith("_exps.weight"):
             return "mxfp8"  # (the activations of the MXFP4 experts)
-        return "mxfp8" if self._source(name)[0].replace(".weight", ".qscale_weight") in self.map \
-            and name.endswith(".weight") else "fp"
+        src = self._source(name)[0]
+        return "mxfp8" if src.endswith(".weight") and src.replace(".weight", ".qscale_weight") in self.map else "fp"
 
     def _updates_first(self, w):
         c = self.config

@@ -14,7 +14,7 @@ import os
 import threading
 
 from qwen27b.paths import (DFLASH2, DRAFTS, DSPINE, GLIMMER_DFLASH2, WEIGHT_VARIANTS, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem,
-                           model_type, qwen4_spec_drafts, snapshot, unreadable_repos)
+                           model_type, nemochonk_source, qwen4_spec_drafts, snapshot, unreadable_repos)
 CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16"), "spec": ("dspine", "dflash2", "mtp", "none"), "vision": ("host", "fp8", "bf16", "off"),
            "act_a4x2": ("off", "decode", "all")}
 # Q27_ACT_A4X2, the quality mode (two-term NVFP4 activations): off = one term (the default, fastest), decode = in the
@@ -347,7 +347,7 @@ class Launch:
             model = str(gg)
             draft = qwen4_spec_drafts(gg) if s["spec"] != "none" else None
         if fam == "nemochonk":  # (libnemochonk opens the release or the GGUF; its drafter is the checkpoint's MTP block)
-            model = str(gg) if gg else json.loads((path / "config.json").read_text(encoding="utf-8"))["release"]
+            model = nemochonk_source(s["weights"])
             draft = "mtp" if s["spec"] != "none" else None
             env["NEMOCHONK_DRAFTS"] = os.environ.get("NEMOCHONK_DRAFTS") if draft else "0"
         return dict(self.base, model=model, model_dir=str(path), model_type=fam,

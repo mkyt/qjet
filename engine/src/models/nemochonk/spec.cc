@@ -244,6 +244,7 @@ void NemoChonkModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, 
   Q27_CUDA(cudaMemcpyAsync(tok_, tok_d_, nc::kStepRows * 4, cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaMemcpyAsync(draft_, draft_d_, size_t(M::kDrafts) * kMaxLanes * 4, cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaMemcpyAsync(lp_, lp_dev_, kMaxLanes * sizeof(Logprobs), cudaMemcpyDeviceToHost, s_));
+  count_uses(v.T);
   sync();
   for (int z = 0; z < n; z++) {
     Seq& q = lane_seq(p.lanes[z]);

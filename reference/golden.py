@@ -69,6 +69,8 @@ def cmd_ref(args):
 
     if args.model == "glimmer":
         return cmd_ref_glimmer(args)
+    if args.model == "nemochonk":
+        return cmd_ref_nemochonk(args)
     if args.model == "gguf":
         from qwen27b.gguf import GGUFCheckpoint
         from qwen27b.paths import GGUF_Q4KXL, gguf_file
@@ -121,14 +123,43 @@ def cmd_ref_glimmer(args):
             print(p["name"], "next:", topk[-1][0], file=sys.stderr)
 
 
+def cmd_ref_nemochonk(args):
+    """NemoChonk Nano (reference/nemochonk), the release or a GGUF (--gguf): one block at a time over all the prompts, so
+    the weights are read once."""
+    import torch
+
+    from nemochonk.model import NemoChonkReference, SeqState
+    from nemochonk.weights import open_weights
+    from qwen27b.paths import nemochonk_source
+
+    ref = NemoChonkReference(open_weights(args.gguf or nemochonk_source()), device=args.device,
+                             act_quant=not args.no_act_quant, kv_dtype=args.kv_dtype)
+    prompts = [p for p in read_jsonl(args.prompts) if not args.max_len or len(p["ids"]) <= args.max_len]
+    with torch.no_grad(), open_text(args.out, "w") as f:
+        states = [SeqState() for _ in prompts]
+        hs = [ref.forward(p["ids"], st, layers=0) for p, st in zip(prompts, states)]
+        for i in range(len(ref.cfg.blocks)):
+            hs = [ref.layer(i, h, st) for h, st in zip(hs, states)]
+            print(f"block {i}", file=sys.stderr, flush=True)
+        for p, h in zip(prompts, hs):
+            topk = []
+            for s in range(0, h.shape[0], 512):
+                x = ref.read(h[s:s + 512], "hc_head_read.weight", "output_norm.weight")
+                v, i = torch.log_softmax(ref.lm_head(x).double(), -1).topk(TOPK, dim=-1)
+                topk += [[[int(t), float(l)] for t, l in zip(ii, vv)] for ii, vv in zip(i.tolist(), v.tolist())]
+            f.write(json.dumps({"name": p["name"], "ids": p["ids"], "topk": topk}) + "\n")
+            print(p["name"], "next:", topk[-1][0], file=sys.stderr)
+
+
 def cmd_engine(args):
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "engine/python"))
     from q27lib import Engine
 
-    from qwen27b.paths import engine_target  # (no PyTorch: runs with the serving packages)
+    from qwen27b.paths import engine_target, model_type, nemochonk_source  # (no PyTorch: runs with the serving packages)
 
     prompts = [p for p in read_jsonl(args.prompts) if not args.max_len or len(p["ids"]) <= args.max_len]
-    eng = Engine(engine_target(args.model), max_tokens=max(len(p["ids"]) for p in prompts),
+    model = nemochonk_source(args.model) if model_type(args.model) == "nemochonk" else engine_target(args.model)
+    eng = Engine(model, max_tokens=max(len(p["ids"]) for p in prompts),
                  prefill_chunk=args.prefill_chunk, kv_dtype=args.kv_dtype)
     with open_text(args.out, "w") as f:
         for p in prompts:
@@ -223,7 +254,7 @@ def main():
     p.add_argument("--max-len", type=int, default=0, help="skip longer prompts (CPU runs)")
     p.add_argument("--kv-dtype", default="bf16",
                    help="fp32 | bf16 | fp8 | nvfp4 | f16 | q8_0 | int8 | rk8v4 | K:V of fp8, nvfp4, i8g64, ri8g64, i4g32, ...")
-    p.add_argument("--model", default="nvidia", choices=["nvidia", "quasar", "bf16", "gguf", "glimmer"],
+    p.add_argument("--model", default="nvidia", choices=["nvidia", "quasar", "bf16", "gguf", "glimmer", "nemochonk"],
                    help="checkpoint (quasar: allfp4 candidate, bf16: the original, gguf: unsloth UD-Q4_K_XL or --gguf, "
                         "glimmer: Muse Glimmer 1.5 30B NVFP4, --kv-dtype bf16 | nvfp4 | fp8 | fp32 for its global layers)")
     p.add_argument("--gguf", help="a GGUF file for --model gguf (default: the pinned UD-Q4_K_XL)")

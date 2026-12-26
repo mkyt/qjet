@@ -114,3 +114,34 @@ def test_grammar(matcher):
     assert matcher(g, '[THINK]x[/THINK][TOOL_CALLS]g[ARGS]{}[TOOL_CALLS]f[ARGS]{"x": [1]}') and not matcher(g, "{}")
     g = structured.nemochonk_grammar(("choice", ["yes", "no"]), marks, False, [])
     assert matcher(g, "yes") and not matcher(g, "[THINK]x[/THINK]yes")
+
+
+# ------------------------------------------------------------ the release's directory
+
+
+def test_release_directory(tmp_path, monkeypatch):
+    import base64
+    import json
+
+    from qwen27b import paths
+
+    monkeypatch.setattr(paths, "HF_HUB", tmp_path / "hub")
+    monkeypatch.setattr(paths, "LOCAL_COPIES", tmp_path / "none")
+    snap = tmp_path / "hub" / ("models--" + paths.NEMOCHONK[0].replace("/", "--")) / "snapshots" / paths.NEMOCHONK[1]
+    snap.mkdir(parents=True)
+    (snap / "params.json").write_text(json.dumps({"hybrid_layer_pattern": "M-", "gdp": {}}))
+    vocab = [{"token_bytes": base64.b64encode(bytes([b])).decode()} for b in range(256)]
+    (snap / "tekken.json").write_text(json.dumps({
+        "config": {"pattern": ".+", "default_vocab_size": 276, "default_num_special_tokens": 20}, "vocab": vocab,
+        "special_tokens": [{"rank": 1, "token_str": "<s>"}, {"rank": 2, "token_str": "</s>"}]}))
+    (snap / "consolidated.safetensors.index.json").write_text(json.dumps({"weight_map": {"a": "c-1.safetensors"}}))
+    with pytest.raises(FileNotFoundError, match="completely"):
+        paths.engine_target("nemochonk")
+    (snap / "c-1.safetensors").write_bytes(b"")
+    out = paths.engine_target("nemochonk")
+    assert out == paths.engine_target(str(snap)) and out.parent == tmp_path / "qjet/nemochonk"  # (made once)
+    assert paths.model_type("nemochonk") == paths.model_type(str(snap)) == "nemochonk"
+    assert paths.nemochonk_source() == str(snap)
+    cfg = json.loads((out / "tokenizer_config.json").read_text())
+    assert cfg["bos_token"] == "<s>" and "[MODEL_SETTINGS]" in cfg["chat_template"]
+    assert json.loads((out / "generation_config.json").read_text())["eos_token_id"] == 2

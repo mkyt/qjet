@@ -82,6 +82,8 @@ NemoChonkModel::~NemoChonkModel() {
   for (void* p : owned_) cudaFree(p);
   if (embed_h_) cudaFreeHost(embed_h_);
   if (ex_host_) cudaFreeHost(ex_host_);
+  if (tab_h_) cudaFreeHost(tab_h_);
+  if (uses_h_) cudaFreeHost(uses_h_);
   if (ids_h_) cudaFreeHost(ids_h_);
   if (s_) cudaStreamDestroy(s_);
 }
@@ -193,74 +195,6 @@ void NemoChonkModel::load_layer(int i) {
     Q27_CHECK(L.ex[d].N == (d ? M::kLatent : M::kExpertInter) && L.ex[d].K == (d ? M::kExpertInter : M::kLatent),
               p + "ffn_*_exps.weight: unexpected shape");
   }
-}
-
-// What VRAM is left after everything else holds experts (the same share of every layer's), pinned host memory the rest.
-void NemoChonkModel::place_experts() {
-  size_t fr = 0, tot = 0;
-  Q27_CUDA(cudaMemGetInfo(&fr, &tot));
-  const char* mg = getenv("NEMOCHONK_VRAM_MARGIN_GIB");
-  const double margin = mg && *mg ? atof(mg) : 1.0;
-  const char* vb = getenv("NEMOCHONK_EXPERTS_VRAM_GIB");
-  std::vector<int> moe;
-  std::vector<size_t> eb(layers_.size(), 0);
-  size_t all = 0, widest = 0;
-  for (size_t i = 0; i < layers_.size(); i++) {
-    if (!layers_[i].moe) continue;
-    moe.push_back(int(i));
-    eb[i] = size_t(layers_[i].ex[0].bytes() + layers_[i].ex[1].bytes());
-    all += eb[i] * kE, widest = std::max(widest, eb[i]);
-  }
-  // (load-time staging: a batch of experts as stored, and tiled)
-  const size_t staging = 3 * widest * nc::Weights::kExpertBatch;
-  double room = double(fr) - margin * kGiB - double(staging);
-  if (vb && *vb) room = std::min(room, atof(vb) * kGiB);
-  if (const char* b = getenv("VRAM_BUDGET_GIB"); b && *b)  // (of the whole engine: what the rest took is gone)
-    room = std::min(room, atof(b) * kGiB - double(free_at_start_ - std::min(fr, free_at_start_)) - double(staging));
-  room = std::max(room, 0.0);
-  const double share = std::min(1.0, room / double(all));
-  std::vector<int> nv(layers_.size(), 0);
-  size_t vram = 0;
-  for (int i : moe) nv[size_t(i)] = std::min(kE, int(share * kE)), vram += eb[size_t(i)] * size_t(nv[size_t(i)]);
-  const size_t ram = all - vram;
-  expert_vram_ = vram, expert_ram_ = ram;
-  log("nemochonk: %.2f GiB of routed experts: %.2f GiB in VRAM, %.2f GiB in pinned host memory", all / kGiB, vram / kGiB,
-      ram / kGiB);
-  if (ram) {
-    host_ram_check(ram, "the routed experts outside VRAM");
-    Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&ex_host_), ram, cudaHostAllocMapped));
-  }
-  uint8_t* tiled = nullptr;
-  Q27_CUDA(cudaMalloc(&tiled, widest * nc::Weights::kExpertBatch));
-  size_t used = 0;
-  for (int i : moe) {
-    Layer& L = layers_[size_t(i)];
-    const int n = nv[size_t(i)];
-    uint8_t* dev = n ? static_cast<uint8_t*>(dalloc(eb[size_t(i)] * size_t(n), "routed experts")) : nullptr;
-    std::vector<const uint8_t*> tab(2 * kE);
-    for (int d = 0; d < 2; d++) {
-      const size_t b = size_t(L.ex[d].bytes()), off = d ? size_t(L.ex[0].bytes()) : 0;
-      for (int e0 = 0; e0 < kE; e0 += nc::Weights::kExpertBatch) {
-        const int m = std::min(nc::Weights::kExpertBatch, kE - e0);
-        w_->experts(i, d == 1, e0, m, tiled, s_);
-        for (int e = e0; e < e0 + m; e++) {
-          const uint8_t* src = tiled + size_t(e - e0) * b;
-          // (expert e < n in VRAM slot e; the others in host slot e - n of the layer)
-          uint8_t* dst = e < n ? dev + size_t(e) * eb[size_t(i)] + off : ex_host_ + used + size_t(e - n) * eb[size_t(i)] + off;
-          Q27_CUDA(cudaMemcpyAsync(dst, src, b, e < n ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, s_));
-          void* dp = dst;
-          if (e >= n) Q27_CUDA(cudaHostGetDevicePointer(&dp, dst, 0));
-          tab[size_t(d) * kE + size_t(e)] = static_cast<const uint8_t*>(dp);
-        }
-        Q27_CUDA(cudaStreamSynchronize(s_));
-      }
-    }
-    used += eb[size_t(i)] * size_t(kE - n);
-    auto* t = dalloc_t<const uint8_t*>(tab.size(), "expert table");
-    Q27_CUDA(cudaMemcpy(t, tab.data(), tab.size() * sizeof(tab[0]), cudaMemcpyHostToDevice));
-    L.tab[0] = t, L.tab[1] = t + kE;
-  }
-  Q27_CUDA(cudaFree(tiled));
 }
 
 void NemoChonkModel::alloc_buffers() {
@@ -408,7 +342,7 @@ void NemoChonkModel::routed(const Layer& L, const In& x, int T) {
   const int A = T * kA;
   int32_t* eids = static_cast<int32_t*>(scratch(size_t(A) * 4));
   float* ew = static_cast<float*>(scratch(size_t(A) * 4));
-  nc::route(mul(L.gate, x, T), L.bias, T, eids, ew, nullptr, s_);
+  nc::route(mul(L.gate, x, T), L.bias, T, eids, ew, L.uses, s_);
   const Linear &up = L.ex[0], &dn = L.ex[1];
   In lat = in(T, M::kLatent, needs(up));
   nc::reduce(mul(L.lat_down, x, T), false, lat.o, s_);
@@ -688,6 +622,7 @@ void NemoChonkModel::run_chunk(const int32_t* ids, int n) {
       seq_.pend = 1;
     }
   }
+  count_uses(n);
   seq_.pos += n;
   seq_.ids.insert(seq_.ids.end(), ids, ids + n);
   while (!seq_.plan.empty() && seq_.plan.front() <= seq_.pos) {
@@ -706,6 +641,8 @@ void NemoChonkModel::clear_graphs() {
 void NemoChonkModel::configure() {
   const char* g = getenv("NEMOCHONK_GRAPH");
   graphs_on_ = !g || !*g || atoi(g) != 0;
+  const char* a = getenv("NEMOCHONK_ADAPT");
+  adapt_ = !a || !*a || atoi(a) != 0;
 }
 
 void NemoChonkModel::forward_topk(const int32_t* ids, int n, int k, const TopkFn& f, bool last_only) {

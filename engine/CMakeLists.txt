@@ -101,6 +101,7 @@ qjet_add_model(nemochonk nemochonk nemochonk
   src/models/nemochonk/gdn.cu
   src/models/nemochonk/weights.cc
   src/models/nemochonk/model.cc
+  src/models/nemochonk/experts.cc
   src/models/nemochonk/seqs.cc
   src/models/nemochonk/spec.cc
   src/models/nemochonk/capi.cc

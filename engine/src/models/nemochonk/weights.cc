@@ -135,7 +135,8 @@ Weights::Weights(const std::string& path) {
     gdp_.push_back(p[i] == 'M');
     mixer_.push_back(int(i)), i++;
     const bool ff = i < p.size() && (p[i] == '-' || p[i] == 'E');
-    ff_.push_back(ff ? int(i) : -1), i += ff;
+    // (an MoE's tensors have its mixer's layer number, a dense MLP's its own)
+    ff_.push_back(ff ? (p[i] == 'E' ? mixer_.back() : int(i)) : -1), i += ff;
   }
   Q27_CHECK(int(mixer_.size()) == M::kLayers, path + ": hybrid_layer_pattern");
   if (files_[0]->has("mtp_linear.weight")) gdp_.push_back(false), mixer_.push_back(kMtp), ff_.push_back(kMtp);

@@ -169,24 +169,28 @@ class NemoChonkReference:
         return self.mm(p + "ffn_latent_up.weight", rms(out, c.eps) * self.w(p + "ffn_routed_norm.weight"))
 
     # --- whole model
+    def layer(self, i, h, st):
+        """Block i on the streams h [T, 3, hidden]."""
+        (mixer, ff), p = self.cfg.blocks[i], f"blk.{i}."
+        routed = self.read(h, p + "hc_moe_read.weight", p + "ffn_pre_exp_norm.weight") if ff == "moe" else None
+        x = self.read(h, p + "hc_attn_read.weight", p + "attn_norm.weight")
+        h = self.write(h, p + "hc_attn", self.gdp(i, x, st) if mixer == "gdp" else self.mqa(i, x, st))
+        if ff is None:
+            return h
+        x = self.read(h, p + "hc_ffn_read.weight", p + "ffn_norm.weight")
+        if ff == "moe":
+            y = self.mlp(p + "ffn_up_shexp.weight", p + "ffn_down_shexp.weight", x) + self.routed(i, routed)
+        else:
+            y = self.mlp(p + "ffn_up.weight", p + "ffn_down.weight", x)
+        return self.write(h, p + "hc_ffn", y)
+
     def forward(self, ids, st, all_logits=False, return_hidden=False, layers=None):
         """Runs ids after the tokens in st: logits [T or 1, vocab], the lm_head's input with return_hidden, or with
         layers = n the streams [T, 3, hidden] after n blocks."""
         ids = torch.as_tensor(ids, dtype=torch.int64)
         h = self.ck.rows("token_embd.weight", ids.numpy(), self.device)[:, None].repeat(1, self.cfg.streams, 1)
-        for i, (mixer, ff) in enumerate(self.cfg.blocks[:layers]):
-            p = f"blk.{i}."
-            routed = self.read(h, p + "hc_moe_read.weight", p + "ffn_pre_exp_norm.weight") if ff == "moe" else None
-            x = self.read(h, p + "hc_attn_read.weight", p + "attn_norm.weight")
-            h = self.write(h, p + "hc_attn", self.gdp(i, x, st) if mixer == "gdp" else self.mqa(i, x, st))
-            if ff is None:
-                continue
-            x = self.read(h, p + "hc_ffn_read.weight", p + "ffn_norm.weight")
-            if ff == "moe":
-                y = self.mlp(p + "ffn_up_shexp.weight", p + "ffn_down_shexp.weight", x) + self.routed(i, routed)
-            else:
-                y = self.mlp(p + "ffn_up.weight", p + "ffn_down.weight", x)
-            h = self.write(h, p + "hc_ffn", y)
+        for i in range(len(self.cfg.blocks[:layers])):
+            h = self.layer(i, h, st)
         st.pos += len(ids)
         if layers is not None:
             return h

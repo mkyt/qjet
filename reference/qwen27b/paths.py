@@ -274,6 +274,12 @@ def nemochonk_complete(path) -> bool:
     return nemochonk_release(path) and all((path / f).is_file() for f in set(index["weight_map"].values()))
 
 
+def nemochonk_source(weights="nemochonk") -> str:
+    """What libnemochonk opens for a WEIGHTS value: the release's directory or the GGUF (first) file."""
+    cfg = json.loads((engine_target(weights) / "config.json").read_text(encoding="utf-8"))
+    return cfg.get("release") or cfg["gguf"]
+
+
 def nemochonk_model_dir(release) -> pathlib.Path:
     """The model directory the server reads for a NemoChonk Nano release (gguf_model_dir's counterpart); its config.json
     names the release the engine opens."""
