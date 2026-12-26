@@ -1,0 +1,66 @@
+{#- NemoChonk Nano (Mistral 5 Nano): the release's v15 instruct format (mistral_common ships no Jinja template). The tools
+    and the settings precede the first user turn; consecutive messages of a role are one turn, their texts a blank line
+    apart; reasoning is `[THINK]...[/THINK]`, a call `[TOOL_CALLS]NAME[ARGS]{json}`. enable_thinking false: effort low,
+    the least the model knows. -#}
+{%- macro body(m, joined) -%}
+  {%- if m.content is string -%}
+    {{- ('\n\n' if joined and m.content else '') + m.content -}}
+  {%- elif m.content -%}
+    {%- set at = namespace(sep='\n\n' if joined else '') -%}
+    {%- for p in m.content -%}
+      {%- if p.type == 'text' or (p.type is not defined and p.text is defined) -%}
+        {%- if p.text %}{{ at.sep + p.text }}{% set at.sep = '' %}{% endif -%}
+      {%- elif p.type in ('image', 'image_url') and m.role in ('user', 'tool') -%}
+        {{- '[IMG]' -}}{%- set at.sep = '' -%}
+      {%- else -%}
+        {{- raise_exception('content of type ' ~ p.type ~ ' in a message of role ' ~ m.role) -}}
+      {%- endif -%}
+    {%- endfor -%}
+  {%- endif -%}
+{%- endmacro -%}
+{%- set effort = 'low' if enable_thinking is defined and enable_thinking is false else reasoning_effort | default('high', true) -%}
+{%- if effort not in ('low', 'high', 'max') %}{{ raise_exception('reasoning_effort: low, high or max') }}{% endif -%}
+{{- bos_token -}}
+{%- set s = namespace(head=false, text=false, calls='') -%}
+{%- for m in messages -%}
+  {%- set opens = loop.first or loop.previtem.role != m.role -%}
+  {%- set closes = loop.last or loop.nextitem.role != m.role -%}
+  {%- if opens %}{% set s.text = false %}{% set s.calls = '' %}{% endif -%}
+  {%- if m.role in ('system', 'developer') -%}
+    {{- '[SYSTEM_PROMPT]' + body(m, false) + '[/SYSTEM_PROMPT]' -}}
+  {%- elif m.role == 'user' -%}
+    {%- if not s.head -%}
+      {%- set s.head = true -%}
+      {%- if tools -%}
+        {{- '[AVAILABLE_TOOLS][' -}}
+        {%- for t in tools -%}
+          {%- set f = t.function if t.function is defined else t -%}
+          {{- {'type': 'function', 'function': {'name': f.name, 'description': f.description or '', 'parameters': f.parameters or {}}} | tojson -}}
+          {{- '' if loop.last else ', ' -}}
+        {%- endfor -%}
+        {{- '][/AVAILABLE_TOOLS]' -}}
+      {%- endif -%}
+      {{- '[MODEL_SETTINGS]' + ({'reasoning_effort': effort} | tojson) + '[/MODEL_SETTINGS]' -}}
+    {%- endif -%}
+    {{- '[INST]' if opens else '' -}}
+    {%- set text = body(m, s.text) -%}
+    {{- text -}}
+    {%- if text %}{% set s.text = not text.endswith('[IMG]') %}{% endif -%}
+    {{- '[/INST]' if closes else '' -}}
+  {%- elif m.role == 'assistant' -%}
+    {%- if m.reasoning_content %}{{ '[THINK]' + m.reasoning_content + '[/THINK]' }}{% set s.text = false %}{% endif -%}
+    {%- set text = body(m, s.text) -%}
+    {{- text -}}
+    {%- if text %}{% set s.text = true %}{% endif -%}
+    {%- for c in m.tool_calls or [] -%}
+      {%- set f = c.function if c.function is defined else c -%}
+      {%- set args = f.arguments or {} -%}
+      {%- set s.calls = s.calls + '[TOOL_CALLS]' + f.name + '[ARGS]' + (args if args is string else args | tojson) -%}
+    {%- endfor -%}
+    {%- if closes %}{{ s.calls + eos_token }}{% endif -%}
+  {%- elif m.role == 'tool' -%}
+    {{- '[TOOL_RESULTS]' + body(m, false) + '[/TOOL_RESULTS]' -}}
+  {%- else -%}
+    {{- raise_exception('unknown role ' ~ m.role) -}}
+  {%- endif -%}
+{%- endfor -%}

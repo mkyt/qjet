@@ -1,0 +1,73 @@
+"""NemoChonk's prompt template and output parser."""
+
+import pathlib
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "frontend"), str(ROOT / "reference")]
+from nemochonk_chat import NEMOCHONK_MARKS, NemoChonkParser, forced_call  # noqa: E402
+from tokenizer import raise_exception, tojson  # noqa: E402
+
+TOOL = {"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}}
+
+
+def render(messages, **kw):
+    import jinja2
+    env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
+    env.filters["tojson"] = tojson
+    env.globals["raise_exception"] = raise_exception
+    t = env.from_string((ROOT / "reference/qwen27b/templates/nemochonk.jinja").read_text())
+    return t.render(messages=messages, bos_token="<s>", eos_token="</s>", add_generation_prompt=True, **kw)
+
+
+SET = '[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]'
+
+
+def test_prompt():
+    u = {"role": "user", "content": "hi"}
+    assert render([u]) == f"<s>{SET}[INST]hi[/INST]"
+    assert render([{"role": "system", "content": "S"}, u], enable_thinking=False) == \
+        "<s>[SYSTEM_PROMPT]S[/SYSTEM_PROMPT]" + SET.replace("high", "low") + "[INST]hi[/INST]"
+    chat = [u, {"role": "assistant", "content": "a", "reasoning_content": "r",
+                "tool_calls": [{"id": "1", "function": {"name": "f", "arguments": {"x": "é"}}}]},
+            {"role": "tool", "tool_call_id": "1", "content": "R"}, {"role": "assistant", "content": "b"}, u, u]
+    assert render(chat, tools=[TOOL]) == (
+        '<s>[AVAILABLE_TOOLS][{"type": "function", "function": {"name": "f", "description": "d", "parameters": '
+        '{"type": "object"}}}][/AVAILABLE_TOOLS]' + SET + '[INST]hi[/INST][THINK]r[/THINK]a[TOOL_CALLS]f[ARGS]{"x": "é"}</s>'
+        "[TOOL_RESULTS]R[/TOOL_RESULTS]b</s>[INST]hi\n\nhi[/INST]")
+    parts = [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]
+    assert render([{"role": "user", "content": parts}]).endswith("[INST]ab[/INST]")
+
+
+CASES = [
+    ("[THINK]\nr\n[/THINK]\nanswer\n", True, ("r", "answer", [])),
+    ("plain", True, ("", "plain", [])),
+    ('[THINK]r[/THINK][TOOL_CALLS]f[ARGS]{"a": "[TOOL_CALLS]x"}[TOOL_CALLS]g[ARGS]{}', True,
+     ("r", "", [("f", {"a": "[TOOL_CALLS]x"}), ("g", {})])),
+    ("x[TOOL_CALLS]f[ARGS]{broken", True, ("", "x[TOOL_CALLS]f[ARGS]{broken", [])),
+    ("[THINK]r[/THINK]a", False, ("", "a", [])),
+]
+
+
+@pytest.mark.parametrize("marked", [False, True])
+@pytest.mark.parametrize("step", [1, 3, 1000])
+@pytest.mark.parametrize("text,thinking,want", CASES)
+def test_parser(text, thinking, want, step, marked):
+    if marked:
+        for k, v in NEMOCHONK_MARKS.items():
+            text = text.replace(k, v)
+    p = NemoChonkParser(thinking, [TOOL], marked=marked)
+    ev = []
+    for i in range(0, len(text), step):
+        ev += p.feed(text[i:i + step])
+    ev += p.finish()
+    got = ("".join(v for k, v in ev if k == "reasoning"), "".join(v for k, v in ev if k == "content"),
+           [(v["name"], v["arguments"]) for k, v in ev if k == "tool_call"])
+    assert got == want
+
+
+def test_forced():
+    assert forced_call("named", "f") == "[TOOL_CALLS]f[ARGS]" and forced_call("required", None) == "[TOOL_CALLS]"
+    assert forced_call("auto", None) is None
