@@ -213,7 +213,7 @@ SCHEMA = [
     # ---- profile: the engine and its memory
     S("engine.kv_dtype", "KV_DTYPE", "choice", {"qwen3_5": "nvfp4", QWEN4: "fp8", GLIMMER: "fp8", NEMOCHONK: "fp8"}, "engine", "KV cache "
       "type (Qwen4-35B-A3B: bf16 is f16; Muse Glimmer: of its global layers, the sliding ones are bf16; NemoChonk: fp8 only)", choices=KV_DTYPES),
-    S("engine.max_tokens", "MAX_TOKENS", "int", {"qwen3_5": 262144, QWEN4: 262144, GLIMMER: 1048576, NEMOCHONK: 262144}, "engine",
+    S("engine.max_tokens", "MAX_TOKENS", "int", {"qwen3_5": 262144, QWEN4: 262144, GLIMMER: 1048576, NEMOCHONK: 131072}, "engine",
       "Context limit of one request (Qwen3.8-27B at most 262,144; Qwen4-35B-A3B 1,048,576, past the VRAM with "
       "engine.kv_ram_gib; Muse Glimmer and NemoChonk 1,048,576)", lo=2048, hi=1048576),
     S("engine.max_tokens_fit", "MAX_TOKENS_FIT", "bool", True, "engine", "Lower max_tokens to what the KV pool holds "

@@ -19,7 +19,7 @@ profile is shared as its file ([Sharing a profile](#sharing-a-profile)).
 | `qwen4-35b` | Qwen4-35B-A3B from unsloth's GGUF `UD-Q4_K_XL`, DFlash 2, 262K context, 4 requests at once ([Qwen4-35B-A3B](#qwen4-35b-a3b)) |
 | `qwen4-35b-1m` | Qwen4-35B-A3B as `qwen4-35b`, with the 1,048,576-token context: 12 GiB of the KV and 3 GiB of experts in pinned host RAM |
 | `muse-glimmer-30b` | Muse Glimmer 1.5 30B NVFP4 (`WEIGHTS=glimmer`, meta-models' checkpoint), FP8 KV (global layers), 1M context, 8 requests at once (batched steps), speculative decoding with its DFlash 2 drafter, images and video (vision tower in pinned host memory) |
-| `nemochonk-nano` | NemoChonk Nano 95B A7B (`WEIGHTS=nemochonk`, Mistral's release), its MTP block, FP8 KV, 256K context, 8 requests at once, the experts the VRAM does not hold in pinned host RAM; images ([NemoChonk Nano](#nemochonk-nano-95b-a7b)) |
+| `nemochonk-nano` | NemoChonk Nano 95B A7B (`WEIGHTS=nemochonk`, Mistral's release), its MTP block, FP8 KV, 128K context, 8 requests at once, the experts the VRAM does not hold in pinned host RAM; images ([NemoChonk Nano](#nemochonk-nano-95b-a7b)) |
 
 - **The file**: `QJET_CONFIG`, by default `config/qjet.toml` (Docker mounts `config/` at `/config`; the Windows
   package: `qjet.toml` next to the program), with the global settings and the profile to use. Start from
@@ -159,7 +159,7 @@ The tables of a profile's file (`[model]` and so on; the top level has `descript
 | Key | Variable | Models | Default | Takes effect | Meaning |
 | --- | --- | --- | --- | --- | --- |
 | `kv_dtype` | `KV_DTYPE` | both | Qwen3.8-27B `"nvfp4"`; Qwen4-35B-A3B `"fp8"`; Muse Glimmer 1.5 30B `"fp8"`; NemoChonk Nano 95B A7B `"fp8"` | engine restart | `nvfp4`, `fp8k_nvfp4v`, `fp8` or `bf16`. Qwen4-35B-A3B: the same formats for its sparse-attention KV (`bf16` is f16 there); its quality gate against llama.cpp (KL of prefill / decode tail) is 0.050 / 0.029 with f16, 0.053 / 0.033 with FP8, 0.061 / 0.036 with `fp8k_nvfp4v` and 0.068 / 0.044 with NVFP4, so FP8 is its default; contexts on a 32 GB card with `MAX_SEQS=4`, the vision tower and the server's drafter (DFlash 2) and FP8 indexer keys (`QWEN4_IDX_DTYPE`): 148,480 (f16) and the full 262,144 with FP8, `fp8k_nvfp4v` or NVFP4 (`MAX_SEQS=8`: 132,096 f16, 243,712 FP8, 262,144 NVFP4), and FP8 / NVFP4 prefill about 4% faster than f16. Qwen3.8-27B: `fp8k_nvfp4v` stores K in FP8 and V in NVFP4 (25 KiB per token): with the GGUF weights about half NVFP4's error (perplexity +0.44% against +0.63% for NVFP4 and +0.36% for FP8, KL 0.0074 to the BF16 original like FP8's) and 376,256 tokens at 262K (434,048 with `gdnfp4`; PK-7). NVFP4 holds about 1.7x the tokens of FP8 (589,888 against 339,968 at 262K with gdnfp4), prefills as fast or faster (+1 / +6 / +9% at 19K / 73K / 194K, P7-8), and costs a little KL against the BF16 original (0.0470 against 0.0445 with FP8 KV, both measured with the one-term `lm_head`); GSM8K, the Japanese set and needle retrieval are the same. NemoChonk Nano: FP8 only, which the release is trained with. BFCL `parallel` is about 3 points lower than FP8 on short prompts and the same after 32K / 96K of agent context (P4-11, P7-8, P7-9) |
-| `max_tokens` | `MAX_TOKENS` | both | Qwen3.8-27B `262144`; Qwen4-35B-A3B `262144`; Muse Glimmer 1.5 30B `1048576`; NemoChonk Nano 95B A7B `262144` | engine restart | Context limit of one request (at most 262,144; Muse Glimmer and NemoChonk 1,048,576; Qwen4-35B-A3B 1,048,576, past what the VRAM holds with `QWEN4_KV_RAM_GIB`). If the KV pool cannot hold it, `MAX_TOKENS_FIT` lowers it; the value in effect is in the startup log (`max_tokens ... lowered to`) and in `/v1/models` (`max_model_len`) |
+| `max_tokens` | `MAX_TOKENS` | both | Qwen3.8-27B `262144`; Qwen4-35B-A3B `262144`; Muse Glimmer 1.5 30B `1048576`; NemoChonk Nano 95B A7B `131072` | engine restart | Context limit of one request (at most 262,144; Muse Glimmer and NemoChonk 1,048,576; Qwen4-35B-A3B 1,048,576, past what the VRAM holds with `QWEN4_KV_RAM_GIB`). If the KV pool cannot hold it, `MAX_TOKENS_FIT` lowers it; the value in effect is in the startup log (`max_tokens ... lowered to`) and in `/v1/models` (`max_model_len`) |
 | `max_tokens_fit` | `MAX_TOKENS_FIT` | both | `true` | engine restart | 1: start with `MAX_TOKENS` lowered to what the KV pool holds (a multiple of 1,024). 0: fail to start instead (the service then restarts every 60 s). The engine library (`q27lib.Engine`) defaults to 0 |
 | `max_seqs` | `MAX_SEQS` | both | Qwen3.8-27B `8`; Qwen4-35B-A3B `4`; Muse Glimmer 1.5 30B `8`; NemoChonk Nano 95B A7B `8` | engine restart | Requests the engine can run at once (Qwen3.8-27B 1–8, Qwen4-35B-A3B 1–32); more wait in a queue. How many actually run is decided while running (`ADMIT_KV`, `MIN_SEQ_TPS`, `target_seqs` of the admin API). Each request beyond the first has a 189.6 MiB parking area at the top of the KV pool, lent to the KV cache while unused (P7-13), so `MAX_SEQS=8` costs about 0.25 GiB of fixed per-request buffers. KV pool with gdnfp4, NVFP4 KV and DFlash2: 620,096 tokens with 4, 605,504 with 8 (DSpine's tables take about 3,600 tokens of it: 601,856 with 8) |
 | `vram_budget_gib` | `VRAM_BUDGET_GIB` | both | free VRAM minus server.wddm_margin_gib | engine restart | VRAM budget and the margin kept free for the display driver. The budget is never above the automatic one (free − margin, at most 30.3 GiB for the process): beyond it the driver moves memory to system RAM without an error, about 7 times slower. A higher `VRAM_BUDGET_GIB` is lowered, with a line in the log |
@@ -816,15 +816,17 @@ QJET_PROFILE=nemochonk-nano docker compose up -d serve
 ```
 
 The model is larger than the card, so the routed experts (45 GiB in MXFP4) are split: as many as fit stay in VRAM, the
-others in pinned host memory, which the GPU reads over PCIe (`NEMOCHONK_VRAM_MARGIN_GIB`,
-`NEMOCHONK_EXPERTS_VRAM_GIB`). The experts used most move into VRAM as the server runs (`NEMOCHONK_ADAPT`). With a 32 GB
-card the release needs about 27 GB of free host RAM (2 GB of them stay free, `QJET_RAM_RESERVE_GIB`); under WSL2, which
-takes half of the PC's memory by default, raise `memory` in `.wslconfig` when the engine says it is short. A longer context
-or more requests take VRAM from the experts. The vision tower (`VISION=disk`, the default) stays on the disk and is read when an
+others in pinned host memory, where the CPU computes them in decode steps (a GGUF's the GPU reads over PCIe;
+`NEMOCHONK_VRAM_MARGIN_GIB`, `NEMOCHONK_EXPERTS_VRAM_GIB`). The experts used most move into VRAM as the server runs
+(`NEMOCHONK_ADAPT`). With a 32 GB card the release needs about 28 GB of free host RAM; under WSL2, which takes half of the
+PC's memory by default, raise `memory` in `.wslconfig` when the engine says it is short. A longer context (`MAX_TOKENS`, up to
+1,048,576; 131,072 by default), more requests and longer prompt chunks take VRAM from the experts: where host RAM is short
+of them, the engine shortens the chunks (its log says so), which slows long prompts. The vision tower (`VISION=disk`, the default) stays on the disk and is read when an
 image comes.
 
-Speculative decoding (`SPEC=mtp`, the default) drafts up to 3 tokens per step with the checkpoint's MTP block; up to 8
-requests decode in one batched step, each with its own drafts. Every row's token is drawn with its position's key, so
+Speculative decoding (`SPEC=mtp`, the default) drafts up to 3 tokens per step with the checkpoint's MTP block, for a single
+request no more than their probabilities promise; a single request's steps also continue tables, counters and copied text
+by up to 31 tokens (`NEMOCHONK_LOOKUP`). Up to 8 requests decode in one batched step, each with its own drafts. Every row's token is drawn with its position's key, so
 drafts and other requests do not change what is sampled. Requests with penalties, logit bias or logprobs decode one
 token per step.
 

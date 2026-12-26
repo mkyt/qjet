@@ -28,6 +28,7 @@ constexpr int kD = M::kHidden, kE = M::kExperts, kA = M::kExpertsUsed;
 constexpr int kStepT = 16;   // tokens up to which the delta rule runs step by step
 constexpr int kFewT = 32;    // tokens up to which each expert assignment is a product of its own
 constexpr double kGiB = 1073741824.0;
+constexpr size_t kServerRam = size_t(3) << 30;  // host memory better left to the server's processes and the prefix cache
 }  // namespace
 
 NemoChonkModel::NemoChonkModel(const Options& opt)
@@ -285,13 +286,14 @@ void NemoChonkModel::alloc_buffers() {
   w_->free_stage();
   size_t fr = 0, tot = 0;
   Q27_CUDA(cudaMemGetInfo(&fr, &tot));
-  auto fits = [&] {
+  auto fits = [&](size_t more) {
     const size_t n = chunk_bytes(chunk_);
-    return n < fr && host_ram_fits(split_experts(fr - n).host());
+    return n < fr && host_ram_fits(split_experts(fr - n).host() + more);
   };
   const int asked = chunk_;
-  while (chunk_ >= 512 && !fits()) chunk_ /= 2;
-  if (!fits()) chunk_ = asked;  // (place_experts says what is missing)
+  while (chunk_ >= 2048 && !fits(kServerRam)) chunk_ /= 2;
+  while (chunk_ >= 512 && !fits(0)) chunk_ /= 2;
+  if (!fits(0)) chunk_ = asked;  // (place_experts says what is missing)
   if (chunk_ != asked) log("nemochonk: prompt chunks of %d tokens instead of %d: host memory is short", chunk_, asked);
   const size_t T = size_t(chunk_);
   scratch_bytes_ = scratch_need(chunk_);

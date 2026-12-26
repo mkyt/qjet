@@ -88,6 +88,8 @@ std::vector<TowerFile::Part> TowerFile::parts(int k) const {
 }
 
 void TowerFile::read(int k, bf16* dst) const {
+  // (next to pinned memory the file cache would push other programs' memory into the swap)
+  const bool keep = host_ram_fits(size_t(6) << 30);
   struct Read {
     const std::string* name;
     int64_t begin, len;
@@ -103,6 +105,7 @@ void TowerFile::read(int k, bf16* dst) const {
     } else {
       std::vector<char> raw(size_t(t.nbytes));
       file_->read(p.name, raw.data());
+      if (!keep) file_->drop_cache(p.name, 0, t.nbytes);
       for (int r = 0; r < p.out; r++) {
         bf16* d = dst + int64_t(r) * p.ld;
         memset(d, 0, size_t(p.ld) * 2);
@@ -115,6 +118,7 @@ void TowerFile::read(int k, bf16* dst) const {
   parallel(int64_t(reads.size()), [&](int64_t i) {
     const Read& r = reads[size_t(i)];
     file_->read_range(*r.name, r.begin, r.len, r.dst);
+    if (!keep) file_->drop_cache(*r.name, r.begin, r.len);
   });
 }
 

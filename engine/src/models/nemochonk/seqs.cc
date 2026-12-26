@@ -100,10 +100,16 @@ void NemoChonkModel::seq_suspend(int a) {
 
 // ---------------------------------------------------------------- prefix cache
 
+namespace {
+constexpr int kFewSlots = 12;
+constexpr size_t kSlotRoom = size_t(3) << 29;
+}  // namespace
+
 int NemoChonkModel::cache_grow(int n) {
   int added = 0;
   while (added < n && int(slot_mem_.size()) < max_slots_) {
-    if (!host_ram_fits(state_bytes())) {  // (the experts took what there was: fewer checkpoints, not an error)
+    // (the experts took what there was: fewer checkpoints, not an error; past a few, memory is left for the server)
+    if (!host_ram_fits(state_bytes() + (int(slot_mem_.size()) < kFewSlots ? 0 : kSlotRoom))) {
       log("nemochonk: no host memory for more than %zu of %d prefix cache slots", slot_mem_.size(), max_slots_);
       max_slots_ = int(slot_mem_.size());
       break;

@@ -21,6 +21,8 @@ Requests are cancelled when the client disconnects or a stop string matches.
 
 import argparse
 import base64
+import ctypes
+import gc
 import hmac
 import json
 import math
@@ -76,6 +78,17 @@ OPEN_PATHS = ("/health", "/ui", "/chat")  # (the pages ask for the key and send 
 UI_PAGE = ROOT / "frontend/ui/index.html"
 CHAT_PAGE = ROOT / "frontend/ui/chat.html"  # (the built-in chat page: GET /chat)
 GENERATE = ("/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages")
+
+
+def release_memory():
+    """The start's temporary memory (tokenizer files, the engine's configuration) back to the system: the experts and
+    checkpoints of a model may need all the host memory there is. (Linux: glibc keeps it otherwise.)"""
+    gc.collect()
+    if sys.platform == "linux":
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except (OSError, AttributeError):
+            pass
 
 
 def log(msg):
@@ -430,6 +443,7 @@ class EngineClient:
                     self.ready.set()
                     log(f"engine ready: {self.info}")
                     HUB.engine_ready(self.info, self.cfg)
+                    release_memory()
                 elif kind == "memory":
                     HUB.set_memory(msg[1])
                 elif kind == "stats":

@@ -142,8 +142,9 @@ def default_kv_dtype(weights):
 
 
 def default_max_tokens(weights):
-    """MAX_TOKENS when unset: Muse Glimmer its native 1,048,576 (FP8 KV fits it with 8 requests), else 262,144."""
-    return QWEN4_MAX_CONTEXT if is_glimmer(weights) else MAX_CONTEXT
+    """MAX_TOKENS when unset: Muse Glimmer its native 1,048,576 (FP8 KV fits it with 8 requests), NemoChonk 131,072 (its
+    KV cache takes VRAM from the experts, and they RAM from a PC with 32 GB for the server), else 262,144."""
+    return QWEN4_MAX_CONTEXT if is_glimmer(weights) else MAX_CONTEXT // 2 if is_nemochonk(weights) else MAX_CONTEXT
 
 
 def spec_choices(model):
