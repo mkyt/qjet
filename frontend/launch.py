@@ -15,7 +15,7 @@ import threading
 
 from qwen27b.paths import (DFLASH2, DRAFTS, DSPINE, GLIMMER_DFLASH2, WEIGHT_VARIANTS, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem,
                            model_type, nemochonk_source, qwen4_spec_drafts, snapshot, unreadable_repos)
-CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16"), "spec": ("dspine", "dflash2", "mtp", "none"), "vision": ("host", "fp8", "bf16", "off"),
+CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16"), "spec": ("dspine", "dflash2", "mtp", "none"), "vision": ("host", "fp8", "bf16", "disk", "off"),
            "act_a4x2": ("off", "decode", "all")}
 # Q27_ACT_A4X2, the quality mode (two-term NVFP4 activations): off = one term (the default, fastest), decode = in the
 # decode / verify GEMMs only (prefill unchanged), all = every NVFP4 GEMM (prefill about -40%). The engine takes these
@@ -155,8 +155,10 @@ def spec_choices(model):
 
 
 def choices_of(model):
-    """CHOICES for a model family (NemoChonk: FP8 KV, no vision tower yet)."""
-    own = {"kv_dtype": ("fp8",), "vision": ("off",)} if model == "nemochonk" else {}
+    """CHOICES for a model family (NemoChonk: FP8 KV, the vision tower read from the checkpoint or in host memory;
+    only NemoChonk has VISION=disk)."""
+    own = {"kv_dtype": ("fp8",), "vision": ("disk", "host", "off")} if model == "nemochonk" else {
+        "vision": tuple(v for v in CHOICES["vision"] if v != "disk")}
     return dict(CHOICES, spec=spec_choices(model), **own)
 
 
@@ -177,7 +179,7 @@ def env_settings():
     budget = env("VRAM_BUDGET_GIB")
     return {"weights": env("WEIGHTS", "gdnfp4"), "kv_dtype": env("KV_DTYPE") or default_kv_dtype(env("WEIGHTS", "gdnfp4")),
             "spec": os.environ.get("SPEC") or default_spec_of(env("WEIGHTS", "gdnfp4")),
-            "vision": env("VISION") or ("off" if is_nemochonk(env("WEIGHTS", "gdnfp4")) else "host"),
+            "vision": env("VISION") or ("disk" if is_nemochonk(env("WEIGHTS", "gdnfp4")) else "host"),
             "max_seqs": max(1, min(int(env("MAX_SEQS") or default_max_seqs(env("WEIGHTS", "gdnfp4"))),
                                    max_seqs_cap(env("WEIGHTS", "gdnfp4")))),
             "max_tokens": int(env("MAX_TOKENS") or default_max_tokens(env("WEIGHTS", "gdnfp4"))), "vram_budget_gib": float(budget) if budget else None,

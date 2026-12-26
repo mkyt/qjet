@@ -1,13 +1,17 @@
 {#- NemoChonk Nano (Mistral 5 Nano): the release's v15 instruct format (mistral_common ships no Jinja template). The tools
     and the settings precede the first user turn; consecutive messages of a role are one turn, their texts a blank line
     apart; reasoning is `[THINK]...[/THINK]`, a call `[TOOL_CALLS]NAME[ARGS]{json}`. enable_thinking false: effort low,
-    the least the model knows. -#}
+    the least the model knows. An image after nothing but text stands before the text. -#}
 {%- macro body(m, joined) -%}
   {%- if m.content is string -%}
     {{- ('\n\n' if joined and m.content else '') + m.content -}}
   {%- elif m.content -%}
-    {%- set at = namespace(sep='\n\n' if joined else '') -%}
-    {%- for p in m.content -%}
+    {%- set at = namespace(sep='\n\n' if joined else '', parts=m.content) -%}
+    {%- set texts = m.content[:-1] | selectattr('type', 'defined') | selectattr('type', 'equalto', 'text') | list -%}
+    {%- if m.content | length > 1 and m.content[-1].type in ('image', 'image_url') and texts | length == m.content | length - 1 -%}
+      {%- set at.parts = [m.content[-1]] + texts -%}
+    {%- endif -%}
+    {%- for p in at.parts -%}
       {%- if p.type == 'text' or (p.type is not defined and p.text is defined) -%}
         {%- if p.text %}{{ at.sep + p.text }}{% set at.sep = '' %}{% endif -%}
       {%- elif p.type in ('image', 'image_url') and m.role in ('user', 'tool') -%}

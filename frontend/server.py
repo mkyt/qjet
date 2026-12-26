@@ -116,8 +116,10 @@ def with_video_parts(messages):
 
 def pads_of(tok):
     """The ids of the image pad, the video pad and the image's start and end marks in the tokenizer's vocabulary
-    (Qwen's <|image_pad|> ..., else Muse Glimmer's <|patch|>, <|video|>, <|image_start|>, <|image_end|>)."""
+    (Qwen's <|image_pad|> ..., NemoChonk's [IMG], else Muse Glimmer's <|patch|>, <|video|>, <|image_start|>, <|image_end|>)."""
     names = ("<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>")
+    if tok.token_id("[IMG]") is not None:  # (NemoChonk: no videos; its lines' ends are part of the image)
+        return tok.token_id("[IMG]"), None, None, None
     if tok.token_id(names[0]) is None:  # (and its video's start, separator between pairs, end)
         names = ("<|patch|>", "<|video|>", "<|image_start|>", "<|image_end|>", "<|vid_start|>", "<|vid_frame_separator|>",
                  "<|vid_end|>")
@@ -133,11 +135,12 @@ class Images:
     MAX_BYTES = {"image": 32 << 20, "video": 256 << 20}
 
     def __init__(self, path, max_pixels, max_tokens=16384):
-        from imageproc import GlimmerImageProcessor, processor
+        from imageproc import GlimmerImageProcessor, NemoChonkImageProcessor, processor
 
         self.path = path
         self.proc = processor(path)
         self.glimmer = isinstance(self.proc, GlimmerImageProcessor)
+        self.nemochonk = isinstance(self.proc, NemoChonkImageProcessor)
         self.max_pixels = max_pixels
         self.max_tokens = max_tokens  # (IMAGE_TOKENS: the engine's embedding rows, reused within a request)
         self._video = None
@@ -220,6 +223,14 @@ class Images:
             if (kind == "video") != (t == video_pad):
                 raise ApiError(400, "the images and videos do not match the prompt's pads")
             k += 1
+            if self.nemochonk:
+                if kind == "video":
+                    raise ApiError(400, "NemoChonk Nano takes images, not videos")
+                gh, gw = self.proc.cells(size, self.max_pixels)
+                spans.append((len(out), gh, gw + 1))  # (each line's end is a column of its own)
+                srcs.append(("image", raw, None, self.proc.norm, "engine"))
+                out.extend(image_token_ids(raw + repr((gh, gw)).encode(), gh * (gw + 1), 262144))
+                continue
             if kind == "image":
                 rsize = self.proc.size(size, self.max_pixels)
                 _, gh, gw = self.proc.grid(rsize)
@@ -959,7 +970,7 @@ class Server:
             try:
                 from videoproc import options_of
 
-                opts = options_of(video, proc.video.max_frames)
+                opts = None if proc.nemochonk else options_of(video, proc.video.max_frames)
             except ValueError as e:
                 raise ApiError(400, str(e)) from e
             ids, spans, srcs, videos = proc.prepare(ids, media, self.pads, self.encode, opts)

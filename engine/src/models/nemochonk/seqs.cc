@@ -15,7 +15,7 @@ void NemoChonkModel::drop_pages(Seq& s) {
     if (p) pool_.unref(p), p = 0;
   s.pos = 0;
   s.ids.clear();
-  s.plan.clear();
+  s.plan.clear(), s.spans.clear();
   s.pend = 0, s.last = -1;
 }
 

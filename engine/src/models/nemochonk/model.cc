@@ -63,6 +63,7 @@ NemoChonkModel::NemoChonkModel(const Options& opt)
   Q27_CUDA(cudaHostGetDevicePointer(&dp, embed_h_, 0));
   embed_ = static_cast<const bf16*>(dp);
   log("nemochonk: %.2f GiB of dense weights in VRAM", dev_bytes_ / kGiB);
+  init_vision();
   alloc_buffers();
   place_experts();
   w_->drop_cache();
@@ -85,6 +86,7 @@ NemoChonkModel::~NemoChonkModel() {
     if (p) cudaFreeHost(p);
   for (void* p : owned_) cudaFree(p);
   if (embed_h_) cudaFreeHost(embed_h_);
+  if (mm_host_) cudaFreeHost(mm_host_);
   if (ex_host_) cudaFreeHost(ex_host_);
   if (ids_h_) cudaFreeHost(ids_h_);
   if (s_) cudaStreamDestroy(s_);
@@ -253,7 +255,7 @@ void NemoChonkModel::alloc_buffers() {
   const size_t mqa = T * (size_t(kD) * 40 + size_t(M::kIdxTopK) * 4 + 4608 * 8) + nc::select_ws_bytes(int(T), max_tokens_) +
                      nc::attention_ws_bytes(int(T));
   const size_t head = size_t(kHeadRows) * (size_t(M::kVocab) * 4 * 6 + size_t(kD) * 24);
-  scratch_bytes_ = std::max({experts, gdp, mqa, head}) + (size_t(16) << 20);
+  scratch_bytes_ = std::max({experts, gdp, mqa, head, tower_ ? nc::vision_ws_bytes(nc::pv::kMaxPatches) : 0}) + (size_t(16) << 20);
   scratch_ = dalloc_t<uint8_t>(scratch_bytes_, "scratch");
   log("nemochonk: KV %.2f GiB (%d tokens), buffers %.2f GiB", double(mqas_) * pool * nc::kPageBytes / kGiB, (pool - 1) * kPageTokens,
       (scratch_bytes_ + T * kD * 16 + size_t(kHeadRows) * M::kVocab * 4) / kGiB);
@@ -472,7 +474,7 @@ Part NemoChonkModel::mlp(const Layer& L, const In& x, int T) {
 
 void NemoChonkModel::forward(const View& v) {
   const int T = v.T;
-  nc::embed(embed_, nullptr, ids_d_, T, h_, s_);
+  nc::embed(embed_, mm_, ids_d_, T, h_, s_);
   for (int i = 0; i < M::kLayers; i++) {
     const Layer& L = layers_[size_t(i)];
     if (L.moe) {
@@ -511,7 +513,7 @@ void NemoChonkModel::mtp_context(const int32_t* ids, const float* hid, const Vie
   const int T = v.T;
   phase();
   In e = in(T, 2 * kD, needs(eh_));
-  nc::mtp_input(embed_, ids, hid, enorm_, hnorm_, T, e.o, s_);
+  nc::mtp_input(embed_, mm_, ids, hid, enorm_, hnorm_, T, e.o, s_);
   ready(e, T);
   In x = in(T, kD, needs(L.in) | needs(L.idx_k));
   nc::add_norm(mul(eh_, e, T), {}, {}, L.norm, nullptr, x.o, s_);
@@ -529,7 +531,7 @@ void NemoChonkModel::mtp_forward(const int32_t* ids, const float* hid, const Vie
   };
   phase();
   In e = in(T, 2 * kD, needs(eh_));
-  nc::mtp_input(embed_, ids, hid, enorm_, hnorm_, T, e.o, s_);
+  nc::mtp_input(embed_, mm_, ids, hid, enorm_, hnorm_, T, e.o, s_);
   ready(e, T);
   In m = in(T, kD, needs(L.gate) | needs(L.lat_down));
   nc::add_norm(mul(eh_, e, T), {}, {}, L.pre_norm, mtp_x_, m.o, s_);
@@ -575,11 +577,12 @@ int NemoChonkModel::chunk_cut(int n) const {
 void NemoChonkModel::run_chunk(const int32_t* ids, int n) {
   const int P = seq_.pos;
   Q27_CHECK(P + n <= max_tokens_, "the sequence is full (max_tokens)");
-  for (int i = 0; i < n; i++) Q27_CHECK(ids[i] >= 0 && ids[i] < M::kVocab, "token id out of range");
+  std::vector<int32_t> run(ids, ids + n);
+  const bool images = map_ids(ids, P, n, run.data());
   ensure_pages(seq_, P + n);
   plan_.ready = false;
   sync();  // (the pinned buffers may still be read)
-  if (n == 1) {  // (a decode step's kernels: each token's result is theirs whatever the step's shape)
+  if (n == 1 && !images) {  // (a decode step's kernels: each token's result is theirs whatever the step's shape)
     if (mtp_) flush_pending(seq_);
     const View v = lane_view({{seq_.slot, P, 1, 0}}, &io_->ver, &io_d_->ver);
     io_->last[0] = io_->ctx_ids[0] = ids[0], io_->end = P + 1, keep_[0] = 1;
@@ -602,7 +605,7 @@ void NemoChonkModel::run_chunk(const int32_t* ids, int n) {
   } else {
     if (mtp_) flush_pending(seq_);
     sync();
-    memcpy(ids_h_, ids, size_t(n) * 4);
+    memcpy(ids_h_, run.data(), size_t(n) * 4);
     io_->pos = P, io_->mpos = P > 0 ? P - 1 : 0, io_->end = P + n;
     Q27_CUDA(cudaMemcpyAsync(ids_d_, ids_h_, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
     Q27_CUDA(cudaMemcpyAsync(io_d_, io_, sizeof(Io), cudaMemcpyHostToDevice, s_));

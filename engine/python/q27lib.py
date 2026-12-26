@@ -139,6 +139,7 @@ SIGNATURES = {
     "q27_mm_encode": ([P, I, P], I),
     "q27_mm_encode_rgb": ([P, I, P, P], I),
     "q27_mm_encode_frames": ([P, I, I, P, P], I),
+    "q27_mm_encode_image": ([P, I, P, I, I, P], I),
     "q27_video_probe": ([P, I64, P], I),
     "q27_video_frames": ([P, I64, P, I, I, I, I, P, P], I),
     "q27_video_frames_resample": ([P, I64, P, I, I, I, I, I, P, P], I),
@@ -686,6 +687,12 @@ class Engine:
         """Runs the vision tower on image i from the resized image: rgb [32 * gh][32 * gw][3] uint8 bytes, norm
         mean[3] + std[3] (the server's image processor; normalized and arranged into patches on the device)."""
         self._check(lib().q27_mm_encode_rgb(self.h, i, rgb, (ctypes.c_float * 6)(*norm)), "q27_mm_encode_rgb")
+
+    def mm_encode_image(self, i, rgb, size, norm):
+        """Runs the vision tower on image i from the image as it is, [height][width][3] uint8 bytes of `size` (width,
+        height): the engine resizes it to the span's grid (NemoChonk)."""
+        self._check(lib().q27_mm_encode_image(self.h, i, rgb, size[1], size[0], (ctypes.c_float * 6)(*norm)),
+                    "q27_mm_encode_image")
 
     def mm_encode_frames(self, i, frames, norm):
         """Runs the vision tower on a video's frame pairs, images i .. i + len(frames) // 2 - 1 (one grid): frames

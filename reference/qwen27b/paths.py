@@ -183,7 +183,10 @@ PREPROCESSOR = dict(_PREPROCESSOR, size={"longest_edge": 16777216, "shortest_edg
                     image_processor_type="Qwen2VLImageProcessorFast")
 VIDEO_PREPROCESSOR = dict(_PREPROCESSOR, size={"longest_edge": 25165824, "shortest_edge": 4096},
                           video_processor_type="Qwen3VLVideoProcessor")
-GGUF_DIR_VERSION = 3  # (made again when what gguf_model_dir writes changes)
+NEMOCHONK_PREPROCESSOR = {"image_processor_type": "NemoChonkImageProcessor", "patch_size": 14, "merge_size": 2,  # (tekken.json)
+                          "max_image_size": 1540, "image_mean": [0.48145466, 0.4578275, 0.40821073],
+                          "image_std": [0.26862954, 0.26130258, 0.27577711]}
+GGUF_DIR_VERSION = 4  # (made again when what gguf_model_dir writes changes)
 
 
 def gguf_model_dir(gguf) -> pathlib.Path:
@@ -251,6 +254,7 @@ def _write_nemochonk_dir(out, tokenizer, config):
     files = {"tokenizer.json": tokenizer,
              "tokenizer_config.json": dict(tekken.TOKENIZER_CONFIG, chat_template=NEMOCHONK_TEMPLATE.read_text(encoding="utf-8")),
              "generation_config.json": {"eos_token_id": 2, "do_sample": True, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+             "preprocessor_config.json": NEMOCHONK_PREPROCESSOR,
              "config.json": dict(config, model_type="nemochonk")}
     for f, v in files.items():
         (out / f).write_text(json.dumps(v, ensure_ascii=False, indent=None if f == "tokenizer.json" else 1), encoding="utf-8")

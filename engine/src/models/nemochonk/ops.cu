@@ -811,7 +811,7 @@ __global__ void add_norm_kernel(Part a, Part b, Part c, const float* w, float* s
 }
 
 // Blocks (token, half): the embedding's, the hidden row's.
-__global__ void mtp_input_kernel(const bf16* table, const int32_t* ids, const float* hid, const float* we,
+__global__ void mtp_input_kernel(const bf16* table, const bf16* mm, const int32_t* ids, const float* hid, const float* we,
                                  const float* wh, Out o) {
   pdl_trigger();
   pdl_wait();
@@ -819,9 +819,10 @@ __global__ void mtp_input_kernel(const bf16* table, const int32_t* ids, const fl
   const int k = threadIdx.x;
   const bool e = blockIdx.y == 0;
   float v[32], sq = 0.f;
+  const bf16* er = ids[t] >= M::kVocab ? mm + int64_t(ids[t] - M::kVocab) * kD : table + int64_t(ids[t]) * kD;
 #pragma unroll
   for (int j = 0; j < 32; j++) {
-    v[j] = e ? __bfloat162float(table[int64_t(ids[t]) * kD + k * 32 + j]) : hid[t * kD + k * 32 + j];
+    v[j] = e ? __bfloat162float(er[k * 32 + j]) : hid[t * kD + k * 32 + j];
     sq += v[j] * v[j];
   }
   const float r = rsqrtf(block_sum(sq) / kD + M::kEps);
@@ -1001,9 +1002,9 @@ void add_norm(const Part& a, const Part& b, const Part& c, const float* w, float
   Q27_CUDA(cudaGetLastError());
 }
 
-void mtp_input(const bf16* table, const int32_t* ids, const float* hid, const float* we, const float* wh, int T,
+void mtp_input(const bf16* table, const bf16* mm, const int32_t* ids, const float* hid, const float* we, const float* wh, int T,
                const Out& out, cudaStream_t s) {
-  launch_pdl(mtp_input_kernel, dim3(T, 2), dim3(kD / 32), 0, s, table, ids, hid, we, wh, out);
+  launch_pdl(mtp_input_kernel, dim3(T, 2), dim3(kD / 32), 0, s, table, mm, ids, hid, we, wh, out);
   Q27_CUDA(cudaGetLastError());
 }
 

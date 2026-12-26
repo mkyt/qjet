@@ -87,7 +87,7 @@ DETAILS = {
         "Muse Glimmer 1.5 30B: `host` keeps its tower's MXFP8 / NVFP4 matrices (1.6 GB) in pinned host "
         "memory, copied a layer ahead and widened to BF16 on the GPU, `fp8` and `bf16` keep the same matrices in "
         "VRAM: the same output and speed (a 1036x1036 image, 1,369 tokens: 175 ms); its workspace (0.58 GiB) is its "
-        "own. NemoChonk Nano: `off` only (text)"),
+        "own. NemoChonk Nano (images, no videos): `disk` reads its tower (3.3 GB) from the checkpoint for each image (0.3-0.7 s from the page cache or a fast SSD, about 3 s from a slow one) and keeps nothing in memory; `host` keeps it in pinned host memory; `off`"),
     "model.mmproj": (
         "A GGUF of either model: the mmproj GGUF of the vision tower (images and videos; `VISION`), BF16. Default: "
         "the first `mmproj*.gguf` by name next to the model GGUF or in its parent directory (unsloth's "

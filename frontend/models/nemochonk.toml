@@ -1,7 +1,7 @@
 # NemoChonk Nano 95B A7B (Mistral 5 Nano): what the configurator shows of the model (frontend/catalog.py).
 family = "nemochonk"
 name = "NemoChonk Nano 95B A7B"
-summary = ["95B MoE (7B active), experts partly in host RAM", "8 requests at once, text only", "Needs 32 GB of RAM"]
+summary = ["95B MoE (7B active), experts partly in host RAM", "8 requests at once, images", "Needs 32 GB of RAM"]
 base_repos = ["mistralai/NemoChonk-Nano-95B-A7B-Preview"]
 default_profile = "nemochonk-nano"
 max_tokens = 1048576

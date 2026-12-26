@@ -147,8 +147,8 @@ void gather_q8(const int8_t* q, const float2* ds, const int32_t* map, int n, int
                cudaStream_t s);
 
 // ---- the MTP block's input and a step's bookkeeping
-// Rows [T][2 x kHidden]: RMSNorm(embedding of ids[t]) * we | RMSNorm(hid[t]) * wh.
-void mtp_input(const bf16* table, const int32_t* ids, const float* hid, const float* we, const float* wh, int T,
+// Rows [T][2 x kHidden]: RMSNorm(embedding of ids[t], as embed's) * we | RMSNorm(hid[t]) * wh.
+void mtp_input(const bf16* table, const bf16* mm, const int32_t* ids, const float* hid, const float* we, const float* wh, int T,
                const Out& out, cudaStream_t s);
 // The hidden rows of a step into their lanes' slots (to_slot; row t: the slot's row depth[t]) or back. at0: slot 0's.
 void lane_hidden(float* rows, const LaneMap* lm, int T, float* at0, int64_t stride, bool to_slot, cudaStream_t s);

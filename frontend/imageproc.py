@@ -111,12 +111,42 @@ def glimmer_size(height, width, factor, max_tokens):
     return a * factor, b * factor
 
 
+class NemoChonkImageProcessor:
+    """mistral_common 2.0's image encoder: at most max_image_size pixels a side, then as many cells of patch * merge pixels
+    as cover the image. The engine resizes the image itself (cv2.INTER_AREA on float pixels, which PIL has not), so the
+    source has no size. An image's tokens are its cells and one more per line ([IMG_BREAK], [IMG_END] after the last)."""
+
+    def __init__(self, path):
+        c = json.loads((pathlib.Path(path) / "preprocessor_config.json").read_text(encoding="utf-8"))
+        self.cell, self.max_side = c["patch_size"] * c["merge_size"], c["max_image_size"]
+        self.norm = tuple(_f32(v) for v in c["image_mean"] + c["image_std"])
+
+    def cells(self, size, max_pixels):
+        """(rows, columns) of cells of an image of `size` (width, height); max_pixels (IMAGE_MAX_PIXELS) shrinks it more."""
+        w, h = size
+        r = max(h / self.max_side, w / self.max_side)
+        if w * h / max(r, 1) ** 2 > max_pixels:
+            r = math.sqrt(w * h / max_pixels)
+        if r > 1:
+            w, h = max(round(w / r), 1), max(round(h / r), 1)
+        return (h - 1) // self.cell + 1, (w - 1) // self.cell + 1
+
+
 def processor(path):
-    """The image processor of a model directory: Muse Glimmer's (processor_config.json) or Qwen's."""
+    """The image processor of a model directory: Muse Glimmer's (processor_config.json), NemoChonk's or Qwen's."""
     f = pathlib.Path(path) / "processor_config.json"
     if f.is_file() and json.loads(f.read_text(encoding="utf-8")).get("processor_class") == "MuseGlimmerProcessor":
         return GlimmerImageProcessor(path)
+    f = pathlib.Path(path) / "preprocessor_config.json"
+    if f.is_file() and json.loads(f.read_text(encoding="utf-8")).get("image_processor_type") == "NemoChonkImageProcessor":
+        return NemoChonkImageProcessor(path)
     return ImageProcessor(path)
+
+
+def rgb_as_is(raw):
+    """The image's [height][width][3] uint8 bytes and its (width, height), not resized (NemoChonk)."""
+    img = to_rgb(Image.open(io.BytesIO(raw)))
+    return img.tobytes(), img.size
 
 
 def rgb(raw, size, resample="bicubic"):

@@ -2,6 +2,7 @@
 // drives either); the model-independent ones are common/capi.cc.
 #include "capi.h"
 
+#include <chrono>
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -140,7 +141,55 @@ int q27_spec_step2(void* m, int32_t* out, int ahead) {
   (void)ahead;  // (no step is launched ahead)
   return q27_spec_step(m, out);
 }
-int q27_has_vision(void*) { return 0; }
+int q27_has_vision(void* m) { return G(m)->has_vision() ? 1 : 0; }
+int q27_mm_set(void* m, const int32_t* spans, int n) {
+  return guard([&] { G(m)->mm_set(spans, n); });
+}
+int q27_mm_place(void* m, int i, int n, int row) {
+  return guard([&] { G(m)->mm_place(i, n, row); });
+}
+// The image [h][w][3] uint8 as it is (the engine resizes it to the span's grid).
+int q27_mm_encode_image(void* m, int i, const uint8_t* rgb, int h, int w, const float* norm) {
+  return guard([&] { G(m)->mm_encode(i, rgb, h, w, norm); });
+}
+int q27_mm_embeds(void* m, int i, bf16* out) {
+  return guard([&] { G(m)->mm_embeds(i, out); });
+}
+int q27_mm_put(void* m, int i, const bf16* in) {
+  return guard([&] { G(m)->mm_put(i, in); });
+}
+// The preprocessing alone (tests): [(H / 14) (W / 14)][592] BF16.
+int nct_image_patches(const uint8_t* rgb, int h, int w, int H, int W, const float* norm, bf16* out) {
+  return guard([&] { nc::image_patches(rgb, h, w, H, W, norm, norm + 3, out); });
+}
+// The tower alone (tests; no model): the image [h][w][3] resized to H x W -> [H / 28][W / 28 + 1][3072] BF16, the last
+// column zero.
+int nct_vision(const char* path, const uint8_t* rgb, int h, int w, int H, int W, const float* norm, bf16* out) {
+  return guard([&] {
+    namespace pv = nc::pv;
+    const int gh = H / pv::kPatch, gw = W / pv::kPatch;
+    const size_t n = size_t(gh / 2) * size_t(gw / 2 + 1) * pv::kOut * 2;
+    std::vector<bf16> patches(size_t(gh) * size_t(gw) * pv::kPatchPad);
+    nc::image_patches(rgb, h, w, H, W, norm, norm + 3, patches.data());
+    nc::TowerFile f(path);
+    cudaStream_t s = nullptr;
+    void *ws = nullptr, *d = nullptr;
+    const size_t bytes = nc::vision_ws_bytes(gh * gw);
+    Q27_CUDA(cudaStreamCreate(&s));
+    Q27_CUDA(cudaMalloc(&ws, bytes));
+    Q27_CUDA(cudaMalloc(&d, n));
+    Q27_CUDA(cudaMemset(d, 0, n));
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+      auto t = nc::disk_tower(f);
+      nc::vision_encode(*t, patches.data(), gh, gw, static_cast<bf16*>(d), ws, bytes, s);
+      Q27_CUDA(cudaStreamSynchronize(s));
+    }
+    log("nemochonk: tower on %d patches: %.0f ms", gh * gw, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() * 1e3);
+    Q27_CUDA(cudaMemcpy(out, d, n, cudaMemcpyDeviceToHost));
+    cudaFree(ws), cudaFree(d), cudaStreamDestroy(s);
+  });
+}
 int q27_mm_dim(void*) { return NemoChonkModel::M::kHidden; }
 
 int q27_park_slots(void* m) { return G(m)->park_slots(); }

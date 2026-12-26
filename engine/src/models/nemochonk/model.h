@@ -18,6 +18,7 @@
 #include "ops.h"
 #include "prefix_cache.h"
 #include "spec.h"
+#include "vision.h"
 #include "weights.h"
 
 namespace q27 {
@@ -95,10 +96,27 @@ class NemoChonkModel {
   void cache_stats(int64_t* out) const;
   std::string memory_report() const;
   void device_memory(int64_t* out) const;
+  // Images (vision.cc; VISION=disk / host, off by default): the tower (vision.h) and a table of IMAGE_TOKENS embedding rows
+  // in pinned host memory. An image is a run of gh * gw positions, gw one more than its blocks across: each line's last
+  // position is its [IMG_BREAK], the image's last one [IMG_END] (their embeddings stand in the table too), so that the run
+  // may hold any ids (the frontend's >= kVocab, made from the image). mm_set (after reset / prefix_begin) gives the running
+  // sequence's images, spans [n][3] = (start, gh, gw) ascending; mm_place their table rows; mm_encode runs the tower on the
+  // image [h][w][3] as it is (resized here, norm = mean[3], std[3]).
+  bool has_vision() const { return tower_ != nullptr; }
+  void mm_set(const int32_t* spans, int n);
+  void mm_place(int i, int n, int row);
+  void mm_encode(int i, const uint8_t* rgb, int h, int w, const float* norm);
+  void mm_embeds(int i, bf16* out);
+  void mm_put(int i, const bf16* in);
   void configure();  // re-reads the experiment switches (NEMOCHONK_GRAPH)
 
  private:
+  struct MmSpan {
+    int start, gh, gw, row;  // positions start .. start + gh * gw - 1; table rows from row (-1: none yet)
+    int len() const { return gh * gw; }
+  };
   struct Seq {
+    std::vector<MmSpan> spans;
     int pos = 0;
     std::vector<int32_t> ids;
     std::vector<int32_t> pages;  // logical page -> pool page (0: none)
@@ -235,6 +253,13 @@ class NemoChonkModel {
   void sync() const { Q27_CUDA(cudaStreamSynchronize(s_)); }
 
   std::unique_ptr<nc::Weights> w_;
+  std::unique_ptr<nc::TowerFile> tower_;
+  std::unique_ptr<nc::TowerSource> tower_host_;  // (VISION=host)
+  int image_tokens_ = 16384;
+  bf16 *mm_host_ = nullptr, *mm_ = nullptr;  // the image table (host, device pointer)
+  void init_vision();
+  const MmSpan& mm_span(int i) const;
+  bool map_ids(const int32_t* ids, int pos, int n, int32_t* out) const;
   Options opt_;
   int max_tokens_, chunk_;
   Seq seq_;

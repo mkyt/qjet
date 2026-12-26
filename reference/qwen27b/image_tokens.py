@@ -40,9 +40,9 @@ def expand_image_pads(ids, grids, pad_id: int, merge: int = 2, fill=None):
 VOCAB = 248320
 
 
-def image_token_ids(key: bytes, n: int) -> list:
+def image_token_ids(key: bytes, n: int, vocab: int = VOCAB) -> list:
     """The n prompt ids of an image (P4-12): out-of-vocabulary ids derived from the image's content, so that
     the engine's prefix cache matches a prompt only where the same images sit at the same positions."""
     h = int.from_bytes(hashlib.sha256(key).digest()[:8], "little")
-    span = 2**31 - 1 - VOCAB
-    return [VOCAB + (h + j) % span for j in range(n)]
+    span = 2**31 - 1 - vocab
+    return [vocab + (h + j) % span for j in range(n)]

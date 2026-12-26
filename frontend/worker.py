@@ -346,7 +346,7 @@ class Scheduler:
         import imageproc
 
         _, raw, size, _, *resample = srcs[key]  # (Muse Glimmer: its filter, imageproc.GlimmerImageProcessor)
-        return imageproc.rgb(raw, size, *resample)
+        return imageproc.rgb_as_is(raw) if resample == ["engine"] else imageproc.rgb(raw, size, *resample)
 
     def drop_decoding(self, s):
         for f in s.decoding.values():
@@ -730,7 +730,11 @@ class Scheduler:
             self.engine.mm_place(u[0], len(u), row)
             src = srcs[u[0]]
             if src[0] == "image":
-                self.engine.mm_encode_rgb(u[0], self.pixels(s, u[0]), src[3])
+                px = self.pixels(s, u[0])
+                if src[-1] == "engine":  # (NemoChonk: with its size, the engine resizes it)
+                    self.engine.mm_encode_image(u[0], *px, src[3])
+                else:
+                    self.engine.mm_encode_rgb(u[0], px, src[3])
             else:  # (a video's pairs: the frames are decoded once, from the first pair the prompt runs)
                 k, g = src[1], src[2]
                 first, frames = s.mm_frames.get(k, (None, None))

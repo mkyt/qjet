@@ -14,6 +14,7 @@ struct NemoChonk95B {
   static constexpr int kHidden = 3072;
   static constexpr int kVocab = 262144;
   static constexpr int kEos = 2;            // </s>
+  static constexpr int kImgBreak = 12, kImgEnd = 13;  // closing an image's lines, the image
   static constexpr int kLayers = 40;
   static constexpr int kDrafts = 3;           // tokens the MTP block drafts a step at most
   static constexpr int kStreams = 3;        // the residual is kStreams x kHidden
