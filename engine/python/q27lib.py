@@ -8,9 +8,10 @@ import os
 import sys
 
 # One engine library per model architecture (Phase M), picked by the checkpoint's config.json model_type.
-MODEL_LIBS = {"qwen3_5": "q27", "qwen4_moe": "qwen4", "muse_glimmer": "glimmer"}  # Qwen3.8-27B, Qwen4-35B-A3B, Muse Glimmer
+MODEL_LIBS = {"qwen3_5": "q27", "qwen4_moe": "qwen4", "muse_glimmer": "glimmer",  # Qwen3.8-27B, Qwen4-35B-A3B, Muse Glimmer
+              "nemochonk": "nemochonk"}  # NemoChonk Nano 95B A7B
 # A GGUF file's general.architecture -> the model_type it stands for (a GGUF has no config.json).
-GGUF_ARCHS = {"qwen35": "qwen3_5", "qwen4exp": "qwen4_moe"}
+GGUF_ARCHS = {"qwen35": "qwen3_5", "qwen4exp": "qwen4_moe", "nemochonk": "nemochonk"}
 DEFAULT_MODEL_TYPE = "qwen3_5"   # the kernel tests and a model directory without config.json
 # Windows: the CMake build in engine/build (cmake -S engine -B engine/build); Linux: the dev image's /build.
 _DEFAULT_DIR = (os.path.join(os.path.dirname(__file__), "../build") if os.name == "nt" else "/build/engine")
@@ -59,13 +60,19 @@ def gguf_architecture(path):
 
 
 def model_type(model_dir):
-    """config.json's model_type of a model directory, or what a GGUF file's architecture stands for (None without
-    either)."""
+    """config.json's model_type of a model directory (a release in Mistral's layout has params.json instead: NemoChonk's
+    is told by its layer pattern), or what a GGUF file's architecture stands for (None without either)."""
     if str(model_dir).endswith(".gguf"):
         return GGUF_ARCHS.get(gguf_architecture(model_dir))
     try:
         with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
             return json.load(f).get("model_type")
+    except (OSError, ValueError):
+        pass
+    try:
+        with open(os.path.join(model_dir, "params.json"), encoding="utf-8") as f:
+            p = json.load(f)
+        return "nemochonk" if "hybrid_layer_pattern" in p and "gdp" in p else None
     except (OSError, ValueError):
         return None
 

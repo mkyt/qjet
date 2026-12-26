@@ -10,6 +10,8 @@
 #include "mx.cuh"
 
 namespace q27::nc {
+void gdp_replay(const float* k, const float* v, const float* g, const float* beta, int rows, int layers,
+                const LaneMap* lm, const int32_t* keep, int lanes, float* ssm, int64_t stride, cudaStream_t s);  // gdn.cu
 namespace {
 
 constexpr int kD = M::kHidden, kS = M::kStreams;
@@ -155,17 +157,20 @@ __global__ void copy_cols_kernel(Part in, int n, float* dst, int ld, int col) {
 // Block (token, head): 5 warps: q, k of the 3 updates (4 channels a thread), v (warp 4: 6 a thread).
 constexpr int kPrepThreads = 160;
 __global__ void gdp_prep_kernel(const float* x, int ld, Part ab, const float* conv, const float* cw, const float* a,
-                                const float* dt, float* q, float* k, float* v, float* g, float* beta) {
+                                const float* dt, float* q, float* k, float* v, float* g, float* beta, const LaneMap* lm,
+                                int64_t stride) {
   pdl_trigger();
   pdl_wait();
   constexpr int H = M::kKHeads, R = M::kUpdates, DK = M::kKDim, DV = M::kVDim, W = M::kConvK;
   const int t = blockIdx.x, h = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int dep = lm ? lm->depth[t] : t;  // rows of the sequence before it in the call
+  if (lm) conv += lm->slot[t] * stride;
   auto channel = [&](int c) {
     float y = 0.f;
 #pragma unroll
     for (int i = 0; i < W; i++) {
-      const int p = t + i - (W - 1);
-      y += cw[c * W + i] * (p < 0 ? conv[c * (W - 1) + p + W - 1] : x[int64_t(p) * ld + c]);
+      const int p = i - (W - 1);
+      y += cw[c * W + i] * (dep + p < 0 ? conv[c * (W - 1) + dep + p + W - 1] : x[int64_t(t + p) * ld + c]);
     }
     return siluf(y);
   };
@@ -215,6 +220,23 @@ __global__ void gdp_conv_state_kernel(const float* x, int ld, int T, const float
   for (int i = 0; i < P; i++) out[c * P + i] = v[i];
 }
 
+// gdp_conv_state of each lane's kept rows: x [layers][rows][kGdpIn], blocks (channels, layer, lane).
+__global__ void conv_commit_kernel(const float* x, int rows, const LaneMap* lm, const int32_t* keep, float* conv0,
+                                   int64_t stride) {
+  pdl_trigger();
+  pdl_wait();
+  const int c = blockIdx.x * blockDim.x + threadIdx.x, l = blockIdx.y, z = blockIdx.z, T = keep[z];
+  if (c >= M::kConvDim || T <= 0) return;
+  constexpr int P = M::kConvK - 1;
+  float* conv = conv0 + lm->lane_slot[z] * stride + l * kConvState + c * P;
+  x += (int64_t(l) * rows + lm->first[z]) * M::kGdpIn + c;
+  float v[P];
+#pragma unroll
+  for (int i = 0; i < P; i++) v[i] = T + i < P ? conv[T + i] : x[int64_t(T + i - P) * M::kGdpIn];
+#pragma unroll
+  for (int i = 0; i < P; i++) conv[i] = v[i];
+}
+
 // A thread per (token, head).
 __global__ void gdp_out_kernel(const float* o, const float* z, int ldz, const float* w, int T, Out out) {
   pdl_trigger();
@@ -259,8 +281,8 @@ __global__ void kv_store_kernel(const float* x, int ld, int k_at, int v_at, Part
   pdl_trigger();
   pdl_wait();
   const int t = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  const int p = *sq.pos0 + t, c = p % kP;
-  uint8_t* page = pool + int64_t(sq.pt[p / kP]) * kPageBytes;
+  const int p = sq.pos(t), c = p % kP;
+  uint8_t* page = pool + int64_t(sq.table(t)[p / kP]) * kPageBytes;
   float v[4];
   uint32_t codes;
   if (warp < 4) {
@@ -334,10 +356,11 @@ __global__ void __launch_bounds__(256) idx_score_kernel(const uint32_t* codes, c
   pdl_trigger();
   pdl_wait();
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, r0 = lane / 4, t4 = lane % 4;
-  const int c0 = (blockIdx.x * 8 + warp) * 16, tk0 = blockIdx.y * 2 * G;
-  const int p0 = *sq.pos0 + t0, last = p0 + T - 1;  // the round's first and last positions
+  const int c0 = (blockIdx.x * 8 + warp) * 16, tk0 = sq.lm ? sq.lm->pair[blockIdx.y] : blockIdx.y * 2 * G;
+  if (sq.lm) T = tk0 + sq.lm->pair_n[blockIdx.y];
+  const int p0 = sq.pos(t0 + tk0) - tk0, last = p0 + T - 1;  // row 0's position, had it been the sequence's; the last
   if (c0 > last || last < M::kIdxTopK) return;      // (every token of the round sees at most kIdxTopK cells)
-  const uint8_t* page = pool + int64_t(sq.pt[c0 / kP]) * kPageBytes;
+  const uint8_t* page = pool + int64_t(sq.table(t0 + tk0)[c0 / kP]) * kPageBytes;
   const uint8_t* k = page + kIAt + (c0 % kP + r0) * M::kIdxDim + t4 * 4;
   float acc[G][4];
 #pragma unroll
@@ -410,7 +433,7 @@ __global__ void __launch_bounds__(kSelThreads) idx_select_kernel(const uint32_t*
   pdl_trigger();
   pdl_wait();
   constexpr int S = M::kIdxTopK;
-  const int t = t0 + blockIdx.x, n = *sq.pos0 + t + 1;
+  const int t = t0 + blockIdx.x, n = sq.pos(t) + 1;
   int32_t* out = sel + int64_t(t) * S;
   if (n <= S) {
     for (int c = threadIdx.x; c < n; c += kSelThreads) out[c] = c;
@@ -482,7 +505,7 @@ __global__ void __launch_bounds__(256) attn_kernel(const float* q, int ld, int t
       __syncthreads();
       if (lane < cells) {  // warp w stages 32 bytes of K and V of each cell
         const int p = sel[int64_t(t) * M::kIdxTopK + b + lane], c = p % kP;
-        const uint8_t* page = pool + int64_t(sq.pt[p / kP]) * kPageBytes;
+        const uint8_t* page = pool + int64_t(sq.table(t)[p / kP]) * kPageBytes;
 #pragma unroll
         for (int h = 0; h < 2; h++) {
           const uint4 kx = reinterpret_cast<const uint4*>(page + c * D + warp * 32)[h];
@@ -697,13 +720,69 @@ __global__ void gather_kernel(const int8_t* q, const float2* ds, const int32_t* 
   b[0] = a[0], b[1] = a[1], dds[i] = ds[src];
 }
 
-__global__ void add_pos_kernel(int* pos, int T) {
+// A block a token, a thread per 32 values.
+__global__ void add_norm_kernel(Part a, Part b, Part c, const float* w, float* sum, Out o) {
   pdl_trigger();
   pdl_wait();
-  *pos += T;
+  const int64_t t = blockIdx.x;
+  const int k = threadIdx.x;
+  float v[32], sq = 0.f;
+#pragma unroll
+  for (int j = 0; j < 32; j++) {
+    v[j] = at(a, t, k * 32 + j);
+    if (b.p) v[j] += at(b, t, k * 32 + j);
+    if (c.p) v[j] += at(c, t, k * 32 + j);
+    if (sum) sum[t * kD + k * 32 + j] = v[j];
+    sq += v[j] * v[j];
+  }
+  const float r = rsqrtf(block_sum(sq) / kD + M::kEps);
+#pragma unroll
+  for (int j = 0; j < 32; j++) v[j] *= r * w[k * 32 + j];
+  emit32(o, t, kD, k, v);
 }
 
-dim3 per_item(int64_t n, int threads) { return dim3(unsigned((n + threads - 1) / threads)); }
+// Blocks (token, half): the embedding's, the hidden row's.
+__global__ void mtp_input_kernel(const bf16* table, const int32_t* ids, const float* hid, const float* we,
+                                 const float* wh, Out o) {
+  pdl_trigger();
+  pdl_wait();
+  const int64_t t = blockIdx.x;
+  const int k = threadIdx.x;
+  const bool e = blockIdx.y == 0;
+  float v[32], sq = 0.f;
+#pragma unroll
+  for (int j = 0; j < 32; j++) {
+    v[j] = e ? __bfloat162float(table[int64_t(ids[t]) * kD + k * 32 + j]) : hid[t * kD + k * 32 + j];
+    sq += v[j] * v[j];
+  }
+  const float r = rsqrtf(block_sum(sq) / kD + M::kEps);
+  const float* w = e ? we : wh;
+#pragma unroll
+  for (int j = 0; j < 32; j++) v[j] *= r * w[k * 32 + j];
+  emit32(o, t, 2 * kD, (e ? 0 : kD / 32) + k, v);
+}
+
+__global__ void lane_hidden_kernel(float* rows, const LaneMap* lm, float* at0, int64_t stride, bool to_slot) {
+  pdl_trigger();
+  pdl_wait();
+  const int t = blockIdx.x;
+  float4* a = reinterpret_cast<float4*>(rows + int64_t(t) * kD);
+  float4* b = reinterpret_cast<float4*>(at0 + lm->slot[t] * stride + int64_t(lm->depth[t]) * kD);
+  for (int i = threadIdx.x; i < kD / 4; i += blockDim.x) {
+    if (to_slot) b[i] = a[i];
+    else a[i] = b[i];
+  }
+}
+
+__global__ void verify_ids_kernel(const LaneMap* lm, int lanes, const int32_t* last, const int32_t* drafts, int32_t* ids) {
+  pdl_trigger();
+  pdl_wait();
+  const int z = threadIdx.x / kLaneRows, d = threadIdx.x % kLaneRows;
+  if (z >= lanes || lm->first[z] + d >= lm->first[z + 1]) return;
+  ids[lm->first[z] + d] = d ? drafts[(d - 1) * kMaxLanes + z] : last[z];
+}
+
+inline dim3 per_item(int64_t n, int threads) { return dim3(unsigned((n + threads - 1) / threads)); }
 
 }  // namespace
 
@@ -741,9 +820,10 @@ void copy_cols(const Part& in, int n, float* dst, int ld, int col, cudaStream_t 
 }
 
 void gdp_prep(const float* qkvz, int ld, const Part& ab, const float* conv, const float* conv_w, const float* a,
-              const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s) {
+              const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s,
+              const LaneMap* lm, int64_t stride) {
   launch_pdl(gdp_prep_kernel, dim3(T, M::kKHeads), dim3(kPrepThreads), 0, s, qkvz, ld, ab, conv, conv_w, a, dt, q, k, v,
-             g, beta);
+             g, beta, lm, stride);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -786,7 +866,9 @@ void select_cells(const Part& iq, const Part& iw, int T, int len, const Seq& q, 
       launch_pdl(idx_query_kernel, dim3(n), dim3(32 * M::kIdxHeads), 0, s, iq, iw, t0, codes, fac);
       Q27_CUDA(cudaGetLastError());
       const unsigned cells = unsigned((len + 127) / 128);
-      if (n <= 2) launch_pdl(idx_score_kernel<1>, dim3(cells, 1), dim3(256), 0, s, codes, fac, n, t0, q, pool, keys, stride);
+      if (q.lm)
+        launch_pdl(idx_score_kernel<1>, dim3(cells, q.pairs), dim3(256), 0, s, codes, fac, n, t0, q, pool, keys, stride);
+      else if (n <= 2) launch_pdl(idx_score_kernel<1>, dim3(cells, 1), dim3(256), 0, s, codes, fac, n, t0, q, pool, keys, stride);
       else launch_pdl(idx_score_kernel<8>, dim3(cells, (n + 15) / 16), dim3(256), 0, s, codes, fac, n, t0, q, pool, keys, stride);
       Q27_CUDA(cudaGetLastError());
     }
@@ -837,8 +919,33 @@ void gather_q8(const int8_t* q, const float2* ds, const int32_t* map, int n, int
   Q27_CUDA(cudaGetLastError());
 }
 
-void add_pos(int* pos, int T, cudaStream_t s) {
-  launch_pdl(add_pos_kernel, dim3(1), dim3(1), 0, s, pos, T);
+void add_norm(const Part& a, const Part& b, const Part& c, const float* w, float* sum, const Out& out, cudaStream_t s) {
+  launch_pdl(add_norm_kernel, dim3(a.rows), dim3(kD / 32), 0, s, a, b, c, w, sum, out);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void mtp_input(const bf16* table, const int32_t* ids, const float* hid, const float* we, const float* wh, int T,
+               const Out& out, cudaStream_t s) {
+  launch_pdl(mtp_input_kernel, dim3(T, 2), dim3(kD / 32), 0, s, table, ids, hid, we, wh, out);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void lane_hidden(float* rows, const LaneMap* lm, int T, float* at0, int64_t stride, bool to_slot, cudaStream_t s) {
+  launch_pdl(lane_hidden_kernel, dim3(T), dim3(256), 0, s, rows, lm, at0, stride, to_slot);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void verify_ids(const LaneMap* lm, int lanes, const int32_t* last, const int32_t* drafts, int32_t* ids, cudaStream_t s) {
+  launch_pdl(verify_ids_kernel, dim3(1), dim3(kStepRows), 0, s, lm, lanes, last, drafts, ids);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void gdp_commit(const float* qkv, const float* k, const float* v, const float* g, const float* beta, int rows, int layers,
+                const LaneMap* lm, const int32_t* keep, int lanes, float* conv, float* ssm, int64_t stride,
+                cudaStream_t s) {
+  gdp_replay(k, v, g, beta, rows, layers, lm, keep, lanes, ssm, stride, s);
+  launch_pdl(conv_commit_kernel, dim3(per_item(M::kConvDim, 256).x, layers, lanes), dim3(256), 0, s, qkv, rows, lm, keep,
+             conv, stride);
   Q27_CUDA(cudaGetLastError());
 }
 

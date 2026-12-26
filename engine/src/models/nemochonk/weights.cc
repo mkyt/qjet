@@ -42,6 +42,10 @@ const std::map<std::string, std::string> kMixer = {
     {"hc_attn_read.weight", "attention_connection.reader.read_logit"},
     {"hc_attn_write.weight", "attention_connection.writer.write_logit"},
     {"hc_attn_mix.weight", "attention_connection.writer.discount.retention_logit"}};
+const std::map<std::string, std::string> kNextn = {{"nextn.eh_proj.weight", "mtp_linear.weight"},
+                                                   {"nextn.enorm.weight", "mtp_norm_e.weight"},
+                                                   {"nextn.hnorm.weight", "mtp_norm_h.weight"},
+                                                   {"nextn.shared_head_norm.weight", "mtp_norm.weight"}};
 const std::map<std::string, std::string> kFf = {
     {"ffn_norm.weight", "ffn_norm.weight"},
     {"ffn_up.weight", "ffn.ffn.w1.weight"},
@@ -77,6 +81,9 @@ uint16_t f32_to_bf16(float f) {  // round to nearest even
   return uint16_t((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
 float sigmoid(float x) { return 1.f / (1.f + std::exp(-x)); }
+
+constexpr int kMtp = 1 << 20;  // (the MTP block's sublayer: one name prefix for both)
+std::string sublayer(int i) { return i == kMtp ? "mtp_layers.0." : "layers." + std::to_string(i) + "."; }
 
 void split_name(const std::string& name, int* block, std::string* rest) {
   *block = -1, *rest = name;
@@ -131,6 +138,7 @@ Weights::Weights(const std::string& path) {
     ff_.push_back(ff ? int(i) : -1), i += ff;
   }
   Q27_CHECK(int(mixer_.size()) == M::kLayers, path + ": hybrid_layer_pattern");
+  if (files_[0]->has("mtp_linear.weight")) gdp_.push_back(false), mixer_.push_back(kMtp), ff_.push_back(kMtp);
 }
 
 Weights::~Weights() {
@@ -164,11 +172,13 @@ Weights::Src Weights::source(const std::string& name) const {
   }
   if (i >= int(mixer_.size())) return {};
   Src s;
-  if (const auto a = kMixer.find(rest); a != kMixer.end()) {
-    s.name = "layers." + std::to_string(mixer_[i]) + "." + a->second;
+  if (const auto n = kNextn.find(rest); n != kNextn.end()) {
+    if (mixer_[i] == kMtp) s.name = n->second;
+  } else if (const auto a = kMixer.find(rest); a != kMixer.end()) {
+    s.name = sublayer(mixer_[i]) + a->second;
     if (gdp_[i] && (rest == "attn_k.weight" || rest == "attn_v.weight" || rest == "ssm_beta.weight")) s.updates = M::kUpdates;
   } else if (const auto b = kFf.find(rest); b != kFf.end() && ff_[i] >= 0) {
-    s.name = "layers." + std::to_string(ff_[i]) + "." + b->second;
+    s.name = sublayer(ff_[i]) + b->second;
   }
   return s;
 }
@@ -183,7 +193,7 @@ bool Weights::has(const std::string& name) const {
   std::string rest;
   split_name(name, &i, &rest);
   if (rest.find("_exps.") != std::string::npos)
-    return ff_[i] >= 0 && files_[0]->has("layers." + std::to_string(ff_[i]) + ".experts.0.w1.weight");
+    return i < int(ff_.size()) && ff_[i] >= 0 && files_[0]->has(sublayer(ff_[i]) + "experts.0.w1.weight");
   const Src s = source(name);
   return !s.name.empty() && files_[0]->has(s.name);
 }
@@ -398,7 +408,7 @@ void Weights::experts(int i, bool down, int e0, int n, uint8_t* dst, cudaStream_
   auto work = [&] {
     try {
       for (int k; (k = next++) < n && !bad;) {
-        const std::string w = "layers." + std::to_string(ff_[i]) + ".experts." + std::to_string(e0 + k) + (down ? ".w2" : ".w1") + ".weight";
+        const std::string w = sublayer(ff_[i]) + "experts." + std::to_string(e0 + k) + (down ? ".w2" : ".w1") + ".weight";
         const TensorInfo &c = files_[0]->info(w), &q = files_[0]->info(w + "_scale");
         Q27_CHECK(c.nbytes == cb && q.nbytes == sb, w + ": unexpected shape");
         files_[0]->read(w, host_ + k * cb);

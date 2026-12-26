@@ -45,7 +45,7 @@ void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int k
     o.path = model_dir;
     if (max_tokens > 0) o.max_tokens = max_tokens;
     if (prefill_chunk > 0) o.prefill_chunk = prefill_chunk;
-    o.max_seqs = std::clamp(int(env_double("MAX_SEQS", 1)), 1, 64);
+    o.max_seqs = std::clamp(int(env_double("MAX_SEQS", 1)), 1, kMaxLanes);
     o.state_cache_gib = std::max(0.0, env_double("STATE_HOST_CACHE", 0));
     o.checkpoint_interval = std::max(64, int(env_double("CHECKPOINT_INTERVAL", 8192)) / 64 * 64);
     o.kv_pool_tokens = std::max(0, int(env_double("KV_POOL_TOKENS", 0)));
@@ -83,8 +83,7 @@ void* q27_mask_rows(void* m, int* words, int* rows) {
   return G(m)->mask_rows();
 }
 int q27_logprobs(void* m, int lane, int* top, float* lp, int32_t* top_id, float* top_lp) {
-  (void)lane;
-  const Logprobs& l = G(m)->logprobs();
+  const Logprobs& l = G(m)->logprobs(lane);
   *top = l.n ? l.top : 0;
   memcpy(lp, l.lp, sizeof l.lp);
   memcpy(top_id, l.top_id, sizeof l.top_id);
@@ -98,11 +97,49 @@ int q27_bias_set(void* m, const int32_t* ids, const float* vals, int n, int eos_
   return guard([&] { G(m)->bias_set(ids, vals, n, eos_before); });
 }
 
-// (no drafter, no batched steps yet)
-int q27_has_draft(void*) { return 0; }
-int q27_spec_block(void*) { return 1; }
-int q27_last_step_block(void*) { return 1; }
-int q27_max_lanes(void*) { return 1; }
+// Speculative decoding and batched steps (NemoChonkModel::spec_*). uniform is unused (the draws are keyed by the seed
+// and the token's position).
+int q27_has_draft(void* m) { return G(m)->has_draft() ? 1 : 0; }
+int q27_spec_block(void* m) { return G(m)->spec_block(); }
+int q27_last_step_block(void* m) { return G(m)->last_lane_block(0); }
+int q27_max_lanes(void* m) { return G(m)->max_lanes(); }
+int q27_last_lane_block(void* m, int z) { return G(m)->last_lane_block(z); }
+int q27_last_lane_draft(void* m, int z) { return G(m)->last_lane_block(z); }
+int q27_spec_begin(void* m, const int32_t* ids, int n, float temperature, int top_k, float top_p, uint64_t seed,
+                   float uniform, int max_new, float min_p, float presence, float frequency, int logprobs,
+                   int32_t* out, int masked, int until, int biased, int ignore_eos) {
+  return guard([&] {
+    (void)uniform;
+    NemoChonkModel::Sampling smp;
+    smp.temperature = temperature, smp.top_k = top_k, smp.top_p = top_p, smp.min_p = min_p;
+    smp.presence = presence, smp.frequency = frequency, smp.seed = seed, smp.logprobs = logprobs;
+    smp.masked = masked != 0, smp.biased = biased != 0;
+    *out = G(m)->spec_begin(ids, n, smp, max_new, until, ignore_eos != 0);
+  });
+}
+int q27_spec_step_lanes(void* m, const int32_t* lanes, int n, int32_t* out, int32_t* counts) {
+  return guard([&] { G(m)->spec_step_lanes(lanes, n, out, counts); });
+}
+int q27_spec_draft_lanes(void* m, const int32_t* lanes, int n, int32_t* chain) {
+  return guard([&] { G(m)->spec_draft_lanes(lanes, n, chain); });
+}
+int q27_spec_draft(void* m, int32_t* chain) {
+  const int32_t lane = -1;
+  return guard([&] { G(m)->spec_draft_lanes(&lane, 1, chain); });
+}
+int q27_spec_set_masked(void* m, int area) {
+  return guard([&] { G(m)->spec_set_masked(area); });
+}
+int q27_spec_step(void* m, int32_t* out) {
+  const int32_t lane = -1;
+  int32_t n = 0;
+  if (int rc = guard([&] { G(m)->spec_step_lanes(&lane, 1, out, &n); }); rc != 0) return rc;
+  return n;
+}
+int q27_spec_step2(void* m, int32_t* out, int ahead) {
+  (void)ahead;  // (no step is launched ahead)
+  return q27_spec_step(m, out);
+}
 int q27_has_vision(void*) { return 0; }
 int q27_mm_dim(void*) { return NemoChonkModel::M::kHidden; }
 

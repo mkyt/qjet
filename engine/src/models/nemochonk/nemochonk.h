@@ -15,6 +15,7 @@ struct NemoChonk95B {
   static constexpr int kVocab = 262144;
   static constexpr int kEos = 2;            // </s>
   static constexpr int kLayers = 40;
+  static constexpr int kDrafts = 3;           // tokens the MTP block drafts a step at most
   static constexpr int kStreams = 3;        // the residual is kStreams x kHidden
   static constexpr float kEps = 1e-5f;
   // Gated DeltaProduct: a delta rule with kUpdates steps a token (the decay before the first, the read after the last).

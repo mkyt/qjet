@@ -43,12 +43,43 @@ void reduce(const Part& in, bool relu2, const Out& out, cudaStream_t s);
 // dst[t][at .. at + n) = the first n columns of in (dst rows ld apart).
 void copy_cols(const Part& in, int n, float* dst, int ld, int at, cudaStream_t s);
 
+// out = RMSNorm(a + b + c) * w (b.p, c.p may be null), rows of kHidden; sum (or null): a + b + c.
+void add_norm(const Part& a, const Part& b, const Part& c, const float* w, float* sum, const Out& out, cudaStream_t s);
+
+// ---- decode steps: up to kMaxLanes sequences ("lanes") of up to 1 + kDrafts rows each, rows of a lane next to each
+// other. A lane's state lives in a slot; the kernels find it through the step's map, on the device, so a captured step
+// does not depend on which sequences it runs. Row r's results are those of the lane decoded alone, a token at a time.
+constexpr int kLaneRows = 1 + M::kDrafts;
+constexpr int kStepRows = kMaxLanes * kLaneRows;
+struct LaneMap {
+  int32_t pos[kStepRows], slot[kStepRows];
+  int32_t depth[kStepRows];        // the row's index in its lane
+  int32_t first[kMaxLanes + 1];    // lane z's rows: first[z] .. first[z + 1] - 1
+  int32_t lane_slot[kMaxLanes];
+  int32_t pair[kStepRows], pair_n[kStepRows];  // the rows in pairs of one lane: the first row, 1 or 2 rows
+  int32_t end[kMaxLanes];          // the sequence's length after the lane's first row
+};
+// A slot: kSlotFloats values: each GDP layer's convolution inputs [kConvDim][3], then each one's state, then the hidden
+// rows the MTP block has not seen yet [kLaneRows][kHidden].
+constexpr int64_t kConvState = int64_t(M::kConvDim) * (M::kConvK - 1);
+constexpr int64_t kSsmState = int64_t(M::kVHeads) * M::kKDim * M::kVDim;
+
 // ---- GDP. Steps: the 3 T rows of the delta-rule kernels, token t's update u in row 3 t + u.
 // qkvz [T][kGdpIn] (ld apart): the causal convolution over [state | q k v] and SiLU, then q, k l2-normalized (q in the
 // token's last row / sqrt(kKDim), zeros in the others), v, beta = sigmoid(ab), g = softplus(alpha + dt) * a in the first
 // row (0 in the others). gdp_conv_state: conv_out <- the last 3 inputs (may be conv).
+// lm: rows of lanes, conv the layer's in slot 0, slots `stride` values apart.
 void gdp_prep(const float* qkvz, int ld, const Part& ab, const float* conv, const float* conv_w, const float* a,
-              const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s);
+              const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s,
+              const LaneMap* lm = nullptr, int64_t stride = 0);
+// The delta rule of a decode step (lane z's steps 3 first[z] ..) from the slots' states (ssm: slot 0's), which stay as
+// they are; gdp_commit then replays the first keep[z] rows of each lane over all layers: k, v, g, beta and qkvz hold the
+// layers' rows `rows` tokens apart, conv and ssm are slot 0's first layer.
+void gdp_steps(const float* q, const float* k, const float* v, const float* g, const float* beta, const LaneMap* lm,
+               int lanes, const float* ssm, int64_t stride, float* o, cudaStream_t s);
+void gdp_commit(const float* qkv, const float* k, const float* v, const float* g, const float* beta, int rows, int layers,
+                const LaneMap* lm, const int32_t* keep, int lanes, float* conv, float* ssm, int64_t stride,
+                cudaStream_t s);
 void gdp_conv_state(const float* qkvz, int ld, int T, const float* conv, float* conv_out, cudaStream_t s);
 // The read of each token's last step, gated by silu(z), RMSNorm a head, * w [kGv].
 void gdp_out(const float* o, const float* z, int ldz, const float* w, int T, const Out& out, cudaStream_t s);
@@ -58,9 +89,17 @@ void gdp_out(const float* o, const float* z, int ldz, const float* w, int T, con
 // (E8M0) K [64][2], V [64][2], indexer [64].
 constexpr int kPageBytes = kPageTokens * (2 * M::kHeadDim + M::kIdxDim + 5);
 // Row t is position pos0 + t of the sequence (pos0 on the device: launches do not depend on it).
+// lm: row t is the map's instead (pt: slot 0's table, slots `pages` entries apart; pairs: the map's row pairs).
 struct Seq {
   const int* pos0 = nullptr;
   const int* pt = nullptr;
+  const LaneMap* lm = nullptr;
+  int pages = 0;
+  int pairs = 0;
+#ifdef __CUDACC__
+  __device__ int pos(int t) const { return lm ? lm->pos[t] : *pos0 + t; }
+  __device__ const int* table(int t) const { return lm ? pt + int64_t(lm->slot[t]) * pages : pt; }
+#endif
 };
 void kv_store(const float* qkv, int ld, int k_at, int v_at, const Part& ik, const float* ikn_w, const float* ikn_b,
               int T, const Seq& q, uint8_t* pool, cudaStream_t s);
@@ -93,6 +132,13 @@ void combine(const Part& y, const int32_t* slot, const float* w, const float* nw
 void gather_q8(const int8_t* q, const float2* ds, const int32_t* map, int n, int K, int8_t* dq, float2* dds,
                cudaStream_t s);
 
-void add_pos(int* pos, int T, cudaStream_t s);
+// ---- the MTP block's input and a step's bookkeeping
+// Rows [T][2 x kHidden]: RMSNorm(embedding of ids[t]) * we | RMSNorm(hid[t]) * wh.
+void mtp_input(const bf16* table, const int32_t* ids, const float* hid, const float* we, const float* wh, int T,
+               const Out& out, cudaStream_t s);
+// The hidden rows of a step into their lanes' slots (to_slot; row t: the slot's row depth[t]) or back. at0: slot 0's.
+void lane_hidden(float* rows, const LaneMap* lm, int T, float* at0, int64_t stride, bool to_slot, cudaStream_t s);
+// ids[row] = the lane's last token (row depth 0), else its draft: drafts[(depth - 1) * kMaxLanes + z].
+void verify_ids(const LaneMap* lm, int lanes, const int32_t* last, const int32_t* drafts, int32_t* ids, cudaStream_t s);
 
 }  // namespace q27::nc

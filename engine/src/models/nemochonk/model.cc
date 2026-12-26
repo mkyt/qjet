@@ -26,7 +26,6 @@ using M = NemoChonk95B;
 constexpr int kD = M::kHidden, kE = M::kExperts, kA = M::kExpertsUsed;
 constexpr int kStepT = 16;   // tokens up to which the delta rule runs step by step
 constexpr int kFewT = 32;    // tokens up to which each expert assignment is a product of its own
-constexpr int kStepLen = 2048;  // granularity of the length a decode step is launched for, at least
 constexpr double kGiB = 1073741824.0;
 }  // namespace
 
@@ -40,8 +39,19 @@ NemoChonkModel::NemoChonkModel(const Options& opt)
   const auto t0 = std::chrono::steady_clock::now();
   configure();
   w_ = std::make_unique<nc::Weights>(opt_.path);
-  layers_.resize(M::kLayers);
-  for (int i = 0; i < M::kLayers; i++) load_layer(i);
+  const std::string mb = "blk." + std::to_string(M::kLayers) + ".";
+  const char* nd = getenv("NEMOCHONK_DRAFTS");
+  drafts_ = std::clamp(nd && *nd ? atoi(nd) : M::kDrafts, 0, M::kDrafts);
+  if (!w_->has(mb + "nextn.eh_proj.weight")) drafts_ = 0;
+  const int blocks = M::kLayers + (drafts_ > 0);
+  layers_.resize(size_t(blocks));
+  for (int i = 0; i < blocks; i++) load_layer(i);
+  if (drafts_ > 0) {
+    mtp_ = &layers_.back();
+    load_mat({mb + "nextn.eh_proj.weight"}, eh_);
+    enorm_ = load_f32(mb + "nextn.enorm.weight", kD), hnorm_ = load_f32(mb + "nextn.hnorm.weight", kD);
+    mtp_norm_ = load_f32(mb + "nextn.shared_head_norm.weight", kD);
+  }
   head_norm_ = load_f32("output_norm.weight", kD);
   const std::vector<float> r = w_->f32("hc_head_read.weight", M::kStreams);
   std::copy(r.begin(), r.end(), head_read_);
@@ -67,6 +77,8 @@ NemoChonkModel::~NemoChonkModel() {
   for (float* p : slot_mem_) cudaFreeHost(p);
   if (mask_host_) cudaFreeHost(mask_host_);
   if (lp_) cudaFreeHost(lp_);
+  for (void* p : {static_cast<void*>(io_), static_cast<void*>(keep_), static_cast<void*>(tok_), static_cast<void*>(draft_)})
+    if (p) cudaFreeHost(p);
   for (void* p : owned_) cudaFree(p);
   if (embed_h_) cudaFreeHost(embed_h_);
   if (ex_host_) cudaFreeHost(ex_host_);
@@ -142,7 +154,8 @@ void NemoChonkModel::load_layer(int i) {
   L.gdp = w_->has(p + "ssm_a.weight");
   L.moe = w_->has(p + "ffn_up_exps.weight");
   L.mlp = !L.moe && w_->has(p + "ffn_up.weight");
-  load_port(p + "hc_attn", L.mixer);
+  const bool mtp = i >= M::kLayers;  // (one stream: no residual ports)
+  if (!mtp) load_port(p + "hc_attn", L.mixer);
   L.norm = load_f32(p + "attn_norm.weight", kD);
   if (L.gdp) {
     L.state = gdps_++;
@@ -162,13 +175,15 @@ void NemoChonkModel::load_layer(int i) {
   }
   load_mat({p + "attn_output.weight"}, L.out);
   if (!L.moe && !L.mlp) return;
-  load_port(p + "hc_ffn", L.ff);
+  if (!mtp) load_port(p + "hc_ffn", L.ff);
   L.ff_norm = load_f32(p + "ffn_norm.weight", kD);
   const std::string x = L.moe ? "_shexp.weight" : ".weight";
   load_mat({p + "ffn_up" + x}, L.up), load_mat({p + "ffn_down" + x}, L.down);
   if (!L.moe) return;
-  const auto r = w_->f32(p + "hc_moe_read.weight", M::kStreams);
-  std::copy(r.begin(), r.end(), L.moe_read);
+  if (!mtp) {
+    const auto r = w_->f32(p + "hc_moe_read.weight", M::kStreams);
+    std::copy(r.begin(), r.end(), L.moe_read);
+  }
   load_mat({p + "ffn_gate_inp.weight"}, L.gate);
   load_mat({p + "ffn_latent_down.weight"}, L.lat_down), load_mat({p + "ffn_latent_up.weight"}, L.lat_up);
   L.bias = load_f32(p + "exp_probs_b.bias", kE);
@@ -248,9 +263,9 @@ void NemoChonkModel::place_experts() {
 
 void NemoChonkModel::alloc_buffers() {
   const size_t T = size_t(chunk_);
-  conv_ = static_cast<float*>(dalloc(state_bytes(), "GDP states")), ssm_ = conv_ + size_t(gdps_) * kConvState;
+  stride_ = int64_t(gdps_) * (nc::kConvState + nc::kSsmState) + int64_t(nc::kLaneRows) * kD;
+  slots_ = static_cast<float*>(dalloc(state_bytes() * size_t(opt_.max_seqs), "GDP states"));
   areas_.resize(size_t(opt_.max_seqs - 1));
-  for (Area& a : areas_) a.state = static_cast<float*>(dalloc(state_bytes(), "parked GDP states"));
   max_slots_ = int(opt_.state_cache_gib * kGiB / double(state_bytes()));
   pages_ = max_tokens_ / kPageTokens;
   // (the pool: one full sequence at least; with other sequences or checkpoints 32K tokens more, and page 0)
@@ -258,17 +273,31 @@ void NemoChonkModel::alloc_buffers() {
   const int pool = std::max(pages_, (opt_.kv_pool_tokens > 0 ? opt_.kv_pool_tokens : max_tokens_ + more) / kPageTokens) + 1;
   pool_.init(pool);
   kv_ = dalloc_t<uint8_t>(size_t(mqas_) * size_t(pool) * nc::kPageBytes, "KV cache");
-  pt_ = dalloc_t<int>(size_t(pages_), "page table"), pos_d_ = dalloc_t<int>(1, "position");
+  const size_t rows = size_t(opt_.max_seqs);
+  pt_ = dalloc_t<int>(rows * size_t(pages_), "page table");
+  Q27_CUDA(cudaMemset(pt_, 0, rows * size_t(pages_) * 4));
   seq_.pages.assign(size_t(pages_), 0);
-  for (Area& a : areas_) a.seq.pages.assign(size_t(pages_), 0);
-  const size_t rows = 1 + areas_.size();
+  for (size_t a = 0; a < areas_.size(); a++) areas_[a].seq.pages.assign(size_t(pages_), 0), areas_[a].seq.slot = int(a) + 1;
+  // Decode steps
+  auto pinned = [](auto*& p, size_t n) { Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&p), n * sizeof(*p), cudaHostAllocDefault)); };
+  pinned(io_, 1), pinned(keep_, kMaxLanes), pinned(tok_, nc::kStepRows), pinned(draft_, size_t(M::kDrafts) * kMaxLanes);
+  io_d_ = dalloc_t<Io>(1, "decode steps"), keep_d_ = dalloc_t<int32_t>(kMaxLanes, "decode steps");
+  tok_d_ = dalloc_t<int32_t>(nc::kStepRows, "decode steps");
+  draft_d_ = dalloc_t<int32_t>(size_t(M::kDrafts) * kMaxLanes, "decode steps");
+  rep_rows_ = max_lanes() * (1 + drafts_);
+  const size_t rr = size_t(gdps_) * size_t(rep_rows_), rs = rr * M::kUpdates;
+  rep_x_ = dalloc_t<float>(rr * M::kGdpIn, "decode steps");
+  rep_k_ = dalloc_t<float>(rs * M::kQ, "decode steps"), rep_v_ = dalloc_t<float>(rs * M::kGv, "decode steps");
+  rep_g_ = dalloc_t<float>(rs * M::kKHeads, "decode steps"), rep_b_ = dalloc_t<float>(rs * M::kKHeads, "decode steps");
+  hid_ = dalloc_t<float>((T + 1) * kD, "MTP");
+  mtp_x_ = dalloc_t<float>(size_t(kMaxLanes) * kD, "MTP"), mtp_r_ = dalloc_t<float>(size_t(kMaxLanes) * kD, "MTP");
+  mtp_h_ = dalloc_t<float>(size_t(kMaxLanes) * kD, "MTP");
   pen_ = dalloc_t<uint32_t>(rows * M::kVocab, "sampling"), bias_ = dalloc_t<BiasList>(rows, "sampling");
   mask_dev_ = dalloc_t<uint32_t>(size_t(kMaskRows) * kMaskWords, "sampling");
   lpv_ = dalloc_t<float>(kMaxTopLogprobs, "sampling"), lpi_ = dalloc_t<int32_t>(kMaxTopLogprobs, "sampling");
-  lp_dev_ = dalloc_t<Logprobs>(1, "sampling");
-  skey_ = dalloc_t<uint64_t>(1, "sampling"), sampled_ = dalloc_t<int32_t>(1, "sampling");
+  lp_dev_ = dalloc_t<Logprobs>(kMaxLanes, "sampling");
   Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&mask_host_), size_t(kMaskRows) * kMaskWords * 4, cudaHostAllocDefault));
-  Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&lp_), sizeof(Logprobs), cudaHostAllocDefault));
+  Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&lp_), kMaxLanes * sizeof(Logprobs), cudaHostAllocDefault));
   Q27_CUDA(cudaMemset(pen_, 0, rows * M::kVocab * 4));
   Q27_CUDA(cudaMemset(bias_, 0, rows * sizeof(BiasList)));
   ids_d_ = dalloc_t<int32_t>(T, "token ids");
@@ -372,12 +401,8 @@ const float* NemoChonkModel::dense(const Part& p) {
 
 // ---------------------------------------------------------------- forward
 
-// The routed experts' branch of a block, from the residual before its mixer -> routed_.
-void NemoChonkModel::routed(const Layer& L, int T) {
-  phase();
-  In x = in(T, kD, needs(L.gate) | needs(L.lat_down));
-  nc::read_norm(h_, T, L.moe_read, L.pre_norm, x.o, s_);
-  ready(x, T);
+// The routed experts' branch of a block, from the normed residual before its mixer -> routed_.
+void NemoChonkModel::routed(const Layer& L, const In& x, int T) {
   const int A = T * kA;
   int32_t* eids = static_cast<int32_t*>(scratch(size_t(A) * 4));
   float* ew = static_cast<float*>(scratch(size_t(A) * 4));
@@ -441,68 +466,152 @@ void NemoChonkModel::routed(const Layer& L, int T) {
   nc::reduce(mul(L.lat_up, z, T), false, o, s_);
 }
 
-Part NemoChonkModel::gdp(const Layer& L, int T) {
+Part NemoChonkModel::gdp(const Layer& L, const View& w) {
+  const int T = w.T;
   In x = in(T, kD, needs(L.in) | needs(L.ab));
   nc::read_norm(h_, T, L.mixer.read, L.norm, x.o, s_);
   ready(x, T);
-  const float* qkvz = dense(mul(L.in, x, T));
-  const Part ab = mul(L.ab, x, T);
-  const int R = M::kUpdates, S = T * R;
+  constexpr int R = M::kUpdates;
+  const int S = T * R;
+  const Part in_p = mul(L.in, x, T), ab = mul(L.ab, x, T);
   auto f = [&](size_t n) { return static_cast<float*>(scratch(n * 4)); };
-  float *q = f(size_t(S) * M::kQ), *k = f(size_t(S) * M::kQ), *v = f(size_t(S) * M::kGv), *g = f(size_t(S) * M::kKHeads),
-        *b = f(size_t(S) * M::kKHeads), *o = f(size_t(S) * M::kGv);
-  float *conv = conv_ + L.state * kConvState, *ssm = ssm_ + L.state * kSsmState;
-  nc::gdp_prep(qkvz, M::kGdpIn, ab, conv, L.conv_w, L.a, L.dt, T, q, k, v, g, b, s_);
-  nc::gdp_conv_state(qkvz, M::kGdpIn, T, conv, conv, s_);
-  if (T <= kStepT) gdn_recurrent<M>(q, k, v, g, b, S, ssm, o, s_);
-  else gdn_chunked<M>(q, k, v, g, b, S, seq_.pos * R, ssm, o, scratch(gdn_chunk_ws_bytes<M>(S)), s_);
+  float *q = f(size_t(S) * M::kQ), *o = f(size_t(S) * M::kGv);
+  float *conv = w.conv + L.state * nc::kConvState, *ssm = w.ssm + L.state * nc::kSsmState;
+  const float* qkvz;
+  if (w.sq.lm) {
+    const int64_t r = int64_t(L.state) * rep_rows_, r3 = r * R;
+    nc::Out raw;
+    raw.x = rep_x_ + r * M::kGdpIn, qkvz = raw.x;
+    nc::reduce(in_p, false, raw, s_);
+    float *k = rep_k_ + r3 * M::kQ, *v = rep_v_ + r3 * M::kGv, *g = rep_g_ + r3 * M::kKHeads, *b = rep_b_ + r3 * M::kKHeads;
+    nc::gdp_prep(qkvz, M::kGdpIn, ab, conv, L.conv_w, L.a, L.dt, T, q, k, v, g, b, s_, w.sq.lm, stride_);
+    nc::gdp_steps(q, k, v, g, b, w.sq.lm, w.lanes, ssm, stride_, o, s_);
+  } else {
+    qkvz = dense(in_p);
+    float *k = f(size_t(S) * M::kQ), *v = f(size_t(S) * M::kGv), *g = f(size_t(S) * M::kKHeads), *b = f(size_t(S) * M::kKHeads);
+    nc::gdp_prep(qkvz, M::kGdpIn, ab, conv, L.conv_w, L.a, L.dt, T, q, k, v, g, b, s_);
+    nc::gdp_conv_state(qkvz, M::kGdpIn, T, conv, conv, s_);
+    if (T <= kStepT) gdn_recurrent<M>(q, k, v, g, b, S, ssm, o, s_);
+    else gdn_chunked<M>(q, k, v, g, b, S, w.pos * R, ssm, o, scratch(gdn_chunk_ws_bytes<M>(S)), s_);
+  }
   In y = in(T, M::kGv, needs(L.out));
   nc::gdp_out(o, qkvz + M::kConvDim, M::kGdpIn, L.o_norm, T, y.o, s_);
   ready(y, T);
   return mul(L.out, y, T);
 }
 
-Part NemoChonkModel::mqa(const Layer& L, int T, int len) {
+// x: the normed residual, with its fp32 rows.
+Part NemoChonkModel::mqa(const Layer& L, const In& x, const View& w, bool kv_only) {
   constexpr int Q = M::kHeads * M::kHeadDim, W = Q + 2 * M::kHeadDim;
-  In x = in(T, kD, needs(L.in) | needs(L.idx_k) | needs(L.idx_w) | kF32);
-  nc::read_norm(h_, T, L.mixer.read, L.norm, x.o, s_);
-  ready(x, T);
+  const int T = w.T, len = w.len;
   const float* qkv = dense(mul(L.in, x, T));
-  const nc::Seq sq{pos_d_, pt_};
   uint8_t* pool = kv_ + int64_t(L.state) * pool_.pages() * nc::kPageBytes;
-  nc::kv_store(qkv, W, Q, Q + M::kHeadDim, mul(L.idx_k, x, T), L.ikn_w, L.ikn_b, T, sq, pool, s_);
+  nc::kv_store(qkv, W, Q, Q + M::kHeadDim, mul(L.idx_k, x, T), L.ikn_w, L.ikn_b, T, w.sq, pool, s_);
+  if (kv_only) return {};
   In iq = in(T, kD, needs(L.idx_q));
   nc::layer_norm(x.o.x, T, L.iqn_w, L.iqn_b, iq.o, s_);
   ready(iq, T);
   int32_t* sel = static_cast<int32_t*>(scratch(size_t(T) * M::kIdxTopK * 4));
   int32_t* nsel = static_cast<int32_t*>(scratch(size_t(T) * 4));
-  nc::select_cells(mul(L.idx_q, iq, T), mul(L.idx_w, x, T), T, len, sq, pool, sel, nsel,
+  nc::select_cells(mul(L.idx_q, iq, T), mul(L.idx_w, x, T), T, len, w.sq, pool, sel, nsel,
                    scratch(nc::select_ws_bytes(T, len)), s_);
   In y = in(T, Q, needs(L.out));
-  nc::attention(qkv, W, T, sel, nsel, sq, pool, y.o, scratch(nc::attention_ws_bytes(T)), s_);
+  nc::attention(qkv, W, T, sel, nsel, w.sq, pool, y.o, scratch(nc::attention_ws_bytes(T)), s_);
   ready(y, T);
   return mul(L.out, y, T);
 }
 
-void NemoChonkModel::forward(int T, int len) {
+Part NemoChonkModel::mlp(const Layer& L, const In& x, int T) {
+  const Part u = mul(L.up, x, T);
+  In mid = in(T, u.N, needs(L.down));
+  nc::reduce(u, true, mid.o, s_);
+  ready(mid, T);
+  return mul(L.down, mid, T);
+}
+
+void NemoChonkModel::forward(const View& v) {
+  const int T = v.T;
   nc::embed(embed_, nullptr, ids_d_, T, h_, s_);
-  for (const Layer& L : layers_) {
-    if (L.moe) routed(L, T);
+  for (int i = 0; i < M::kLayers; i++) {
+    const Layer& L = layers_[size_t(i)];
+    if (L.moe) {
+      phase();
+      In x = in(T, kD, needs(L.gate) | needs(L.lat_down));
+      nc::read_norm(h_, T, L.moe_read, L.pre_norm, x.o, s_);
+      ready(x, T);
+      routed(L, x, T);
+    }
     phase();
-    nc::write_back(h_, T, L.mixer.mix, L.mixer.write, L.gdp ? gdp(L, T) : mqa(L, T, len), Part(), s_);
+    Part y;
+    if (L.gdp) {
+      y = gdp(L, v);
+    } else {
+      In x = in(T, kD, needs(L.in) | needs(L.idx_k) | needs(L.idx_w) | kF32);
+      nc::read_norm(h_, T, L.mixer.read, L.norm, x.o, s_);
+      ready(x, T);
+      y = mqa(L, x, v);
+    }
+    nc::write_back(h_, T, L.mixer.mix, L.mixer.write, y, Part(), s_);
     if (!L.moe && !L.mlp) continue;
     phase();
     In x = in(T, kD, needs(L.up));
     nc::read_norm(h_, T, L.ff.read, L.ff_norm, x.o, s_);
     ready(x, T);
-    const Part u = mul(L.up, x, T);
-    In mid = in(T, u.N, needs(L.down));
-    nc::reduce(u, true, mid.o, s_);
-    ready(mid, T);
     Part r;
     if (L.moe) r.p = routed_, r.rows = T, r.N = kD;
-    nc::write_back(h_, T, L.ff.mix, L.ff.write, mul(L.down, mid, T), r, s_);
+    nc::write_back(h_, T, L.ff.mix, L.ff.write, mlp(L, x, T), r, s_);
   }
+}
+
+// ---------------------------------------------------------------- the MTP block
+
+void NemoChonkModel::mtp_context(const int32_t* ids, const float* hid, const View& v) {
+  const Layer& L = *mtp_;
+  const int T = v.T;
+  phase();
+  In e = in(T, 2 * kD, needs(eh_));
+  nc::mtp_input(embed_, ids, hid, enorm_, hnorm_, T, e.o, s_);
+  ready(e, T);
+  In x = in(T, kD, needs(L.in) | needs(L.idx_k));
+  nc::add_norm(mul(eh_, e, T), {}, {}, L.norm, nullptr, x.o, s_);
+  ready(x, T);
+  mqa(L, x, v, true);
+}
+
+void NemoChonkModel::mtp_forward(const int32_t* ids, const float* hid, const View& v) {
+  const Layer& L = *mtp_;
+  const int T = v.T;
+  auto rows = [&](const float* p) {
+    Part r;
+    r.p = p, r.rows = T, r.N = kD;
+    return r;
+  };
+  phase();
+  In e = in(T, 2 * kD, needs(eh_));
+  nc::mtp_input(embed_, ids, hid, enorm_, hnorm_, T, e.o, s_);
+  ready(e, T);
+  In m = in(T, kD, needs(L.gate) | needs(L.lat_down));
+  nc::add_norm(mul(eh_, e, T), {}, {}, L.pre_norm, mtp_x_, m.o, s_);
+  ready(m, T);
+  routed(L, m, T);
+  phase();
+  In x = in(T, kD, needs(L.in) | needs(L.idx_k) | needs(L.idx_w) | kF32);
+  nc::add_norm(rows(mtp_x_), {}, {}, L.norm, nullptr, x.o, s_);
+  ready(x, T);
+  const Part a = mqa(L, x, v);
+  In f = in(T, kD, needs(L.up));
+  nc::add_norm(rows(mtp_x_), a, {}, L.ff_norm, mtp_r_, f.o, s_);
+  ready(f, T);
+  const Part d = mlp(L, f, T);
+  In y = in(T, kD, needs(lm_head_));
+  nc::Out o = y.o;
+  if (!o.x) o.x = mtp_h_;
+  nc::add_norm(rows(mtp_r_), d, rows(routed_), mtp_norm_, nullptr, o, s_);
+  if (o.x != mtp_h_) Q27_CUDA(cudaMemcpyAsync(mtp_h_, o.x, size_t(T) * kD * 4, cudaMemcpyDeviceToDevice, s_));
+  ready(y, T);
+  nc::Out l;
+  l.x = logits_;
+  nc::reduce(mul(lm_head_, y, T), false, l, s_);
 }
 
 void NemoChonkModel::head(int row0, int T, float* logits) {
@@ -526,34 +635,56 @@ void NemoChonkModel::run_chunk(const int32_t* ids, int n) {
   const int P = seq_.pos;
   Q27_CHECK(P + n <= max_tokens_, "the sequence is full (max_tokens)");
   for (int i = 0; i < n; i++) Q27_CHECK(ids[i] >= 0 && ids[i] < M::kVocab, "token id out of range");
-  ensure_pages(P + n);
-  sync();  // (ids_h_ may still be read)
-  memcpy(ids_h_, ids, size_t(n) * 4);
-  Q27_CUDA(cudaMemcpyAsync(ids_d_, ids_h_, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
-  if (n <= kGraphRows && graphs_on_) {
-    // (the length rounded up in steps of an eighth to a quarter of it: few shapes)
-    int step = kStepLen;
-    while (step * 8 <= P + n) step *= 2;
-    const int len = std::min(max_tokens_, int(round_up(P + n, step)));
-    StepGraph& g = graphs_[{n, len}];
-    if (g.seen++ == 0) {
-      forward(n, len);
-      nc::add_pos(pos_d_, n, s_);
-    } else {
-      if (!g.exec) {
-        cudaGraph_t graph = nullptr;
-        Q27_CUDA(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
-        forward(n, len);
-        nc::add_pos(pos_d_, n, s_);
-        Q27_CUDA(cudaStreamEndCapture(s_, &graph));
-        Q27_CUDA(cudaGraphInstantiate(&g.exec, graph, 0));
-        Q27_CUDA(cudaGraphDestroy(graph));
-      }
-      Q27_CUDA(cudaGraphLaunch(g.exec, s_));
-    }
+  ensure_pages(seq_, P + n);
+  plan_.ready = false;
+  sync();  // (the pinned buffers may still be read)
+  if (n == 1) {  // (a decode step's kernels: each token's result is theirs whatever the step's shape)
+    if (mtp_) flush_pending(seq_);
+    const View v = lane_view({{seq_.slot, P, 1, 0}}, &io_->ver, &io_d_->ver);
+    io_->last[0] = io_->ctx_ids[0] = ids[0], io_->end = P + 1, keep_[0] = 1;
+    // (the pending hidden row's token is this one)
+    View c;
+    const bool ctx = mtp_ && seq_.pend == 1;
+    if (ctx) c = lane_view({{seq_.slot, P - 1, 1, 0}}, &io_->ctx, &io_d_->ctx);
+    Q27_CUDA(cudaMemcpyAsync(io_d_, io_, sizeof(Io), cudaMemcpyHostToDevice, s_));
+    if (ctx) step_graph(kGraphCtx, c, [&] {
+      nc::lane_hidden(hid_, &io_d_->ctx, 1, pend_at(0), stride_, false, s_);
+      mtp_context(io_d_->ctx_ids, hid_, c);
+    });
+    step_graph(kGraphStep, v, [&] {
+      nc::verify_ids(&io_d_->ver, 1, io_d_->last, draft_d_, ids_d_, s_);
+      forward(v);
+      if (mtp_) keep_hidden(v);
+    });
+    commit(v);
+    if (mtp_) seq_.pend = 1;
   } else {
-    forward(n, P + n);
-    nc::add_pos(pos_d_, n, s_);
+    if (mtp_) flush_pending(seq_);
+    sync();
+    memcpy(ids_h_, ids, size_t(n) * 4);
+    io_->pos = P, io_->mpos = P > 0 ? P - 1 : 0, io_->end = P + n;
+    Q27_CUDA(cudaMemcpyAsync(ids_d_, ids_h_, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
+    Q27_CUDA(cudaMemcpyAsync(io_d_, io_, sizeof(Io), cudaMemcpyHostToDevice, s_));
+    View v;
+    v.T = n, v.len = P + n, v.pos = P;
+    v.sq.pos0 = &io_d_->pos, v.sq.pt = pt_ + size_t(seq_.slot) * size_t(pages_);
+    v.conv = slot_at(seq_.slot), v.ssm = v.conv + int64_t(gdps_) * nc::kConvState;
+    forward(v);
+    if (mtp_) {
+      // The MTP block's KV of positions P - 1 .. P + n - 2: their hidden rows and the tokens after them.
+      nc::Out o;
+      o.x = hid_ + kD;
+      nc::read_norm(h_, n, head_read_, head_norm_, o, s_);
+      const int skip = seq_.pend ? 0 : 1;  // (no row pending: the sequence's start)
+      if (!skip) Q27_CUDA(cudaMemcpyAsync(hid_, pend_at(seq_.slot), size_t(kD) * 4, cudaMemcpyDeviceToDevice, s_));
+      if (n > skip) {
+        View c = v;
+        c.T = n - skip, c.sq.pos0 = &io_d_->mpos;
+        mtp_context(ids_d_ + skip, hid_ + skip * kD, c);
+      }
+      Q27_CUDA(cudaMemcpyAsync(pend_at(seq_.slot), hid_ + int64_t(n) * kD, size_t(kD) * 4, cudaMemcpyDeviceToDevice, s_));
+      seq_.pend = 1;
+    }
   }
   seq_.pos += n;
   seq_.ids.insert(seq_.ids.end(), ids, ids + n);
@@ -611,31 +742,21 @@ int32_t NemoChonkModel::forward_sample(const int32_t* ids, int n, const Sampling
   int T = 0;
   for (int i = 0; i < n; i += T) T = chunk_cut(n - i), run_chunk(ids + i, T);
   head(T - 1, 1, logits_);
-  const LaneRows lr = LaneRows::one(1);
-  if (smp.biased) {
-    BiasLanes bl;
-    bl.list[0] = bias_, bl.pos[0] = pos_d_;
-    bias_logits(logits_, M::kVocab, bl, lr, s_);
-  }
-  if (smp.masked) {
+  Seq& q = seq_;
+  const Sampling before = q.smp;
+  q.smp = smp;
+  if (smp.masked)
     Q27_CUDA(cudaMemcpyAsync(mask_dev_, mask_host_, size_t(kMaskWords) * 4, cudaMemcpyHostToDevice, s_));
-    mask_logits(logits_, M::kVocab, mask_dev_, kMaskWords, lr, 1u, s_);
-  }
-  const uint64_t key = sample_key(smp.seed, seq_.pos);
-  Q27_CUDA(cudaMemcpyAsync(skey_, &key, 8, cudaMemcpyHostToDevice, s_));
-  Penalty pen;
-  if (smp.presence != 0.f || smp.frequency != 0.f) pen.counts = pen_, pen.presence = smp.presence, pen.frequency = smp.frequency;
-  LogprobSink lps;
-  if (smp.logprobs >= 0) lps.n = std::min(smp.logprobs, kMaxTopLogprobs), lps.tv = lpv_, lps.ti = lpi_, lps.out = lp_dev_;
-  const int top_k = smp.top_k >= 1 && smp.top_k <= 64 ? smp.top_k : 64;
-  sample(logits_, 1, M::kVocab, smp.temperature, top_k, smp.top_p, skey_, sampled_, s_, smp.min_p, pen, lps);
-  int32_t tok = -1;
-  Q27_CUDA(cudaMemcpyAsync(&tok, sampled_, 4, cudaMemcpyDeviceToHost, s_));
+  sync();
+  io_->ver.end[0] = q.pos, io_->keys[0] = sample_key(smp.seed, q.pos);
+  Q27_CUDA(cudaMemcpyAsync(io_d_, io_, sizeof(Io), cudaMemcpyHostToDevice, s_));
+  sample_rows(logits_, 0, 1, q, 0, io_d_->keys, tok_d_);
+  q.smp = before;
+  Q27_CUDA(cudaMemcpyAsync(tok_, tok_d_, 4, cudaMemcpyDeviceToHost, s_));
   if (smp.logprobs >= 0) Q27_CUDA(cudaMemcpyAsync(lp_, lp_dev_, sizeof(Logprobs), cudaMemcpyDeviceToHost, s_));
   sync();
-  last_lp_ = Logprobs{};
-  if (smp.logprobs >= 0) last_lp_ = *lp_;
-  return tok;
+  last_lp_[0] = smp.logprobs >= 0 ? *lp_ : Logprobs{};
+  return tok_[0];
 }
 
 }  // namespace q27

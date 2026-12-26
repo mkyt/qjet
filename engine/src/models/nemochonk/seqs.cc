@@ -10,28 +10,24 @@
 
 namespace q27 {
 
-void NemoChonkModel::set_pos() {
-  Q27_CUDA(cudaMemcpyAsync(pos_d_, &seq_.pos, 4, cudaMemcpyHostToDevice, s_));
-  sync();
-}
-
 void NemoChonkModel::drop_pages(Seq& s) {
   for (auto& p : s.pages)
     if (p) pool_.unref(p), p = 0;
   s.pos = 0;
   s.ids.clear();
   s.plan.clear();
+  s.pend = 0, s.last = -1;
 }
 
 void NemoChonkModel::reset() {
   sync();
   drop_pages(seq_);
-  Q27_CUDA(cudaMemsetAsync(conv_, 0, state_bytes(), s_));
-  set_pos();
+  plan_.ready = false;
+  Q27_CUDA(cudaMemsetAsync(slot_at(seq_.slot), 0, state_bytes(), s_));
 }
 
-void NemoChonkModel::upload_table(int from_page) {
-  Q27_CUDA(cudaMemcpyAsync(pt_ + from_page, seq_.pages.data() + from_page, size_t(pages_ - from_page) * 4,
+void NemoChonkModel::upload_table(const Seq& s, int from_page) {
+  Q27_CUDA(cudaMemcpyAsync(pt_ + size_t(s.slot) * size_t(pages_) + from_page, s.pages.data() + from_page, size_t(pages_ - from_page) * 4,
                            cudaMemcpyHostToDevice, s_));
   sync();
 }
@@ -44,39 +40,32 @@ int NemoChonkModel::alloc_page() {
   }
 }
 
-void NemoChonkModel::ensure_pages(int end) {
+void NemoChonkModel::ensure_pages(Seq& s, int end) {
   const int last = (end - 1) / kPageTokens;
   int first = pages_;
-  for (int lp = seq_.pos / kPageTokens; lp <= last; lp++) {
-    if (seq_.pages[size_t(lp)]) continue;
+  for (int lp = s.pos / kPageTokens; lp <= last; lp++) {
+    if (s.pages[size_t(lp)]) continue;
     const int p = alloc_page();
     if (p < 0) {
-      if (first < pages_) upload_table(first);
+      if (first < pages_) upload_table(s, first);
       throw KvFull("nemochonk: the KV pool is out of pages");
     }
-    seq_.pages[size_t(lp)] = p, first = std::min(first, lp);
+    s.pages[size_t(lp)] = p, first = std::min(first, lp);
   }
-  if (first < pages_) upload_table(first);
+  if (first < pages_) upload_table(s, first);
 }
 
 // ---------------------------------------------------------------- parking
 
-void NemoChonkModel::park_rows(int a) {
-  swap_bytes(pen_, pen_ + size_t(1 + a) * M::kVocab, size_t(M::kVocab) * 4, s_);
-  swap_bytes(bias_, bias_ + 1 + a, sizeof(BiasList), s_);
-}
+// (A sequence keeps its slot: parking exchanges the host's records only.)
 
 int NemoChonkModel::seq_park() {
   int a = 0;
   while (a < park_slots() && areas_[size_t(a)].used) a++;
   Q27_CHECK(a < park_slots(), "seq_park: no free parking area");
-  sync();
-  Area& A = areas_[size_t(a)];
   seq_.plan.clear();
-  std::swap(A.seq, seq_);
-  A.used = true;
-  park_rows(a);
-  Q27_CUDA(cudaMemcpyAsync(A.state, conv_, state_bytes(), cudaMemcpyDeviceToDevice, s_));
+  std::swap(areas_[size_t(a)].seq, seq_);
+  areas_[size_t(a)].used = true;
   reset();
   return a;
 }
@@ -84,37 +73,28 @@ int NemoChonkModel::seq_park() {
 void NemoChonkModel::seq_unpark(int a) {
   Q27_CHECK(a >= 0 && a < park_slots() && areas_[size_t(a)].used, "seq_unpark: no such parked sequence");
   reset();
-  Area& A = areas_[size_t(a)];
-  std::swap(A.seq, seq_);  // (the area gets the reset sequence: no pages)
-  A.used = false;
-  park_rows(a);
-  Q27_CUDA(cudaMemcpyAsync(conv_, A.state, state_bytes(), cudaMemcpyDeviceToDevice, s_));
-  upload_table();
-  set_pos();
+  std::swap(areas_[size_t(a)].seq, seq_);
+  areas_[size_t(a)].used = false;
 }
 
 void NemoChonkModel::seq_swap(int a) {
   Q27_CHECK(a >= 0 && a < park_slots() && areas_[size_t(a)].used, "seq_swap: no such parked sequence");
-  sync();
-  Area& A = areas_[size_t(a)];
+  plan_.ready = false;
   seq_.plan.clear();
-  std::swap(A.seq, seq_);
-  park_rows(a);
-  swap_bytes(conv_, A.state, state_bytes(), s_);
-  upload_table();
-  set_pos();
+  std::swap(areas_[size_t(a)].seq, seq_);
 }
 
 void NemoChonkModel::seq_drop(int a) {
   Q27_CHECK(a >= 0 && a < park_slots() && areas_[size_t(a)].used, "seq_drop: no such parked sequence");
   sync();
+  plan_.ready = false;
   drop_pages(areas_[size_t(a)].seq);
   areas_[size_t(a)].used = false;
 }
 
 void NemoChonkModel::seq_suspend(int a) {
   Q27_CHECK(a >= 0 && a < park_slots() && areas_[size_t(a)].used, "seq_suspend: no such parked sequence");
-  save_checkpoint(areas_[size_t(a)].seq, areas_[size_t(a)].state);
+  save_checkpoint(areas_[size_t(a)].seq);
   seq_drop(a);
 }
 
@@ -153,7 +133,7 @@ bool NemoChonkModel::evict_checkpoint() {
   return true;
 }
 
-void NemoChonkModel::save_checkpoint(const Seq& s, const float* state) {
+void NemoChonkModel::save_checkpoint(Seq& s) {
   if (max_slots_ <= 0 || s.pos <= 0) return;
   for (Checkpoint& c : ckpts_)
     if (c.pos() == s.pos && std::equal(c.ids.begin(), c.ids.end(), s.ids.begin())) {
@@ -166,13 +146,14 @@ void NemoChonkModel::save_checkpoint(const Seq& s, const float* state) {
     slot = take_slot();
     if (slot < 0) return;
   }
+  if (mtp_) flush_pending(s);  // (one hidden row left: the last position's)
   Checkpoint c;
   c.ids.assign(s.ids.begin(), s.ids.begin() + s.pos);
   c.pages.assign(s.pages.begin(), s.pages.begin() + (s.pos + kPageTokens - 1) / kPageTokens);
   for (int p : c.pages) pool_.ref(p);
   c.slot = slot;
   c.last_use = ++use_clock_;
-  Q27_CUDA(cudaMemcpyAsync(slot_mem_[size_t(slot)], state ? state : conv_, state_bytes(), cudaMemcpyDeviceToHost, s_));
+  Q27_CUDA(cudaMemcpyAsync(slot_mem_[size_t(slot)], slot_at(s.slot), state_bytes(), cudaMemcpyDeviceToHost, s_));
   sync();
   ckpts_.push_back(std::move(c));
   cstats_.saved++;
@@ -196,11 +177,12 @@ int NemoChonkModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, i
     const int P = c.pos();
     c.last_use = ++use_clock_;
     // (everything out of the checkpoint first: the partial page's copy below may evict it)
-    Q27_CUDA(cudaMemcpyAsync(conv_, slot_mem_[size_t(c.slot)], state_bytes(), cudaMemcpyHostToDevice, s_));
+    Q27_CUDA(cudaMemcpyAsync(slot_at(seq_.slot), slot_mem_[size_t(c.slot)], state_bytes(), cudaMemcpyHostToDevice, s_));
     sync();
     for (size_t lp = 0; lp < c.pages.size(); lp++) pool_.ref(c.pages[lp]), seq_.pages[lp] = c.pages[lp];
     seq_.ids = c.ids;
     seq_.pos = P;
+    seq_.pend = mtp_ ? 1 : 0;
     if (P % kPageTokens) {
       const size_t lp = size_t(P / kPageTokens);
       const int src = seq_.pages[lp], dst = alloc_page();
@@ -216,8 +198,7 @@ int NemoChonkModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, i
       pool_.unref(src);
       seq_.pages[lp] = dst;
     }
-    upload_table();
-    set_pos();
+    upload_table(seq_);
     cached = P;
     cstats_.hits++;
     cstats_.cached_tokens += P;
@@ -294,11 +275,12 @@ void NemoChonkModel::device_memory(int64_t* out) const {
 
 void NemoChonkModel::penalty_init(const int32_t* ids, int n) {
   for (int i = 0; i < n; i++) Q27_CHECK(ids[i] >= 0 && ids[i] < M::kVocab, "penalty_init: token id out of range");
-  Q27_CUDA(cudaMemsetAsync(pen_, 0, size_t(M::kVocab) * 4, s_));
+  uint32_t* pen = pen_ + size_t(seq_.slot) * M::kVocab;
+  Q27_CUDA(cudaMemsetAsync(pen, 0, size_t(M::kVocab) * 4, s_));
   for (int i = 0; i < n; i += chunk_) {
     const int c = std::min(chunk_, n - i);
     Q27_CUDA(cudaMemcpyAsync(ids_d_, ids + i, size_t(c) * 4, cudaMemcpyHostToDevice, s_));
-    count_tokens(pen_, ids_d_, c, 1, s_);
+    count_tokens(pen, ids_d_, c, 1, s_);
   }
   sync();
 }
@@ -313,7 +295,7 @@ void NemoChonkModel::bias_set(const int32_t* ids, const float* vals, int n, int 
   std::copy(vals, vals + n, b.vals);
   b.eos[0] = b.eos[1] = M::kEos;
   b.eos_before = std::max(0, eos_before);
-  Q27_CUDA(cudaMemcpyAsync(bias_, &b, sizeof b, cudaMemcpyHostToDevice, s_));
+  Q27_CUDA(cudaMemcpyAsync(bias_ + seq_.slot, &b, sizeof b, cudaMemcpyHostToDevice, s_));
   sync();
 }
 
