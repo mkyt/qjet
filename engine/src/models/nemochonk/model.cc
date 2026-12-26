@@ -613,12 +613,11 @@ void NemoChonkModel::forward_step(const View& v) {
     float *ew = nullptr, *ey = nullptr;
     int routed = -1, published = -1;
     nc::ExpertLink link;
-    // An expert's matrix a row: d 0 or 1
-    auto expert = [&](int d, const In& x, const nc::Out& out, nc::Flow::Deps after) {
-      nc::Product e;
-      e.f = Mx::W4, e.rows = A, e.N = L.ex[d].N, e.K = L.ex[d].K, e.a = x.o.a, e.tab = L.tab[d], e.eids = ids, e.div = d ? 1 : kA;
-      e.skip = skip, e.skip_bytes = skip_bytes, e.relu2 = d == 0, e.out = out;
-      finish_product(e);
+    nc::ExpertWork* work = nullptr;
+    int32_t* nwork = nullptr;
+    auto expert = [&](bool down, const In& x, const nc::Out& out, nc::Flow::Deps after) {
+      nc::Experts e;
+      e.work = work, e.nwork = nwork, e.down = down, e.T = T, e.in = x.o.a, e.out = out;
       return f.add(e, after);
     };
     In mid, lat;
@@ -631,6 +630,10 @@ void NemoChonkModel::forward_step(const View& v) {
       ids = static_cast<int32_t*>(scratch(size_t(A) * 4)), ew = f32(size_t(A));
       nc::Route r;
       r.logits = g, r.bias = L.bias, r.tab = L.tab[0], r.T = T, r.ids = ids, r.w = ew;
+      const size_t blocks = size_t(T + 7) / 8;
+      work = static_cast<nc::ExpertWork*>(scratch(blocks * nc::ExpertWork::kMost * sizeof(nc::ExpertWork)));
+      nwork = static_cast<int32_t*>(scratch(blocks * 4));
+      r.work = work, r.nwork = nwork, r.skip = skip, r.skip_bytes = skip_bytes;
       route = f.add(r, {gate});
       if (tier_) {
         nc::Publish u;
@@ -640,10 +643,10 @@ void NemoChonkModel::forward_step(const View& v) {
     }
     // (last among what can run: they fill the waits of the chain mixer - shared expert)
     auto experts_up = [&] {
-      if (L.moe) mid = in(A, M::kExpertInter, kMi8), routed = expert(0, lat, mid.o, {route, lowered});
+      if (L.moe) mid = in(A, M::kExpertInter, kMi8), routed = expert(false, lat, mid.o, {route, lowered});
     };
     auto second = [&] {
-      if (L.moe) ey = f32(size_t(A) * M::kLatent), routed = expert(1, mid, to(ey), {routed});
+      if (L.moe) ey = f32(size_t(A) * M::kLatent), routed = expert(true, mid, to(ey), {routed});
     };
     float* y = f32(size_t(T) * kD);
     int mixed;

@@ -12,6 +12,7 @@ namespace q27::nc {
 namespace {
 
 // Each task: its work items, blocks of kStepThreads threads (some leave part of them idle); run(b) one of them.
+constexpr int kReadsAhead = 4;  // reads of weights into the L2 cache that a thread has under way
 struct ProductOp {
   GemmArgs a;
   Mx f;
@@ -20,21 +21,28 @@ struct ProductOp {
   __device__ __forceinline__ void run(int b, const W& ready) const {
     const int x = b % nx, y = b / nx % ny, z = b / nx / ny;
     if (f == Mx::W8) mx_gemm_staged<Mx::W8, G>(a, x, y, z, ready);
-    else if (f == Mx::W4) mx_gemm_staged<Mx::W4, 1>(a, x, y, z, ready);  // (the experts: a row each)
     else mx_gemm_staged<Mx::B16, G>(a, x, y, z, ready);
   }
-  // The experts' products do not know their weights before they run.
-  __device__ __forceinline__ bool known() const { return f != Mx::W4; }
-  // Item b's weights, into the L2 cache
-  __device__ __forceinline__ void prefetch(int b) const {
+  // Item b's weights, into the L2 cache: a word of each sector is read (the prefetch instruction is dropped when the
+  // memory is busy, most of the time). A thread has kReadsAhead of them on the way.
+  __device__ __forceinline__ void prefetch(int b, int32_t* never) const {
+    constexpr int kUnroll = 8, kSector = 32;
     const int x = b % nx, z = b / nx / ny, tile = x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
-    const int S = mx_seg(f) / 32, n = min(a.K / 32 - z * S, S);
+    const int S = a.segs * (mx_seg(f) / 32), n = min(a.K / 32 - z * S, S);
     if (tile * 16 >= a.N) return;
-    const uint8_t* w = a.w + tile * mx_tile_bytes(f, a.K);
-    const int bytes = n * mx_step_bytes(f);
-    const uint8_t* q = w + z * S * mx_step_bytes(f);
-    for (int o = lane * 128; o < bytes; o += 32 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(q + o));
-    if (f == Mx::W8 && lane < 2) asm volatile("prefetch.global.L2 [%0];" ::"l"(w + a.K / 32 * mx_step_bytes(f) + z * S / 4 * 64 + lane * 128));
+    const uint8_t* q = a.w + tile * mx_tile_bytes(f, a.K) + z * S * mx_step_bytes(f);
+    const int sectors = n * mx_step_bytes(f) / kSector;
+    uint32_t sum = 0;
+    const uint32_t none = uint32_t(nx >> 31);  // 0: a read's address needs the value read kReadsAhead before it
+    for (int o = lane; o < sectors; o += 32 * kUnroll) {
+      uint32_t v[kUnroll];
+#pragma unroll
+      for (int i = 0; i < kUnroll; i++)
+        v[i] = __ldcg(reinterpret_cast<const uint32_t*>(q + min(o + 32 * i, sectors - 1) * kSector + (i >= kReadsAhead ? v[i - kReadsAhead] & none : 0)));
+#pragma unroll
+      for (int i = 0; i < kUnroll; i++) sum |= v[i];
+    }
+    if (sum == 0x7f3a90c5u) *never = int32_t(sum);  // (else the compiler drops the reads)
   }
 };
 int group_of(int rows) { return rows <= 8 ? 1 : rows <= 16 ? 2 : 4; }
@@ -53,7 +61,164 @@ struct RouteOp {
     // (where the experts are: the products' and the CPU's tasks look the chosen ones up)
     const int64_t at = int64_t(threadIdx.x) * 128;
     if (at < 2 * M::kExperts * 8) asm volatile("prefetch.global.L2 [%0];" ::"l"(reinterpret_cast<const uint8_t*>(r.tab) + at));
-    route_body(whole(r.logits, r.T, M::kExperts), r.bias, r.T, r.ids, r.w, b * 8 + threadIdx.x / 32, ready);
+    __shared__ int32_t s_ids[ExpertWork::kMost];
+    route_body(whole(r.logits, r.T, M::kExperts), r.bias, r.T, r.ids, r.w, b * 8 + threadIdx.x / 32, ready, s_ids);
+    __syncthreads();
+    if (threadIdx.x < 96) list(b, s_ids);
+  }
+  // The block's experts, each once: assignment a's thread lists its expert when no earlier one has it.
+  __device__ __forceinline__ void list(int b, const int32_t* s_ids) const {
+    constexpr int A = M::kExpertsUsed, kM = ExpertWork::kMost;
+    __shared__ uint32_t s_first[3];
+    const int a = threadIdx.x, n = min(8, r.T - b * 8) * A;
+    const bool mine = a < n;
+    const int e = mine ? s_ids[a] : 0;
+    const uint8_t *up = r.tab[e], *down = r.tab[M::kExperts + e];
+    int of[8];
+    bool first = mine;
+#pragma unroll
+    for (int t = 0; t < 8; t++) of[t] = -1;
+#pragma unroll 1
+    for (int t = 0; t * A < n; t++) {
+      int at = -1;
+#pragma unroll
+      for (int j = 0; j < A; j++) at = s_ids[t * A + j] == e ? t * A + j : at;
+      first &= at < 0 | at >= a;
+#pragma unroll
+      for (int k = 0; k < 8; k++) of[k] = k == t ? at : of[k];
+    }
+    first &= !(size_t(up - r.skip) < r.skip_bytes);
+    const uint32_t m = __ballot_sync(0xffffffffu, first);
+    if (a % 32 == 0) s_first[a / 32] = m;
+    sync_first(96);
+    int at = __popc(m & ((1u << a % 32) - 1u));
+#pragma unroll
+    for (int k = 0; k < 2; k++) at += k < a / 32 ? __popc(s_first[k]) : 0;
+    if (first) {
+      ExpertWork& x = r.work[b * kM + at];
+      x.up = up, x.down = down;
+      union {
+        int16_t h[8];
+        uint4 v;
+      } u;
+#pragma unroll
+      for (int t = 0; t < 8; t++) u.h[t] = int16_t(of[t] < 0 ? -1 : b * kM + of[t]);
+      *reinterpret_cast<uint4*>(x.a) = u.v;
+    }
+    if (a == 0) r.nwork[b] = __popc(s_first[0]) + __popc(s_first[1]) + __popc(s_first[2]);
+  }
+};
+// The routed experts (Experts). An item is 128 rows of a first matrix or 16 of a second one, all of K: its sums stay in
+// the block. The columns of the products are the 8 tokens of a route block. Segments and their order: mx_gemm_body's.
+struct ExpertsOp {
+  Experts e;
+  static constexpr int kUp = M::kExpertInter / 128, kDown = M::kLatent / 16;
+  explicit ExpertsOp(const Experts& x) : e(x) {}
+  static int blocks(const Experts& x) {
+    return (x.T <= 8 ? x.T * M::kExpertsUsed : (x.T + 7) / 8 * ExpertWork::kMost) * (x.down ? kDown : kUp);
+  }
+  // Returns false when neither this item nor any after it has work.
+  template <class W>
+  __device__ __forceinline__ bool run(int b, const W& ready) const {
+    ready();
+    const int per = e.down ? kDown : kUp, u = b / per, x = b % per, g = u / ExpertWork::kMost;
+    if (u % ExpertWork::kMost >= __ldcg(e.nwork + g)) return (g + 1) * 8 < e.T;
+    const uint4* rec = reinterpret_cast<const uint4*>(e.work + u);
+    const uint4 p = __ldcg(rec);
+    union {
+      uint4 v;
+      int16_t a[8];
+    } of;
+    of.v = __ldcg(rec + 1);
+    sums(reinterpret_cast<const uint8_t*>(e.down ? uint64_t(p.w) << 32 | p.z : uint64_t(p.y) << 32 | p.x), of.a, g, x);
+    return true;
+  }
+  // Four steps' MMAs, added up in acc: q [4] the weights' words, sw their rows' scales, b the activations, sa their scales.
+  static __device__ __forceinline__ void four(float (&acc)[4], const uint2* q, const uint32_t* sw, const uint32_t (*b)[2], const uint32_t* sa) {
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const uint32_t w[4] = {e2m1_to_i8(q[j].x), e2m1_to_i8(q[j].x >> 4), e2m1_to_i8(q[j].y), e2m1_to_i8(q[j].y >> 4)};
+      int d[4] = {0, 0, 0, 0};
+      mma_i8_16832(d, w, b[j]);
+      const float s0 = e8m0_value((sw[0] >> (8 * j)) & 255u), s1 = e8m0_value((sw[1] >> (8 * j)) & 255u);
+      const float c0 = e8m0_value((sa[0] >> (8 * j)) & 255u), c1 = e8m0_value((sa[1] >> (8 * j)) & 255u);
+      acc[0] = fmaf(float(d[0]), s0 * c0, acc[0]), acc[1] = fmaf(float(d[1]), s0 * c1, acc[1]);
+      acc[2] = fmaf(float(d[2]), s1 * c0, acc[2]), acc[3] = fmaf(float(d[3]), s1 * c1, acc[3]);
+    }
+  }
+  // Four steps of a tile's weights.
+  static __device__ __forceinline__ void load(const uint8_t* w, int K, int st, uint2 (&q)[4], uint32_t (&sw)[2]) {
+    const int lane = threadIdx.x % 32;
+    const uint32_t* ws = reinterpret_cast<const uint32_t*>(w + K / 32 * mx_step_bytes(Mx::W4) + st / 4 * 64) + lane / 4;
+    sw[0] = __ldg(ws), sw[1] = __ldg(ws + 8);
+#pragma unroll
+    for (int j = 0; j < 4; j++) q[j] = __ldg(reinterpret_cast<const uint2*>(w + (st + j) * mx_step_bytes(Mx::W4)) + lane);
+  }
+  // Four steps of the lane's activations: row r (r0's; -1: none), c0 and c1 the rows of its results' columns.
+  static __device__ __forceinline__ void acts(const MxAct& in, int K, int st, int r, int c0, int c1, uint32_t (&b)[4][2], uint32_t (&sa)[2]) {
+    const uint32_t* q = reinterpret_cast<const uint32_t*>(in.i + int64_t(max(r, 0)) * K + st * 32) + threadIdx.x % 4;
+#pragma unroll
+    for (int j = 0; j < 4; j++) b[j][0] = r >= 0 ? q[8 * j] : 0u, b[j][1] = r >= 0 ? q[8 * j + 4] : 0u;
+    sa[0] = c0 >= 0 ? *reinterpret_cast<const uint32_t*>(in.ie + int64_t(c0) * (K / 32) + st) : 0u;
+    sa[1] = c1 >= 0 ? *reinterpret_cast<const uint32_t*>(in.ie + int64_t(c1) * (K / 32) + st) : 0u;
+  }
+  // w: the expert's matrix, of: the assignments of its 8 columns, g: the route block, x: the item. One loop, its body once
+  // in the code: a block that comes from another task reads its instructions from the memory, one line after the other,
+  // and unrolled that takes longer than the weights.
+  __device__ __forceinline__ void sums(const uint8_t* w, const int16_t* of, int g, int x) const {
+    constexpr int kSeg = mx_seg(Mx::W4) / 128;
+    static_assert(M::kExpertInter == 8 * mx_seg(Mx::W4));  // (a second matrix: a warp a segment)
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, r0 = lane / 4, t4 = lane % 4;
+    const int K = e.down ? M::kExpertInter : M::kLatent, n = e.down ? kSeg : K / 128, st0 = e.down ? warp * kSeg * 4 : 0;
+    w += (e.down ? x : x * 8 + warp) * mx_tile_bytes(Mx::W4, K);
+    auto row = [&](int c) { return e.down || of[c] < 0 ? int(of[c]) : g * 8 + c; };
+    const int r = row(r0), c0 = row(2 * t4), c1 = row(2 * t4 + 1);
+    constexpr int kAhead = 3;
+    uint2 q[kAhead][4];
+    uint32_t sw[kAhead][2], b[2][4][2], sa[2][2];
+#pragma unroll
+    for (int i = 0; i < kAhead; i++) load(w, K, st0 + 4 * i, q[i], sw[i]);
+    acts(e.in, K, st0, r, c0, c1, b[0], sa[0]);
+    float tot[4] = {0.f, 0.f, 0.f, 0.f}, acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 1
+    for (int i = 0; i < n; i++) {
+      if (i + 1 < n) acts(e.in, K, st0 + 4 * i + 4, r, c0, c1, b[1], sa[1]);
+      four(acc, q[0], sw[0], b[0], sa[0]);
+      if ((i + 1) % kSeg == 0 || i + 1 == n)
+#pragma unroll
+        for (int k = 0; k < 4; k++) tot[k] += acc[k], acc[k] = 0.f;
+#pragma unroll
+      for (int k = 0; k < kAhead; k++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+          if (k + 1 < kAhead) q[k][j] = q[k + 1][j];
+          if (j < 2 && k + 1 < kAhead) sw[k][j] = sw[k + 1][j];
+          if (k == 0) b[0][j][0] = b[1][j][0], b[0][j][1] = b[1][j][1], sa[0][j / 2] = sa[1][j / 2];
+        }
+      if (i + kAhead < n) load(w, K, st0 + 4 * (i + kAhead), q[kAhead - 1], sw[kAhead - 1]);
+    }
+    auto& s_p = block_memory<float[8][4][32]>();
+    auto& s_v = block_memory<float[8][128]>();
+    if (!e.down) {
+      s_v[2 * t4][warp * 16 + r0] = tot[0], s_v[2 * t4 + 1][warp * 16 + r0] = tot[1];
+      s_v[2 * t4][warp * 16 + r0 + 8] = tot[2], s_v[2 * t4 + 1][warp * 16 + r0 + 8] = tot[3];
+      __syncthreads();
+      // (a warp a column)
+      const int a = of[warp];
+      if (a < 0) return;
+      const float4 v = *reinterpret_cast<const float4*>(&s_v[warp][lane * 4]);
+      emit4(e.out, (int64_t(a) * M::kExpertInter + x * 128) / 4 + lane, make_float4(relu2f(v.x), relu2f(v.y), relu2f(v.z), relu2f(v.w)));
+      return;
+    }
+#pragma unroll
+    for (int k = 0; k < 4; k++) s_p[warp][k][lane] = tot[k];
+    __syncthreads();
+    if (warp >= 4) return;
+    float v = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; k++) v += s_p[k][warp][lane];
+    const int a = of[2 * t4 + warp % 2];
+    if (a >= 0) e.out.x[int64_t(a) * M::kLatent + x * 16 + r0 + 8 * (warp / 2)] = v;
   }
 };
 struct PublishOp {
@@ -85,8 +250,8 @@ struct PrepOp {
       ready();
       return;
     }
-    gdp_prep_body([&](int64_t t, int c) { return g.x[t * M::kGdpIn + c]; }, [&](int t, int h) { return g.alpha[t * g.ld_a + h]; },
-                  [&](int t, int i) { return g.beta[t * g.ld_b + i]; }, g.conv, g.conv_w, g.a, g.dt, g.q, g.k, g.v, g.g, g.b,
+    gdp_prep_body([&](int64_t t, int c) { return __ldcg(g.x + t * M::kGdpIn + c); }, [&](int t, int h) { return __ldcg(g.alpha + t * g.ld_a + h); },
+                  [&](int t, int i) { return __ldcg(g.beta + t * g.ld_b + i); }, g.conv, g.conv_w, g.a, g.dt, g.q, g.k, g.v, g.g, g.b,
                   g.lm, g.stride, b / M::kKHeads, b % M::kKHeads, ready);
   }
 };
@@ -123,7 +288,7 @@ struct GdpOutOp {
   template <class W>
   __device__ __forceinline__ void run(int b, const W& ready) const { gdp_out_body(g.o, g.z, g.ldz, g.w, g.T, g.out, int64_t(b) * kStepThreads + threadIdx.x, ready); }
 };
-enum Kind : uint8_t { kProduct, kPort, kRoute, kPublish, kCombine, kPrep, kSteps, kGdpOut, kKvStore };
+enum Kind : uint8_t { kExperts, kProduct, kPort, kRoute, kPublish, kCombine, kPrep, kSteps, kGdpOut, kKvStore };
 }  // namespace
 
 struct Flow::Args {
@@ -141,7 +306,7 @@ struct Flow::Args {
 };
 
 namespace {
-// ctl: [1] blocks that have started, [3] blocks that wait with an item's weights, [8 ..] blocks on each of the owners'
+// ctl: [1] blocks that have started, [2] scratch, [3] blocks that wait with an item's weights, [4] blocks that read weights into the L2 cache, [8 ..] blocks on each of the owners'
 // multiprocessors; [kHead + 8 i ..] of task i: the items done, taken, prefetched.
 constexpr int kHead = 32;
 static_assert(Flow::kCtl >= kHead + 8 * Flow::kTasks);
@@ -162,7 +327,7 @@ __device__ __forceinline__ int first_owner(int kind) {
 constexpr int kMoverSms = 2, kMovers = kMoverSms * kResident;
 constexpr unsigned kPollNs = 64;
 constexpr int kStaged = 96;          // blocks that may wait with weights in their registers (never all: others run what they wait for)
-constexpr unsigned kAheadNs = 1000;  // a block's pause after the prefetch of an item's weights
+constexpr int kFetchers = 32;        // blocks that may read a later product's weights into the L2 cache at once
 
 // This block's number among the owners, or kOwners and more (kOwners + kMovers and more: no mover). (All blocks are resident at once, kResident on each
 // multiprocessor.)
@@ -270,7 +435,7 @@ __device__ __forceinline__ Next next_item(const A& w, int& from, bool wait) {
         break;
       }
       // Nothing can run: the first product that will
-      const uint32_t later = __ballot_sync(0xffffffffu, open && w.kind[j] == kProduct && reinterpret_cast<const ProductOp*>(w.pool + w.at[j])->known());
+      const uint32_t later = __ballot_sync(0xffffffffu, open && w.kind[j] == kProduct);
       const uint32_t cold = __ballot_sync(0xffffffffu, (later >> lane & 1u) && peek(w.ctl + kHead + 8 * j + 2) < w.items[j]);
       if (later) {
         const int l = __ffs(later) - 1;
@@ -285,7 +450,10 @@ __device__ __forceinline__ Next next_item(const A& w, int& from, bool wait) {
       }
       if (cold) {
         const int l = __ffs(cold) - 1;
-        if (lane == l) x.i = j, x.b = count(w.ctl + kHead + 8 * j + 2), x.what = x.b < w.items[j] ? Next::kPrefetch : Next::kIdle;
+        if (lane == l && peek(w.ctl + 4) < kFetchers) {
+          if (count(w.ctl + 4) < kFetchers) x.i = j, x.b = count(w.ctl + kHead + 8 * j + 2), x.what = x.b < w.items[j] ? Next::kPrefetch : Next::kIdle;
+          if (x.what != Next::kPrefetch) count(w.ctl + 4, -1);
+        }
         x.i = __shfl_sync(0xffffffffu, x.i, l), x.b = __shfl_sync(0xffffffffu, x.b, l), x.what = __shfl_sync(0xffffffffu, x.what, l);
         if (x.what == Next::kPrefetch) break;
       }
@@ -331,8 +499,9 @@ __global__ void __launch_bounds__(kStepThreads, kResident) flow_kernel(const __g
       if (x.what == Next::kIdle) continue;
       if (x.what == Next::kLeave) break;
       if (x.what == Next::kPrefetch) {
-        reinterpret_cast<const ProductOp*>(w.pool + w.at[x.i])->prefetch(x.b);
-        __nanosleep(kAheadNs);
+        reinterpret_cast<const ProductOp*>(w.pool + w.at[x.i])->prefetch(x.b, w.ctl + 2);
+        __syncthreads();
+        if (threadIdx.x == 0) count(w.ctl + 4, -1);
         continue;
       }
       i = x.i, b = x.b, what = x.what;
@@ -358,12 +527,16 @@ __global__ void __launch_bounds__(kStepThreads, kResident) flow_kernel(const __g
           }
           if (me >= kOwners) count(w.ctl + 3, -1);
         }
-        __nv_atomic_thread_fence(__NV_ATOMIC_ACQUIRE, __NV_THREAD_SCOPE_DEVICE);
+        // (The fence empties the multiprocessor's L1 cache, weights and instructions' constants alike: only for the bodies
+        // that read through it.)
+        if (kind <= kProduct || kind == kSteps || kind == kKvStore) __nv_atomic_thread_fence(__NV_ATOMIC_ACQUIRE, __NV_THREAD_SCOPE_DEVICE);
       }
       __syncthreads();
     };
     if (kind == kPrep || kind == kSteps) settle();  // (they read the sequences' states first: the launch before may write them)
+    bool more = true;
     switch (kind) {
+      case kExperts: more = reinterpret_cast<const ExpertsOp*>(p)->run(b, ready); break;
       case kProduct: reinterpret_cast<const ProductOp*>(p)->template run<G>(b, ready); break;
       case kPort: reinterpret_cast<const PortOp*>(p)->run(b, ready); break;
       case kRoute: reinterpret_cast<const RouteOp*>(p)->run(b, ready); break;
@@ -375,7 +548,11 @@ __global__ void __launch_bounds__(kStepThreads, kResident) flow_kernel(const __g
       default: reinterpret_cast<const KvStoreOp*>(p)->run(b, ready);
     }
     __syncthreads();
-    if (threadIdx.x == 0) __nv_atomic_fetch_add(w.ctl + kHead + 8 * i, 1, __NV_ATOMIC_RELEASE, __NV_THREAD_SCOPE_DEVICE);
+    if (threadIdx.x == 0) {
+      int did = 1;
+      if (!more) did += max(0, w.items[i] - __nv_atomic_exchange_n(w.ctl + kHead + 8 * i + 1, w.items[i], __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE));
+      __nv_atomic_fetch_add(w.ctl + kHead + 8 * i, did, __NV_ATOMIC_RELEASE, __NV_THREAD_SCOPE_DEVICE);
+    }
   }
   // No block leaves before all have started: the next one would take its place, and another multiprocessor have fewer.
   if (threadIdx.x == 0)
@@ -385,7 +562,12 @@ __global__ void __launch_bounds__(kStepThreads, kResident) flow_kernel(const __g
 
 }  // namespace
 
-int product_splits(const Product& p) { return (p.K + mx_seg(p.f) - 1) / mx_seg(p.f); }
+// Segments of K are items of their own, or (more items than the blocks can hold at once) one item streams them all.
+int product_splits(const Product& p) {
+  constexpr int kMostItems = 4000;
+  const int n = (p.K + mx_seg(p.f) - 1) / mx_seg(p.f);
+  return row_blocks(p.N) * n > kMostItems ? 1 : n;
+}
 int product_counters(const Product& p) { return p.rows * row_blocks(p.N); }
 
 Flow::Flow() : a_(new Args) { a_->n = a_->used = 0; }
@@ -400,7 +582,7 @@ int Flow::put(int kind, const W& w, int items, Deps after) {
   Q27_CHECK(a.n < kTasks && a.used + sizeof(W) <= size_t(Args::kPool) && items > 0 && after.size() <= size_t(kDeps), "flow: too many tasks");
   memcpy(a.pool + a.used, &w, sizeof w);
   a.at[a.n] = uint16_t(a.used), a.used += int(round_up(sizeof w, 8));
-  a.kind[a.n] = uint8_t(kind), a.items[a.n] = items, a.own[a.n] = kind != kProduct && items <= kWide;
+  a.kind[a.n] = uint8_t(kind), a.items[a.n] = items, a.own[a.n] = kind > kProduct && items <= kWide;
   int d = 0;
   for (int j : after)
     if (j >= 0) a.dep[a.n][d++] = int8_t(j);
@@ -409,21 +591,22 @@ int Flow::put(int kind, const W& w, int items, Deps after) {
 }
 
 int Flow::add(const Product& q, Deps after) {
-  Q27_CHECK(q.N % 16 == 0 && q.K % 128 == 0 && q.rows > 0 && (q.eids || q.f != Mx::W4), "flow: a product");
+  Q27_CHECK(q.N % 16 == 0 && q.K % 128 == 0 && q.rows > 0 && q.f != Mx::W4, "flow: a product");
   ProductOp o = {};
   GemmArgs& g = o.a;
-  const int G = q.eids ? 1 : group_of(q.rows);
-  Q27_CHECK(q.eids || empty() || G == group_ || group_ == 1, "flow: the products' rows differ");
+  const int G = group_of(q.rows);
+  Q27_CHECK(empty() || G == group_ || group_ == 1, "flow: the products' rows differ");
   group_ = std::max(group_, G);
-  g.rows = q.rows, g.N = q.N, g.K = q.K, g.segs = 1, g.div = q.div, g.w = q.w, g.tab = q.tab, g.eids = q.eids;
+  g.rows = q.rows, g.N = q.N, g.K = q.K, g.div = 1, g.w = q.w;
   set_act(g, q.f, q.a);
-  g.skip = q.skip, g.skip_bytes = q.skip_bytes, g.part = q.part;
-  g.counters = q.counters, g.relu2 = q.relu2, g.splits = product_splits(q), g.x = q.out.x, g.o = q.out.a;
-  o.f = q.f, o.nx = row_blocks(q.N), o.ny = q.eids ? q.rows : (q.rows + 8 * G - 1) / (8 * G);
+  g.part = q.part;
+  g.counters = q.counters, g.relu2 = q.relu2, g.splits = product_splits(q), g.segs = g.splits > 1 ? 1 : (q.K + mx_seg(q.f) - 1) / mx_seg(q.f), g.x = q.out.x, g.o = q.out.a;
+  o.f = q.f, o.nx = row_blocks(q.N), o.ny = (q.rows + 8 * G - 1) / (8 * G);
   return put(kProduct, o, o.nx * o.ny * product_splits(q), after);
 }
 int Flow::add(const PortWork& w, Deps after) { return put(kPort, PortOp(w), PortOp::blocks(w), after); }
 int Flow::add(const Route& w, Deps after) { return put(kRoute, RouteOp(w), RouteOp::blocks(w), after); }
+int Flow::add(const Experts& w, Deps after) { return put(kExperts, ExpertsOp(w), ExpertsOp::blocks(w), after); }
 int Flow::add(const Publish& w, Deps after) { return put(kPublish, PublishOp(w), PublishOp::blocks(w), after); }
 int Flow::add(const Combine& w, Deps after) { return put(kCombine, CombineOp(w), CombineOp::blocks(w), after); }
 int Flow::add(const GdpPrep& w, Deps after) { return put(kPrep, PrepOp(w), PrepOp::blocks(w), after); }

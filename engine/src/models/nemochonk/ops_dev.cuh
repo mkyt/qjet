@@ -19,6 +19,18 @@ __device__ __forceinline__ float warp_sum(float v) {
   for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
   return v;
 }
+// Shared memory for the larger arrays of a body, one at a time: a launch that holds several bodies would add theirs up,
+// and fewer of its blocks fit a multiprocessor.
+constexpr int kBlockBytes = 24 * 1024;
+__device__ __forceinline__ uint8_t* block_bytes() {
+  __shared__ alignas(16) uint8_t m[kBlockBytes];
+  return m;
+}
+template <class A>
+__device__ __forceinline__ A& block_memory() {
+  static_assert(sizeof(A) <= kBlockBytes && alignof(A) <= 16);
+  return *reinterpret_cast<A*>(block_bytes());
+}
 __device__ __forceinline__ float sigmoidf(float x) { return 1.f / (1.f + expf(-x)); }
 __device__ __forceinline__ float siluf(float x) { return x * sigmoidf(x); }
 __device__ __forceinline__ float softplusf(float x) { return x > 20.f ? x : log1pf(expf(x)); }
@@ -29,7 +41,7 @@ __device__ __forceinline__ float at(const Part& p, int64_t t, int n) {
   for (int j = 0; j < p.splits; j += 6) {  // (six loads at once)
     float x[6];
 #pragma unroll
-    for (int k = 0; k < 6; k++) x[k] = j + k < p.splits ? p.p[(j + k) * stride + i] : 0.f;
+    for (int k = 0; k < 6; k++) x[k] = j + k < p.splits ? __ldcg(p.p + (j + k) * stride + i) : 0.f;
 #pragma unroll
     for (int k = 0; k < 6; k++) v += x[k];
   }
@@ -53,9 +65,9 @@ __device__ __forceinline__ void emit32(const Out& o, int64_t t, int K, int b, co
 // Four values of a product: number g of row t.
 __device__ __forceinline__ float4 load4(const Part& p, int64_t t, int g) {
   const float4* q = reinterpret_cast<const float4*>(p.p) + t * (p.N / 4) + g;
-  float4 v = *q;
+  float4 v = __ldcg(q);
   for (int k = 1; k < p.splits; k++) {
-    const float4 x = q[k * (int64_t(p.rows) * p.N / 4)];
+    const float4 x = __ldcg(q + k * (int64_t(p.rows) * p.N / 4));
     v.x += x.x, v.y += x.y, v.z += x.z, v.w += x.w;
   }
   return v;
@@ -96,6 +108,7 @@ __device__ __forceinline__ float block_sum8(float v) {  // (a block of eight war
   return v;
 }
 
+// What the launch itself wrote is read with __ldcg: a flow does not empty the L1 caches between its tasks.
 // A body calls ready() between the loads of its constants and states and the first use of its inputs: in a flow (step.cu)
 // it waits there for the inputs, and what comes from the memory is on the way by then.
 struct Now {
@@ -162,7 +175,7 @@ struct PortOp {
     if (reads > 0) load_row(n[0], norm[0]);
     if (reads > 1) load_row(n[1], norm[1]);
     // (in the shared memory: for the registers they are too many)
-    __shared__ float4 s_ln[2][kFours][kStepThreads];
+    auto& s_ln = block_memory<float4[2][kFours][kStepThreads]>();
     if (ln_w)
 #pragma unroll
       for (int r = 0; r < kFours; r++) {
@@ -175,7 +188,7 @@ struct PortOp {
 #pragma unroll
     for (int r = 0; r < kFours; r++)
 #pragma unroll
-      for (int s = 0; s < kS; s++) x[r][s] = h4[s * (kD / 4) + r * kStepThreads];
+      for (int s = 0; s < kS; s++) x[r][s] = __ldcg(h4 + s * (kD / 4) + r * kStepThreads);
     if (write) {
 #pragma unroll
       for (int r = 0; r < kFours; r++) v[r] = load4(y0, t, r * kStepThreads + threadIdx.x);
@@ -251,8 +264,8 @@ __device__ __forceinline__ void gdp_out_body(const float* o, const float* z, int
   const float4 n = reinterpret_cast<const float4*>(w)[d];
   ready();
   if (t >= T) return;
-  const float4 a = reinterpret_cast<const float4*>(o)[(t * M::kUpdates + M::kUpdates - 1) * (H * L) + d];
-  const float4 g = *reinterpret_cast<const float4*>(z + t * ldz + d * 4);
+  const float4 a = __ldcg(reinterpret_cast<const float4*>(o) + (t * M::kUpdates + M::kUpdates - 1) * (H * L) + d);
+  const float4 g = __ldcg(reinterpret_cast<const float4*>(z + t * ldz + d * 4));
   float4 v = make_float4(a.x * siluf(g.x), a.y * siluf(g.y), a.z * siluf(g.z), a.w * siluf(g.w));
   float s = sq4(v);
   for (int k = L / 2; k > 0; k >>= 1) s += __shfl_xor_sync(0xffffffffu, s, k);
@@ -263,7 +276,7 @@ __device__ __forceinline__ void gdp_out_body(const float* o, const float* z, int
 
 // A warp a token.
 template <class W = Now>
-__device__ __forceinline__ void route_body(const Part& logits, const float* bias, int T, int32_t* ids, float* w, int t, const W& ready = W()) {
+__device__ __forceinline__ void route_body(const Part& logits, const float* bias, int T, int32_t* ids, float* w, int t, const W& ready = W(), int32_t* s_ids = nullptr) {
   constexpr int J = M::kExperts / 32, K = M::kExpertsUsed;
   const int lane = threadIdx.x % 32;
   float4 bs[J / 4];
@@ -289,7 +302,7 @@ __device__ __forceinline__ void route_body(const Part& logits, const float* bias
   };
   constexpr int kMost = K * J;  // candidates (more only if many are equal), and a place for what is none
   __shared__ alignas(16) float s_best[kStepThreads / 32][32];
-  __shared__ Candidate s_c[kStepThreads / 32][kMost + 1];
+  auto& s_c = block_memory<Candidate[kStepThreads / 32][kMost + 1]>();
   __shared__ float s_s[kStepThreads / 32][K];
   const int warp = threadIdx.x / 32;
   float top = v[0];
@@ -325,6 +338,7 @@ __device__ __forceinline__ void route_body(const Part& logits, const float* bias
       rank += int(y.x > x.x | (y.x == x.x & __float_as_int(y.z) < e));
     }
     if (rank < K) ids[t * K + rank] = e, s_s[warp][rank] = x.y;
+    if (rank < K && s_ids) s_ids[warp * K + rank] = e;
   }
   __syncwarp();
   if (lane < K) {
@@ -338,11 +352,11 @@ __device__ __forceinline__ void route_body(const Part& logits, const float* bias
 // One block: a row's activations are 48 words of 16 bytes and 6 of scales.
 __device__ __forceinline__ void publish_body(const int32_t* ids, const MxAct& lat, int T, const ExpertLink& k) {
   constexpr int A = M::kExpertsUsed, W = M::kLatent / 16;
-  for (int i = threadIdx.x; i < T * A; i += kStepThreads) k.mail->ids[i] = ids[i];
+  for (int i = threadIdx.x; i < T * A; i += kStepThreads) k.mail->ids[i] = __ldcg(ids + i);
   for (int i = threadIdx.x; i < T * W; i += kStepThreads)
-    reinterpret_cast<uint4*>(k.mail->q)[i] = reinterpret_cast<const uint4*>(lat.i)[i];
+    reinterpret_cast<uint4*>(k.mail->q)[i] = __ldcg(reinterpret_cast<const uint4*>(lat.i) + i);
   for (int i = threadIdx.x; i < T * (M::kLatent / 128); i += kStepThreads)
-    reinterpret_cast<uint32_t*>(k.mail->e)[i] = reinterpret_cast<const uint32_t*>(lat.ie)[i];
+    reinterpret_cast<uint32_t*>(k.mail->e)[i] = __ldcg(reinterpret_cast<const uint32_t*>(lat.ie) + i);
   __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0) *const_cast<volatile uint32_t*>(&k.mail->tick) = ++*k.tick;
@@ -360,7 +374,7 @@ __device__ __forceinline__ void combine_body(const Part& y, const int32_t* slot,
   ready();
   if (i < A) {
     const int64_t a = t * A + i;
-    cpu[i] = k.reply && size_t(k.tab[ids[a]] - k.host) < k.host_bytes;
+    cpu[i] = k.reply && size_t(k.tab[__ldcg(ids + a)] - k.host) < k.host_bytes;
     from[i] = reinterpret_cast<const float4*>(cpu[i] ? k.reply->y[a] : y.p + int64_t(slot ? slot[a] : a) * y.N);
   }
   __syncthreads();
@@ -381,7 +395,7 @@ __device__ __forceinline__ void combine_body(const Part& y, const int32_t* slot,
   if (i < G) {
     float4 x[A];
 #pragma unroll
-    for (int j = 0; j < A; j++) x[j] = from[j][i];
+    for (int j = 0; j < A; j++) x[j] = __ldcg(from[j] + i);
     if (y.splits > 1)
       for (int j = 0; j < A; j++)
         for (int c = 1; c < y.splits && !cpu[j]; c++) {
@@ -389,7 +403,7 @@ __device__ __forceinline__ void combine_body(const Part& y, const int32_t* slot,
           x[j].x += p.x, x[j].y += p.y, x[j].z += p.z, x[j].w += p.w;
         }
 #pragma unroll
-    for (int j = 0; j < A; j++) PortOp::axpy(v, w[t * A + j], x[j]);
+    for (int j = 0; j < A; j++) PortOp::axpy(v, __ldcg(w + t * A + j), x[j]);
   }
   const float s = rsqrtf(block_sum8(sq4(v)) / M::kLatent + M::kEps);
   if (i >= G) return;

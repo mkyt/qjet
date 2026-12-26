@@ -18,18 +18,18 @@ struct Product {
   int rows = 0, N = 0, K = 0;
   MxAct a;
   const uint8_t* w = nullptr;
-  // An expert a row instead (mx_experts_each)
-  const uint8_t* const* tab = nullptr;
-  const int32_t* eids = nullptr;
-  int div = 1;
-  const uint8_t* skip = nullptr;
-  size_t skip_bytes = 0;
   float* part = nullptr;        // [product_splits][rows][N] (scratch)
   int32_t* counters = nullptr;  // [product_counters], 0 (and 0 again afterwards)
   bool relu2 = false;
   Out out;
 };
 
+// The experts of up to 8 tokens (a block of Route's) that are not the CPU's, each once.
+struct ExpertWork {
+  static constexpr int kMost = 8 * M::kExpertsUsed;
+  const uint8_t *up, *down;
+  int16_t a[8];  // of each token: its assignment (10 t + j) of the expert, or -1
+};
 struct Route {
   const float* logits = nullptr;  // [T][kExperts]
   const float* bias = nullptr;
@@ -37,6 +37,19 @@ struct Route {
   int T = 0;
   int32_t* ids = nullptr;
   float* w = nullptr;
+  ExpertWork* work = nullptr;  // [blocks][ExpertWork::kMost], and their numbers [blocks]
+  int32_t* nwork = nullptr;
+  const uint8_t* skip = nullptr;  // (the CPU's experts)
+  size_t skip_bytes = 0;
+};
+// The routed experts' first matrices and activation function (down: the second ones) for all tokens that chose them.
+struct Experts {
+  const ExpertWork* work = nullptr;
+  const int32_t* nwork = nullptr;
+  bool down = false;
+  int T = 0;
+  MxAct in;   // [T][kLatent], down: [T x kExpertsUsed][kExpertInter]
+  Out out;    // [T x kExpertsUsed][kExpertInter], down: fp32 [T x kExpertsUsed][kLatent]
 };
 struct Publish {
   const int32_t* ids = nullptr;
@@ -102,6 +115,7 @@ class Flow {
   int add(const Product& p, Deps after);
   int add(const PortWork& w, Deps after);
   int add(const Route& r, Deps after);
+  int add(const Experts& e, Deps after);
   int add(const Publish& u, Deps after);
   int add(const Combine& c, Deps after);
   int add(const GdpPrep& g, Deps after);

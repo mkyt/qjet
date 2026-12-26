@@ -189,113 +189,93 @@ __device__ __forceinline__ void mx_gemm_body(const GemmArgs& p, int bx, int by, 
   if (p.counters) mx_finish(p, bx, by, first, count);
 }
 
-// The CTA of a product with one segment a split (the bits of mx_gemm_body) that has its weights in registers before it
-// calls ready(): every thread does, it waits for the activations. (W4: the experts are among what it waits for.)
+// The CTA of a product (the bits of mx_gemm_body) that has its first segment's weights in registers before it calls
+// ready(): every thread does, it waits for the activations. Each further segment's are on the way while the one before
+// is added up: a block that streams p.segs segments has them in flight all the time.
 constexpr int kLoadBytes = 128;  // weights a lane asks for at once: more only queue at the memory, before the loads of
                                 // the short tasks that others wait for
 template <Mx F, int G, class W>
 __device__ __forceinline__ void mx_gemm_staged(const GemmArgs& p, int bx, int by, int bz, const W& ready) {
+  static_assert(F != Mx::W4);
   constexpr int S = mx_seg(F) / 32, Q = S / 4, L = int(mx_step_bytes(F) / 32), R = L / 4, B = L >= kLoadBytes ? 1 : kLoadBytes / L;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, r0 = lane / 4, t4 = lane % 4;
   const int tile = bx * kWarps + warp;
   const bool mine = tile * 16 < p.N;
-  const int steps = p.K / 32, st0 = bz * S, n = min(steps - st0, S);
-  const int first = p.eids ? by : by * 8 * G, count = p.eids ? 1 : min(8 * G, p.rows - first);
-  const uint8_t* w = p.w;
-  if constexpr (F == Mx::W4) {
-    ready();
-    if (!mine) return;
-    w = p.tab[p.eids[first]];
-    if (size_t(w - p.skip) < p.skip_bytes) return;
-  }
-  // (past the end of K: any weights, their activations are zeros)
-  uint32_t a[S][R], sw[Q][2];
+  const int steps = p.K / 32, st0 = bz * p.segs * S, st1 = min(steps, st0 + p.segs * S);
+  const int first = by * 8 * G, count = min(8 * G, p.rows - first);
+  const uint8_t* w = p.w + tile * mx_tile_bytes(F, p.K);
+  uint32_t a[S][R], sw[Q];
   const uint32_t none = uint32_t(p.rows >> 31);
-  if (mine) {
-    w += tile * mx_tile_bytes(F, p.K);
-    if constexpr (F != Mx::B16) {
-      const uint32_t* ws = reinterpret_cast<const uint32_t*>(w + steps * mx_step_bytes(F) + st0 / 4 * 64) + r0;
+  // Four steps of weights (past the end of K: any, their activations are zeros)
+  auto weights = [&](int i, int st) {
+    if constexpr (F == Mx::W8)
+      sw[i] = __ldg(reinterpret_cast<const uint32_t*>(w + steps * mx_step_bytes(F) + min(st, steps - 4) / 4 * 64) + r0 + (t4 == 1 ? 8 : 0));
 #pragma unroll
-      for (int i = 0; i < Q; i++) {
-        sw[i][0] = __ldg(ws + min(i, (n - 1) / 4) * 16 + (F == Mx::W8 && t4 == 1 ? 8 : 0));
-        if constexpr (F == Mx::W4) sw[i][1] = __ldg(ws + min(i, (n - 1) / 4) * 16 + 8);
-      }
-    }
-#pragma unroll
-    for (int j = 0; j < S; j++) {
-      const uint8_t* src = w + (st0 + min(j, n - 1)) * mx_step_bytes(F) + lane * L;
+    for (int j = 4 * i; j < 4 * i + 4; j++) {
+      const uint8_t* src = w + min(st + j - 4 * i, steps - 1) * mx_step_bytes(F) + lane * L;
       if (j >= B) src += a[j - B][R - 1] & none;  // (0: the load waits for the one B steps before)
-      if constexpr (F == Mx::W4) {
-        const uint2 v = __ldg(reinterpret_cast<const uint2*>(src));
-        a[j][0] = v.x, a[j][1] = v.y;
-      } else {
 #pragma unroll
-        for (int k = 0; k < R; k += 4) {
-          const uint4 v = __ldg(reinterpret_cast<const uint4*>(src) + k / 4);
-          a[j][k] = v.x, a[j][k + 1] = v.y, a[j][k + 2] = v.z, a[j][k + 3] = v.w;
-        }
+      for (int k = 0; k < R; k += 4) {
+        const uint4 v = __ldg(reinterpret_cast<const uint4*>(src) + k / 4);
+        a[j][k] = v.x, a[j][k + 1] = v.y, a[j][k + 2] = v.z, a[j][k + 3] = v.w;
       }
     }
-  }
-  if constexpr (F != Mx::W4) {
-    ready();
-    if (!mine) return;
-  }
-  float acc[G][4];
+  };
+  if (mine)
+#pragma unroll
+    for (int i = 0; i < Q; i++) weights(i, st0 + 4 * i);
+  ready();
+  if (!mine) return;
+  float tot[G][4], acc[G][4];
 #pragma unroll
   for (int g = 0; g < G; g++)
 #pragma unroll
-    for (int i = 0; i < 4; i++) acc[g][i] = 0.f;
-  // Activations: b [step][group][]; their scales: W8 a word a group (row r0's), W4 two (rows 2 t4 and + 1)
+    for (int i = 0; i < 4; i++) tot[g][i] = 0.f;
+  // Activations: b [step][group][]; their scales: a word a group (row r0's)
   constexpr int X = F == Mx::B16 ? 4 : 2, C = F == Mx::B16 ? 2 : 1;  // (words a step, bytes a value)
-  uint32_t b[S][G][X], sa[Q][G][2];
-  auto load = [&](int i) {
+  uint32_t b[S][G][X], sa[Q][G];
+  auto load = [&](int i, int st) {
 #pragma unroll
     for (int g = 0; g < G; g++) {
-      const bool ok = g * 8 + r0 < count && 4 * i < n;
-      const int64_t r = (first + g * 8 + r0) / p.div;
-      const uint32_t* q = reinterpret_cast<const uint32_t*>(p.q + (r * p.K + (st0 + 4 * i) * 32 + (F == Mx::B16 ? 2 : 4) * t4) * C);
+      const bool ok = g * 8 + r0 < count && st < st1;
+      const int64_t r = first + g * 8 + r0;
+      const uint32_t* q = reinterpret_cast<const uint32_t*>(p.q + (r * p.K + st * 32 + (F == Mx::B16 ? 2 : 4) * t4) * C);
 #pragma unroll
       for (int j = 0; j < 4; j++)
 #pragma unroll
         for (int k = 0; k < X; k++) b[4 * i + j][g][k] = ok ? q[8 * C * j + 4 * k] : 0u;
-      if constexpr (F == Mx::W8) {
-        sa[i][g][0] = ok ? *reinterpret_cast<const uint32_t*>(p.e + r * steps + st0 + 4 * i) : 0u;
-      } else if constexpr (F == Mx::W4) {
-#pragma unroll
-        for (int k = 0; k < 2; k++) {
-          const int c = g * 8 + 2 * t4 + k;
-          sa[i][g][k] = c < count && 4 * i < n ? *reinterpret_cast<const uint32_t*>(p.e + int64_t((first + c) / p.div) * steps + st0 + 4 * i) : 0u;
-        }
-      }
+      if constexpr (F == Mx::W8) sa[i][g] = ok ? *reinterpret_cast<const uint32_t*>(p.e + r * steps + st) : 0u;
     }
   };
+  for (int st = st0; st < st1; st += S) {
 #pragma unroll
-  for (int i = 0; i < Q; i++) {
-    if constexpr (G > 1) load(i);
-    else if (i % 2 == 0) load(i), load(i + 1);  // (half at a time: what the registers hold)
+    for (int g = 0; g < G; g++)
 #pragma unroll
-    for (int j = 0; j < 4; j++) {
-      const uint32_t* v = a[4 * i + j];
+      for (int i = 0; i < 4; i++) acc[g][i] = 0.f;
 #pragma unroll
-      for (int g = 0; g < G; g++) {
-        const uint32_t* x = b[4 * i + j][g];
-        if constexpr (F == Mx::W8) {
-          mma_mx8(acc[g], v, x, (sw[i][0] >> (8 * j)) & 255u, (sa[i][g][0] >> (8 * j)) & 255u);
-        } else if constexpr (F == Mx::B16) {
-          mma_bf16_16816(acc[g], v, x);
-          mma_bf16_16816(acc[g], v + 4, x + 2);
-        } else {
-          const uint32_t u[4] = {e2m1_to_i8(v[0]), e2m1_to_i8(v[0] >> 4), e2m1_to_i8(v[1]), e2m1_to_i8(v[1] >> 4)};
-          int d[4] = {0, 0, 0, 0};
-          mma_i8_16832(d, u, x);
-          const float s0 = e8m0_value((sw[i][0] >> (8 * j)) & 255u), s1 = e8m0_value((sw[i][1] >> (8 * j)) & 255u);
-          const float c0 = e8m0_value((sa[i][g][0] >> (8 * j)) & 255u), c1 = e8m0_value((sa[i][g][1] >> (8 * j)) & 255u);
-          acc[g][0] = fmaf(float(d[0]), s0 * c0, acc[g][0]), acc[g][1] = fmaf(float(d[1]), s0 * c1, acc[g][1]);
-          acc[g][2] = fmaf(float(d[2]), s1 * c0, acc[g][2]), acc[g][3] = fmaf(float(d[3]), s1 * c1, acc[g][3]);
+    for (int i = 0; i < Q; i++) {
+      if constexpr (G > 1) load(i, st + 4 * i);
+      else if (i % 2 == 0) load(i, st + 4 * i), load(i + 1, st + 4 * i + 4);  // (half at a time: what the registers hold)
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const uint32_t* v = a[4 * i + j];
+#pragma unroll
+        for (int g = 0; g < G; g++) {
+          const uint32_t* x = b[4 * i + j][g];
+          if constexpr (F == Mx::W8) {
+            mma_mx8(acc[g], v, x, (sw[i] >> (8 * j)) & 255u, (sa[i][g] >> (8 * j)) & 255u);
+          } else {
+            mma_bf16_16816(acc[g], v, x);
+            mma_bf16_16816(acc[g], v + 4, x + 2);
+          }
         }
       }
+      if (st + S < st1) weights(i, st + S + 4 * i);
     }
+#pragma unroll
+    for (int g = 0; g < G; g++)
+#pragma unroll
+      for (int i = 0; i < 4; i++) tot[g][i] += acc[g][i];
   }
   float* out = p.part + int64_t(bz) * p.rows * p.N;
 #pragma unroll
@@ -305,7 +285,7 @@ __device__ __forceinline__ void mx_gemm_staged(const GemmArgs& p, int bx, int by
       const int r = g * 8 + 2 * t4 + i;
       if (r >= count) continue;
       float* o = out + int64_t(first + r) * p.N + tile * 16 + r0;
-      o[0] = 0.f + acc[g][i], o[8] = 0.f + acc[g][2 + i];
+      o[0] = tot[g][i], o[8] = tot[g][2 + i];
     }
   mx_finish(p, bx, by, first, count);
 }
