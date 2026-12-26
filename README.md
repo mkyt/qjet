@@ -16,15 +16,18 @@ these models, chosen with one setting, `WEIGHTS`:
 | Qwen3.8-27B, GGUF | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` (or another quantization) | 22.7 GB | 262,144 tokens, KV cache for 521,600 | 341 / 559 / 224 | 3,184 (47.7 s) |
 | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | 37.9 GB | 262,144 tokens with 4 requests at once; **1,048,576** with the KV cache in host RAM | 602 / 713 / 435 | 13,835 (11.0 s) |
 | [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), NVFP4 | `glimmer` | 19.3 GB | **1,048,576** tokens in VRAM, KV cache for 1,491,520 | 321 / 548 / 244 | 8,047 (17.6 s; 141K tokens of its tokenizer) |
+| [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), MXFP4 (on `main`, not in a release yet) | `nemochonk` | 63 GB | 131,072 tokens (up to 1,048,576 with fewer experts in VRAM); half of its experts in host RAM | 238 / 242 / 217 (reasoning) | 2,213 (31.1 s for 69K tokens) |
 
 Measured on 2026-12-23 on v0.14.0, each model's defaults, through the server (decode: the median of 3 runs;
-[benchmarks](docs/benchmarks.md#v0140-all-models)).
+[benchmarks](docs/benchmarks.md#v0140-all-models)); NemoChonk Nano on 2026-12-27
+([benchmarks](docs/benchmarks.md#nemochonk-nano-95b-a7b)).
 
 All of them serve up to eight requests at once (four by default for Qwen4-35B-A3B), speculative decoding (each model's
 draft is downloaded with it), a prefix cache for agents' growing conversations, images, videos, tool calls,
 structured output and the full 262K context, with the same API and the same settings; Qwen4-35B-A3B also its native
 **1M-token context** on the one card, its KV cache going on into host RAM ([below](#a-1m-token-context-qwen4-35b-a3b)),
 and Muse Glimmer 1.5 30B its 1M-token context with the KV cache in VRAM ([below](#muse-glimmer-15-30b)).
+NemoChonk Nano has a 128K context by default and takes images but no videos ([below](#nemochonk-nano-95b-a7b)).
 
 - **Qwen3.8-27B in NVFP4** (`gdnfp4`, the default) is the fastest way to run the 27B model:
   [juzbox/Qwen3.8-27B-NVFP4-GDN](https://huggingface.co/juzbox/Qwen3.8-27B-NVFP4-GDN), NVIDIA's NVFP4 checkpoint with
@@ -41,6 +44,8 @@ and Muse Glimmer 1.5 30B its 1M-token context with the KV cache in VRAM ([below]
 - **Muse Glimmer 1.5 30B** (meta-models' NVFP4 checkpoint) keeps the KV cache of only 13 of its 52 layers for the
   whole context, so 1,048,576 tokens fit in VRAM; it is the best of the four at tool calls (BFCL 93.6%) and decodes
   one request more slowly than Qwen3.8-27B, but reads long prompts faster.
+- **NemoChonk Nano 95B A7B** (Mistral's release) is larger than the card: its experts are split between VRAM and host
+  RAM, and the CPU computes the ones in RAM. It needs about 28 GB of free host RAM, and long prompts are slow.
 
 It is not a general engine: the kernels, the memory plan and the scheduler are written for these models on this one
 GPU, and each model has its own engine library over the shared kernels. That buys two things:
@@ -254,6 +259,33 @@ Measured on 2026-12-23 on v0.14.0 (each model's defaults), the same scripts and 
   0.031). GSM8K 95.3%, BFCL 93.6%, Japanese on par with Qwen3.8-27B
   ([Quality](docs/benchmarks.md#muse-glimmer-quality)).
 
+## NemoChonk Nano 95B A7B
+
+[NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (Mistral 5 Nano, preview) runs
+from Mistral's release (MXFP4 experts, 63 GB) or from a GGUF, with an engine of its own (`libnemochonk.so`). It is on
+`main`, not in a release yet.
+
+| On one RTX 5090 at 400 W, 32 GB of RAM for the server | NemoChonk Nano, MXFP4 |
+| --- | ---: |
+| Decode, one request: code / JSON / prose, its reasoning included (tok/s) | 238 / 242 / 217 |
+| Concurrent requests, total: 1 / 4 / 8 (tok/s) | 250 / 425 / 570 |
+| Time to first token, 18.3K / 68.8K-token document | 9.6 / 31.1 s |
+| ... the same document again (prefix cache) | 0.19 / 0.14 s |
+| GSM8K, 100 questions | 93% |
+
+Measured on 2026-12-27 ([benchmarks](docs/benchmarks.md#nemochonk-nano-95b-a7b)).
+
+- **Experts in VRAM and in host RAM.** The routed experts take 46 GiB: about half stay in VRAM, the others in pinned
+  host memory, each in one place only. In decode steps the CPU computes the ones in RAM while the GPU computes its own,
+  with the same bits, and the experts a conversation uses move into VRAM as it goes.
+- **Speculative decoding** with the checkpoint's MTP block (up to 3 tokens a step, as many as their probabilities are
+  worth) and guesses that continue tables, counters and copied text (up to 31 tokens). Every token is the one plain
+  decoding of the request alone gives, also in batches of up to 8 (`scripts/nemochonk_test.py`).
+- **It always reasons.** `reasoning_effort` is low, high or max; with thinking off it reasons briefly and the server
+  leaves the reasoning out.
+- **Host RAM decides the speed.** With less than about 28 GB free the engine reads prompts in shorter chunks or stops
+  with a message; under WSL2 raise `memory` in `.wslconfig`. The GGUF `IQ3_XXS` (37 GB) needs far less.
+
 ## Requirements
 
 - An RTX 5090 (other GPUs are not supported: the kernels use SM120 block-scaled MMAs and are tuned for its 32 GB).
@@ -264,7 +296,8 @@ Measured on 2026-12-23 on v0.14.0 (each model's defaults), the same scripts and 
   vision tower); 16 GB for Qwen4-35B-A3B (its n-gram table stays on the SSD, about 0.7 GB of RAM;
   `QWEN4_PLE_IO=ram` pins 11.5 GB more, `QWEN4_EXPERTS_RAM_GIB` pins what it moves out of VRAM, and a 1M context
   pins about 12 GB more for its KV cache, `QWEN4_KV_RAM_GIB`: 32 GB in all); 16 GB for Muse Glimmer 1.5 30B (the
-  vision tower and the prefix cache pin about 6 GB).
+  vision tower and the prefix cache pin about 6 GB); 32 GB for the server alone for NemoChonk Nano's MXFP4 release
+  (it pins about 24 GB of experts), so a PC with more.
 - Disk: the weights of the models you use (23 GB for the default, [Models and downloads](#models-and-downloads)); 380 MB
   for the serving image (a 120 MB download) or 100 MB for the Windows package (the development image, for the tests
   and benchmarks, is 20 GB).
@@ -317,6 +350,7 @@ Windows package: `profile` in `qjet.toml`, or **Settings** in the tray menu):
 | Qwen3.8-27B, GGUF | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` | the one GGUF file (17.7 GB), `mmproj-BF16.gguf` (the vision tower, 0.9 GB) and the DSpine draft | 22.7 GB |
 | Qwen4-35B-A3B, GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | the two GGUF files (24.7 GB and the 11.5 GB n-gram table), `mmproj-BF16.gguf` and RadixArk's DFlash 2 drafter (0.8 GB) | 37.9 GB |
 | Muse Glimmer 1.5 30B, NVFP4 | `glimmer` | meta-models' NVFP4 checkpoint (17.4 GB) and its DFlash 2 drafter (1.9 GB) | 19.3 GB |
+| NemoChonk Nano 95B A7B, MXFP4 | `nemochonk` | Mistral's release (its MTP block and vision tower are in it) | 63 GB |
 
 ```bash
 scripts/download-weights.sh --profile qwen4-35b     # its weights and drafter into ./hf
@@ -669,8 +703,8 @@ The integration tests under `scripts/` (`decode_consistency.py`, `multiseq_test.
 
 ```
 engine/       the engine: src/common/ the shared kernels (GEMMs, attention, GDN, GGUF blocks, sampling, video) and
-              runtime (memory, loaders, C API); src/models/qwen38_27b/ and src/models/qwen4/ each model's forward
-              pass, loader, drafts and vision tower, built as libq27.so and libqwen4.so
+              runtime (memory, loaders, C API); src/models/ each model's forward pass, loader, drafts and vision
+              tower, built as libq27.so, libqwen4.so, libglimmer.so and libnemochonk.so
 frontend/     the HTTP server (OpenAI / Anthropic APIs, chat template, tool-call parsing, scheduler)
 reference/    PyTorch reference model, golden recordings
 scripts/      weight download, end-to-end tests, benchmarks, quality evaluations, building gdnfp4;

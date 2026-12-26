@@ -156,6 +156,8 @@ class Soak:
         rng = random.Random(1)
         self.system = ("You are a coding agent working in a Python repository. Use the tools to inspect files and "
                        "run commands, then answer briefly.\n\nRepository overview:\n" + filler(rng, 8000))
+        st, models = self.cl.get("/v1/models")
+        self.context = json.loads(models)["data"][0]["max_model_len"] if st == 200 else 262144
         self.images = [data_url("chart.png"), data_url("astronaut.jpg")]
 
     def record(self, kind, ok, **kw):
@@ -220,7 +222,7 @@ class Soak:
         self.record("cancel", True, long=long_prompt, after=round(after, 2), got_text=bool(st["text"] or st["reasoning"]))
 
     def long(self, rng):
-        n = rng.choice([24000, 48000, 80000, 120000, 160000])
+        n = rng.choice([n for n in (24000, 48000, 80000, 120000, 160000) if n <= 0.9 * self.context] or [16000])
         doc = filler(rng, n)
         key = f"{rng.randrange(10**6):06d}"
         pos = rng.randint(1, max(1, doc.count("\n") - 1))

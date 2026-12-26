@@ -18,6 +18,7 @@ development:
 | 7 | Eight concurrent requests |
 | Q | Weights with more NVFP4 layers (`gdnfp4`) |
 | U | Muse Glimmer 1.5 30B |
+| N | NemoChonk Nano 95B A7B |
 
 Unless noted, numbers are at a 400 W power limit with the configuration of the time; [benchmarks.md](benchmarks.md)
 has the current ones. "Bit-identical" means the outputs were compared bit for bit, not within a tolerance.
@@ -25,7 +26,7 @@ has the current ones. "Bit-identical" means the outputs were compared bit for bi
 Contents: [Foundations](#foundations) · [Quality gates](#quality-gates) · [Decode](#decode) · [Speculative decoding](#speculative-decoding) ·
 [Prefix cache and KV pages](#prefix-cache-and-kv-pages) · [KV cache precision](#kv-cache-precision) ·
 [Prefill](#prefill) · [Vision](#vision) · [Weights](#weights) · [Serving and concurrency](#serving-and-concurrency) ·
-[Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) · [Not done](#not-done)
+[Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) · [NemoChonk Nano 95B A7B](#nemochonk-nano-95b-a7b) · [Not done](#not-done)
 
 ## Foundations
 
@@ -700,6 +701,24 @@ gate without an explicit decision, recorded below with its numbers.
   gives 0.0445 (both projections in two terms: 0.0371, 13% slower). With the GLU fused into the gate | up GEMM's
   epilogue, FP8 MMAs for the sliding layers' prefill attention and the drafter's context limited to its window, a
   10K prompt goes from 8,000 to 12,600 tokens/s in-process. Decode, verify and batched rows stay W4A16.
+
+## NemoChonk Nano 95B A7B
+
+- **PN-4: each expert in one place, VRAM or RAM.** A full copy in RAM (46 GiB) makes every VRAM slot free to overwrite,
+  but does not fit in 32 GB. Keeping copies of only the experts last evicted was simulated on recorded choices: 1,200
+  extra copies cut the traffic from 109 to 104 units, not worth the RAM.
+- **PN-9: the CPU computes the experts in RAM.** Reading them over PCIe costs more than computing them where they are.
+  Host memory bandwidth is then the floor (0.03 to 0.04 ms an expert).
+- **PN-9: experts chosen by recent use.** A fixed table of the most used experts, from recorded text, helped only for the
+  first steps after a start; use with a half-life of 8 steps decides alone.
+- **PN-9: joined launches.** A step was bound by launches and by instruction-cache misses of short kernels, not by
+  arithmetic: items that can run together share one kernel with compact loops. Prefetch instructions into the L2 cache
+  were mostly dropped by the GPU; real reads are not.
+- **PN-8: drafts by probability.** Drafts above 0.95 were accepted 0.8 of the time, below 0.85 about 0.3. Always
+  drafting 1 / 2 / 3 tokens gave 212 / 208 / 198 tok/s on conversation; choosing by the probabilities 219.
+- **PN-8: lookup by number patterns.** Copying the text after an earlier match gave 5% on structured output; continuing
+  the period with its numbers advanced took it from 372 to 911 tok/s.
+- **PN-12: 128K context by default.** At 262K the KV cache pushes more experts into RAM, and a 32 GB PC swapped.
 
 ## Not done
 

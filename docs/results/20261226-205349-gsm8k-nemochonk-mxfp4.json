@@ -1,0 +1,708 @@
+{
+ "label": "nemochonk-mxfp4",
+ "n": 100,
+ "seed": 0,
+ "accuracy": 0.93,
+ "results": [
+  {
+   "gold": "16",
+   "pred": "16",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Amber ran **8 miles**.\n2. Micah ran \\(3.5 \\times 8 = 28\\) miles.\n3. Together, Amber and Micah ran \\(8 + 28 = 36\\) miles.\n4. Ahito ran \\(52 - 36 = 16\\) miles.\n\n#### 16"
+  },
+  {
+   "gold": "240",
+   "pred": "240",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Miguel uses **2 pads \u00d7 30 sheets = 60 sheets per week**.\n2. Assuming a month has **4 weeks**, he uses **60 \u00d7 4 = 240 sheets per month**.\n\n#### 240"
+  },
+  {
+   "gold": "80",
+   "pred": "80",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Three-fourths of the students have desktop computers, so the fraction without them is:\n   \\[\n   1-\\frac{3}{4}=\\frac{1}{4}\n   \\]\n2. This one-fourth represents 20 students. Let \\(x\\) be the total number of students:\n   \\[\n   \\frac{1}{4}x=20\n   \\]\n3. Multiply both sides by 4:\n   \\[\n   x=20\\times4=80\n   \\]\n\n#### 80"
+  },
+  {
+   "gold": "15",
+   "pred": "15",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Bill\u2019s second sighting occurred when he was \\(3 \\times 30 = 90\\) years old.\n2. The two sightings were 75 years apart.\n3. Therefore, Bill was \\(90 - 75 = 15\\) years old at his first sighting.\n\n#### 15"
+  },
+  {
+   "gold": "91",
+   "pred": "91",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Tom\u2019s net gain each year is \\(10 - 2 = 8\\) trees.\n2. Over 10 years, he gains \\(8 \\times 10 = 80\\) trees.\n3. He then has \\(50 + 80 = 130\\) trees.\n4. Since 30% die, 70% remain: \\(130 \\times 0.70 = 91\\).\n\n#### 91"
+  },
+  {
+   "gold": "22",
+   "pred": "22",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Wednesday: John picks **4 bananas**.\n2. Thursday: John picks **6 bananas**.\n3. Friday: He picks triple Wednesday\u2019s amount: \\(3 \\times 4 = 12\\) bananas.\n4. Total: \\(4 + 6 + 12 = 22\\) bananas.\n\n#### 22"
+  },
+  {
+   "gold": "8",
+   "pred": "8",
+   "ok": true,
+   "finish": "stop",
+   "text": "- Monday yoga: **1 hour**\n- Tuesday cooking class: \\(3 \\times 1 = 3\\) hours\n- Wednesday cheese tasting: **0.5 hours**\n- Thursday museum tour: \\(3 \\div 2 = 1.5\\) hours\n- Friday errands: **2 hours**\n\nTotal: \\(1 + 3 + 0.5 + 1.5 + 2 = 8\\) hours.\n\n#### 8"
+  },
+  {
+   "gold": "11",
+   "pred": "11",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Jasper has half as many blue tubes as Ben: \\(4 \\div 2 = 2\\).\n2. Jasper has three times as many yellow tubes as Ben: \\(3 \\times 3 = 9\\).\n3. Total tubes: \\(2 + 9 = 11\\).\n\n#### 11"
+  },
+  {
+   "gold": "25",
+   "pred": "25",
+   "ok": true,
+   "finish": "stop",
+   "text": "Let \\(x\\) be the length of Elaina\u2019s usual concert in minutes.\n\nThe final concert lasts twice as long, plus a 15-minute encore:\n\\[\n2x + 15 = 65\n\\]\n\nSubtract 15 from both sides:\n\\[\n2x = 50\n\\]\n\nDivide by 2:\n\\[\nx = 25\n\\]\n\n#### 25"
+  },
+  {
+   "gold": "482",
+   "pred": "482",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. **Cast:** $200  \n2. **Doctor\u2019s visit:** 30 minutes is 0.5 hours, so \\(0.5 \\times \\$300 = \\$150\\)  \n3. **Painkillers:** \\(30 \\times \\$4 = \\$120\\)  \n4. **Parking:** \\(2 \\times \\$6 = \\$12\\)  \n\nTotal: \\(\\$200 + \\$150 + \\$120 + \\$12 = \\$482\\)\n\n#### 482"
+  },
+  {
+   "gold": "4",
+   "pred": "4",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Three loaves of bread cost \\(3 \\times \\$2 = \\$6\\).\n2. Two bagels cost \\(2 \\times \\$1 = \\$2\\).\n3. The difference is \\(\\$6 - \\$2 = \\$4\\).\n\n#### 4"
+  },
+  {
+   "gold": "14",
+   "pred": "14",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Bob needs 56 popsicle sticks.\n2. Each box contains 8 sticks, so he needs \\(56 \\div 8 = 7\\) boxes.\n3. Each box costs $2.00, so the total cost is \\(7 \\times \\$2.00 = \\$14.00\\).\n\n#### 14"
+  },
+  {
+   "gold": "18",
+   "pred": "18",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Dennis needs **6 pounds of butter** because he uses 1 pound for each of 6 dozen croissants.\n2. The promotion applies to each pair of pounds: the first pound costs $4.00, and the second costs half price, or $2.00.\n3. Each pair therefore costs $4.00 + $2.00 = **$6.00**.\n4. Six pounds make 3 pairs, so the total cost is 3 \u00d7 $6.00 = **$18.00**.\n\n#### 18"
+  },
+  {
+   "gold": "12",
+   "pred": "12",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Let \\(x\\) be the number of novels Regina wrote this year.\n2. Since 9 novels is \\(\\frac{3}{4}\\) of \\(x\\):\n   \\[\n   9=\\frac{3}{4}x\n   \\]\n3. Multiply both sides by \\(\\frac{4}{3}\\):\n   \\[\n   x=9\\cdot\\frac{4}{3}=12\n   \\]\n\n#### 12"
+  },
+  {
+   "gold": "319",
+   "pred": "318",
+   "ok": false,
+   "finish": "stop",
+   "text": "1. Alex invites **100 people** by email.\n2. Each of those 100 people invites 2 friends: \\(100 \\times 2 = 200\\) additional people.\n3. Alex calls **10 friends**, adding 10 people.\n4. Of those friends, **8 bring their spouses**, adding 8 people.\n\nTotal seats needed:\n\\[\n100 + 200 + 10 + 8 = 318\n\\]\n\n#### 318"
+  },
+  {
+   "gold": "2",
+   "pred": "2",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Four dozen eggs: \\(4 \\times 12 = 48\\) eggs.\n2. Including the 2 loose eggs: \\(48 + 2 = 50\\) eggs.\n3. Each glass needs 5 eggs, so she can make \\(50 \\div 5 = 10\\) glasses.\n4. Each tray holds 5 glasses, so she can fill \\(10 \\div 5 = 2\\) trays.\n\n#### 2"
+  },
+  {
+   "gold": "72",
+   "pred": "72",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Half of 12 toy soldiers is \\(12 \\div 2 = 6\\).\n2. Selling 6 toys at $5 each earns \\(6 \\times 5 = \\$30\\).\n3. Selling the other 6 toys at $7 each earns \\(6 \\times 7 = \\$42\\).\n4. Total earnings: \\(\\$30 + \\$42 = \\$72\\).\n\n#### 72"
+  },
+  {
+   "gold": "9500",
+   "pred": "9500",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. **Brokerage fee:**  \n   \\(5\\% \\times \\$350{,}000 = \\$17{,}500\\)\n\n2. **Transfer fee:**  \n   \\(12\\% \\times \\$350{,}000 = \\$42{,}000\\)\n\n3. **Total price of the house:**  \n   \\(\\$350{,}000 + \\$17{,}500 + \\$42{,}000 = \\$409{,}500\\)\n\n4. **Amount above Mrs. Cruz\u2019s budget:**  \n   \\(\\$409{,}500 - \\$400{,}000 = \\$9{,}500\\)\n\n#### 9500"
+  },
+  {
+   "gold": "15",
+   "pred": "15",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. **Cost per gallon:** $3 for lemons + $2 for sugar = **$5**.\n2. **Revenue per gallon:** 20 glasses \u00d7 $0.50 = **$10**.\n3. **Profit per gallon:** $10 \u2212 $5 = **$5**.\n4. **Gallons made:** $25 \u00f7 $5 = **5 gallons**.\n5. **Spent on lemons:** 5 gallons \u00d7 $3 = **$15**.\n\n#### 15"
+  },
+  {
+   "gold": "54",
+   "pred": "54",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. **Cold water:** Ray swims 1 mile in 16 minutes, so 3 miles take  \n   \\(3 \\times 16 = 48\\) minutes.\n\n2. **Warm water:** One mile takes twice 16 minutes plus 2 minutes:  \n   \\(2 \\times 16 + 2 = 34\\) minutes.  \n   So 3 miles take \\(3 \\times 34 = 102\\) minutes.\n\n3. **Difference:** \\(102 - 48 = 54\\) minutes.\n\n#### 54"
+  },
+  {
+   "gold": "170",
+   "pred": "140",
+   "ok": false,
+   "finish": "stop",
+   "text": "1. Abraham sold half of 80 square meters:  \n   \\(80 \\times \\frac{1}{2} = 40\\) square meters, earning **$50**.\n\n2. He then sold another \\(\\frac{1}{4}\\) of the original land:  \n   \\(80 \\times \\frac{1}{4} = 20\\) square meters, earning **$30**.\n\n3. Remaining land:  \n   \\(80 - 40 - 20 = 20\\) square meters.\n\n4. Selling the remaining land at $3 per square meter:  \n   \\(20 \\times 3 = \\$60\\).\n\n5. Total earnings:  \n   \\(\\$50 + \\$30 + \\$60 = \\$140\\).\n\n#### 140"
+  },
+  {
+   "gold": "160",
+   "pred": "160",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Find the total number of flowers: \\(10 \\times 20 = 200\\).\n2. Calculate the number that have bloomed: \\(\\frac{4}{5} \\times 200 = 160\\).\n\n#### 160"
+  },
+  {
+   "gold": "42",
+   "pred": "42",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. **First 4 hours:**  \n   \\(4 \\times 15 = 60\\) cups sold.  \n   Earnings: \\(60 \\times \\$0.50 = \\$30\\).\n\n2. **Next 2 hours:**  \n   \\(2 \\times 10 = 20\\) cups sold.  \n   Earnings: \\(20 \\times \\$0.60 = \\$12\\).\n\n3. **Total earnings:**  \n   \\(\\$30 + \\$12 = \\$42\\).\n\n#### 42"
+  },
+  {
+   "gold": "60",
+   "pred": "60",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. June has **30 days**.\n2. Soledad currently hikes \\(2 \\times 125 = 250\\) miles per day.\n3. In 30 days, she would hike \\(250 \\times 30 = 7{,}500\\) miles.\n4. She needs \\(9{,}300 - 7{,}500 = 1{,}800\\) more miles.\n5. Additional miles per day: \\(1{,}800 \\div 30 = 60\\).\n\n#### 60"
+  },
+  {
+   "gold": "98",
+   "pred": "98",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Green and yellow pens: \\(22 + 10 = 32\\)\n2. Blue pens: \\(6 \\times 9 = 54\\)\n3. Red pens: \\(2 \\times 6 = 12\\)\n4. Total pens: \\(32 + 54 + 12 = 98\\)\n\n#### 98"
+  },
+  {
+   "gold": "4",
+   "pred": "4",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Nighttime temperature: \\(45 - 33 = 12\\) degrees.\n2. To prevent freezing, the temperature must reach at least \\(32\\) degrees.\n3. Required increase: \\(32 - 12 = 20\\) degrees.\n4. Each log adds \\(5\\) degrees, so Carson needs \\(20 \\div 5 = 4\\) logs.\n\n#### 4"
+  },
+  {
+   "gold": "6277",
+   "pred": "6277",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Add the number of men and women:\n   \\[\n   8417 + 9092 = 17509\n   \\]\n\n2. Subtract this from the total population:\n   \\[\n   23786 - 17509 = 6277\n   \\]\n\n#### 6277"
+  },
+  {
+   "gold": "50",
+   "pred": "50",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Half the circumference of the Earth is \\(40{,}000 \\div 2 = 20{,}000\\) kilometers.\n2. Alfie flies 400 kilometers per day, so it will take \\(20{,}000 \\div 400 = 50\\) days.\n\n#### 50"
+  },
+  {
+   "gold": "8",
+   "pred": "8",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. From 1:00 PM to 5:00 PM is **4 hours**.\n2. The candle melts **2 centimeters per hour**.\n3. Total shortening: \\(4 \\times 2 = 8\\) centimeters.\n\n#### 8"
+  },
+  {
+   "gold": "68",
+   "pred": "68",
+   "ok": true,
+   "finish": "stop",
+   "text": "The final temperature is the weighted average of the two amounts of water:\n\n\\[\n\\frac{4(33)+1(T)}{5}\\ge 40\n\\]\n\nwhere \\(T\\) is the second bottle\u2019s temperature.\n\n\\[\n132+T\\ge 200\n\\]\n\n\\[\nT\\ge 68\n\\]\n\nSo the second bottle must be at least 68 degrees.\n\n#### 68"
+  },
+  {
+   "gold": "2",
+   "pred": "2",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Jenny bought \\(10 \\times 4 = 40\\) bananas.\n2. Buying them individually would cost \\(40 \\times \\$0.80 = \\$32.00\\).\n3. Buying them in bunches cost \\(10 \\times \\$3.00 = \\$30.00\\).\n4. She saved \\(\\$32.00 - \\$30.00 = \\$2.00\\).\n\n#### 2"
+  },
+  {
+   "gold": "110",
+   "pred": "110",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Romeo boards a train with **120 people**.\n2. At the first stop, 20 more board:  \n   \\(120 + 20 = 140\\)\n3. At the second stop, 50 people leave and \\(2 \\times 50 = 100\\) board:  \n   \\(140 - 50 + 100 = 190\\)\n4. At the third station, 80 people leave:  \n   \\(190 - 80 = 110\\)\n\n#### 110"
+  },
+  {
+   "gold": "360",
+   "pred": "1800",
+   "ok": false,
+   "finish": "stop",
+   "text": "1. From 8:00 AM to 11:00 PM is **15 hours**.\n2. There are **4** 15-minute intervals in each hour, so Vince staples \\(30 \\times 4 = 120\\) reports per hour.\n3. In 15 hours, he staples \\(120 \\times 15 = 1{,}800\\) reports.\n\n#### 1800"
+  },
+  {
+   "gold": "7",
+   "pred": "7",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. The potatoes weighed **5 pounds**.\n2. The sweet potatoes weighed twice as much: \\(2 \\times 5 = 10\\) pounds.\n3. The carrots weighed 3 pounds fewer than the sweet potatoes: \\(10 - 3 = 7\\) pounds.\n\n#### 7"
+  },
+  {
+   "gold": "14",
+   "pred": "14",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Two weeks = 14 days.\n2. Ginger eats \\(4 \\times 14 = 56\\) pieces, leaving \\(100 - 56 = 44\\) pieces.\n3. Amy eats \\(3 \\times 14 = 42\\) pieces, leaving \\(100 - 42 = 58\\) pieces.\n4. Amy has \\(58 - 44 = 14\\) more pieces.\n\n#### 14"
+  },
+  {
+   "gold": "5",
+   "pred": "5",
+   "ok": true,
+   "finish": "stop",
+   "text": "Let Bahati\u2019s score be \\(B\\).\n\n- Azibo scored \\(B - 20\\).\n- Dinar scored \\(B - 10\\).\n\nTheir total was 45 points:\n\\[\nB + (B - 20) + (B - 10) = 45\n\\]\n\\[\n3B - 30 = 45 \\quad\\Rightarrow\\quad 3B = 75 \\quad\\Rightarrow\\quad B = 25\n\\]\n\nSo Azibo scored:\n\\[\n25 - 20 = 5\n\\]\n\n#### 5"
+  },
+  {
+   "gold": "1509",
+   "pred": "1509",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Each DVD can be played 1000 times, so together they have a total capacity of \\(2 \\times 1000 = 2000\\) plays.\n2. They have already been played \\(356 + 135 = 491\\) times.\n3. The remaining number of plays is \\(2000 - 491 = 1509\\).\n\n#### 1509"
+  },
+  {
+   "gold": "6",
+   "pred": "6",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Jairus earns: \\(20 \\times \\$0.80 = \\$16\\).\n2. Jenny earns: \\(20 \\times \\$0.50 = \\$10\\).\n3. Difference: \\(\\$16 - \\$10 = \\$6\\).\n\n#### 6"
+  },
+  {
+   "gold": "410",
+   "pred": "410",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Zoey\u2019s total distance: \\(40 \\times 10 = 400\\) feet.\n2. Sydney\u2019s total distance: \\(35 \\times 12 = 420\\) feet.\n3. Average total distance: \\(\\frac{400 + 420}{2} = 410\\) feet.\n\n#### 410"
+  },
+  {
+   "gold": "90",
+   "pred": "90",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Manicure and pedicure total: \\( \\$35 + \\$40 = \\$75 \\).\n2. The 20% discount is \\( 0.20 \\times \\$75 = \\$15 \\), so the discounted total is \\( \\$75 - \\$15 = \\$60 \\).\n3. Nail art for 10 fingers costs \\( 10 \\times \\$3 = \\$30 \\).\n4. Karen\u2019s total payment is \\( \\$60 + \\$30 = \\$90 \\).\n\n#### 90"
+  },
+  {
+   "gold": "12",
+   "pred": "12",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Erica is 30 years old.\n2. Beth is 5 years older: \\(30 + 5 = 35\\).\n3. Alice is 7 years older than Beth: \\(35 + 7 = 42\\).\n4. The difference between Alice\u2019s and Erica\u2019s ages is \\(42 - 30 = 12\\) years.\n\n#### 12"
+  },
+  {
+   "gold": "7400",
+   "pred": "9860.78",
+   "ok": false,
+   "finish": "stop",
+   "text": "The car depreciates by 21% each year, so it retains \\(100\\%-21\\%=79\\%\\) of its value annually.\n\nFrom 2007 to 2010 is 3 years. Thus, the price in 2010 is:\n\\[\n20000(0.79)^3\n=20000(0.493039)\n=9860.78\n\\]\n\n#### 9860.78"
+  },
+  {
+   "gold": "20",
+   "pred": "20",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Jack plus 8 other adults makes **9 adults**.\n2. Their total weight is \\(9 \\times 80 = 720\\) kg.\n3. The excess load is \\(720 - 700 = 20\\) kg.\n\n#### 20"
+  },
+  {
+   "gold": "8",
+   "pred": "8",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Mara started with 2 slices and added 3: \\(2 + 3 = 5\\) slices.\n2. She tripled the number: \\(5 \\times 3 = 15\\) slices.\n3. She ate 2 slices: \\(15 - 2 = 13\\) slices.\n4. Her friend stole 5 slices: \\(13 - 5 = 8\\) slices.\n\n#### 8"
+  },
+  {
+   "gold": "84",
+   "pred": "84",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Madeline ate **6 grapes**.\n2. Her brother used \\(5 \\times 6 = 30\\) grapes.\n3. Their mother used \\(4 \\times 12 = 48\\) grapes for the pies.\n4. Total grapes: \\(6 + 30 + 48 = 84\\).\n\n#### 84"
+  },
+  {
+   "gold": "80",
+   "pred": "80",
+   "ok": true,
+   "finish": "stop",
+   "text": "Let Brad\u2019s share be \\(x\\) dollars. Then Jeff gets \\(4x\\) dollars.\n\nTogether:\n\\[\nx + 4x = 100\n\\]\n\\[\n5x = 100 \\implies x = 20\n\\]\n\nSo Jeff gets \\(4 \\times 20 = 80\\) dollars.\n\n#### 80"
+  },
+  {
+   "gold": "168",
+   "pred": "168",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Andrea has 52 apples, which is 8 more than Jamal, so Jamal has \\(52 - 8 = 44\\) apples.\n2. Jamal has 4 more bananas than apples, so he has \\(44 + 4 = 48\\) bananas.\n3. Andrea has half as many bananas as Jamal, so she has \\(48 \\div 2 = 24\\) bananas.\n4. Total fruit: \\(52 + 44 + 48 + 24 = 168\\).\n\n#### 168"
+  },
+  {
+   "gold": "45",
+   "pred": "45",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Aliya is 3 years old.\n2. Shawna is three times as old as Aliya: \\(3 \\times 3 = 9\\) years old.\n3. Shawna\u2019s father is five times as old as Shawna: \\(5 \\times 9 = 45\\) years old.\n\n#### 45"
+  },
+  {
+   "gold": "12",
+   "pred": "12",
+   "ok": true,
+   "finish": "stop",
+   "text": "- **Monday:** Howard spends **$8**.\n- **Tuesday:** He spends twice as much: \\(2 \\times 8 = \\$16\\).\n- **Wednesday:** He spends four times Tuesday\u2019s amount: \\(4 \\times 16 = \\$64\\).\n\nTotal spent: \\(8 + 16 + 64 = \\$88\\).\n\nMoney left: \\(100 - 88 = \\$12\\).\n\n#### 12"
+  },
+  {
+   "gold": "30",
+   "pred": "30",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Basketball cards: \\(6 \\times 25 = 150\\)\n2. Baseball cards: \\(5 \\times 40 = 200\\)\n3. Total cards: \\(150 + 200 = 350\\)\n4. Cards given to students: \\(350 - 50 = 300\\)\n5. Number of students: \\(300 \\div 10 = 30\\)\n\n#### 30"
+  },
+  {
+   "gold": "6000",
+   "pred": "6000",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. **First day:**\n   - Wanda pumped \\(\\frac14 \\times 18{,}000 = 4{,}500\\) gallons.\n   - Ms. B pumped \\(\\frac34 \\times 4{,}500 = 3{,}375\\) gallons.\n   - Total pumped: \\(4{,}500 + 3{,}375 = 7{,}875\\) gallons.\n\n2. **Second day:**\n   - Wanda pumped \\(\\frac23 \\times 4{,}500 = 3{,}000\\) gallons.\n   - Ms. B pumped \\(\\frac13 \\times 3{,}375 = 1{,}125\\) gallons.\n   - Total pumped: \\(3{,}000 + 1{,}125 = 4{,}125\\) gallons.\n\n3. **Total water pumped:**\n   \\[\n   7{,}875 + 4{,}125 = 12{,}000 \\text{ gallons}\n   \\]\n\n4. **Water remaining to fill the tank:**\n   \\[\n   18{,}000 - 12{,}000 = 6{,}000 \\text{ gallons}\n   \\]\n\n#### 6000"
+  },
+  {
+   "gold": "26",
+   "pred": "26",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Half of 36 guests is 18 guests.\n2. The caterer prepared hotdogs for 18 guests to have two each and the other 18 to have one each:\n   \\[\n   18 \\times 2 + 18 \\times 1 = 54 \\text{ hotdogs}\n   \\]\n3. With 40 guests, 40 hotdogs were needed for everyone\u2019s first hotdog, leaving:\n   \\[\n   54 - 40 = 14 \\text{ hotdogs}\n   \\]\n4. Thus, 14 guests received a second hotdog, so:\n   \\[\n   40 - 14 = 26\n   \\]\n\n#### 26"
+  },
+  {
+   "gold": "5",
+   "pred": "5",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. A year has 365 days, so after the first 180 days, there are \\(365 - 180 = 185\\) days remaining.\n2. Food for the first 180 days: \\(180 \\times 1 = 180\\) cups.\n3. Food for the remaining 185 days: \\(185 \\times 2 = 370\\) cups.\n4. Total food needed: \\(180 + 370 = 550\\) cups.\n5. Number of bags: \\(550 \\div 110 = 5\\).\n\n#### 5"
+  },
+  {
+   "gold": "1200",
+   "pred": "1200",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. **Sheets:** 2 per room  \n2. **Comforters:** 1 per room  \n3. **Pillow cases:** \\(2 \\times 2 = 4\\) per room  \n4. **Towels:** \\(2 \\times 4 = 8\\) per room  \n\nTotal laundry per room:\n\\[\n2 + 1 + 4 + 8 = 15\n\\]\n\nFor 80 rooms:\n\\[\n80 \\times 15 = 1200\n\\]\n\n#### 1200"
+  },
+  {
+   "gold": "1110",
+   "pred": "1110",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. The second pack costs \\(2 \\times \\$400 = \\$800\\).\n2. The two packs total \\(\\$400 + \\$800 = \\$1{,}200\\).\n3. A 20% discount is \\(\\$1{,}200 \\times 0.20 = \\$240\\), so the discounted price is \\(\\$1{,}200 - \\$240 = \\$960\\).\n4. Adding the \\$150 finale firework: \\(\\$960 + \\$150 = \\$1{,}110\\).\n\n#### 1110"
+  },
+  {
+   "gold": "15",
+   "pred": "15",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. There are **4 roses**.\n2. There are **7 more dahlias than roses**, so there are \\(4 + 7 = 11\\) dahlias.\n3. Total flowers: \\(4 + 11 = 15\\).\n\n#### 15"
+  },
+  {
+   "gold": "14000",
+   "pred": "26000",
+   "ok": false,
+   "finish": "stop",
+   "text": "1. **First day:** 4,000 gallons pass through the river.\n2. **Second day:** The amount doubles:\n   \\[\n   4{,}000 \\times 2 = 8{,}000 \\text{ gallons}\n   \\]\n3. **Third day:** The amount increases by 6,000 gallons:\n   \\[\n   8{,}000 + 6{,}000 = 14{,}000 \\text{ gallons}\n   \\]\n4. **Total over the three days:**\n   \\[\n   4{,}000 + 8{,}000 + 14{,}000 = 26{,}000 \\text{ gallons}\n   \\]\n\n#### 26000"
+  },
+  {
+   "gold": "655",
+   "pred": "655",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Bernice drove \\(325 \\times 4 = 1{,}300\\) kilometers in 4 days.\n2. Subtract this from the total distance: \\(1{,}955 - 1{,}300 = 655\\) kilometers.\n\n#### 655"
+  },
+  {
+   "gold": "35",
+   "pred": "35",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Richard can place \\(24 \\div 3 = 8\\) soda bottles.\n2. Moving between 8 bottles requires \\(8 - 1 = 7\\) trips.\n3. Each trip takes 5 seconds, so the total time is \\(7 \\times 5 = 35\\) seconds.\n\n#### 35"
+  },
+  {
+   "gold": "3",
+   "pred": "3",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. The oldest son is 8 years old, so he washes 8 oranges.\n2. The youngest son is half as old: \\(8 \\div 2 = 4\\), so he washes 4 oranges.\n3. Together, they wash \\(8 + 4 = 12\\) oranges.\n4. Oranges left unwashed: \\(15 - 12 = 3\\).\n\n#### 3"
+  },
+  {
+   "gold": "120",
+   "pred": "120",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Sophia gives Jack \\(\\frac{1}{5}\\) of her $100:\n   \\[\n   \\frac{1}{5} \\times 100 = 20\n   \\]\n2. Add this to Jack\u2019s original $100:\n   \\[\n   100 + 20 = 120\n   \\]\n\n#### 120"
+  },
+  {
+   "gold": "1450000",
+   "pred": "1450000",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. The research lasted \\(10 \\times 5 = 50\\) months.\n2. The initial monthly funding was \\(\\$100{,}000 \\div 5 = \\$20{,}000\\).\n3. After the first 5 months, monthly funding increased by 50%:\n   \\[\n   \\$20{,}000 \\times 1.5 = \\$30{,}000\n   \\]\n4. The remaining \\(50 - 5 = 45\\) months cost:\n   \\[\n   45 \\times \\$30{,}000 = \\$1{,}350{,}000\n   \\]\n5. Total cost:\n   \\[\n   \\$100{,}000 + \\$1{,}350{,}000 = \\$1{,}450{,}000\n   \\]\n\n#### 1450000"
+  },
+  {
+   "gold": "5",
+   "pred": "5",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Tom sails from 1 PM to 4 PM, which is **3 hours**.\n2. At 10 mph, he travels \\(10 \\times 3 = 30\\) miles.\n3. Returning at 6 mph, the trip takes \\(30 \\div 6 = 5\\) hours.\n\n#### 5"
+  },
+  {
+   "gold": "155",
+   "pred": "155",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Carrie received ten $20 bills:  \n   \\(10 \\times 20 = \\$200\\)\n\n2. She spent \\(\\frac{3}{5}\\) of the twenties:  \n   \\(\\frac{3}{5} \\times 200 = \\$120\\)\n\n3. She spent all 140 quarters:  \n   \\(140 \\times 0.25 = \\$35\\)\n\n4. Total spent on lunch:  \n   \\(120 + 35 = \\$155\\)\n\n#### 155"
+  },
+  {
+   "gold": "6",
+   "pred": "6",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. **Distance run:** 32 miles per hour \u00d7 0.5 hours = **16 miles**\n2. **Hay eaten:** 16 miles \u00d7 \u00bd bale per mile = **8 bales**\n3. **Cost of hay:** 8 bales \u00d7 $3 = **$24**\n4. **Money Michael has:** 6 \u00d7 $5 = **$30**\n5. **Change:** $30 \u2212 $24 = **$6**\n\n#### 6"
+  },
+  {
+   "gold": "5",
+   "pred": "5",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Find the total number of books: \\(300 \\div 15 = 20\\) books.\n2. Divide the books equally among 4 kids: \\(20 \\div 4 = 5\\) books per child.\n\n#### 5"
+  },
+  {
+   "gold": "5",
+   "pred": "5",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Anna started with **$16** and has **$2** left, so she spent **$16 \u2212 $2 = $14** total.\n2. She had already spent **$4**, so the two books cost **$14 \u2212 $4 = $10** together.\n3. Since both books cost the same amount, each book cost **$10 \u00f7 2 = $5**.\n\n#### 5"
+  },
+  {
+   "gold": "50",
+   "pred": "50",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Robert collects 20 shells on Monday.\n2. Kylie collects 5 more than Robert: \\(20 + 5 = 25\\) shells.\n3. On Tuesday, Kylie collects twice as many as on Monday: \\(25 \\times 2 = 50\\) shells.\n\n#### 50"
+  },
+  {
+   "gold": "132",
+   "pred": "132",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Find Ella\u2019s hourly rate: \\(33 \\div 3 = 11\\) dollars per hour.\n2. Multiply her hourly rate by 12 hours: \\(11 \\times 12 = 132\\) dollars.\n\n#### 132"
+  },
+  {
+   "gold": "27",
+   "pred": "27",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. **Five notebooks:** \\(5 \\times \\$1.50 = \\$7.50\\)\n2. **Two pens:** \\(2 \\times \\$0.25 = \\$0.50\\)\n3. **One calculator:** \\(\\$12.00\\)\n4. **One geometry set:** \\(\\$10.00\\)\n\n**Total before discount:**\n\\[\n\\$7.50 + \\$0.50 + \\$12.00 + \\$10.00 = \\$30.00\n\\]\n\n**10% discount:**\n\\[\n\\$30.00 \\times 0.10 = \\$3.00\n\\]\n\n**Amount Daniel has to spend:**\n\\[\n\\$30.00 - \\$3.00 = \\$27.00\n\\]\n\n#### 27"
+  },
+  {
+   "gold": "3",
+   "pred": "3",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Beck initially has \\(100 - 23 = 77\\) apples.\n2. After Boris gives Beck 10 apples:\n   - Boris has \\(100 - 10 = 90\\) apples.\n   - Beck has \\(77 + 10 = 87\\) apples.\n3. Beck now has \\(90 - 87 = 3\\) fewer apples than Boris.\n\n#### 3"
+  },
+  {
+   "gold": "34",
+   "pred": "34",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. **Meditation:** 15 minutes twice a day = 30 minutes per day.  \n   Over 4 weeks: \\(30 \\times 7 \\times 4 = 840\\) minutes = **14 hours**.\n\n2. **Yoga:** 1 hour, 5 days a week.  \n   Over 4 weeks: \\(1 \\times 5 \\times 4 = 20\\) hours.\n\n3. **Total:** \\(14 + 20 = 34\\) hours.\n\n#### 34 hours"
+  },
+  {
+   "gold": "25",
+   "pred": "25",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. **Number of boxes:** \\(200 \\div 8 = 25\\) boxes.\n2. **Weight of the crayons:** \\(200 \\times 1 = 200\\) ounces.\n3. **Weight of the boxes:** \\(25 \\times 8 = 200\\) ounces.\n4. **Total weight:** \\(200 + 200 = 400\\) ounces.\n5. **Convert to pounds:** \\(400 \\div 16 = 25\\) pounds.\n\n#### 25"
+  },
+  {
+   "gold": "17000",
+   "pred": "17000",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. First bank: **$4,000**\n2. Second bank: \\(2 \\times \\$4,000 = \\$8,000\\)\n3. Total borrowed: \\(\\$4,000 + \\$8,000 = \\$12,000\\)\n4. Add his initial capital: \\(\\$12,000 + \\$5,000 = \\$17,000\\)\n\n#### 17000"
+  },
+  {
+   "gold": "38",
+   "pred": "38",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Two adult tickets: \\(2 \\times \\$12 = \\$24\\)\n2. One child ticket: \\(\\$8\\)\n3. Two popcorns: \\(2 \\times \\$3 = \\$6\\)\n\nTotal: \\(\\$24 + \\$8 + \\$6 = \\$38\\)\n\n#### 38"
+  },
+  {
+   "gold": "4",
+   "pred": "4",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Each horse eats **5 pounds per meal**, so four horses eat:\n   \\[\n   4 \\times 5 = 20 \\text{ pounds per meal}\n   \\]\n\n2. He feeds them twice a day:\n   \\[\n   20 \\times 2 = 40 \\text{ pounds per day}\n   \\]\n\n3. For five days:\n   \\[\n   40 \\times 5 = 200 \\text{ pounds}\n   \\]\n\n4. Each bag contains 50 pounds:\n   \\[\n   200 \\div 50 = 4 \\text{ bags}\n   \\]\n\n#### 4"
+  },
+  {
+   "gold": "50",
+   "pred": "50",
+   "ok": true,
+   "finish": "stop",
+   "text": "Let \\(x\\) be the number of cookies Henry baked last year.\n\n1. He intended to bake twice as many: \\(2x\\).\n2. He actually baked 15 more: \\(2x + 15\\).\n3. After dropping 5 cookies, he had 110:\n   \\[\n   2x + 15 - 5 = 110\n   \\]\n4. Simplify and solve:\n   \\[\n   2x + 10 = 110 \\implies 2x = 100 \\implies x = 50\n   \\]\n\n#### 50"
+  },
+  {
+   "gold": "500",
+   "pred": "500",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. **First day:** 50 people  \n2. **Second day:** \\(50 + 20 = 70\\) people  \n3. **Third day:** \\(2 \\times 70 = 140\\) people  \n4. **Remaining 4 days:** \\(4 \\times 60 = 240\\) people  \n\nTotal for the week:\n\\[\n50 + 70 + 140 + 240 = 500\n\\]\n\n#### 500"
+  },
+  {
+   "gold": "160",
+   "pred": "288",
+   "ok": false,
+   "finish": "stop",
+   "text": "1. **Total bags:** \\(8 \\times 5 = 40\\) bags  \n2. **Total cost:** \\(8 \\times \\$4 = \\$32\\)  \n3. **Total revenue:** \\(40 \\times \\$8 = \\$320\\)  \n4. **Profit:** \\(\\$320 - \\$32 = \\$288\\)\n\n#### 288"
+  },
+  {
+   "gold": "17",
+   "pred": "17",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Subtract the cost of the first two pizzas from the total:  \n   \\(64 - 30 = 34\\) dollars.\n2. The remaining two pizzas cost the same amount, so divide by 2:  \n   \\(34 \\div 2 = 17\\) dollars.\n\n#### 17"
+  },
+  {
+   "gold": "100",
+   "pred": "100",
+   "ok": true,
+   "finish": "stop",
+   "text": "Let the first house need \\(x\\) cases of shingles.\n\n- First house: \\(x\\)\n- Second house: \\(2x\\), since the first needs half of the second\n- Third house: \\(2x\\), since it needs double the first\n\nThe total is 250 cases:\n\\[\nx + 2x + 2x = 250\n\\]\n\\[\n5x = 250 \\quad\\Rightarrow\\quad x = 50\n\\]\n\nSo the third house needs \\(2x = 2(50) = 100\\) cases.\n\n#### 100"
+  },
+  {
+   "gold": "5",
+   "pred": "5.00",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Add the cost of the items:  \n   $4.20 + $9.45 + $1.35 = $15.00\n\n2. Subtract the total from the $20 she paid:  \n   $20.00 \u2212 $15.00 = $5.00\n\n#### 5.00"
+  },
+  {
+   "gold": "32",
+   "pred": "32",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Add all the costs:  \n   \\(12 + 43 + 15 + 4 + 22 = 96\\) dollars.\n\n2. Split the total evenly among Isabelle and her two parents (3 people):  \n   \\(96 \\div 3 = 32\\) dollars.\n\n#### 32"
+  },
+  {
+   "gold": "2",
+   "pred": "2",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Half the mural is yellow, so yellow paint used \\(12 \\div 2 = 6\\) pints.\n2. The remaining paint is \\(12 - 6 = 6\\) pints.\n3. Red, white, and purple paint are equal, so each color used \\(6 \\div 3 = 2\\) pints.\n\n#### 2"
+  },
+  {
+   "gold": "14",
+   "pred": "14",
+   "ok": true,
+   "finish": "stop",
+   "text": "- Apples: 1 kilo \u00d7 $4 = $4  \n- Bananas: 2 kilos \u00d7 $2 = $4  \n- Oranges: 2 kilos \u00d7 $3 = $6  \n\nTotal: $4 + $4 + $6 = $14\n\n#### 14"
+  },
+  {
+   "gold": "101",
+   "pred": "101",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Small shirts: \\(11 \\times 3 = 33\\) square feet  \n2. Medium shirts: \\(8 \\times 4 = 32\\) square feet  \n3. Large shirts: \\(6 \\times 6 = 36\\) square feet  \n\nTotal: \\(33 + 32 + 36 = 101\\) square feet.\n\n#### 101"
+  },
+  {
+   "gold": "840",
+   "pred": "840",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Combined articles per day: \\(20 + 10 = 30\\).\n2. Articles published in 28 days: \\(30 \\times 28 = 840\\).\n\n#### 840"
+  },
+  {
+   "gold": "2",
+   "pred": "2",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Make the batter: **20 minutes**\n2. Bake the cake: **30 minutes**\n3. Cool the cake: **2 hours = 120 minutes**\n4. Frost the cake: **10 minutes**\n\nTotal time: \\(20 + 30 + 120 + 10 = 180\\) minutes, or **3 hours**.\n\nTo be ready at 5:00 pm, Jordan must start 3 hours earlier: **2:00 pm**.\n\n#### 2:00 pm"
+  },
+  {
+   "gold": "58",
+   "pred": "58",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Mary already has \\(40 \\times 2 = 80\\) potted plants.\n2. After receiving 18 new plants, she has \\(80 + 18 = 98\\).\n3. She gives away one plant from each of the 40 ledges, so she gives away 40 plants.\n4. She remains with \\(98 - 40 = 58\\) potted plants.\n\n#### 58"
+  },
+  {
+   "gold": "8",
+   "pred": "-8",
+   "ok": false,
+   "finish": "stop",
+   "text": "1. The jogger jeans\u2019 sale price was \\(28-6=\\$22\\).\n2. Savings from the jogger jeans were \\(\\frac13 \\times 6=\\$2\\), so their original price was \\(22+2=\\$24\\).\n3. Savings from the tattered jeans were \\(6-2=\\$4\\), so their original price was \\(28+4=\\$32\\).\n4. The difference is \\(24-32=-8\\). Thus, the jogger jeans originally cost **$8 less**, not more.\n\n#### -8"
+  },
+  {
+   "gold": "5600",
+   "pred": "5600",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. **Monday:** Sue ate \\(4 \\times 5 = 20\\) cookies.\n2. **Tuesday:** Sue ate \\(2 \\times 13 = 26\\) cookies.\n3. **Total difference:** Sue ate \\(20 + 26 = 46\\) cookies, while her sister ate \\(5 + 13 = 18\\) cookies.  \n   Difference: \\(46 - 18 = 28\\) cookies.\n4. **Calories:** \\(28 \\times 200 = 5{,}600\\) calories.\n\n#### 5600"
+  },
+  {
+   "gold": "168",
+   "pred": "168",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Two weeks contain \\(2 \\times 7 = 14\\) days.\n2. At \\$12 per day, Alex charges \\(14 \\times 12 = 168\\) dollars.\n\n#### 168"
+  },
+  {
+   "gold": "17",
+   "pred": "17",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. **First part of the swim:**  \n   James swims \\(60\\%\\) of 20 miles:  \n   \\[\n   0.60 \\times 20 = 12 \\text{ miles}\n   \\]  \n   At 2 miles per hour, this takes:  \n   \\[\n   12 \\div 2 = 6 \\text{ hours}\n   \\]\n\n2. **Rest on the island:**  \n   He rests for half the swimming time:  \n   \\[\n   6 \\div 2 = 3 \\text{ hours}\n   \\]\n\n3. **Remaining distance:**  \n   He has \\(20 - 12 = 8\\) miles left. His speed is halved to 1 mile per hour, so this takes:  \n   \\[\n   8 \\div 1 = 8 \\text{ hours}\n   \\]\n\n4. **Total time:**  \n   \\[\n   6 + 3 + 8 = 17 \\text{ hours}\n   \\]\n\n#### 17"
+  },
+  {
+   "gold": "3",
+   "pred": "3",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. The pen cost **$2**.\n2. The paper cost \\(3 \\times \\$2 - \\$1 = \\$5\\).\n3. The total cost was \\(\\$2 + \\$5 = \\$7\\).\n4. Theo\u2019s change was \\(\\$10 - \\$7 = \\$3\\).\n\n#### 3"
+  },
+  {
+   "gold": "450",
+   "pred": "450",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Commission on the first $1,000:  \n   \\(30\\% \\times \\$1{,}000 = \\$300\\)\n\n2. Sales above $1,000:  \n   \\(\\$2{,}500 - \\$1{,}000 = \\$1{,}500\\)\n\n3. Additional 10% commission on those sales:  \n   \\(10\\% \\times \\$1{,}500 = \\$150\\)\n\n4. Total earnings:  \n   \\(\\$300 + \\$150 = \\$450\\)\n\n#### 450"
+  },
+  {
+   "gold": "30",
+   "pred": "30",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Jeff walks 3 miles to work and 3 miles back, for a total of \\(3 + 3 = 6\\) miles per day.\n2. He works 5 days a week, so he walks \\(6 \\times 5 = 30\\) miles.\n\n#### 30"
+  },
+  {
+   "gold": "15",
+   "pred": "15",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. The ratio of electric poles to electric wires is **1:3**.\n2. This means 1 pole is needed for every 3 wires.\n3. With 45 wires, the number of poles is:\n   \\[\n   45 \\div 3 = 15\n   \\]\n\n#### 15"
+  },
+  {
+   "gold": "36",
+   "pred": "36",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. There are 60 girls.\n2. There are twice as many boys: \\(2 \\times 60 = 120\\) boys.\n3. Total students: \\(60 + 120 = 180\\).\n4. With 5 students per teacher: \\(180 \\div 5 = 36\\) teachers.\n\n#### 36"
+  },
+  {
+   "gold": "39",
+   "pred": "39",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. **Monday:** Chris completes 12 problems, leaving \\(100 - 12 = 88\\).\n2. **Tuesday:** He completes \\(3 \\times 12 = 36\\) problems, leaving \\(88 - 36 = 52\\).\n3. **Wednesday:** He completes one-quarter of 52, which is \\(52 \\div 4 = 13\\) problems.\n4. **Remaining for Thursday:** \\(52 - 13 = 39\\).\n\n#### 39"
+  },
+  {
+   "gold": "35",
+   "pred": "35",
+   "ok": true,
+   "finish": "stop",
+   "text": "1. Total puppies: \\(8 + 12 = 20\\)\n2. Puppies with spots: \\(3 + 4 = 7\\)\n3. Percentage with spots: \\(\\frac{7}{20} \\times 100 = 35\\%\\)\n\n#### 35%"
+  }
+ ]
+}

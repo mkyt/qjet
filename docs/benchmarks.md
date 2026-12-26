@@ -1,6 +1,6 @@
 # Benchmarks
 
-Speed and quality of the three models QJet runs, and how to reproduce each number. The JSON files of the speed
+Speed and quality of the models QJet runs, and how to reproduce each number. The JSON files of the speed
 numbers are in [results/](results/).
 
 - **Qwen3.8-27B in NVFP4**, the default configuration (`docker compose up -d serve` with no settings changed: weights
@@ -657,6 +657,55 @@ uv run scripts/bench_agentic.py --label prefill-s0 --seed 0 --scenarios longctx 
 
 The runs are [results/](results/) `20261220-*-glimmer-*.json`.
 
+## NemoChonk Nano 95B A7B
+
+`WEIGHTS=nemochonk` (Mistral's release, `QJET_PROFILE=nemochonk-nano`) with its defaults: FP8 KV cache, MTP drafts and
+lookup, `MAX_SEQS=8`, `MAX_TOKENS=131072`. Measured on 2026-12-27 on `main` (`b94d402`, no release yet), the same GPU
+and 400 W power limit. WSL2 has 31 GiB of RAM (Core Ultra 9 285K, DDR5-4800): 22.6 GiB of the experts are in VRAM, 23.7 GiB in
+host memory, and the engine shortened its prompt chunks from 2,048 to 1,024 tokens to leave room for the server.
+
+| Through the server | NemoChonk Nano, MXFP4 |
+| --- | ---: |
+| Decode, one request: code / JSON / prose (tok/s, median of 3) | 238 / 242 / 217 |
+| ... range | 234–242 / 234–245 / 201–221 |
+| Concurrent, sum at C=1 / 4 / 8 (tok/s; reasoning prompt, 4,096 tokens each, 1 run) | 250 / 425 / 570 |
+| Prefill of 18.3K / 68.8K tokens (tok/s, cold) | 1,917 / 2,213 |
+| Time to first token, cold / the same prompt again | 9.57 / 0.19 s, 31.1 / 0.14 s |
+| GSM8K, 100 questions, 8 at once | 93 / 100 |
+
+The model always reasons, so the decode runs return the reasoning (`enable_thinking` true): most of their 1,024 tokens
+are reasoning about the task, also for JSON. These numbers cannot be compared row by row with the other models', which
+answer directly.
+
+### NemoChonk Nano: Basalt on the same PC
+
+[Basalt](https://github.com/jesdga95/basalt) `d2c6d8d` (2026-12-26, `--kv int8 --seed 1`, otherwise its defaults) and
+QJet, on Basalt's own three prompts and its 14.9K-token prompt, each engine in-process and started cold, one run:
+
+| tok/s | Basalt | QJet | QJet without speculation |
+| --- | ---: | ---: | ---: |
+| Conversation (1,200 tokens) | 62 | 223 | 172 |
+| Structured output (7,510 tokens; without speculation 1,200) | 399 | 906 | 195 |
+| Prose (1,200 tokens) | 91 | 230 | 180 |
+| Prefill, 14.9K tokens | 1,078 | 1,502 | |
+
+This PC is not the one Basalt is made for: it wants a copy of all experts in RAM (46 GiB) and here reads 7.1 GiB of
+them from the SSD. With that much RAM Basalt's documentation gives 269 tok/s without speculation, 401 / 1,770 / 372
+with it and a 16K prefill at 14,565 tok/s, all higher than QJet's numbers here. QJet has not been measured on such a PC.
+
+### NemoChonk Nano: reproduce
+
+```bash
+scripts/download-weights.sh --weights nemochonk
+QJET_PROFILE=nemochonk-nano docker compose up -d serve
+X='{"chat_template_kwargs":{"enable_thinking":true}}'
+uv run scripts/bench_agentic.py --label decode --scenarios decode --decode-reps 3 --extra-body "$X"
+uv run scripts/bench_concurrent.py --label concurrent --prompts reason --concurrency 1,4,8 --max-tokens 4096
+uv run scripts/bench_agentic.py --label prefill-s0 --seed 0 --scenarios longctx --longctx-tokens 32000,120000 --extra-body "$X"
+```
+
+The runs are [results/](results/) `20261227-*-nemochonk-nano.json` and `20261226-205349-gsm8k-nemochonk-mxfp4.json` (its name is in UTC).
+
 ## Power limit and energy
 
 The same scripts at 400 W and at the card's default 575 W, on the same day (2026-10-27) and the same code (`1b1b430`),
@@ -748,6 +797,7 @@ Notes:
 
 ## Known weak spots
 
+- **NemoChonk Nano's long prompts**: about 2,000 tok/s, since the experts in host RAM cross PCIe for every chunk.
 - **Several long requests decoding at once.** Decode attention is tuned for one long request or several short ones;
   four requests with long contexts each decode slower per request than the bandwidth would allow.
 - **Prefill beyond 100K tokens** slows down as attention takes over (6,149 tok/s at 194K), and is power-bound.

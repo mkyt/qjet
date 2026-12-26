@@ -21,6 +21,7 @@ Contents:
 13. [Correctness](#13-correctness)
 14. [Qwen4-35B-A3B](#14-qwen4-35b-a3b)
 15. [Muse Glimmer 1.5 30B](#15-muse-glimmer-15-30b)
+16. [NemoChonk Nano 95B A7B](#16-nemochonk-nano-95b-a7b)
 
 ## 1. Goals
 
@@ -725,3 +726,43 @@ the same greedy text up to near-ties). The vision tower is checked against a PyT
 invariants: speculative steps (with and without the lookup extension) and plain decoding, a parked or checkpointed
 request and one that ran through, nearby checkpoint plans, and batched lanes and each request alone.
 
+
+## 16. NemoChonk Nano 95B A7B
+
+`engine/src/models/nemochonk/` (`libnemochonk.so`) runs Mistral's release of NemoChonk Nano 95B A7B (MXFP4 experts, MXFP8
+for the other matrices) and GGUF files of it. It shares the server, the scheduler, the KV pages, the GGUF kernels,
+sampling and the grammar masks with the other models; the rest is its own.
+
+**The model.** Width 3072, 40 blocks: 32 with a gated delta product (a recurrent state of 24 heads x 128 x 64, three
+Householder updates a token), 8 with sparse multi-query attention (an indexer picks 2,048 positions a token), 28 with a
+mixture of 512 experts of which a token uses 10. Three residual streams are read as learned sums and written with a
+scale; an MTP block after the last one drafts 3 tokens.
+
+**Experts in two places.** The routed experts (46 GiB in MXFP4) do not fit in VRAM. Each is in VRAM or in pinned host
+memory, never in both, so a PC with 32 GB of RAM for the engine holds them. In a prompt's chunks the GPU reads the ones
+in RAM over PCIe. In a decode step the CPU computes them (`cpu_experts.cc`, AVX2) while the GPU computes its own: a
+layer's kernel leaves the choices and the activations in host memory, a thread answers with the results and a sequence
+number the GPU waits for. Both sides compute the same integer products and round alike (`expert_math.h`), so the output
+does not depend on where an expert is. The experts found in RAM most often in the last steps trade places with the
+least used ones in VRAM, copied by the steps' own kernels: WSL2 does not run a copy of another stream beside kernels.
+An expert in RAM costs a step 0.03 to 0.04 ms; the bandwidth of the host's memory is the floor.
+
+**A decode step.** A step takes 5 to 9 ms and has hundreds of short kernels, so launches would dominate. A
+step's work that can run at the same time goes in one launch whose blocks take items from a list (`step.cu`), captured
+as a CUDA graph; an item reads its weights into the L2 cache ahead of the products. The output matrix (262,144 rows) is
+read only where it matters: a 2-bit copy of it (220 MiB) gives every logit approximately, and the full product runs for
+the rows that can still be sampled, within 8 standard deviations of the copy's error (`sift.cu`; 0.17 instead of
+0.51 ms). That test is statistical, not a proof: over the recorded activations the largest error was 6.7.
+
+**Speculative decoding.** The MTP block drafts up to 3 tokens. For a single request the step verifies only as many as
+their probabilities are worth, since each row costs experts in RAM. Without a draft model, `lookup.cc` continues text
+that repeats with a period in which numbers advance by a constant (tables, JSON arrays, counters) and copied text, by up
+to 31 tokens. Every row samples with its position's key, so drafts change the speed only.
+
+**Host memory.** The start checks what will be pinned against the memory available: it leaves 3 GiB for the server when
+it can by shortening prompt chunks (their scratch buffers take VRAM from the experts), pins fewer prefix-cache slots,
+and reads the vision tower from the disk without leaving it in the file cache.
+
+**Correctness.** Compared with a PyTorch reference written from the release's definition (`reference/nemochonk/`) and with
+llama.cpp on GGUF files. `scripts/nemochonk_test.py` tests that speculative steps, batched lanes, parked and checkpointed
+requests and moved experts give plain decoding's tokens.
