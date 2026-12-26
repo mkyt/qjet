@@ -689,8 +689,10 @@ QJet, on Basalt's own three prompts and its 14.9K-token prompt, each engine in-p
 | Prose (1,200 tokens) | 91 | 230 | 180 |
 | Prefill, 14.9K tokens | 1,078 | 1,502 | |
 
-This PC is not the one Basalt is made for: it wants a copy of all experts in RAM (46 GiB) and here reads 7.1 GiB of
-them from the SSD. With that much RAM Basalt's documentation gives 269 tok/s without speculation, 401 / 1,770 / 372
+Basalt too splits the experts between VRAM and RAM when RAM is short, but with its defaults it keeps VRAM for long
+prompts and RAM for the system, and here 7.1 GiB of the experts did not fit in either and were read from the SSD. Other
+settings (`--expert-cache`, the reserves) may do better; they were not tried. On a PC whose RAM holds every expert
+Basalt's documentation gives 269 tok/s without speculation, 401 / 1,770 / 372
 with it and a 16K prefill at 14,565 tok/s, all higher than QJet's numbers here. QJet has not been measured on such a PC.
 
 ### NemoChonk Nano: reproduce
