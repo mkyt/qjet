@@ -30,6 +30,8 @@ class Weights {
   ~Weights();
   bool release() const { return release_; }
   bool has(const std::string& name) const;
+  // The MTP block of a GGUF without one: llama.cpp's MTP GGUF next to it (the first mtp-*.gguf by name), when there is one.
+  void add_mtp(const std::string& model_gguf);
   // The format, rows and columns of a matrix (N not padded; *_exps: one expert's).
   Linear info(const std::string& name) const;
   // A small tensor as fp32 (the residual factors, norms, the convolution ...).

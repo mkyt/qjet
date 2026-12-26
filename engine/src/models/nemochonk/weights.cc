@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <thread>
 
@@ -141,6 +142,26 @@ Weights::Weights(const std::string& path) {
   }
   Q27_CHECK(int(mixer_.size()) == M::kLayers, path + ": hybrid_layer_pattern");
   if (files_[0]->has("mtp_linear.weight")) gdp_.push_back(false), mixer_.push_back(kMtp), ff_.push_back(kMtp);
+}
+
+void Weights::add_mtp(const std::string& model_gguf) {
+  const std::string probe = "blk." + std::to_string(M::kLayers) + ".nextn.eh_proj.weight";
+  if (release_ || has(probe)) return;
+  namespace fs = std::filesystem;
+  std::vector<std::string> found;
+  std::error_code ec;
+  for (const auto& e : fs::directory_iterator(fs::path(model_gguf).parent_path(), ec)) {
+    const std::string n = e.path().filename().string();
+    if (n.rfind("mtp-", 0) == 0 && e.path().extension() == ".gguf") found.push_back(e.path().string());
+  }
+  if (found.empty()) return;
+  const std::string p = *std::min_element(found.begin(), found.end());
+  auto f = std::make_unique<SafeTensors>(p);
+  const Json& m = f->gguf_meta();
+  Q27_CHECK(m.has("general.architecture") && m["general.architecture"].as_str() == "nemochonk" && f->has(probe),
+            p + ": not NemoChonk Nano's MTP block");
+  files_.push_back(std::move(f));  // (its embeddings and output are the model's own: file() finds those first)
+  log("nemochonk: MTP block of %s", fs::path(p).filename().string().c_str());
 }
 
 Weights::~Weights() {

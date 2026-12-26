@@ -21,7 +21,9 @@ Q4_K_M, or its only model file). Before a download its header (a few MB) is chec
     (not with VISION=off), llama.cpp's MTP GGUF of the repository with QWEN4_SPEC=mtp:D (of unsloth's repository: the
     updated one, paths.QWEN4_MTP, at its own commit), and the DFlash 2 drafter
     (paths.QWEN4_DFLASH2) unless SPEC=none.
-NemoChonk Nano 95B A7B (--weights nemochonk or its repository, 63 GB; a GGUF of it is named like any): the release alone.
+NemoChonk Nano 95B A7B (--weights nemochonk or its repository, 63 GB; the MTP block and the vision
+tower are part of it; a GGUF of it is named like any): the release alone, or the GGUF with the repository's mmproj GGUF
+(not with VISION=off) and its MTP GGUF (not with --no-draft).
 Muse Glimmer 1.5 30B (--weights glimmer or its repository): the checkpoint and its DFlash 2 drafter
 (paths.GLIMMER_DFLASH2; not with --no-draft).
 Either way the tokenizer, the chat template and the end-of-turn tokens come from the GGUF (Qwen's vocabulary).
@@ -680,7 +682,7 @@ def main():
             if main and not args.no_draft:
                 add((*paths.QWEN4_DFLASH2, None, None))
         elif model == "nemochonk":
-            pass  # (its MTP block is in the file)
+            pass  # (its MTP block is in the file or next to it: companions())
         elif main and not args.no_draft:
             add(draft27)
 
@@ -751,7 +753,8 @@ def main():
             model = ggufmeta.model_type(kv)
             wanted = ggufmeta.parts(only)
             pinned_mtp = mtp and model == "qwen4_moe" and repo == paths.QWEN4_MTP[0]
-            wanted += ggufmeta.companions(names, only, mmproj=vision and model != "nemochonk", mtp=mtp and model == "qwen4_moe" and not pinned_mtp)
+            wanted += ggufmeta.companions(names, only, mmproj=vision,
+                                           mtp=not args.no_draft if model == "nemochonk" else mtp and model == "qwen4_moe" and not pinned_mtp)
             if pinned_mtp:  # (unsloth's updated MTP GGUF, whichever commit the model files are at: paths.QWEN4_MTP)
                 add((paths.QWEN4_MTP[0], paths.QWEN4_MTP[1], None, paths.QWEN4_MTP[2]))
             needs(model, main)

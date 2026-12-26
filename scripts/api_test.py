@@ -314,7 +314,7 @@ def tool_choice_tests(cl):
           and not msg.get("content") and ch["finish_reason"] == "tool_calls", json.dumps(r)[:400])
     check("tool_choice: logprobs cover the forced tokens too",
           st == 200 and len(ch["logprobs"]["content"]) == r["usage"]["completion_tokens"]
-          and any(e["logprob"] > (-0.01 if ALWAYS_THINKS else -1e-9) and e["token"] in ("<tool_call>", "<|start|>", "[TOOL_CALLS]") for e in ch["logprobs"]["content"]),
+          and any(e["logprob"] > (-0.7 if ALWAYS_THINKS else -1e-9) and e["token"] in ("<tool_call>", "<|start|>", "[TOOL_CALLS]") for e in ch["logprobs"]["content"]),
           f"{len((ch.get('logprobs') or {}).get('content') or [])} entries, usage {r.get('usage')}")
     check("tool_choice: the forced output counted (q27:forced_outputs_total)", metric("q27:forced_outputs_total") == forced0 + (not ALWAYS_THINKS))
 

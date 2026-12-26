@@ -42,6 +42,7 @@ NemoChonkModel::NemoChonkModel(const Options& opt)
   const std::string mb = "blk." + std::to_string(M::kLayers) + ".";
   const char* nd = getenv("NEMOCHONK_DRAFTS");
   drafts_ = std::clamp(nd && *nd ? atoi(nd) : M::kDrafts, 0, M::kDrafts);
+  if (drafts_ > 0) w_->add_mtp(opt_.path);
   if (!w_->has(mb + "nextn.eh_proj.weight")) drafts_ = 0;
   const int blocks = M::kLayers + (drafts_ > 0);
   layers_.resize(size_t(blocks));

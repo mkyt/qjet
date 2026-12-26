@@ -111,7 +111,7 @@ def parts(name):
 def companions(names, model_file, mmproj=True, mtp=True):
     """The files a model file of a repository comes with, by the repository's listing: the vision tower (the first
     mmproj*.gguf of its folder or the repository's top, as the engine looks for it: mmproj-BF16 before -F16 / -F32)
-    and llama.cpp's MTP draft (mtp-*.gguf), for Qwen4-35B-A3B."""
+    and llama.cpp's MTP draft (mtp-*.gguf), for Qwen4-35B-A3B and NemoChonk Nano."""
     folder = str(pathlib.PurePosixPath(model_file).parent)
     out = []
     if mmproj:

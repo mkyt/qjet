@@ -72,7 +72,7 @@ def main():
     r = request(base, "/v1/chat/completions", {
         "model": model,
         "messages": [{"role": "user", "content": "What is 17 * 23? Answer with the number only."}],
-        "max_tokens": 32,
+        "max_tokens": 632 if "nemochonk" in model else 32,  # (NemoChonk always reasons)
         "chat_template_kwargs": {"enable_thinking": False},
     })
     msg = r["choices"][0]["message"]

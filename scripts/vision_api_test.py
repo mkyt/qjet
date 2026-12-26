@@ -49,8 +49,11 @@ def main():
             if self.status_code != 200:
                 raise RuntimeError(f"HTTP {self.status_code}: {self.body[:500]}")
 
+    with urllib.request.urlopen(args.base_url + "/v1/models", timeout=60) as r:
+        room = 600 if "nemochonk" in json.load(r)["data"][0]["id"] else 0  # (NemoChonk always reasons)
+
     def chat(messages, max_tokens=64):
-        body = json.dumps({"model": "qwen3.8-27b", "messages": messages, "temperature": 0, "max_tokens": max_tokens,
+        body = json.dumps({"model": "qwen3.8-27b", "messages": messages, "temperature": 0, "max_tokens": max_tokens + room,
                            "chat_template_kwargs": off}).encode()
         req = urllib.request.Request(args.base_url + "/v1/chat/completions", body, {"Content-Type": "application/json"})
         try:
