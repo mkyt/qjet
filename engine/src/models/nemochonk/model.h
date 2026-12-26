@@ -14,10 +14,12 @@
 #include <vector>
 
 #include "nemochonk.h"
+#include "expert_tier.h"
 #include "memory.h"
 #include "ops.h"
 #include "prefix_cache.h"
 #include "spec.h"
+#include "step.h"
 #include "vision.h"
 #include "weights.h"
 
@@ -183,7 +185,7 @@ class NemoChonkModel {
   // Scratch of one phase of a layer (reset at its start).
   void* scratch(size_t bytes);
   void phase() { used_ = 0; }
-  enum : unsigned { kF32 = 1, kMx8 = 2, kBf16 = 4, kQ8 = 8 };
+  enum : unsigned { kF32 = 1, kMx8 = 2, kBf16 = 4, kQ8 = 8, kMi8 = 16 };
   static unsigned needs(const nc::Linear& l);
   static unsigned needs(const Mat& m);
   In in(int T, int K, unsigned need);
@@ -202,7 +204,28 @@ class NemoChonkModel {
     float *conv = nullptr, *ssm = nullptr;  // the first layer's (lanes: slot 0's)
   };
   void forward(const View& v);  // ids_d_[0..T) -> h_ [T][streams][hidden]
-  void routed(const Layer& L, const In& x, int T);  // -> routed_
+  // forward of a decode step in the joined launches of step.h, when every matrix is in mx.h's formats (step_joined_).
+  void forward_step(const View& v);
+  nc::Product product(const nc::Linear& l, const In& x, int T, const nc::Out& out, bool relu2 = false);
+  void finish_product(nc::Product& p);  // its scratch and counters
+  static constexpr int kCounters = 1 << 17;
+  int32_t* counters_ = nullptr;
+  int counters_at_ = 0;
+  bool step_joined_ = false;
+  // The routed experts' branch: from the normed residual before the block's mixer; the end (after the mixer, so that the
+  // CPU's experts take the time of it) -> routed_.
+  struct Routed {
+    nc::Part y;
+    int32_t *slot = nullptr, *ids = nullptr;
+    float* w = nullptr;
+    bool cpu = false;
+  };
+  Routed routed_begin(const Layer& L, const In& x, int T);
+  void routed_end(const Layer& L, const Routed& r, int T);
+  nc::ExpertLink expert_link(const Layer& L) const;
+  // Before a pass of T rows through the routed layers [first, first + count) (index in moe_) is launched.
+  void expect(int first, int count, int T);
+  void expect_model(int T) { expect(0, int(moe_.size()) - (mtp_ != nullptr), T); }
   nc::Part gdp(const Layer& L, const View& v);
   nc::Part mqa(const Layer& L, const In& x, const View& v, bool kv_only = false);
   nc::Part mlp(const Layer& L, const In& x, int T);
@@ -308,6 +331,8 @@ class NemoChonkModel {
   float* prio_ = nullptr;          // [.][kExperts] how much each was used lately
   nc::Exchange* exchange_ = nullptr;  // [.] (null: all in one place)
   bool adapt_ = true;              // NEMOCHONK_ADAPT
+  std::unique_ptr<nc::ExpertTier> tier_;  // (MXFP4 experts in host memory: the CPU computes a step's)
+  size_t ex_host_bytes_ = 0;
   size_t dev_bytes_ = 0;
 
   int gdps_ = 0, mqas_ = 0;

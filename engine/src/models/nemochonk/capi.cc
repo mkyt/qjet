@@ -271,12 +271,46 @@ int nct_mx_tile(int f, int from, const uint8_t* src, const uint8_t* scales, int6
 int nct_mx_quant(const float* x, int rows, int K, uint8_t* q, uint8_t* e, bf16* b) {
   return kernel([&] { nc::mx_quant(x, K, rows, K, {q, e, b}, ts()); });
 }
+// The int8 blocks of the MXFP4 products.
+int nct_mi8_quant(const float* x, int rows, int K, int8_t* q, uint8_t* e) {
+  return kernel([&] {
+    nc::MxAct a;
+    a.i = q, a.ie = e;
+    nc::mx_quant(x, K, rows, K, a, ts());
+  });
+}
+// One expert on the CPU (host pointers; w: both matrices in the device's layout) for rows of int8 blocks -> y [rows][768].
+int nct_cpu_expert(const uint8_t* up, const uint8_t* down, int rows, const int8_t* q, const uint8_t* e, float* y, int threads, int repeat) {
+  return kernel([&] {
+    nc::CpuExperts pool(threads);
+    std::vector<const int8_t*> qs;
+    std::vector<const uint8_t*> es;
+    std::vector<float*> ys;
+    for (int r = 0; r < rows; r++) qs.push_back(q + r * 768), es.push_back(e + r * 24), ys.push_back(y + r * 768);
+    nc::CpuJob j;
+    j.up = up, j.down = down, j.n = rows, j.q = qs.data(), j.e = es.data(), j.out = ys.data();
+    pool.active(true);
+    for (int i = 0; i < repeat; i++) pool.run(&j, 1);
+  });
+}
+// The activation function between an expert's matrices, then its int8 blocks.
+int nct_relu2_i8(const float* x, int rows, int N, int8_t* q, uint8_t* e) {
+  return kernel([&] {
+    nc::Part p;
+    p.p = x, p.rows = rows, p.N = N;
+    nc::Out o;
+    o.a.i = q, o.a.ie = e;
+    nc::reduce(p, true, o, ts());
+  });
+}
 // d [rows][N], the partials (part: 8 per split at most) summed.
 int nct_mx_gemm(int f, int rows, int N, int K, uint8_t* q, uint8_t* e, bf16* b, const uint8_t* w, float* part, float* d) {
   return kernel([&] {
     nc::Part p;
     p.p = part, p.rows = rows, p.N = N;
-    p.splits = nc::mx_gemm(nc::Mx(f), rows, N, K, {q, e, b}, w, part, ts());
+    nc::MxAct a;
+    a.q = q, a.e = e, a.b = b, a.i = reinterpret_cast<int8_t*>(q), a.ie = e;  // (MXFP4: q and e are nct_mi8_quant's)
+    p.splits = nc::mx_gemm(nc::Mx(f), rows, N, K, a, w, part, ts());
     nc::Out o;
     o.x = d;
     nc::reduce(p, false, o, ts());

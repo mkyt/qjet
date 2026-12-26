@@ -28,6 +28,9 @@ def lib():
     lib.nct_mx_bytes.argtypes, lib.nct_mx_bytes.restype = [I, I64, I64], I64
     lib.nct_mx_tile.argtypes = [I, I, P, P, I64, I, P]
     lib.nct_mx_quant.argtypes = [P, I, I, P, P, P]
+    lib.nct_mi8_quant.argtypes = [P, I, I, P, P]
+    lib.nct_relu2_i8.argtypes = [P, I, I, P, P]
+    lib.nct_cpu_expert.argtypes = [P, P, I, P, P, P, I, I]
     lib.nct_mx_gemm.argtypes = [I, I, I, I, P, P, P, P, P, P]
     lib.nct_read_norm.argtypes = [P, I, P, P, P]
     lib.nct_mqa.argtypes = [P, P, P, P, P, P, I, P, P, I, P, P, P, P, P]
@@ -68,16 +71,37 @@ def make_weights(lib, fmt, N, K, src="release"):
     return dst, values.to(dev)
 
 
-def run_gemm(lib, fmt, x, w, N):
+def int8_blocks(x):
+    """x rounded to the int8 blocks of the MXFP4 products (engine/src/models/nemochonk/expert_math.h)."""
+    g = x.reshape(*x.shape[:-1], -1, 32)
+    amax = g.abs().amax(-1, keepdim=True)
+    s = torch.where(amax == 0, torch.ones_like(amax), torch.exp2(torch.floor(torch.log2(amax.double())) - 6).float())
+    return (torch.round(g / s).clamp(-127, 127) * s).reshape(x.shape)
+
+
+def quant(lib, fmt, x):
     T, K = x.shape
     q = torch.empty(T, K, dtype=torch.uint8, device=dev)
     e = torch.empty(T, K // 32, dtype=torch.uint8, device=dev)
     b = torch.empty(T, K, dtype=torch.bfloat16, device=dev)
-    ok(lib, lib.nct_mx_quant(x.data_ptr(), T, K, q.data_ptr(), e.data_ptr(), b.data_ptr()))
+    if fmt == W4:
+        ok(lib, lib.nct_mi8_quant(x.data_ptr(), T, K, q.data_ptr(), e.data_ptr()))
+    else:
+        ok(lib, lib.nct_mx_quant(x.data_ptr(), T, K, q.data_ptr(), e.data_ptr(), b.data_ptr()))
+    return q, e, b
+
+
+def gemm(lib, fmt, act, w, N):
+    q, e, b = act
+    T, K = q.shape
     part = torch.empty(24 * min(T, 32) * N + T * N, device=dev)
     d = torch.empty(T, N, device=dev)
     ok(lib, lib.nct_mx_gemm(fmt, T, N, K, q.data_ptr(), e.data_ptr(), b.data_ptr(), w.data_ptr(), part.data_ptr(), d.data_ptr()))
     return d
+
+
+def run_gemm(lib, fmt, x, w, N):
+    return gemm(lib, fmt, quant(lib, fmt, x), w, N)
 
 
 @pytest.mark.parametrize("fmt,N,K,src", [(W8, 3072, 3072, "release"), (W8, 160, 1536, "release"), (W4, 4096, 768, "release"),
@@ -88,13 +112,35 @@ def test_gemm_matches_reference_for_every_width(lib, fmt, N, K, src):
     g = torch.Generator().manual_seed(1)
     x = (torch.randn(300, K, generator=g) * torch.exp(torch.randn(300, K, generator=g))).to(dev)
     x[3] = 0  # (an all-zero row: the smallest scale)
-    act = x.bfloat16().float() if fmt == B16 else fp8_blocks(x, 32)
+    act = x.bfloat16().float() if fmt == B16 else int8_blocks(x) if fmt == W4 else fp8_blocks(x, 32)
     want = act.double() @ values.double().T
     full = run_gemm(lib, fmt, x, w, N)
     size = act.double().abs() @ values.double().abs().T
     assert ((full - want).abs() <= 3e-6 * size + 1e-12).all()
     for T in (1, 5, 13, 32, 33, 64, 100):  # the same bits whatever the launch
         assert torch.equal(run_gemm(lib, fmt, x[:T].contiguous(), w, N), full[:T])
+
+
+def test_cpu_expert_has_the_gpus_bits(lib):
+    """An expert (up, the activation function, down) on the CPU and on the GPU."""
+    up, _ = make_weights(lib, W4, 4096, 768)
+    down, _ = make_weights(lib, W4, 768, 4096)
+    g = torch.Generator().manual_seed(5)
+    for T, threads in ((1, 1), (3, 4), (32, 8)):
+        x = (torch.randn(T, 768, generator=g) * 60 * torch.exp(torch.randn(T, 768, generator=g))).to(dev)
+        q, e, _ = quant(lib, W4, x)
+        mid = gemm(lib, W4, (q, e, q), up, 4096)
+        r = 16 * torch.tanh(mid.double() / 16).clamp(min=0)
+        assert (r > 1).float().mean() > 0.05  # (the values cover the function)
+        mq = torch.empty(T, 4096, dtype=torch.uint8, device=dev)
+        me = torch.empty(T, 128, dtype=torch.uint8, device=dev)
+        ok(lib, lib.nct_relu2_i8(mid.data_ptr(), T, 4096, mq.data_ptr(), me.data_ptr()))
+        scale = torch.exp2(me.double() - 127)[..., None]
+        assert ((mq.reshape(T, -1, 32).to(torch.int8).double() * scale).reshape(T, -1) - r * r).abs().div(scale.expand(-1, -1, 32).reshape(T, -1)).max() < 1.01
+        want = gemm(lib, W4, (mq, me, mq), down, 768).cpu()
+        hu, hd, hq, he, y = up.cpu(), down.cpu(), q.cpu(), e.cpu(), torch.empty(T, 768)
+        ok(lib, lib.nct_cpu_expert(hu.data_ptr(), hd.data_ptr(), T, hq.data_ptr(), he.data_ptr(), y.data_ptr(), threads, 1))
+        assert torch.equal(y, want)
 
 
 def test_read_norm(lib):

@@ -98,12 +98,15 @@ qjet_add_model(qwen4 qwen4 qwen4
 qjet_add_model(nemochonk nemochonk nemochonk
   src/models/nemochonk/mx.cu
   src/models/nemochonk/ops.cu
+  src/models/nemochonk/step.cu
   src/models/nemochonk/gdn.cu
   src/models/nemochonk/vision.cu
   src/models/nemochonk/vision.cc
   src/models/nemochonk/weights.cc
   src/models/nemochonk/model.cc
   src/models/nemochonk/experts.cc
+  src/models/nemochonk/cpu_experts.cc
+  src/models/nemochonk/expert_tier.cc
   src/models/nemochonk/seqs.cc
   src/models/nemochonk/spec.cc
   src/models/nemochonk/capi.cc

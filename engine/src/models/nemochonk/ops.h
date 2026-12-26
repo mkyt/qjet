@@ -135,12 +135,47 @@ struct Exchange {
 };
 void exchange_experts(const int32_t* ids, int T, const uint8_t** tab, int64_t up_bytes, int64_t bytes, const uint8_t* host,
                       size_t host_bytes, float* prio, Exchange* x, cudaStream_t s);
+// Experts in host memory computed by the CPU during a step (expert_tier.h). publish: a layer's choices and activations
+// (int8 blocks of kLatent) into its mail, then its tick; combine takes the results of such experts from the reply, once
+// its tick is the layer's. At most kStepRows rows.
+struct ExpertMail {
+  alignas(64) uint32_t tick;
+  alignas(64) int32_t ids[kStepRows * M::kExpertsUsed];
+  int8_t q[kStepRows][M::kLatent];
+  uint8_t e[kStepRows][M::kLatent / 32];
+};
+struct ExpertReply {
+  alignas(64) uint32_t tick[64];  // [layer]
+  alignas(64) float y[kStepRows * M::kExpertsUsed][M::kLatent];
+};
+struct ExpertLink {
+  ExpertMail* mail = nullptr;    // (device addresses of mapped host memory)
+  ExpertReply* reply = nullptr;
+  uint32_t* fail = nullptr;      // set when the reply does not come
+  uint32_t* tick = nullptr;      // (device memory)
+  int layer = 0;
+  const uint8_t* const* tab = nullptr;  // the layer's experts, those within host .. + host_bytes are the CPU's
+  const uint8_t* host = nullptr;
+  size_t host_bytes = 0;
+};
+void publish(const int32_t* ids, const MxAct& lat, int T, const ExpertLink& k, cudaStream_t s);
+// Entries of the experts' table tab [layer][2][kExperts].
+struct PlacePatch {
+  static constexpr int kMax = 32;
+  int n = 0;
+  int at[kMax];
+  const uint8_t *up[kMax], *down[kMax];
+  void add(int i, const uint8_t* p, int64_t up_bytes) { at[n] = i, up[n] = p, down[n++] = p + up_bytes; }
+};
+void patch_places(const PlacePatch& p, const uint8_t** tab, cudaStream_t s);
 // The assignments grouped by expert: slot [A] their grouped rows, map [A] the token of each, tiles [max_tiles].
 void group(const int32_t* eids, int A, int tile_rows, int max_tiles, int32_t* slot, int32_t* map, int4* tiles,
            cudaStream_t s);
 int group_tiles(int A, int tile_rows);  // tiles at most
-// RMSNorm(sum_j w[t][j] * y[slot[10 t + j]]) * nw over kLatent (slot null: 10 t + j).
-void combine(const Part& y, const int32_t* slot, const float* w, const float* nw, int T, const Out& out, cudaStream_t s);
+// RMSNorm(sum_j w[t][j] * y[slot[10 t + j]]) * nw over kLatent (slot null: 10 t + j). link: with experts of the CPU's
+// (ids: the assignments' experts).
+void combine(const Part& y, const int32_t* slot, const float* w, const float* nw, int T, const Out& out, cudaStream_t s,
+             const ExpertLink& link = {}, const int32_t* ids = nullptr);
 
 // Rows map[r] of a q8_1 activation -> row r (GGUF experts: their grouped product reads the rows in order).
 void gather_q8(const int8_t* q, const float2* ds, const int32_t* map, int n, int K, int8_t* dq, float2* dds,

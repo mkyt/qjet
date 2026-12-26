@@ -4,6 +4,7 @@
 
 #include <cuda_bf16.h>
 
+#include "expert_math.h"
 #include "mma.cuh"
 
 namespace q27::nc {
@@ -37,6 +38,41 @@ __device__ __forceinline__ void store_mx8(const float* v, uint8_t* q, uint8_t* e
     reinterpret_cast<uint4*>(q)[h] = make_uint4(w[0], w[1], w[2], w[3]);
   }
   *e = s;
+}
+// Int8 blocks (expert_math.h): the scale 2^(floor(log2 amax) - 6), codes rounded to even and at most 127.
+__device__ __forceinline__ void store_mi8(const float* v, int8_t* q, uint8_t* e) {
+  float amax = 0.f;
+#pragma unroll
+  for (int j = 0; j < 32; j++) amax = fmaxf(amax, fabsf(v[j]));
+  const int s = min(max(int(__float_as_uint(amax) >> 23) - 6, 1), 253);
+  const float inv = __uint_as_float(uint32_t(254 - s) << 23);
+#pragma unroll
+  for (int h = 0; h < 2; h++) {
+    uint32_t w[4];
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      w[j] = 0;
+#pragma unroll
+      for (int k = 0; k < 4; k++) {
+        const int c = min(max(int(rintf(v[16 * h + 4 * j + k] * inv)), -127), 127);
+        w[j] |= (uint32_t(c) & 255u) << (8 * k);
+      }
+    }
+    reinterpret_cast<uint4*>(q)[h] = make_uint4(w[0], w[1], w[2], w[3]);
+  }
+  *e = uint8_t(s);
+}
+__device__ __forceinline__ float relu2f(float x) {  // (kClamp tanh(x / kClamp))^2 of a positive x, else 0
+  if (!(x > 0.f)) return 0.f;
+  const float y = fminf(x * 0.0625f, kTanhMax), z = y * y;
+  constexpr float P[7] = {NC_TANH_P}, Q[4] = {NC_TANH_Q};
+  float p = P[0], q = Q[0];
+#pragma unroll
+  for (int i = 1; i < 7; i++) p = fmaf(p, z, P[i]);
+#pragma unroll
+  for (int i = 1; i < 4; i++) q = fmaf(q, z, Q[i]);
+  const float r = 16.f * ((p * y) / q);
+  return r * r;
 }
 __device__ __forceinline__ void store_bf16x32(const float* v, bf16* b) {
 #pragma unroll

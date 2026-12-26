@@ -35,6 +35,8 @@ struct MxAct {
   uint8_t* q = nullptr;
   uint8_t* e = nullptr;
   bf16* b = nullptr;
+  int8_t* i = nullptr;    // int8 blocks of 32 (the MXFP4 products': expert_math.h) and their scales (E8M0)
+  uint8_t* ie = nullptr;
 };
 void mx_quant(const float* x, int64_t ld, int rows, int K, const MxAct& a, cudaStream_t s);  // (fills what is set)
 
@@ -46,8 +48,9 @@ int mx_gemm(Mx f, int rows, int N, int K, const MxAct& a, const uint8_t* w, floa
 // _each: assignment i on its own CTAs, expert eids[i], activation row i / div. _grouped: rows grouped by expert
 // (tiles {expert, first row, end row}, -1: unused; at most kMxGroupRows rows each), activation row map[r] (null: r).
 constexpr int kMxGroupRows = 128;
+// (_each: experts whose matrix lies in skip .. + skip_bytes are left out.)
 int mx_experts_each(Mx f, int n, int N, int K, const MxAct& a, int div, const int32_t* eids, const uint8_t* const* tab,
-                    float* part, cudaStream_t s);
+                    float* part, cudaStream_t s, const uint8_t* skip = nullptr, size_t skip_bytes = 0);
 void mx_experts_grouped(Mx f, int ntiles, int N, int K, const MxAct& a, const int32_t* map, const int4* tiles,
                         const uint8_t* const* tab, float* d, cudaStream_t s);
 

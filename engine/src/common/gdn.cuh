@@ -8,6 +8,7 @@
 #include <algorithm>
 
 #include "common.h"
+#include "gdn_body.cuh"
 #include "kernels.h"
 #include "launch.cuh"
 #include "mma.cuh"
@@ -35,73 +36,13 @@ __global__ void conv_state_kernel(const float* qkv, int ld, float* state, int T)
   }
 }
 
-// Block per (value head, 32 dv columns); thread (r, c) holds S[16r .. 16r+15][c] in registers.
-// Per token: S *= exp(g); kv = S^T k; sq = S^T q; delta = (v - kv) * beta; o = sq + delta (k.q);
-// S += k delta^T.
-constexpr int kCols = 32, kGroups = 8;
-// (st_in / st_out: the state before / after the T tokens; the same pointer updates it in place; st_out null: not
-// written.)
-template <class M, bool kOut = true>
-__device__ __forceinline__ void gdn_recurrent_body(const float* q, const float* k, const float* v, const float* g,
-                                                   const float* beta, int T, const float* st_in, float* st_out,
-                                                   float* o) {
-  constexpr int kRows = M::kKDim / kGroups;
-  int h = blockIdx.x, c0 = blockIdx.y * kCols;
-  int c = threadIdx.x % kCols, r = threadIdx.x / kCols;
-  int kh = h / (M::kVHeads / M::kKHeads);
-  __shared__ float sk[M::kKDim], sq[M::kKDim], pk[kGroups][kCols], pq[kGroups][kCols], sdelta[kCols];
-  float S[kRows];
-  const float* st = st_in + int64_t(h) * M::kKDim * M::kVDim;
-#pragma unroll
-  for (int i = 0; i < kRows; i++) S[i] = st[(r * kRows + i) * M::kVDim + c0 + c];
-  for (int t = 0; t < T; t++) {
-    __syncthreads();
-    if (threadIdx.x < M::kKDim)
-      sk[threadIdx.x] = k[(int64_t(t) * M::kKHeads + kh) * M::kKDim + threadIdx.x];
-    else
-      sq[threadIdx.x - M::kKDim] = q[(int64_t(t) * M::kKHeads + kh) * M::kKDim + threadIdx.x - M::kKDim];
-    __syncthreads();
-    float decay = expf(g[int64_t(t) * M::kVHeads + h]);
-    float ak = 0.f, aq = 0.f;
-#pragma unroll
-    for (int i = 0; i < kRows; i++) {
-      S[i] *= decay;
-      ak += S[i] * sk[r * kRows + i];
-      aq += S[i] * sq[r * kRows + i];
-    }
-    pk[r][c] = ak;
-    pq[r][c] = aq;
-    __syncthreads();
-    if (r == 0) {
-      float kv = 0.f, qv = 0.f, kq = 0.f;
-#pragma unroll
-      for (int i = 0; i < kGroups; i++) kv += pk[i][c], qv += pq[i][c];
-#pragma unroll
-      for (int i = 0; i < M::kKDim / 32; i++) kq += sk[c + 32 * i] * sq[c + 32 * i];
-      for (int s = 16; s > 0; s >>= 1) kq += __shfl_xor_sync(0xffffffffu, kq, s);
-      int64_t vi = (int64_t(t) * M::kVHeads + h) * M::kVDim + c0 + c;
-      float d = (v[vi] - kv) * beta[int64_t(t) * M::kVHeads + h];
-      sdelta[c] = d;
-      if constexpr (kOut) o[vi] = qv + d * kq;
-    }
-    __syncthreads();
-    float d = sdelta[c];
-#pragma unroll
-    for (int i = 0; i < kRows; i++) S[i] += sk[r * kRows + i] * d;
-  }
-  if (!st_out) return;  // (the output only: a batched step's verify, its commit replays)
-  float* so = st_out + int64_t(h) * M::kKDim * M::kVDim;
-#pragma unroll
-  for (int i = 0; i < kRows; i++) so[(r * kRows + i) * M::kVDim + c0 + c] = S[i];
-}
-
 template <class M>
 __global__ void __launch_bounds__(256) gdn_recurrent_kernel(const float* q, const float* k, const float* v,
                                                             const float* g, const float* beta, int T, float* state,
                                                             float* o) {
   pdl_trigger();
   pdl_wait();
-  gdn_recurrent_body<M>(q, k, v, g, beta, T, state, state, o);
+  gdn_recurrent_body<M>(blockIdx.x, blockIdx.y * kCols, q, k, v, g, beta, T, state, state, o);
 }
 
 // The same, out of place, for several layers at once (blockIdx.z: layer z of arrays strided by `stride` values
@@ -116,7 +57,7 @@ __global__ void __launch_bounds__(256) gdn_recurrent_to_kernel(const float* q, c
   pdl_wait();
   const int64_t z = blockIdx.z;
   const int64_t tk = z * in_stride;  // tokens before this layer's inputs
-  gdn_recurrent_body<M, kOut>(q + tk * M::kKHeads * M::kKDim, k + tk * M::kKHeads * M::kKDim,
+  gdn_recurrent_body<M, kOut>(blockIdx.x, blockIdx.y * kCols, q + tk * M::kKHeads * M::kKDim, k + tk * M::kKHeads * M::kKDim,
                               v + tk * M::kVHeads * M::kVDim, g + tk * M::kVHeads, beta + tk * M::kVHeads, T,
                               st_in + z * stride, st_out + z * stride, o);
 }

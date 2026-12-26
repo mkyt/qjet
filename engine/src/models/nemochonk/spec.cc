@@ -196,6 +196,7 @@ void NemoChonkModel::draft_step() {
   for (int d = 0; d < p.maxd; d++) {
     const View& v = dr[size_t(d)];
     const int32_t* ids = d ? draft_d_ + (d - 1) * kMaxLanes : io_d_->last;
+    expect(mtp_->at, 1, v.T);
     step_graph(kGraphDraft + d, v, [&] {
       if (d == 0) nc::lane_hidden(mtp_h_, &io_d_->dr[0], v.T, pend_at(0), stride_, false, s_);
       mtp_forward(ids, mtp_h_, v);
@@ -233,6 +234,7 @@ void NemoChonkModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, 
       Q27_CUDA(cudaMemcpyAsync(mask_dev_ + at, mask_host_ + at, size_t(1 + p.D[z]) * kMaskWords * 4, cudaMemcpyHostToDevice, s_));
     }
   const View& v = p.ver;
+  expect_model(v.T);
   step_graph(kGraphStep, v, [&] {
     nc::verify_ids(&io_d_->ver, v.lanes, io_d_->last, draft_d_, ids_d_, s_);
     forward(v);

@@ -23,7 +23,7 @@ __global__ void __launch_bounds__(256) steps_kernel(const float* q, const float*
   const int z = blockIdx.z;
   const int64_t r = int64_t(lm->first[z]) * M::kUpdates;
   const int T = (lm->first[z + 1] - lm->first[z]) * M::kUpdates;
-  gdn_recurrent_body<M>(q + r * M::kQ, k + r * M::kQ, v + r * M::kGv, g + r * M::kVHeads, beta + r * M::kVHeads, T,
+  gdn_recurrent_body<M>(blockIdx.x, blockIdx.y * kCols, q + r * M::kQ, k + r * M::kQ, v + r * M::kGv, g + r * M::kVHeads, beta + r * M::kVHeads, T,
                         ssm + lm->lane_slot[z] * stride, nullptr, o + r * M::kGv);
 }
 
@@ -37,7 +37,7 @@ __global__ void __launch_bounds__(256) replay_kernel(const float* k, const float
   if (keep[z] <= 0) return;
   const int64_t r = (int64_t(l) * rows + lm->first[z]) * M::kUpdates;
   float* st = ssm + lm->lane_slot[z] * stride + l * kSsmState;
-  gdn_recurrent_body<M, false>(k + r * M::kQ, k + r * M::kQ, v + r * M::kGv, g + r * M::kVHeads, beta + r * M::kVHeads,
+  gdn_recurrent_body<M, false>(blockIdx.x, blockIdx.y * kCols, k + r * M::kQ, k + r * M::kQ, v + r * M::kGv, g + r * M::kVHeads, beta + r * M::kVHeads,
                                keep[z] * M::kUpdates, st, st, nullptr);
 }
 

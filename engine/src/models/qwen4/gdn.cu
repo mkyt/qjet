@@ -23,7 +23,7 @@ __global__ void __launch_bounds__(256) gdn_recurrent_lanes_kernel(const float* q
   pdl_wait();
   const int z = blockIdx.z;
   const int64_t r = L.r0[z];
-  gdn_recurrent_body<M4, true>(q + r * M4::kKHeads * M4::kKDim, k + r * M4::kKHeads * M4::kKDim,
+  gdn_recurrent_body<M4, true>(blockIdx.x, blockIdx.y * kCols, q + r * M4::kKHeads * M4::kKDim, k + r * M4::kKHeads * M4::kKDim,
                                v + r * M4::kVHeads * M4::kVDim, g + r * M4::kVHeads, beta + r * M4::kVHeads, L.k[z],
                                L.ssm[z], (kInPlace || L.k[z] == 1) ? L.ssm[z] : nullptr, o + r * M4::kVHeads * M4::kVDim);
 }
@@ -36,7 +36,7 @@ __global__ void __launch_bounds__(256) gdn_recurrent_commit_lanes_kernel(const f
   const int layer = blockIdx.z % layers, z = blockIdx.z / layers;
   const int64_t tk = int64_t(layer) * in_stride + L.r0[z];
   float* st = L.ssm[z] + int64_t(layer) * stride;
-  gdn_recurrent_body<M4, false>(q + tk * M4::kKHeads * M4::kKDim, k + tk * M4::kKHeads * M4::kKDim,
+  gdn_recurrent_body<M4, false>(blockIdx.x, blockIdx.y * kCols, q + tk * M4::kKHeads * M4::kKDim, k + tk * M4::kKHeads * M4::kKDim,
                                 v + tk * M4::kVHeads * M4::kVDim, g + tk * M4::kVHeads, beta + tk * M4::kVHeads, L.m[z],
                                 st, st, nullptr);
 }
