@@ -45,6 +45,7 @@ class ExpertTier {
   struct Stats {
     uint64_t in_vram = 0, in_ram = 0, moved = 0;
   };
+  const std::vector<uint64_t>& uses() const { return uses_; }  // [layers][kExperts] in all steps (after idle())
   Stats stats() const { return {hits_.load(), misses_.load(), moved_.load()}; }
 
  private:
@@ -73,6 +74,7 @@ class ExpertTier {
   uint32_t* tick_d_ = nullptr;        // (device) [layers]: steps published
   std::vector<uint32_t> tick_;
   std::vector<float> prio_;           // [layers][kExperts]
+  std::vector<uint64_t> uses_;
   float use_ = 1.f;                   // what a use adds now (grows: the earlier ones halve every kUseHalfLife tokens)
   std::vector<int> wanted_;           // experts the last steps found in host memory
   std::vector<uint8_t> is_wanted_;

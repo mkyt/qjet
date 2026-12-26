@@ -32,6 +32,8 @@ def lib():
     lib.nct_relu2_i8.argtypes = [P, I, I, P, P]
     lib.nct_cpu_expert.argtypes = [P, P, I, P, P, P, I, I]
     lib.nct_mx_gemm.argtypes = [I, I, I, I, P, P, P, P, P, P]
+    lib.nct_sift_bytes.argtypes, lib.nct_sift_bytes.restype = [I], I64
+    lib.nct_sift.argtypes = [P, P, P, P, P, P, P, I, P, P]
     lib.nct_read_norm.argtypes = [P, I, P, P, P]
     lib.nct_mqa.argtypes = [P, P, P, P, P, P, I, P, P, I, P, P, P, P, P]
     lib.nct_mqa_ws_bytes.argtypes, lib.nct_mqa_ws_bytes.restype = [I, I], I64
@@ -119,6 +121,45 @@ def test_gemm_matches_reference_for_every_width(lib, fmt, N, K, src):
     assert ((full - want).abs() <= 3e-6 * size + 1e-12).all()
     for T in (1, 5, 13, 32, 33, 64, 100):  # the same bits whatever the launch
         assert torch.equal(run_gemm(lib, fmt, x[:T].contiguous(), w, N), full[:T])
+
+
+def test_sift_keeps_what_a_sampler_can_pick(lib):
+    """The output product through its 2-bit copy: every logit within the margin of the largest, with the product's bits."""
+    V, K = 262144, 3072
+    g = torch.Generator(device=dev).manual_seed(5)
+    norm = torch.exp(torch.randn(K, generator=g, device=dev))
+    norm[torch.randperm(K, generator=g, device=dev)[:40]] *= 30  # (a few columns with most of the activations' norm)
+    spread = torch.exp(0.5 * torch.randn(K, generator=g, device=dev))
+    raw = torch.empty(V, K, dtype=torch.bfloat16, device=dev)
+    for a in range(0, V, 16384):
+        raw[a:a + 16384] = torch.randn(16384, K, generator=g, device=dev) * spread * 0.02
+    w = torch.empty(lib.nct_mx_bytes(W8, V, K), dtype=torch.uint8, device=dev)
+    ok(lib, lib.nct_mx_tile(W8, 0, raw.data_ptr(), None, V, K, w.data_ptr()))
+    x = torch.randn(32, K, generator=g, device=dev) * norm
+    pick = torch.randint(0, V, (32, 6), generator=g, device=dev)
+    for t in range(32):  # towards some rows, so that a few logits stand out
+        r = (raw[pick[t]].float() * torch.linspace(1, 0.5, 6, device=dev)[:, None]).sum(0)
+        x[t] += r * (6 * x[t].norm() / r.norm() / K ** 0.5)
+    x[20] = 0  # (all logits tie: every row of its group of 8 is computed)
+    del raw
+    mem = torch.empty(lib.nct_sift_bytes(0), dtype=torch.uint8, device=dev)
+    ws = torch.empty(lib.nct_sift_bytes(1), dtype=torch.uint8, device=dev)
+    host = norm.cpu()
+    q, e, b = quant(lib, W8, x)
+    full = gemm(lib, W8, (q, e, b), w, V)
+    norm_ptr = host.data_ptr()
+    for T in (1, 4, 8, 13, 32):
+        std = full[:T].std(1).cpu()
+        margin = torch.where(torch.arange(T) % 2 == 0, torch.zeros(T), 0.5 * std).contiguous()
+        got = torch.empty(T, V, device=dev)
+        ok(lib, lib.nct_sift(w.data_ptr(), mem.data_ptr(), ws.data_ptr(), norm_ptr, x.data_ptr(), q.data_ptr(), e.data_ptr(), T,
+                             margin.data_ptr(), got.data_ptr()))
+        norm_ptr = None
+        need = full[:T] >= full[:T].amax(1, keepdim=True) - margin.to(dev)[:, None]
+        kept = ~torch.isneginf(got)
+        assert (kept | ~need).all()
+        assert torch.equal(got[kept], full[:T][kept])
+        assert kept.sum(1).float().median() < V / 8
 
 
 def test_cpu_expert_has_the_gpus_bits(lib):

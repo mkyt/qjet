@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 
 #include "memory.h"
@@ -57,6 +58,14 @@ NemoChonkModel::NemoChonkModel(const Options& opt)
   const std::vector<float> r = w_->f32("hc_head_read.weight", M::kStreams);
   std::copy(r.begin(), r.end(), head_read_);
   load_mat({"output.weight"}, lm_head_);
+  const char* sf = getenv("NEMOCHONK_SIFT");
+  if ((!sf || !*sf || atoi(sf) != 0) && lm_head_.size() == 1 && lm_head_[0].l.mx && lm_head_[0].l.f == Mx::W8) {
+    const std::vector<float> n0 = w_->f32("output_norm.weight", kD);
+    const std::vector<float> n1 = drafts_ > 0 ? w_->f32(mb + "nextn.shared_head_norm.weight", kD) : n0;
+    const float* norms[2] = {n0.data(), n1.data()};
+    uint8_t* mem = dalloc_t<uint8_t>(nc::sift_bytes(), "output matrix, 2-bit copy");
+    sift_ = nc::sift_build(lm_head_[0].l.w, mem, dalloc_t<uint8_t>(nc::sift_ws_bytes(), "output matrix, 2-bit copy"), norms, 2, s_);
+  }
   host_ram_check(size_t(M::kVocab) * kD * 2, "the token embedding");
   Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&embed_h_), size_t(M::kVocab) * kD * 2, cudaHostAllocMapped));
   w_->embedding(embed_h_, M::kVocab, kD, s_);
@@ -756,22 +765,35 @@ void NemoChonkModel::mtp_forward(const int32_t* ids, const float* hid, const Vie
   ready(f, T);
   const Part d = mlp(L, f, T);
   routed_end(L, ro, T);
-  In y = in(T, kD, needs(lm_head_));
-  nc::Out o = y.o;
-  if (!o.x) o.x = mtp_h_;
+  nc::Out o;
+  o.x = mtp_h_;
   nc::add_norm(rows(mtp_r_), d, rows(routed_), mtp_norm_, nullptr, o, s_);
-  if (o.x != mtp_h_) Q27_CUDA(cudaMemcpyAsync(mtp_h_, o.x, size_t(T) * kD * 4, cudaMemcpyDeviceToDevice, s_));
-  ready(y, T);
-  nc::Out l;
-  l.x = logits_;
-  nc::reduce(mul(lm_head_, y, T), false, l, s_);
 }
 
-void NemoChonkModel::head(int row0, int T, float* logits) {
+void NemoChonkModel::mtp_head(int T, const float* margin) {
   phase();
   In x = in(T, kD, needs(lm_head_));
+  x.o.x = mtp_h_;
+  nc::mx_quant(mtp_h_, kD, T, kD, x.o.a, s_);
+  ready(x, T);
+  if (margin) return nc::sift_head(sift_, mtp_h_, x.o.a, T, margin, logits_, s_);
+  nc::Out o;
+  o.x = logits_;
+  nc::reduce(mul(lm_head_, x, T), false, o, s_);
+}
+
+float NemoChonkModel::sift_margin(const Sampling& p) const {
+  if (!sift_.on() || p.biased || p.masked || p.presence != 0.f || p.frequency != 0.f || p.logprobs >= 0) return -1.f;
+  if (p.temperature <= 0.f || p.top_k == 1) return 0.f;
+  return p.min_p >= 0.001f ? -p.temperature * std::log(std::min(p.min_p, 1.f)) + 0.01f : -1.f;
+}
+
+void NemoChonkModel::head(int row0, int T, float* logits, const float* margin) {
+  phase();
+  In x = in(T, kD, needs(lm_head_) | (margin ? unsigned(kF32) : 0u));
   nc::read_norm(h_ + int64_t(row0) * M::kStreams * kD, T, head_read_, head_norm_, x.o, s_);
   ready(x, T);
+  if (margin) return nc::sift_head(sift_, x.o.x, x.o.a, T, margin, logits, s_);
   nc::Out o;
   o.x = logits;
   nc::reduce(mul(lm_head_, x, T), false, o, s_);
@@ -912,7 +934,8 @@ int32_t NemoChonkModel::forward_sample(const int32_t* ids, int n, const Sampling
   Q27_CHECK(n >= 1, "forward_sample: no tokens");
   int T = 0;
   for (int i = 0; i < n; i += T) T = chunk_cut(n - i), run_chunk(ids + i, T);
-  head(T - 1, 1, logits_);
+  const float margin = sift_margin(smp);
+  head(T - 1, 1, logits_, margin >= 0.f ? &margin : nullptr);
   Seq& q = seq_;
   const Sampling before = q.smp;
   q.smp = smp;

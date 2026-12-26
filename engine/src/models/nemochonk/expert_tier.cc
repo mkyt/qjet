@@ -26,7 +26,7 @@ ExpertTier::ExpertTier(Places p, int threads) : p_(std::move(p)) {
   mapped(mail_, mail_d_, L), mapped(reply_, reply_d_, 2), mapped(fail_, fail_d_, 1);
   Q27_CUDA(cudaMalloc(&tick_d_, L * 4));
   Q27_CUDA(cudaMemset(tick_d_, 0, L * 4));
-  tick_.assign(L, 0), prio_.assign(L * kE, 0.f), is_wanted_.assign(L * kE, 0);
+  tick_.assign(L, 0), prio_.assign(L * kE, 0.f), uses_.assign(L * kE, 0), is_wanted_.assign(L * kE, 0);
   mapped(list_, list_d_, 1);
   list_->bytes = p_.bytes;
   Q27_CUDA(cudaMalloc(&copied_d_, 8));
@@ -163,7 +163,7 @@ void ExpertTier::serve(const Item& it) {
     int cnt[kE] = {};
     for (int a = 0; a < A; a++) {
       const int x = m.ids[a];
-      prio_[base + size_t(x)] += use_;
+      prio_[base + size_t(x)] += use_, uses_[base + size_t(x)]++;
       if (cnt[x]++ == 0) {
         if (!p_.host[base + size_t(x)]) hits++;
         else job_of[x] = n, jobs[n++].up = p_.host[base + size_t(x)];

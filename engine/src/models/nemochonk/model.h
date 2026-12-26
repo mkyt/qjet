@@ -17,6 +17,7 @@
 #include "expert_tier.h"
 #include "memory.h"
 #include "ops.h"
+#include "sift.h"
 #include "prefix_cache.h"
 #include "spec.h"
 #include "step.h"
@@ -70,6 +71,7 @@ class NemoChonkModel {
     uint64_t in_vram = 0, in_ram = 0, moved = 0;  // decode steps' experts found in either place; exchanges
   };
   ExpertStats expert_stats();
+  std::vector<uint64_t> expert_uses();  // by the steps so far, [layer with experts][kExperts] (empty: not counted)
   uint32_t* mask_rows() const { return mask_host_; }
 
   // Parking areas and the prefix cache, as the other models' (seqs.cc).
@@ -231,12 +233,15 @@ class NemoChonkModel {
   nc::Part gdp(const Layer& L, const View& v);
   nc::Part mqa(const Layer& L, const In& x, const View& v, bool kv_only = false);
   nc::Part mlp(const Layer& L, const In& x, int T);
-  // The MTP block. ctx: its KV rows for tokens ids and hidden rows hid; full: also logits_ and mtp_h_ for them.
+  // The MTP block. ctx: its KV rows for tokens ids and hidden rows hid; full: also mtp_h_ for them.
   void mtp_context(const int32_t* ids, const float* hid, const View& v);
   void mtp_forward(const int32_t* ids, const float* hid, const View& v);
   float* slot_at(int slot) const { return slots_ + slot * stride_; }
   float* pend_at(int slot) const { return slot_at(slot) + int64_t(gdps_) * (nc::kConvState + nc::kSsmState); }
-  void head(int row0, int T, float* logits);
+  // margin (or null): of each row; the logits further below its largest may be -inf (sift.h).
+  void head(int row0, int T, float* logits, const float* margin = nullptr);
+  void mtp_head(int T, const float* margin);  // mtp_h_ -> logits_
+  float sift_margin(const Sampling& p) const;  // what the sampler can pick; -1: any
   void run_chunk(const int32_t* ids, int n);
 
   // spec.cc
@@ -325,6 +330,7 @@ class NemoChonkModel {
   const float* head_norm_ = nullptr;
   float head_read_[M::kStreams];
   Mat lm_head_;
+  nc::Sift sift_;                  // (NEMOCHONK_SIFT)
   bf16 *embed_h_ = nullptr;        // pinned host memory [vocab][hidden]
   const bf16* embed_ = nullptr;    // its device address
   uint8_t* ex_host_ = nullptr;     // the experts in pinned host memory

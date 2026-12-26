@@ -201,9 +201,16 @@ void NemoChonkModel::draft_step() {
       if (d == 0) nc::lane_hidden(mtp_h_, &io_d_->dr[0], v.T, pend_at(0), stride_, false, s_);
       mtp_forward(ids, mtp_h_, v);
     });
+    Seq qs[kMaxLanes];  // (the proposal: the request's distribution without its grammar)
+    float margin[kMaxLanes];
+    bool sift = true;
+    for (int z = 0; z < v.T; z++) {
+      qs[z].smp = lane_seq(p.lanes[z]).smp, qs[z].smp.masked = false;
+      sift = (margin[z] = sift_margin(qs[z].smp)) >= 0.f && sift;
+    }
+    mtp_head(v.T, sift ? margin : nullptr);
     for (int z = 0; z < p.drafted; z++) {
-      Seq q;  // (the proposal: the request's distribution without its grammar)
-      q.smp = lane_seq(p.lanes[z]).smp, q.smp.masked = false;
+      const Seq& q = qs[z];
       sample_rows(logits_, z, 1, q, 0, io_d_->dkeys[d], draft_d_ + d * kMaxLanes);
     }
   }
@@ -240,7 +247,14 @@ void NemoChonkModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, 
     forward(v);
     if (mtp_) keep_hidden(v);
   });
-  head(0, v.T, logits_);
+  float margin[nc::kStepRows];
+  bool sift = true;
+  for (int z = 0; z < n; z++) {
+    const float m = sift_margin(lane_seq(p.lanes[z]).smp);
+    sift = sift && m >= 0.f;
+    std::fill(margin + io_->ver.first[z], margin + io_->ver.first[z] + 1 + p.D[z], m);
+  }
+  head(0, v.T, logits_, sift ? margin : nullptr);
   for (int z = 0; z < n; z++)
     sample_rows(logits_, io_->ver.first[z], 1 + p.D[z], lane_seq(p.lanes[z]), p.at[z], io_d_->keys, tok_d_);
   Q27_CUDA(cudaMemcpyAsync(tok_, tok_d_, nc::kStepRows * 4, cudaMemcpyDeviceToHost, s_));

@@ -316,6 +316,18 @@ int nct_mx_gemm(int f, int rows, int N, int K, uint8_t* q, uint8_t* e, bf16* b, 
     nc::reduce(p, false, o, ts());
   });
 }
+// w: the output matrix as MXFP8 tiles; x [T][K] fp32, q / e in MXFP8 -> logits [T][V] (sift.h).
+int64_t nct_sift_bytes(int ws) { return int64_t(ws ? nc::sift_ws_bytes() : nc::sift_bytes()); }
+int nct_sift(const uint8_t* w, uint8_t* mem, uint8_t* ws, const float* norm, const float* x, uint8_t* q, uint8_t* e, int T,
+             const float* margin, float* logits) {
+  return kernel([&] {
+    static nc::Sift f;
+    if (norm) f = nc::sift_build(w, mem, ws, &norm, 1, ts());
+    nc::MxAct a;
+    a.q = q, a.e = e;
+    nc::sift_head(f, x, a, T, margin, logits, ts());
+  });
+}
 int nct_read_norm(const float* h, int T, const float* read, const float* w, float* x) {
   return kernel([&] {
     nc::Out o;
@@ -365,6 +377,16 @@ int nct_expert_stats(void* m, uint64_t* out) {
     const auto t = G(m)->expert_stats();
     out[0] = t.in_vram, out[1] = t.in_ram, out[2] = t.moved;
   });
+}
+// Uses of the experts by the decode steps so far: out [n] = [layers with experts][512] (n: its size, else 0 are written).
+int64_t nct_expert_uses(void* m, uint64_t* out, int64_t n) {
+  int64_t have = 0;
+  guard([&] {
+    const std::vector<uint64_t> u = G(m)->expert_uses();
+    have = int64_t(u.size());
+    if (n == have) std::copy(u.begin(), u.end(), out);
+  });
+  return have;
 }
 int64_t nct_gdn_ws_bytes(int T) { return int64_t(gdn_chunk_ws_bytes<NemoChonk95B>(T * NemoChonk95B::kUpdates)); }
 int64_t nct_mqa_ws_bytes(int T, int len) {

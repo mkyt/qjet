@@ -1,0 +1,397 @@
+// See sift.h.
+#include "sift.h"
+
+#include <algorithm>
+#include <climits>
+#include <cmath>
+#include <vector>
+
+#include "launch.cuh"
+#include "mx_gemm.cuh"
+
+namespace q27::nc {
+namespace {
+
+constexpr int V = Sift::V, K = Sift::K, kSp = Sift::kSpecial, kSteps = K / 32, kPairs = V / 2;
+constexpr int kGroups = Sift::kRows / 8;
+constexpr int64_t kTile = mx_tile_bytes(Mx::W8, K);
+static_assert(V % 128 == 0 && K % 128 == 0 && mx_seg(Mx::W8) == 512, "sift: shapes");
+
+struct Work {
+  uint32_t q[kGroups][kSteps / 4][32][8];  // int8 activations as the lanes' fragments of 4 steps
+  uint32_t sp[kGroups][32][4];             // the special columns', 2 steps
+  float qs[Sift::kRows], ss[Sift::kRows], norm[Sift::kRows], margin[Sift::kRows];
+  int32_t sum[Sift::kRows];   // of q
+  int32_t best[Sift::kRows];  // the largest lower bound (ordered)
+  int32_t count[kGroups], taken[kGroups];
+  int32_t list[kGroups][kPairs];
+};
+
+// fp32 as integers of the same order.
+__device__ __forceinline__ int32_t ordered(float v) {
+  const int32_t i = int32_t(__float_as_uint(v));
+  return i < 0 ? i ^ 0x7fffffff : i;
+}
+__device__ __forceinline__ float unordered(int32_t i) { return __uint_as_float(uint32_t(i < 0 ? i ^ 0x7fffffff : i)); }
+
+__device__ __forceinline__ void mma_u8s8_16832(int* acc, const uint32_t* a, uint32_t b0, uint32_t b1) {
+  asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+               : "+r"(acc[0]), "+r"(acc[1]), "+r"(acc[2]), "+r"(acc[3])
+               : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// Sums (or the largest) of n values a thread over a block of W warps.
+template <int W, int N, bool Max = false>
+__device__ __forceinline__ void block_reduce(float (&v)[N]) {
+  __shared__ float m[W][N];
+  const int warp = threadIdx.x / 32;
+#pragma unroll
+  for (int i = 0; i < N; i++) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+      const float u = __shfl_xor_sync(0xffffffffu, v[i], o);
+      v[i] = Max ? fmaxf(v[i], u) : v[i] + u;
+    }
+    if (threadIdx.x % 32 == 0) m[warp][i] = v[i];
+  }
+  __syncthreads();
+#pragma unroll
+  for (int i = 0; i < N; i++) {
+    v[i] = m[0][i];
+#pragma unroll
+    for (int j = 1; j < W; j++) v[i] = Max ? fmaxf(v[i], m[j][i]) : v[i] + m[j][i];
+  }
+  __syncthreads();
+}
+
+// ---- the copy
+
+// 4 values of row `row` from column c (a multiple of 4) of the MXFP8 tiles.
+__device__ __forceinline__ float4 weights4(const uint8_t* w, int row, int c) {
+  const uint8_t* t = w + (row / 16) * kTile;
+  const int r0 = row % 8, j = row / 8 % 2, st = c / 32, h = c % 32 / 16, t4 = c % 16 / 4;
+  const uint32_t x = *reinterpret_cast<const uint32_t*>(t + st * 512 + (r0 * 4 + t4) * 16 + 4 * (j + 2 * h));
+  const float s = e8m0_value(t[kSteps * 512 + st / 4 * 64 + row % 16 * 4 + st % 4]);
+  const float4 f = e4m3x4_to_float4(x);
+  return make_float4(f.x * s, f.y * s, f.z * s, f.w * s);
+}
+
+// Thread per 4 columns: their RMS over every kEvery-th row.
+constexpr int kEvery = 8;
+__global__ void sift_columns_kernel(const uint8_t* w, float* rms) {
+  const int c = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
+  if (c >= K) return;
+  double q[4] = {0, 0, 0, 0};
+  for (int r = 0; r < V; r += kEvery) {
+    const float4 v = weights4(w, r + r / kEvery % kEvery, c);
+    q[0] += v.x * v.x, q[1] += v.y * v.y, q[2] += v.z * v.z, q[3] += v.w * v.w;
+  }
+  for (int i = 0; i < 4; i++) rms[c + i] = float(sqrt(q[i] / (V / kEvery)));
+}
+
+// Block (tile, r0): rows r0 and r0 + 8; threads (step, t4): 8 values a row.
+constexpr int kBuild = kSteps * 4;
+__global__ void sift_quant_kernel(Sift f) {
+  const int tile = blockIdx.x / 8, r0 = blockIdx.x % 8, st = threadIdx.x / 4, t4 = threadIdx.x % 4;
+  uint32_t word = 0;
+  for (int j = 0; j < 2; j++) {
+    const int row = tile * 16 + r0 + 8 * j;
+    float y[8];
+    for (int h = 0; h < 2; h++) {
+      const int c = st * 32 + h * 16 + t4 * 4;
+      const float4 v = weights4(f.w, row, c);
+      const float u[4] = {v.x, v.y, v.z, v.w};
+      for (int k = 0; k < 4; k++) y[4 * h + k] = f.col[c + k] > 0.f ? u[k] / f.col[c + k] : 0.f;
+    }
+    float yy[1] = {0.f};
+    for (int k = 0; k < 8; k++) yy[0] += y[k] * y[k];
+    block_reduce<kBuild / 32>(yy);
+    const float sd = sqrtf(yy[0] / (K - kSp));
+    // The code step of the smallest angle between the row and its codes, then the scale that makes the codes' logit
+    // unbiased for the row's own direction.
+    float bc = -1.f, bs = 0.f, bg = 0.f, be = 0.f;
+    for (int i = 0; i < 5; i++) {
+      const float s = sd * (0.8f + 0.1f * i);
+      float q[2] = {0.f, 0.f};
+      for (int k = 0; k < 8; k++) {
+        const float x = s > 0.f && f.col[st * 32 + k / 4 * 16 + t4 * 4 + k % 4] > 0.f
+                            ? (fminf(fmaxf(floorf(y[k] / s), -2.f), 1.f) + 0.5f) * s : 0.f;
+        q[0] += x * y[k], q[1] += x * x;
+      }
+      block_reduce<kBuild / 32>(q);
+      const float c = q[1] > 0.f ? q[0] / sqrtf(q[1]) : 0.f;
+      if (c > bc) {
+        const float g = q[0] > 0.f ? yy[0] / q[0] : 0.f;
+        bc = c, bs = s, bg = g * s, be = fmaxf(g * g * q[1] - yy[0], 0.f);  // (|g q - y|^2, g q.y = y.y)
+      }
+    }
+    for (int k = 0; k < 8; k++) {
+      const int code = bs > 0.f ? int(fminf(fmaxf(floorf(y[k] / bs), -2.f), 1.f)) + 2 : 0;
+      word |= uint32_t(code) << (8 * (k % 4) + 2 * (j + 2 * (k / 4)));
+    }
+    float sv = 0.f, m[1] = {0.f};
+    if (threadIdx.x < kSp) {
+      const int c = f.spidx[threadIdx.x];
+      const float4 v = weights4(f.w, row, c & ~3);
+      const float u[4] = {v.x, v.y, v.z, v.w};
+      sv = u[c & 3] / f.spcol[threadIdx.x], m[0] = fabsf(sv);
+    }
+    block_reduce<kBuild / 32, 1, true>(m);
+    const float ss = m[0] / 127.f;
+    if (threadIdx.x < kSp) {
+      const int c = threadIdx.x, lane = r0 * 4 + c % 16 / 4;
+      uint8_t* o = reinterpret_cast<uint8_t*>(f.special + (int64_t(tile) * 64 + c / 32 * 32 + lane) * 4 + j + c % 32 / 16 * 2);
+      o[c % 4] = uint8_t(int8_t(ss > 0.f ? rintf(sv / ss) : 0.f));
+    }
+    if (threadIdx.x == 0) f.scale[row] = make_float2(0.5f * bg, ss), f.err[row] = sqrtf(be / (K - kSp));
+  }
+  f.codes[((int64_t(tile) * (kSteps / 4) + st / 4) * 32 + r0 * 4 + t4) * 4 + st % 4] = word;
+}
+
+// ---- a call
+
+struct Margins {
+  float v[Sift::kRows];
+};
+
+// Block per activation row (up to a multiple of 8): its int8 forms, sums and norm.
+__global__ void sift_act_kernel(Sift f, const float* x, int T, Work* w, const __grid_constant__ Margins margin) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int kN = K / 256;
+  const int t = blockIdx.x, i = threadIdx.x, g = t / 8, r = t % 8;
+  if (t == 0 && i < kGroups) w->count[i] = 0, w->taken[i] = 0;
+  float v[kN], sv = 0.f;
+  float m[2] = {0.f, 0.f}, q[2] = {0.f, 0.f};
+#pragma unroll
+  for (int k = 0; k < kN; k++) {
+    v[k] = t < T ? x[int64_t(t) * K + i * kN + k] * f.col[i * kN + k] : 0.f;
+    m[0] = fmaxf(m[0], fabsf(v[k])), q[0] += v[k] * v[k];
+  }
+  if (i < kSp && t < T) sv = x[int64_t(t) * K + f.spidx[i]] * f.spcol[i], m[1] = fabsf(sv);
+  block_reduce<8, 2, true>(m);
+  const float qs = m[0] / 127.f, ss = m[1] / 127.f;
+  const float qi = qs > 0.f ? 1.f / qs : 0.f, si = ss > 0.f ? 1.f / ss : 0.f;
+#pragma unroll
+  for (int a = 0; a < kN / 4; a++) {
+    uint32_t word = 0;
+#pragma unroll
+    for (int k = 0; k < 4; k++) {
+      const int c = int(rintf(v[4 * a + k] * qi));
+      word |= (uint32_t(c) & 255u) << (8 * k), q[1] += float(c);
+    }
+    const int c = i * kN + 4 * a, st = c / 32;
+    w->q[g][st / 4][r * 4 + c % 16 / 4][st % 4 * 2 + c % 32 / 16] = word;
+  }
+  if (i < kSp)
+    reinterpret_cast<int8_t*>(&w->sp[g][r * 4 + i % 16 / 4][i / 32 * 2 + i % 32 / 16])[i % 4] = int8_t(rintf(sv * si));
+  block_reduce<8, 2>(q);
+  if (i == 0) {
+    w->qs[t] = qs, w->ss[t] = ss, w->norm[t] = sqrtf(q[0]) * Sift::kSigmas, w->sum[t] = int(q[1]);
+    w->margin[t] = t < T ? margin.v[t] : 0.f, w->best[t] = INT_MIN;
+  }
+}
+
+// All approximate logits -> logits; the largest lower bounds. A warp a tile, G groups of 8 activation rows.
+template <int G>
+__global__ void __launch_bounds__(256) sift_scan_kernel(Sift f, int T, Work* w, float* logits) {
+  pdl_trigger();
+  const int tile = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32, r0 = lane / 4, t4 = lane % 4;
+  const uint4* src = reinterpret_cast<const uint4*>(f.codes) + int64_t(tile) * (kSteps / 4) * 32 + lane;
+  __shared__ int32_t top[8 * G];
+  uint4 a = __ldg(src), next = __ldg(src + 32);
+  const uint4* sp = reinterpret_cast<const uint4*>(f.special) + int64_t(tile) * 64 + lane;
+  const float2 s0 = __ldg(f.scale + tile * 16 + r0), s1 = __ldg(f.scale + tile * 16 + r0 + 8);
+  const float e0 = __ldg(f.err + tile * 16 + r0), e1 = __ldg(f.err + tile * 16 + r0 + 8);
+  if (threadIdx.x < 8 * G) top[threadIdx.x] = INT_MIN;
+  pdl_wait();
+  int d[G][4] = {}, ds[G][4] = {};
+  for (int i = 0; i < kSteps / 4; i++) {
+    const uint32_t c[4] = {a.x, a.y, a.z, a.w};
+    a = next;
+    if (i + 2 < kSteps / 4) next = __ldg(src + (i + 2) * 32);
+#pragma unroll
+    for (int g = 0; g < G; g++) {
+      const uint4* q = reinterpret_cast<const uint4*>(w->q[g][i][lane]);
+      const uint4 b0 = q[0], b1 = q[1];
+      const uint32_t b[8] = {b0.x, b0.y, b0.z, b0.w, b1.x, b1.y, b1.z, b1.w};
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const uint32_t u[4] = {c[j] & 0x03030303u, (c[j] >> 2) & 0x03030303u, (c[j] >> 4) & 0x03030303u,
+                               (c[j] >> 6) & 0x03030303u};
+        mma_u8s8_16832(d[g], u, b[2 * j], b[2 * j + 1]);
+      }
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 2; j++) {
+    const uint4 v = __ldg(sp + j * 32);
+    const uint32_t u[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int g = 0; g < G; g++) mma_i8_16832(ds[g], u, w->sp[g][lane] + 2 * j);
+  }
+#pragma unroll
+  for (int g = 0; g < G; g++)
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+      const int t = g * 8 + 2 * t4 + i;
+      if (t >= T) continue;
+      const float qs = w->qs[t], ss = w->ss[t], n = w->norm[t];
+      const int sum = 3 * w->sum[t];
+      const float y0 = float(2 * d[g][i] - sum) * qs * s0.x + float(ds[g][i]) * ss * s0.y;
+      const float y1 = float(2 * d[g][2 + i] - sum) * qs * s1.x + float(ds[g][2 + i]) * ss * s1.y;
+      float* o = logits + int64_t(t) * V + tile * 16 + r0;
+      o[0] = y0, o[8] = y1;
+      atomicMax(top + t, ordered(fmaxf(y0 - n * e0, y1 - n * e1)));
+    }
+  __syncthreads();
+  if (threadIdx.x < min(T, 8 * G)) atomicMax(w->best + threadIdx.x, top[threadIdx.x]);
+}
+
+// Thread per pair of rows (r0, r0 + 8 of a tile) and group: the list of those to compute; logits = -inf.
+__global__ void sift_pick_kernel(Sift f, int T, Work* w, float* logits) {
+  pdl_trigger();
+  const int p = blockIdx.x * 256 + threadIdx.x, g = blockIdx.y, r = p / 8 * 16 + p % 8;
+  const float e0 = __ldg(f.err + r), e1 = __ldg(f.err + r + 8);
+  pdl_wait();
+  bool keep = false;
+#pragma unroll
+  for (int i = 0; i < 8; i++) {
+    const int t = g * 8 + i;
+    if (t >= T) break;
+    float* l = logits + int64_t(t) * V + r;
+    const float n = w->norm[t], at = unordered(w->best[t]) - w->margin[t] - 0.01f;
+    keep |= !(l[0] + n * e0 < at) | !(l[8] + n * e1 < at);
+    l[0] = -INFINITY, l[8] = -INFINITY;
+  }
+  const uint32_t m = __ballot_sync(0xffffffffu, keep);
+  if (!m) return;
+  int at = 0;
+  if (threadIdx.x % 32 == 0) at = atomicAdd(w->count + g, __popc(m));
+  at = __shfl_sync(0xffffffffu, at, 0);
+  if (keep) w->list[g][at + __popc(m & ((1u << (threadIdx.x % 32)) - 1u))] = p;
+}
+
+// The listed pairs, 8 a round of a block, a warp a segment of K (the bits of mx_gemm_body).
+constexpr int kSegs = K / 512;
+__global__ void __launch_bounds__(kSegs * 32) sift_exact_kernel(Sift f, const uint8_t* q, const uint8_t* e, int T, Work* w,
+                                                                float* logits) {
+  pdl_trigger();
+  pdl_wait();
+  __shared__ int item[8], group;
+  __shared__ float part[kSegs][32][4];
+  const int seg = threadIdx.x / 32, lane = threadIdx.x % 32, r0 = lane / 4, t4 = lane % 4;
+  for (int g0 = 0;;) {
+    if (threadIdx.x == 0) {
+      int g = g0, at = 0, n = 0;
+      for (; g * 8 < T; g++) {
+        n = w->count[g];
+        if (*const_cast<volatile int32_t*>(w->taken + g) >= n) continue;
+        at = atomicAdd(w->taken + g, 8);
+        if (at < n) break;
+      }
+      group = g;
+      if (g * 8 < T)
+        for (int i = 0; i < 8; i++) item[i] = at + i < n ? w->list[g][at + i] : -1;
+    }
+    __syncthreads();
+    const int g = g0 = group;
+    if (g * 8 >= T) return;
+    const int p = item[r0];
+    const uint8_t* tile = f.w + int64_t(max(p, 0) / 8) * kTile;
+    const int r = max(p, 0) % 8, st0 = seg * 16;
+    const uint4* src = reinterpret_cast<const uint4*>(tile + st0 * 512) + r * 4 + t4;
+    const uint32_t* ws = reinterpret_cast<const uint32_t*>(tile + kSteps * 512 + st0 / 4 * 64) + r + (t4 == 1 ? 8 : 0);
+    uint4 a[16];
+    uint32_t sw[4];
+#pragma unroll
+    for (int j = 0; j < 16; j++) a[j] = __ldg(src + j * 32);
+#pragma unroll
+    for (int j = 0; j < 4; j++) sw[j] = __ldg(ws + j * 16);
+    const int t = g * 8 + r0;
+    const bool ok = t < T;
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      const uint32_t sa = ok ? *reinterpret_cast<const uint32_t*>(e + t * kSteps + st0 + 4 * i) : 0u;
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const uint32_t* b = reinterpret_cast<const uint32_t*>(q + int64_t(t) * K + (st0 + 4 * i + j) * 32 + t4 * 4);
+        const uint32_t bb[2] = {ok ? b[0] : 0u, ok ? b[4] : 0u};
+        const uint4 v = a[4 * i + j];
+        const uint32_t u[4] = {v.x, v.y, v.z, v.w};
+        mma_mx8(acc, u, bb, (sw[i] >> (8 * j)) & 255u, (sa >> (8 * j)) & 255u);
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < 4; i++) part[seg][lane][i] = acc[i];
+    __syncthreads();
+    if (seg == 0 && p >= 0)
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        float v = 0.f;
+#pragma unroll
+        for (int k = 0; k < kSegs; k++) v += part[k][lane][i];
+        const int c = g * 8 + 2 * t4 + i % 2;
+        if (c < T) logits[int64_t(c) * V + p / 8 * 16 + r + 8 * (i / 2)] = v;
+      }
+    __syncthreads();
+  }
+}
+
+constexpr size_t up(size_t n) { return (n + 255) / 256 * 256; }
+}  // namespace
+
+size_t sift_ws_bytes() { return sizeof(Work); }
+size_t sift_bytes() {
+  return up(size_t(V) * K / 4) + up(size_t(V) * kSp) + up(size_t(V) * 8) + up(size_t(V) * 4) + up(size_t(K) * 4) +
+         2 * up(size_t(kSp) * 4);
+}
+
+Sift sift_build(const uint8_t* w, uint8_t* mem, uint8_t* ws, const float* const* norms, int n, cudaStream_t s) {
+  Sift f;
+  f.w = w, f.ws = ws;
+  auto take = [&](auto*& p, size_t bytes) { p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(mem), mem += up(bytes); };
+  take(f.codes, size_t(V) * K / 4), take(f.special, size_t(V) * kSp), take(f.scale, size_t(V) * 8), take(f.err, size_t(V) * 4);
+  take(f.col, size_t(K) * 4), take(f.spcol, size_t(kSp) * 4), take(f.spidx, size_t(kSp) * 4);
+  sift_columns_kernel<<<dim3(K / 4 / 256), dim3(256), 0, s>>>(w, f.col);
+  Q27_CUDA(cudaGetLastError());
+  std::vector<float> col(K), share(K, 0.f), sc(kSp);
+  Q27_CUDA(cudaMemcpyAsync(col.data(), f.col, size_t(K) * 4, cudaMemcpyDeviceToHost, s));
+  Q27_CUDA(cudaStreamSynchronize(s));
+  for (int i = 0; i < n; i++) {
+    double all = 0;
+    for (int k = 0; k < K; k++) all += double(norms[i][k]) * norms[i][k] * col[size_t(k)] * col[size_t(k)];
+    for (int k = 0; k < K; k++)
+      share[size_t(k)] = std::max(share[size_t(k)], float(double(norms[i][k]) * norms[i][k] * col[size_t(k)] * col[size_t(k)] / all));
+  }
+  std::vector<int32_t> idx(K);
+  for (int k = 0; k < K; k++) idx[size_t(k)] = k;
+  std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return share[size_t(a)] > share[size_t(b)]; });
+  idx.resize(kSp);
+  for (float& c : col) c = std::max(c, 1e-20f);
+  for (int j = 0; j < kSp; j++) sc[size_t(j)] = col[size_t(idx[size_t(j)])], col[size_t(idx[size_t(j)])] = 0.f;
+  Q27_CUDA(cudaMemcpyAsync(f.col, col.data(), size_t(K) * 4, cudaMemcpyHostToDevice, s));
+  Q27_CUDA(cudaMemcpyAsync(f.spcol, sc.data(), size_t(kSp) * 4, cudaMemcpyHostToDevice, s));
+  Q27_CUDA(cudaMemcpyAsync(f.spidx, idx.data(), size_t(kSp) * 4, cudaMemcpyHostToDevice, s));
+  sift_quant_kernel<<<dim3(kPairs), dim3(kBuild), 0, s>>>(f);
+  Q27_CUDA(cudaGetLastError());
+  Q27_CUDA(cudaStreamSynchronize(s));
+  return f;
+}
+
+void sift_head(const Sift& f, const float* x, const MxAct& a, int T, const float* margin, float* logits, cudaStream_t s) {
+  Q27_CHECK(f.on() && T >= 1 && T <= Sift::kRows, "sift_head: rows");
+  Work* w = reinterpret_cast<Work*>(f.ws);
+  Margins m = {};
+  std::copy(margin, margin + T, m.v);
+  const int G = T <= 8 ? 1 : T <= 16 ? 2 : 4;
+  launch_pdl(sift_act_kernel, dim3(8 * G), dim3(256), 0, s, f, x, T, w, m);
+  auto scan = G == 1 ? sift_scan_kernel<1> : G == 2 ? sift_scan_kernel<2> : sift_scan_kernel<4>;
+  launch_pdl(scan, dim3(V / 128), dim3(256), 0, s, f, T, w, logits);
+  launch_pdl(sift_pick_kernel, dim3(kPairs / 256, (T + 7) / 8), dim3(256), 0, s, f, T, w, logits);
+  launch_pdl(sift_exact_kernel, dim3(340), dim3(kSegs * 32), 0, s, f, a.q, a.e, T, w, logits);
+  Q27_CUDA(cudaGetLastError());
+}
+
+}  // namespace q27::nc

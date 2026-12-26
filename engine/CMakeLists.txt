@@ -97,6 +97,7 @@ qjet_add_model(qwen4 qwen4 qwen4
 # NemoChonk Nano 95B A7B (GGUF architecture nemochonk; Mistral's params.json): libnemochonk.so / nemochonk.dll.
 qjet_add_model(nemochonk nemochonk nemochonk
   src/models/nemochonk/mx.cu
+  src/models/nemochonk/sift.cu
   src/models/nemochonk/ops.cu
   src/models/nemochonk/step.cu
   src/models/nemochonk/gdn.cu

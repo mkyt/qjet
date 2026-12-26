@@ -138,6 +138,12 @@ void NemoChonkModel::place_experts() {
   log("nemochonk: the CPU computes a step's experts in host memory (%d threads)", threads);
 }
 
+std::vector<uint64_t> NemoChonkModel::expert_uses() {
+  if (!tier_) return {};
+  sync(), tier_->idle();
+  return tier_->uses();
+}
+
 NemoChonkModel::ExpertStats NemoChonkModel::expert_stats() {
   ExpertStats t;
   if (tier_) {

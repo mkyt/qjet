@@ -539,46 +539,51 @@ __global__ void gather_kernel(const int8_t* q, const float2* ds, const int32_t* 
 }
 
 // A block a token, a thread per 32 values.
-__global__ void add_norm_kernel(Part a, Part b, Part c, const float* w, float* sum, Out o) {
+// Blocks a token.
+__global__ void add_norm_kernel(const __grid_constant__ Part a, const __grid_constant__ Part b, const __grid_constant__ Part c,
+                                const float* w, float* sum, const __grid_constant__ Out o) {
   pdl_trigger();
-  pdl_wait();
   const int64_t t = blockIdx.x;
-  const int k = threadIdx.x;
-  float v[32], sq = 0.f;
+  float4 v[kFours], n[kFours];
+  load_row(n, w);
+  pdl_wait();
 #pragma unroll
-  for (int j = 0; j < 32; j++) {
-    v[j] = at(a, t, k * 32 + j);
-    if (b.p) v[j] += at(b, t, k * 32 + j);
-    if (c.p) v[j] += at(c, t, k * 32 + j);
-    if (sum) sum[t * kD + k * 32 + j] = v[j];
-    sq += v[j] * v[j];
+  for (int r = 0; r < kFours; r++) {
+    const int g = r * kStepThreads + threadIdx.x;
+    v[r] = load4(a, t, g);
+    if (b.p) PortOp::axpy(v[r], 1.f, load4(b, t, g));
+    if (c.p) PortOp::axpy(v[r], 1.f, load4(c, t, g));
+    if (sum) reinterpret_cast<float4*>(sum)[t * (kD / 4) + g] = v[r];
   }
-  const float r = rsqrtf(block_sum(sq) / kD + M::kEps);
-#pragma unroll
-  for (int j = 0; j < 32; j++) v[j] *= r * w[k * 32 + j];
-  emit32(o, t, kD, k, v);
+  rms_row(v, n);
+  emit_row(o, t, v);
 }
 
 // Blocks (token, half): the embedding's, the hidden row's.
 __global__ void mtp_input_kernel(const bf16* table, const bf16* mm, const int32_t* ids, const float* hid, const float* we,
-                                 const float* wh, Out o) {
+                                 const float* wh, const __grid_constant__ Out o) {
   pdl_trigger();
-  pdl_wait();
   const int64_t t = blockIdx.x;
-  const int k = threadIdx.x;
   const bool e = blockIdx.y == 0;
-  float v[32], sq = 0.f;
-  const bf16* er = ids[t] >= M::kVocab ? mm + int64_t(ids[t] - M::kVocab) * kD : table + int64_t(ids[t]) * kD;
+  float4 v[kFours], n[kFours];
+  load_row(n, e ? we : wh);
+  pdl_wait();
+  if (e) {
+    const int id = ids[t];
+    const uint2* q = reinterpret_cast<const uint2*>(id >= M::kVocab ? mm + int64_t(id - M::kVocab) * kD : table + int64_t(id) * kD);
 #pragma unroll
-  for (int j = 0; j < 32; j++) {
-    v[j] = e ? __bfloat162float(er[k * 32 + j]) : hid[t * kD + k * 32 + j];
-    sq += v[j] * v[j];
+    for (int r = 0; r < kFours; r++) {
+      const uint2 x = q[r * kStepThreads + threadIdx.x];
+      v[r] = make_float4(__uint_as_float(x.x << 16), __uint_as_float(x.x & 0xffff0000u), __uint_as_float(x.y << 16),
+                         __uint_as_float(x.y & 0xffff0000u));
+    }
+  } else {
+    load_row(v, hid + t * kD);
   }
-  const float r = rsqrtf(block_sum(sq) / kD + M::kEps);
-  const float* w = e ? we : wh;
+  rms_row(v, n);
 #pragma unroll
-  for (int j = 0; j < 32; j++) v[j] *= r * w[k * 32 + j];
-  emit32(o, t, 2 * kD, (e ? 0 : kD / 32) + k, v);
+  for (int r = 0; r < kFours; r++)
+    emit4(o, (2 * t + (e ? 0 : 1)) * (kD / 4) + r * kStepThreads + threadIdx.x, v[r]);
 }
 
 __global__ void lane_hidden_kernel(float* rows, const LaneMap* lm, float* at0, int64_t stride, bool to_slot) {
@@ -755,13 +760,13 @@ void gather_q8(const int8_t* q, const float2* ds, const int32_t* map, int n, int
 }
 
 void add_norm(const Part& a, const Part& b, const Part& c, const float* w, float* sum, const Out& out, cudaStream_t s) {
-  launch_pdl(add_norm_kernel, dim3(a.rows), dim3(kD / 32), 0, s, a, b, c, w, sum, out);
+  launch_pdl(add_norm_kernel, dim3(a.rows), dim3(kStepThreads), 0, s, a, b, c, w, sum, out);
   Q27_CUDA(cudaGetLastError());
 }
 
 void mtp_input(const bf16* table, const bf16* mm, const int32_t* ids, const float* hid, const float* we, const float* wh, int T,
                const Out& out, cudaStream_t s) {
-  launch_pdl(mtp_input_kernel, dim3(T, 2), dim3(kD / 32), 0, s, table, mm, ids, hid, we, wh, out);
+  launch_pdl(mtp_input_kernel, dim3(T, 2), dim3(kStepThreads), 0, s, table, mm, ids, hid, we, wh, out);
   Q27_CUDA(cudaGetLastError());
 }
 
