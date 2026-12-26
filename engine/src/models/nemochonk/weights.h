@@ -38,8 +38,11 @@ class Weights {
   void load(const std::string& name, int pad, uint8_t* dst, cudaStream_t s);
   // The token embedding as BF16 rows [vocab][hidden] into host memory.
   void embedding(bf16* dst, int64_t rows, int64_t cols, cudaStream_t s);
-  // Experts [e0, e0 + n) of blk.<i>.ffn_{up,down}_exps tiled one after the other at dst.
-  void experts(int i, bool down, int e0, int n, uint8_t* dst, cudaStream_t s);
+  // Experts [e0, e0 + n) of blk.<i>.ffn_{up,down}_exps: read as stored into host memory (n * stored_expert_bytes;
+  // QJET_LOAD_THREADS threads; any thread may call it), and from a copy of that on the device tiled one after the other.
+  int64_t stored_expert_bytes(int i, bool down) const;
+  void read_experts(int i, bool down, int e0, int n, uint8_t* host) const;
+  void tile_experts(int i, bool down, int n, const uint8_t* dev, uint8_t* dst, cudaStream_t s) const;
   static constexpr int kExpertBatch = 64;
   void drop_cache() const;
 

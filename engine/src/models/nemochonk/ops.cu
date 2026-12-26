@@ -603,8 +603,7 @@ __global__ void attn_combine_kernel(const float* part, int t0, int T, Out o) {
 // ---------------------------------------------------------------- MoE
 
 // Warp per token: lane l holds experts l + 32 j.
-__global__ void route_kernel(const __grid_constant__ Part logits, const float* bias, int T, int32_t* ids, float* w,
-                             uint32_t* counts) {
+__global__ void route_kernel(const __grid_constant__ Part logits, const float* bias, int T, int32_t* ids, float* w) {
   pdl_trigger();
   pdl_wait();
   constexpr int J = M::kExperts / 32, K = M::kExpertsUsed;
@@ -640,8 +639,78 @@ __global__ void route_kernel(const __grid_constant__ Part logits, const float* b
 #pragma unroll
     for (int k = 0; k < K; k++) {
       ids[t * K + k] = topi[k], w[t * K + k] = top[k] / sum * M::kRoutedScale;
-      if (counts) atomicAdd(&counts[topi[k]], 1u);
     }
+  }
+}
+
+// The thread (of 512) with the largest key, the lowest one of equals; -1 when no key is > none.
+__device__ int argmax_512(float key, float none, float* red, int* arg) {
+  int e = threadIdx.x;
+  for (int o = 16; o > 0; o >>= 1) {
+    const float k = __shfl_xor_sync(0xffffffffu, key, o);
+    const int f = __shfl_xor_sync(0xffffffffu, e, o);
+    if (k > key || (k == key && f < e)) key = k, e = f;
+  }
+  if (threadIdx.x % 32 == 0) red[threadIdx.x / 32] = key, arg[threadIdx.x / 32] = e;
+  __syncthreads();
+  key = none, e = -1;
+  for (int w = 0; w < M::kExperts / 32; w++)
+    if (red[w] > key) key = red[w], e = arg[w];
+  __syncthreads();
+  return e;
+}
+
+// One block, a thread per expert.
+__global__ void exchange_plan_kernel(const int32_t* ids, int T, const uint8_t** tab, int64_t up_bytes, const uint8_t* host,
+                                     size_t host_bytes, float keep, float* prio, Exchange* x) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int E = M::kExperts;
+  static_assert(E == 512);
+  __shared__ int cnt[E], arg[2][E / 32];
+  __shared__ float red[2][E / 32];
+  __shared__ const uint8_t* at[2];
+  __shared__ float pr[2];
+  const int e = threadIdx.x;
+  cnt[e] = 0;
+  __syncthreads();
+  for (int a = e; a < T * M::kExpertsUsed; a += E) atomicAdd(&cnt[ids[a]], 1);
+  __syncthreads();
+  const int c = cnt[e];
+  const float p = prio[e] * keep + float(c);
+  prio[e] = p;
+  const bool few = T <= kExchangeT, ram = size_t(tab[e] - host) < host_bytes;
+  bool hot = ram && c > 0, cold = !ram && (!few || c == 0);
+  if (few && c > 0) atomicAdd(reinterpret_cast<unsigned long long*>(&x->uses[ram]), 1ull);
+  int n = 0;
+  for (; n < (few ? kExchanges : kExchangesPrompt); n++) {
+    const int h = argmax_512(hot ? p : -1.f, -1.f, red[0], arg[0]);
+    const int v = argmax_512(cold ? -p : -INFINITY, -INFINITY, red[1], arg[1]);
+    if (h < 0 || v < 0) break;
+    if (e == h) at[0] = tab[e], pr[0] = p;
+    if (e == v) at[1] = tab[e], pr[1] = p;
+    __syncthreads();
+    if (!few && pr[0] <= 1.25f * pr[1] + 2.f) break;
+    if (e == h) x->hot[n] = at[0], tab[e] = at[1], tab[E + e] = at[1] + up_bytes, hot = false;
+    if (e == v) x->cold[n] = at[1], tab[e] = at[0], tab[E + e] = at[0] + up_bytes, cold = false;
+    __syncthreads();
+  }
+  if (e == 0) x->n = n, x->moved += n;
+}
+
+// The planned experts trade places, 4 KB a block at a time.
+constexpr int kCopyBlocks = 336, kCopyThreads = 256;
+__global__ void exchange_kernel(const Exchange* x, int64_t words) {
+  pdl_trigger();
+  pdl_wait();
+  const int64_t units = (words + kCopyThreads - 1) / kCopyThreads, all = units * x->n;
+  for (int64_t u = blockIdx.x; u < all; u += kCopyBlocks) {
+    const int64_t i = u / units, w = (u % units) * kCopyThreads + threadIdx.x;
+    if (w >= words) continue;
+    auto* h = reinterpret_cast<uint4*>(const_cast<uint8_t*>(x->hot[i])) + w;
+    auto* c = reinterpret_cast<uint4*>(const_cast<uint8_t*>(x->cold[i])) + w;
+    const uint4 a = *h, b = *c;
+    *c = a, *h = b;
   }
 }
 
@@ -894,8 +963,16 @@ void attention(const float* q, int ld, int T, const int32_t* sel, const int32_t*
   }
 }
 
-void route(const Part& logits, const float* bias, int T, int32_t* ids, float* w, uint32_t* counts, cudaStream_t s) {
-  launch_pdl(route_kernel, per_item(T, 4), dim3(128), 0, s, logits, bias, T, ids, w, counts);
+void route(const Part& logits, const float* bias, int T, int32_t* ids, float* w, cudaStream_t s) {
+  launch_pdl(route_kernel, per_item(T, 4), dim3(128), 0, s, logits, bias, T, ids, w);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void exchange_experts(const int32_t* ids, int T, const uint8_t** tab, int64_t up_bytes, int64_t bytes, const uint8_t* host,
+                      size_t host_bytes, float* prio, Exchange* x, cudaStream_t s) {
+  const float keep = std::exp2(-float(T) / kUseHalfLife);
+  launch_pdl(exchange_plan_kernel, dim3(1), dim3(M::kExperts), 0, s, ids, T, tab, up_bytes, host, host_bytes, keep, prio, x);
+  launch_pdl(exchange_kernel, dim3(kCopyBlocks), dim3(kCopyThreads), 0, s, x, bytes / 16);
   Q27_CUDA(cudaGetLastError());
 }
 

@@ -9,6 +9,7 @@
 #include <thread>
 
 #include "nemochonk.h"
+#include "prefetch.h"
 
 namespace q27::nc {
 namespace {
@@ -379,55 +380,75 @@ void Weights::embedding(bf16* dst, int64_t rows, int64_t cols, cudaStream_t s) {
   f.drop_cache(n, 0, t.nbytes);
 }
 
-void Weights::experts(int i, bool down, int e0, int n, uint8_t* dst, cudaStream_t s) {
-  const std::string name = "blk." + std::to_string(i) + (down ? ".ffn_down_exps.weight" : ".ffn_up_exps.weight");
+namespace {
+std::string experts_name(int i, bool down) {
+  return "blk." + std::to_string(i) + (down ? ".ffn_down_exps.weight" : ".ffn_up_exps.weight");
+}
+}  // namespace
+
+int64_t Weights::stored_expert_bytes(int i, bool down) const {
+  const std::string name = experts_name(i, down);
+  if (!release_) return file(name).info(name).nbytes / M::kExperts;
   const Linear l = info(name);
-  const int64_t rows = int64_t(n) * l.N;
-  Q27_CHECK(n <= kExpertBatch, "Weights::experts: at most kExpertBatch at once");
-  if (!release_) {
-    const SafeTensors& f = file(name);
-    const TensorInfo& t = f.info(name);
-    const int64_t eb = t.nbytes / M::kExperts;
-    stage(size_t(eb * kExpertBatch));
-    f.read_range(name, e0 * eb, n * eb, host_);
-    f.drop_cache(name, e0 * eb, n * eb);
-    Q27_CUDA(cudaMemcpyAsync(dev_, host_, size_t(n * eb), cudaMemcpyHostToDevice, s));
-    if (l.mx) {
-      Q27_CHECK(l.f == Mx::W4, name + ": MXFP4 or a GGUF block type");
-      mx_tile(l.f, MxSrc::GGML_MXFP4, dev_, nullptr, rows, l.K, dst, s);
-    } else {
-      gg_tile(dev_, l.gt, int(rows), l.K, t.row_bytes, dst, s);
+  return int64_t(l.N) * l.K / 2 + int64_t(l.N) * l.K / 32;
+}
+
+void Weights::read_experts(int i, bool down, int e0, int n, uint8_t* host) const {
+  const std::string name = experts_name(i, down);
+  struct Read {
+    const SafeTensors* f;
+    std::string name;
+    int64_t begin, len;
+    uint8_t* dst;
+  };
+  std::vector<Read> reads;
+  if (release_) {  // (one after the other: every expert's codes, then every expert's scales)
+    const Linear l = info(name);
+    const int64_t cb = int64_t(l.N) * l.K / 2, sb = int64_t(l.N) * l.K / 32;
+    for (int k = 0; k < n; k++) {
+      const std::string w = sublayer(ff_[i]) + "experts." + std::to_string(e0 + k) + (down ? ".w2" : ".w1") + ".weight";
+      Q27_CHECK(files_[0]->info(w).nbytes == cb && files_[0]->info(w + "_scale").nbytes == sb, w + ": unexpected shape");
+      reads.push_back({files_[0].get(), w, 0, cb, host + k * cb});
+      reads.push_back({files_[0].get(), w + "_scale", 0, sb, host + n * cb + k * sb});
     }
-    Q27_CUDA(cudaStreamSynchronize(s));
-    return;
+  } else {
+    const SafeTensors& f = file(name);
+    const int64_t eb = f.info(name).nbytes / M::kExperts;
+    for (int k = 0; k < n; k++) reads.push_back({&f, name, (e0 + k) * eb, eb, host + k * eb});
   }
-  const int64_t cb = int64_t(l.N) * l.K / 2, sb = int64_t(l.N) * l.K / 32;
-  stage(size_t((cb + sb) * kExpertBatch));
-  std::atomic<int> next{0};
-  std::string err;
+  std::atomic<size_t> next{0};
   std::atomic<bool> bad{false};
+  std::string err;
   auto work = [&] {
     try {
-      for (int k; (k = next++) < n && !bad;) {
-        const std::string w = sublayer(ff_[i]) + "experts." + std::to_string(e0 + k) + (down ? ".w2" : ".w1") + ".weight";
-        const TensorInfo &c = files_[0]->info(w), &q = files_[0]->info(w + "_scale");
-        Q27_CHECK(c.nbytes == cb && q.nbytes == sb, w + ": unexpected shape");
-        files_[0]->read(w, host_ + k * cb);
-        files_[0]->read(w + "_scale", host_ + n * cb + k * sb);
-        files_[0]->drop_cache(w, 0, cb);
+      for (size_t k; (k = next++) < reads.size() && !bad;) {
+        const Read& r = reads[k];
+        r.f->read_range(r.name, r.begin, r.len, r.dst);
+        r.f->drop_cache(r.name, r.begin, r.len);
       }
     } catch (const std::exception& e) {
       if (!bad.exchange(true)) err = e.what();
     }
   };
   std::vector<std::thread> pool;
-  for (int k = 0; k < 7; k++) pool.emplace_back(work);
+  for (int k = 1; k < load_threads(); k++) pool.emplace_back(work);
   work();
   for (auto& t : pool) t.join();
   Q27_CHECK(!bad, err);
-  Q27_CUDA(cudaMemcpyAsync(dev_, host_, size_t(n * (cb + sb)), cudaMemcpyHostToDevice, s));
-  mx_tile(l.f, MxSrc::MXFP4, dev_, dev_ + n * cb, rows, l.K, dst, s);
-  Q27_CUDA(cudaStreamSynchronize(s));
+}
+
+void Weights::tile_experts(int i, bool down, int n, const uint8_t* dev, uint8_t* dst, cudaStream_t s) const {
+  const std::string name = experts_name(i, down);
+  const Linear l = info(name);
+  const int64_t rows = int64_t(n) * l.N;
+  if (release_) {
+    mx_tile(l.f, MxSrc::MXFP4, dev, dev + rows * l.K / 2, rows, l.K, dst, s);
+  } else if (l.mx) {
+    Q27_CHECK(l.f == Mx::W4, name + ": MXFP4 or a GGUF block type");
+    mx_tile(l.f, MxSrc::GGML_MXFP4, dev, nullptr, rows, l.K, dst, s);
+  } else {
+    gg_tile(dev, l.gt, int(rows), l.K, file(name).info(name).row_bytes, dst, s);
+  }
 }
 
 void Weights::drop_cache() const {

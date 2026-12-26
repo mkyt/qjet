@@ -120,7 +120,21 @@ size_t attention_ws_bytes(int T);
 // ---- MoE
 // scores = sigmoid(logits); ids [T][10]: the best scores + bias (descending, ties: the lower index); w: their scores
 // normalized to a sum of kRoutedScale. counts (or null): counts[ids[]] += 1.
-void route(const Part& logits, const float* bias, int T, int32_t* ids, float* w, uint32_t* counts, cudaStream_t s);
+void route(const Part& logits, const float* bias, int T, int32_t* ids, float* w, cudaStream_t s);
+// Brings the experts a step needs from pinned host memory into VRAM, each in exchange for the one there with the lowest
+// priority (its uses, halved every kUseHalfLife tokens): the two trade places, so an expert is in one of them only, and
+// the products that follow find it through the table. tab [2][kExperts]: the up and down matrices' addresses (up_bytes
+// apart), host .. + host_bytes the part in host memory, bytes an expert's size. A prompt's chunk (T > kExchangeT) uses
+// most experts once: only those used clearly more than the ones in VRAM move, the others are read where they are.
+constexpr int kExchangeT = 32, kExchanges = 64, kExchangesPrompt = 8;
+constexpr float kUseHalfLife = 64.f;
+struct Exchange {
+  int n = 0, pad = 0;
+  uint64_t uses[2] = {0, 0}, moved = 0;  // (totals: experts the steps needed in VRAM / in host memory; exchanges)
+  const uint8_t *hot[kExchanges], *cold[kExchanges];
+};
+void exchange_experts(const int32_t* ids, int T, const uint8_t** tab, int64_t up_bytes, int64_t bytes, const uint8_t* host,
+                      size_t host_bytes, float* prio, Exchange* x, cudaStream_t s);
 // The assignments grouped by expert: slot [A] their grouped rows, map [A] the token of each, tiles [max_tiles].
 void group(const int32_t* eids, int A, int tile_rows, int max_tiles, int32_t* slot, int32_t* map, int4* tiles,
            cudaStream_t s);

@@ -816,7 +816,8 @@ QJET_PROFILE=nemochonk-nano docker compose up -d serve
 
 The model is larger than the card, so the routed experts (45 GiB in MXFP4) are split: as many as fit stay in VRAM, the
 others in pinned host memory, which the GPU reads over PCIe (`NEMOCHONK_VRAM_MARGIN_GIB`,
-`NEMOCHONK_EXPERTS_VRAM_GIB`). The experts used most move into VRAM as the server runs (`NEMOCHONK_ADAPT`). With a 32 GB card the release needs about 20 GB of free host RAM. A longer context or
+`NEMOCHONK_EXPERTS_VRAM_GIB`). The experts used most move into VRAM as the server runs (`NEMOCHONK_ADAPT`). With a 32 GB card the
+release needs about 24 GB of free host RAM. A longer context or
 more requests take VRAM from the experts.
 
 Speculative decoding (`SPEC=mtp`, the default) drafts up to 3 tokens per step with the checkpoint's MTP block; up to 8
@@ -1010,7 +1011,7 @@ All default to the faster setting. Except those marked static, they can be switc
 | `QWEN4_BATCH_MTP` | Qwen4 with `QWEN4_SPEC=mtp:3` or another MTP depth. By default, two or more requests draft together, one MTP pass per depth. The engine drafts separately when a sequence needs to process extra prompt rows, lacks retained rows or is near its context limit. Set to `0` before startup to draft separately while keeping batched verification. |
 | `NEMOCHONK_VRAM_MARGIN_GIB=1.0` | `libnemochonk.so`: VRAM left free when the routed experts are placed (the captured CUDA graphs and the display driver use it) |
 | `NEMOCHONK_EXPERTS_VRAM_GIB` | `libnemochonk.so`: at most this much VRAM for the routed experts, the others in pinned host memory (default: all that is free but the margin) |
-| `NEMOCHONK_ADAPT=1` | `libnemochonk.so`: exchange experts between VRAM and host memory by how often the router picks them (every 8 decode steps and after each prompt chunk; where an expert is does not change the output); `0` keeps the placement of the load |
+| `NEMOCHONK_ADAPT=1` | `libnemochonk.so`: an expert in host memory that a decode step picks trades places with the least used one in VRAM, a prompt chunk moves the few used clearly more (where an expert is does not change the output); `0` keeps the placement of the load |
 | `NEMOCHONK_DRAFTS=3` | `libnemochonk.so`: tokens the MTP block drafts per step, 0 to 3 (`SPEC=none` sets 0) |
 | `NEMOCHONK_GRAPH=1` | `libnemochonk.so`: decode steps as captured CUDA graphs; `0` launches their kernels one by one |
 | `QWEN4_GRAPH_STATS` | Set to 1 to log cumulative lane graph calls, first-use misses, captures, replays and capacity evictions on engine shutdown. Leave unset to disable. |

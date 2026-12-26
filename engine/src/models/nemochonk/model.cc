@@ -82,8 +82,6 @@ NemoChonkModel::~NemoChonkModel() {
   for (void* p : owned_) cudaFree(p);
   if (embed_h_) cudaFreeHost(embed_h_);
   if (ex_host_) cudaFreeHost(ex_host_);
-  if (tab_h_) cudaFreeHost(tab_h_);
-  if (uses_h_) cudaFreeHost(uses_h_);
   if (ids_h_) cudaFreeHost(ids_h_);
   if (s_) cudaStreamDestroy(s_);
 }
@@ -342,8 +340,11 @@ void NemoChonkModel::routed(const Layer& L, const In& x, int T) {
   const int A = T * kA;
   int32_t* eids = static_cast<int32_t*>(scratch(size_t(A) * 4));
   float* ew = static_cast<float*>(scratch(size_t(A) * 4));
-  nc::route(mul(L.gate, x, T), L.bias, T, eids, ew, L.uses, s_);
+  nc::route(mul(L.gate, x, T), L.bias, T, eids, ew, s_);
   const Linear &up = L.ex[0], &dn = L.ex[1];
+  if (exchange_ && adapt_)
+    nc::exchange_experts(eids, T, L.tab[0], up.bytes(), up.bytes() + dn.bytes(), ex_host_, expert_ram_,
+                         prio_ + size_t(L.at) * size_t(kE), exchange_ + L.at, s_);
   In lat = in(T, M::kLatent, needs(up));
   nc::reduce(mul(L.lat_down, x, T), false, lat.o, s_);
   ready(lat, T);
@@ -622,7 +623,6 @@ void NemoChonkModel::run_chunk(const int32_t* ids, int n) {
       seq_.pend = 1;
     }
   }
-  count_uses(n);
   seq_.pos += n;
   seq_.ids.insert(seq_.ids.end(), ids, ids + n);
   while (!seq_.plan.empty() && seq_.plan.front() <= seq_.pos) {
@@ -642,7 +642,9 @@ void NemoChonkModel::configure() {
   const char* g = getenv("NEMOCHONK_GRAPH");
   graphs_on_ = !g || !*g || atoi(g) != 0;
   const char* a = getenv("NEMOCHONK_ADAPT");
-  adapt_ = !a || !*a || atoi(a) != 0;
+  const bool adapt = !a || !*a || atoi(a) != 0;
+  if (adapt != adapt_) sync(), clear_graphs();
+  adapt_ = adapt;
 }
 
 void NemoChonkModel::forward_topk(const int32_t* ids, int n, int k, const TopkFn& f, bool last_only) {

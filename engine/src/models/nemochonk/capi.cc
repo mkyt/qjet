@@ -276,6 +276,13 @@ int nct_gdp(const float* qkvz, const float* ab, const float* conv_w, const float
     nc::gdp_out(o, qkvz + M::kConvDim, M::kGdpIn, norm, T, r, ts());
   });
 }
+// {decode steps' experts found in VRAM, in host memory, exchanges} since the load
+int nct_expert_stats(void* m, uint64_t* out) {
+  return guard([&] {
+    const auto t = G(m)->expert_stats();
+    out[0] = t.in_vram, out[1] = t.in_ram, out[2] = t.moved;
+  });
+}
 int64_t nct_gdn_ws_bytes(int T) { return int64_t(gdn_chunk_ws_bytes<NemoChonk95B>(T * NemoChonk95B::kUpdates)); }
 int64_t nct_mqa_ws_bytes(int T, int len) {
   return int64_t(std::max(nc::select_ws_bytes(T, len), nc::attention_ws_bytes(T)));

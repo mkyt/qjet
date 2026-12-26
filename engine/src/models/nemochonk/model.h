@@ -63,6 +63,10 @@ class NemoChonkModel {
   void bias_set(const int32_t* ids, const float* vals, int n, int eos_before);
   static constexpr int kMaskWords = (M::kVocab + 31) / 32;
   static constexpr int kMaskRows = kMaxLanes * kSpecBlock;
+  struct ExpertStats {
+    uint64_t in_vram = 0, in_ram = 0, moved = 0;  // decode steps' experts found in either place; exchanges
+  };
+  ExpertStats expert_stats();
   uint32_t* mask_rows() const { return mask_host_; }
 
   // Parking areas and the prefix cache, as the other models' (seqs.cc).
@@ -137,8 +141,8 @@ class NemoChonkModel {
     Mat gate, lat_down, lat_up;
     const float *bias = nullptr, *pre_norm = nullptr, *routed_norm = nullptr;
     nc::Linear ex[2];                             // one expert's up / down (w unused)
-    const uint8_t* const* tab[2] = {nullptr, nullptr};  // [kExperts] device addresses
-    uint32_t* uses = nullptr;                         // [kExperts] times the router picked each
+    const uint8_t** tab[2] = {nullptr, nullptr};  // [kExperts] device addresses
+    int at = 0;                                       // index in moe_
   };
   // Rows in the formats their products read.
   struct In {
@@ -156,8 +160,6 @@ class NemoChonkModel {
   void load_port(const std::string& pre, Port& p);
   void load_layer(int i);
   void place_experts();
-  void count_uses(int rows);
-  void rebalance();
   void alloc_buffers();
 
   // Scratch of one phase of a layer (reset at its start).
@@ -230,10 +232,7 @@ class NemoChonkModel {
   bool evict_checkpoint();
   int take_slot();
   int ckpt_pages() const;
-  void sync() {
-    Q27_CUDA(cudaStreamSynchronize(s_));
-    if (uses_pending_) rebalance();
-  }
+  void sync() const { Q27_CUDA(cudaStreamSynchronize(s_)); }
 
   std::unique_ptr<nc::Weights> w_;
   Options opt_;
@@ -279,20 +278,11 @@ class NemoChonkModel {
   bf16 *embed_h_ = nullptr;        // pinned host memory [vocab][hidden]
   const bf16* embed_ = nullptr;    // its device address
   uint8_t* ex_host_ = nullptr;     // the experts in pinned host memory
-  // Their placement (experts.cc), by [index in moe_][expert]
+  // Their placement (experts.cc), by [index in moe_]
   std::vector<int> moe_;           // the layers with routed experts
-  uint32_t *uses_ = nullptr, *uses_h_ = nullptr;  // the router's counts, and their copy in pinned memory
-  const uint8_t **tab_ = nullptr, **tab_h_ = nullptr;  // the layers' address tables [.][2][kExperts]
-  uint8_t* swap_ = nullptr;        // an expert on its way into VRAM (null: all in one place)
-  std::vector<uint32_t> seen_;
-  std::vector<float> score_;       // uses, each halved every kAdaptHalfLife rows
-  std::vector<uint8_t> in_ram_;
-  bool adapt_ = true, uses_pending_ = false;
-  int rows_seen_ = 0, steps_seen_ = 0;
-  size_t swaps_ = 0;
-  static constexpr int kAdaptRows = 64, kAdaptSteps = 8;  // look at the counts after a chunk of a prompt, or 8 steps
-  static constexpr float kAdaptHalfLife = 1024.f, kSwapGain = 2.f;
-  static constexpr int kSwapsPrompt = 256, kSwapsStep = 32;  // expert pairs exchanged at most (each about 0.15 ms)
+  float* prio_ = nullptr;          // [.][kExperts] how much each was used lately
+  nc::Exchange* exchange_ = nullptr;  // [.] (null: all in one place)
+  bool adapt_ = true;              // NEMOCHONK_ADAPT
   size_t dev_bytes_ = 0;
 
   int gdps_ = 0, mqas_ = 0;
