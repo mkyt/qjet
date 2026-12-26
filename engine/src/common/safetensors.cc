@@ -109,6 +109,7 @@ std::pair<int, int> ggml_block(int type) {
     case 21: return {256, 110}; // IQ3_S
     case 19: return {256, 50};  // IQ1_S
     case 29: return {256, 56};  // IQ1_M
+    case 39: return {32, 17};   // MXFP4 (an E8M0 scale and 32 E2M1 codes)
   }
   return {0, 0};
 }
@@ -258,16 +259,19 @@ SafeTensors::SafeTensors(const std::string& dir) : dir_(dir) {
       open_gguf(dir);
       return;
     }
-    config_ = Json::parse(slurp(dir + "/config.json"));
+    // (Mistral's own layout: params.json and consolidated*.safetensors)
+    const bool mistral = !std::ifstream(fs_path(dir + "/config.json")) && std::ifstream(fs_path(dir + "/params.json"));
+    config_ = Json::parse(slurp(dir + (mistral ? "/params.json" : "/config.json")));
+    const std::string stem = mistral ? "consolidated.safetensors" : "model.safetensors";
     std::vector<std::string> shards;
-    std::ifstream idx(fs_path(dir + "/model.safetensors.index.json"));
+    std::ifstream idx(fs_path(dir + "/" + stem + ".index.json"));
     if (idx) {
       std::set<std::string> uniq;
-      Json index = Json::parse(slurp(dir + "/model.safetensors.index.json"));
+      Json index = Json::parse(slurp(dir + "/" + stem + ".index.json"));
       for (auto& [name, file] : index["weight_map"].obj) uniq.insert(file.as_str());
       shards.assign(uniq.begin(), uniq.end());
     } else {
-      shards.push_back("model.safetensors");
+      shards.push_back(stem);
     }
     for (auto& shard : shards) {
       const auto relative = fs_path(shard);
