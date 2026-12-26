@@ -3,6 +3,8 @@ the reasoning efforts. The prompt side is reference/qwen27b/templates/nemochonk.
 
 The output is text with control tokens: the model opens its reasoning itself, `[THINK]...[/THINK]` (it may answer
 without one), and writes a call as `[TOOL_CALLS]NAME[ARGS]{json}`, up to the next control token or the end of the turn.
+A turn ends with its calls. Forced to call without reasoning (tool_choice), the model may open its reasoning after the
+call and then answer: that is dropped.
 """
 
 import json
@@ -41,10 +43,11 @@ class NemoChonkParser:
         self.buf, self.mode = "", "content"   # content, reasoning, call
         self.held = {}                        # trailing whitespace of a kind, kept until more text comes
         self.ncalls = 0
+        self.over = False                     # reasoning after a call: the turn was over
 
     def _emit(self, kind, text, events):
         """Text without the kind's leading and trailing whitespace."""
-        if kind == "reasoning" and not self.thinking:
+        if self.over or (kind == "reasoning" and not self.thinking):
             return
         text = self.out(text)
         if kind not in self.held:
@@ -84,6 +87,7 @@ class NemoChonkParser:
             self._emit(self.mode, self.buf[:i], events)
             self.buf = self.buf[i + len(k):]
             self.mode = {self.think: "reasoning", self.end: "content", self.call: "call"}[k]
+            self.over |= k == self.think and self.ncalls > 0
         return events
 
     def _next_call(self):
@@ -109,6 +113,8 @@ class NemoChonkParser:
             args = json.loads(self.out(raw).strip() or "{}") if sep and name.strip() else None
         except ValueError:
             args = None
+        if isinstance(args, dict) and self.over:
+            return
         if isinstance(args, dict):
             self.ncalls += 1
             events.append(("tool_call", {"name": name.strip(), "arguments": args}))

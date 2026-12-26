@@ -48,6 +48,7 @@ CASES = [
      ("r", "", [("f", {"a": "[TOOL_CALLS]x"}), ("g", {})])),
     ("x[TOOL_CALLS]f[ARGS]{broken", True, ("", "x[TOOL_CALLS]f[ARGS]{broken", [])),
     ("[THINK]r[/THINK]a", False, ("", "a", [])),
+    ("[TOOL_CALLS]f[ARGS]{}[THINK]r[/THINK]42", True, ("", "", [("f", {})])),  # (forced to call: the turn was over)
 ]
 
 
