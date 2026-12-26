@@ -682,16 +682,16 @@ answer directly.
 [Basalt](https://github.com/jesdga95/basalt) `d2c6d8d` (2026-12-26, `--kv int8 --seed 1`, otherwise its defaults) and
 QJet, on Basalt's own three prompts and its 14.9K-token prompt, each engine in-process and started cold, one run:
 
-| tok/s | Basalt | QJet | QJet without speculation |
-| --- | ---: | ---: | ---: |
-| Conversation (1,200 tokens) | 62 | 223 | 172 |
-| Structured output (7,510 tokens; without speculation 1,200) | 399 | 906 | 195 |
-| Prose (1,200 tokens) | 91 | 230 | 180 |
-| Prefill, 14.9K tokens | 1,078 | 1,502 | |
+| tok/s | Basalt, defaults | Basalt, `--ram-reserve-mib 256` | QJet | QJet without speculation |
+| --- | ---: | ---: | ---: | ---: |
+| Conversation (1,200 tokens) | 62 | 99 | 223 | 172 |
+| Structured output (about 7,500 tokens; without speculation 1,200) | 399 | 565 | 906 | 195 |
+| Prose (up to 1,200 tokens) | 91 | 105 | 230 | 180 |
+| Prefill, 14.9K tokens | 1,078 | | 1,502 | |
 
-Basalt too splits the experts between VRAM and RAM when RAM is short, but with its defaults it keeps VRAM for long
-prompts and RAM for the system, and here 7.1 GiB of the experts did not fit in either and were read from the SSD. Other
-settings (`--expert-cache`, the reserves) may do better; they were not tried. On a PC whose RAM holds every expert
+Basalt too splits the experts between VRAM and RAM when RAM is short. With its defaults 7.1 GiB of them did not fit in
+either here and were read from the SSD; with the smallest RAM reserve tried 4.0 GiB, since it keeps room for the file
+cache as long as any expert stays in the file. On a PC whose RAM holds every expert
 Basalt's documentation gives 269 tok/s without speculation, 401 / 1,770 / 372
 with it and a 16K prefill at 14,565 tok/s, all higher than QJet's numbers here. QJet has not been measured on such a PC.
 
