@@ -13,6 +13,10 @@
 
 namespace q27 {
 
+namespace {
+constexpr float kDraftMinP = 0.05f;  // a draft's least probability, of the likeliest's: few logits to compute (sift.h)
+}  // namespace
+
 NemoChonkModel::View NemoChonkModel::lane_view(const std::vector<LaneRow>& lanes, nc::LaneMap* m, const nc::LaneMap* dev) {
   View v;
   int longest = 0;
@@ -214,6 +218,7 @@ void NemoChonkModel::draft_step() {
     bool sift = true;
     for (int z = 0; z < v.T; z++) {
       qs[z].smp = lane_seq(p.lanes[z]).smp, qs[z].smp.masked = false;
+      if (sift_.on()) qs[z].smp.min_p = std::max(qs[z].smp.min_p, kDraftMinP);
       sift = (margin[z] = sift_margin(qs[z].smp)) >= 0.f && sift;
     }
     mtp_head(v.T, sift ? margin : nullptr);
