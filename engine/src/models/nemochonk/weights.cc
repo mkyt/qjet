@@ -148,11 +148,15 @@ Weights::~Weights() {
   if (dev_) cudaFree(dev_);
 }
 
-void Weights::stage(size_t bytes) {
-  if (bytes <= stage_bytes_) return;
+void Weights::free_stage() {
   if (host_) Q27_CUDA(cudaFreeHost(host_));
   if (dev_) Q27_CUDA(cudaFree(dev_));
   host_ = dev_ = nullptr, stage_bytes_ = 0;
+}
+
+void Weights::stage(size_t bytes) {
+  if (bytes <= stage_bytes_) return;
+  free_stage();
   Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&host_), bytes, cudaHostAllocDefault));
   Q27_CUDA(cudaMalloc(&dev_, bytes));
   stage_bytes_ = bytes;

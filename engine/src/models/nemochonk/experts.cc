@@ -15,10 +15,11 @@ constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
 
 // What VRAM is left after everything else holds experts (the same share of every layer's), pinned host memory the rest.
 void NemoChonkModel::place_experts() {
+  w_->free_stage();
   size_t fr = 0, tot = 0;
   Q27_CUDA(cudaMemGetInfo(&fr, &tot));
   const char* mg = getenv("NEMOCHONK_VRAM_MARGIN_GIB");
-  const double margin = mg && *mg ? atof(mg) : 1.0;
+  const double margin = mg && *mg ? atof(mg) : 0.6;
   const char* vb = getenv("NEMOCHONK_EXPERTS_VRAM_GIB");
   std::vector<size_t> eb(layers_.size(), 0);
   size_t all = 0, widest = 0;

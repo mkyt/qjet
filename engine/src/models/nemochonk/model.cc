@@ -68,7 +68,11 @@ NemoChonkModel::NemoChonkModel(const Options& opt)
   w_->drop_cache();
   w_.reset();
   reset();
-  log("nemochonk: loaded in %.0f s", std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  size_t fr = 0;
+  Q27_CUDA(cudaMemGetInfo(&fr, &tot0));
+  log("nemochonk: loaded in %.0f s; %.2f GiB of VRAM allocated, %.2f of %.2f GiB free",
+      std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), dev_bytes_ / kGiB, fr / kGiB,
+      free_at_start_ / kGiB);
 }
 
 NemoChonkModel::~NemoChonkModel() {

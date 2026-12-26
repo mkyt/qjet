@@ -311,16 +311,21 @@ size_t host_ram_available() {
 #endif
 }
 
-void host_ram_check(size_t bytes, const std::string& what) {
+static size_t ram_reserve() {
   const char* e = qjet_env("QJET_RAM_RESERVE_GIB");
-  const double reserve = e && *e ? atof(e) : 2.0;
+  return size_t((e && *e ? atof(e) : 2.0) * kGiB);
+}
+
+bool host_ram_fits(size_t bytes) {
   const size_t avail = host_ram_available();
-  if (avail == 0) return;  // (unknown: nothing to check against)
-  const size_t keep = size_t(reserve * kGiB);
-  Q27_CHECK(bytes + keep <= avail,
+  return avail == 0 || bytes + ram_reserve() <= avail;  // (0: unknown, nothing to check against)
+}
+
+void host_ram_check(size_t bytes, const std::string& what) {
+  Q27_CHECK(host_ram_fits(bytes),
             what + " needs " + std::to_string(bytes >> 20) + " MiB of pinned host memory; " +
-                std::to_string(avail >> 20) + " MiB are available and QJET_RAM_RESERVE_GIB keeps " +
-                std::to_string(keep >> 20) + " MiB free");
+                std::to_string(host_ram_available() >> 20) + " MiB are available and QJET_RAM_RESERVE_GIB keeps " +
+                std::to_string(ram_reserve() >> 20) + " MiB free");
 }
 
 size_t kv_ram_budget() {

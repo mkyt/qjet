@@ -35,6 +35,13 @@ TOOLS = [{"type": "function", "function": {
 A_TOOLS = [{"name": "read_file", "description": "Read a UTF-8 text file from the workspace.",
             "input_schema": TOOLS[0]["function"]["parameters"]}]
 FAILS = []
+ALWAYS_THINKS = False  # a model that reasons with enable_thinking false too (main): room for the reasoning, a forced
+#                        call after it by the grammar
+
+
+def room(n):
+    return n + 600 if ALWAYS_THINKS else n
+
 
 
 def check(name, ok, detail=""):
@@ -127,7 +134,7 @@ def openai_tests(cl):
           and sum("timings" in e for _, e in ev) == 1, json.dumps(ev[-1][1])[:300])
 
     st, r = cl.post("/v1/chat/completions", {"model": "x", "messages": [{"role": "user", "content": "Count from 1 to 20, comma separated."}],
-                                             "max_tokens": 200, "temperature": 0, "stop": ["7"],
+                                             "max_tokens": room(200), "temperature": 0, "stop": ["7"],
                                              "chat_template_kwargs": {"enable_thinking": False}})
     content = r["choices"][0]["message"]["content"] if st == 200 else r
     check("openai: stop string ends the text before it", st == 200 and "7" not in content and "6" in content
@@ -307,9 +314,9 @@ def tool_choice_tests(cl):
           and not msg.get("content") and ch["finish_reason"] == "tool_calls", json.dumps(r)[:400])
     check("tool_choice: logprobs cover the forced tokens too",
           st == 200 and len(ch["logprobs"]["content"]) == r["usage"]["completion_tokens"]
-          and any(e["logprob"] == 0.0 and e["token"] in ("<tool_call>", "<|start|>") for e in ch["logprobs"]["content"]),
+          and any(e["logprob"] > (-0.01 if ALWAYS_THINKS else -1e-9) and e["token"] in ("<tool_call>", "<|start|>", "[TOOL_CALLS]") for e in ch["logprobs"]["content"]),
           f"{len((ch.get('logprobs') or {}).get('content') or [])} entries, usage {r.get('usage')}")
-    check("tool_choice: the forced output counted (q27:forced_outputs_total)", metric("q27:forced_outputs_total") == forced0 + 1)
+    check("tool_choice: the forced output counted (q27:forced_outputs_total)", metric("q27:forced_outputs_total") == forced0 + (not ALWAYS_THINKS))
 
     ev = cl.stream("/v1/chat/completions", {"messages": q, "tools": tools, "tool_choice": "required", "max_tokens": 512,
                                             "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}})
@@ -433,24 +440,27 @@ def controls_tests(cl):
     q = [{"role": "user", "content": "What is the capital of France? Answer with the city's name only."}]
 
     def chat(**kw):
-        st, r = cl.post("/v1/chat/completions", dict(off, messages=q, max_tokens=32, **kw))
+        st, r = cl.post("/v1/chat/completions", dict(off, messages=q, max_tokens=room(32), **kw))
         return st, r, (r["choices"][0]["message"]["content"] if st == 200 else "")
     _, _, base = chat()
     ban = {}
     for word in ("Paris", " Paris", "PAR", "Par"):
-        _, t = cl.post("/tokenize", {"prompt": word})
+        _, t = cl.post("/tokenize", {"prompt": word, "add_special_tokens": False})
         ban[str(t["tokens"][0])] = -100
-    st, r, text = chat(logit_bias=ban)
-    check("controls: logit_bias bans the answer's first token", st == 200 and "Paris" in base and not text.startswith("Paris"),
-          f"{base!r} -> {text!r}")
+    st, r, text = chat(logit_bias=ban, logprobs=True)
+    said = {e["token"] for e in r["choices"][0]["logprobs"]["content"]} if st == 200 else set()
+    check("controls: logit_bias bans the answer's first token", st == 200 and "Paris" in base
+          and not said & {"Paris", " Paris", "PAR", "Par"} and (ALWAYS_THINKS or not text.startswith("Paris")),
+          f"{base!r} -> {text!r}")  # (a model that reasons may spell it with other tokens)
     st, r, _ = chat(logit_bias={"999999999": 1})
     check("controls: logit_bias out of the vocabulary gives 400", st == 400, str(r)[:200])
     q2 = [{"role": "user", "content": "Say hi."}]
-    st, r = cl.post("/v1/chat/completions", dict(off, messages=q2, max_tokens=64))
+    st, r = cl.post("/v1/chat/completions", dict(off, messages=q2, max_tokens=room(64)))
     n0 = r["usage"]["completion_tokens"] if st == 200 else 0
-    st, r = cl.post("/v1/chat/completions", dict(off, messages=q2, max_tokens=64, min_tokens=24))
+    least = max(24, n0 + 8)
+    st, r = cl.post("/v1/chat/completions", dict(off, messages=q2, max_tokens=room(64), min_tokens=least))
     n1 = r["usage"]["completion_tokens"] if st == 200 else 0
-    check("controls: min_tokens", st == 200 and n0 < 24 <= n1, f"{n0} -> {n1} tokens")
+    check("controls: min_tokens", st == 200 and n0 < least <= n1, f"{n0} -> {n1} tokens")
     st, r = cl.post("/v1/chat/completions", dict(off, messages=q2, max_tokens=40, ignore_eos=True))
     msg = r["choices"][0] if st == 200 else {}
     check("controls: ignore_eos runs to max_tokens without the end's text",
@@ -500,7 +510,9 @@ def main():
     cl = Client(args.base_url)
     st, models = cl.get("/v1/models")
     m = json.loads(models)["data"][0]
-    check("/v1/models", st == 200 and m["id"] in ("qwen3.8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b") and m["max_model_len"] > 0, f"{m['id']} {m['max_model_len']}")
+    global ALWAYS_THINKS
+    ALWAYS_THINKS = m["id"].startswith("nemochonk")
+    check("/v1/models", st == 200 and m["id"] in ("qwen3.8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b", "nemochonk-nano-95b-a7b") and m["max_model_len"] > 0, f"{m['id']} {m['max_model_len']}")
     for part in args.only.split(","):
         {"openai": openai_tests, "anthropic": anthropic_tests, "tool_choice": tool_choice_tests,
          "structured": structured_tests, "controls": controls_tests, "concurrency": concurrency_tests, "cancel": cancel_tests}[part](cl)

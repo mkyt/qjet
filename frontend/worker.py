@@ -59,7 +59,8 @@ class ImageError(Exception):
     """An image or video of the request cannot be decoded (the client's error: 400)."""
 
 
-VOCAB = 248320  # rows of the engine's embedding table (kVocab)
+VOCAB = 248320  # rows of the engine's embedding table (kVocab; Glimmer's ids are all below it)
+VOCABS = {"nemochonk": 262144}  # (those of other model types)
 
 
 def log(msg):
@@ -143,6 +144,8 @@ class Seq:
 
 
 class Scheduler:
+    vocab = VOCAB
+
     def __init__(self, conn, cfg):
         from q27lib import Engine, KvFull
 
@@ -160,6 +163,7 @@ class Scheduler:
         # Q27_SPEC_EXTEND, its rows too). Several paths verify a
         # trie: not reported.
         self.draft_block = 7 if int(os.environ.get("Q27_SPEC_PATHS") or 1) <= 1 else 0
+        self.vocab = VOCABS.get(cfg.get("model_type"), VOCAB)
         if cfg.get("model_type") == "nemochonk":  # (the MTP block's depth)
             self.draft_block = self.engine.spec_block - 1
         self.engine_seqs = max(1, min(cfg["max_seqs"], self.engine.park_slots + 1))
@@ -226,8 +230,8 @@ class Scheduler:
             s = Seq(rid, req, time.time())
             array.array("i", s.prompt)  # (integers that fit int32)
             # (an image's positions hold ids above the vocabulary: image_tokens.image_token_ids)
-            if s.prompt and (min(s.prompt) < 0 or (max(s.prompt) >= VOCAB and not s.images)):
-                raise ValueError(f"a prompt token id is out of the vocabulary (0..{VOCAB - 1})")
+            if s.prompt and (min(s.prompt) < 0 or (max(s.prompt) >= self.vocab and not s.images)):
+                raise ValueError(f"a prompt token id is out of the vocabulary (0..{self.vocab - 1})")
         except (TypeError, ValueError, KeyError, OverflowError) as e:
             self.send("error", rid, f"bad request: {e}", 400)
             return

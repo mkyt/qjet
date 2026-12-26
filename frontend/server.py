@@ -51,6 +51,7 @@ import worker  # noqa: E402
 from glimmer_chat import GLIMMER_EFFORT, GLIMMER_MARKS, GlimmerParser, with_empty_reasoning  # noqa: E402
 from glimmer_chat import forced_call as glimmer_forced_call  # noqa: E402
 from nemochonk_chat import NEMOCHONK_EFFORT, NEMOCHONK_MARKS, NemoChonkParser  # noqa: E402
+from nemochonk_chat import THINK as NC_THINK, THINK_END as NC_THINK_END  # noqa: E402
 from nemochonk_chat import forced_call as nemochonk_forced_call  # noqa: E402
 from launch import (CONFIG_KEYS, ENGINE_ENV_DEFAULTS, Launch, default_kv_dtype, default_max_seqs, default_max_tokens, default_spec,  # noqa: E402,F401
                     default_spec_of, env_settings, gguf_check, is_glimmer, is_nemochonk, is_qwen4, max_seqs_cap, model_dir, model_type,
@@ -643,6 +644,8 @@ class Generation:
         if marked:
             self.stop_of.update({mark_with(s, marks): s for s in stop})
         self.stops = list(self.stop_of)
+        # (a model that reasons whatever the request says: its stop strings are for what follows the reasoning)
+        self.reasoning = (marks[NC_THINK], marks[NC_THINK_END]) if marked and NC_THINK in marks else None
         self.prompt_tokens = len(ids)
         self.finish, self.stop_sequence, self.cached = None, None, 0
         self.tokens, self.timings = 0, None
@@ -676,6 +679,9 @@ class Generation:
         cut = False
         if self.stops:
             start = max(0, self.sent - max(map(len, self.stops)))
+            if self.reasoning and self.text.lstrip().startswith(self.reasoning[0]):
+                end = self.text.find(self.reasoning[1])
+                start = max(start, end + len(self.reasoning[1])) if end >= 0 else len(self.text)
             hits = [(self.text.find(s, start), s) for s in self.stops]
             hits = [(i, s) for i, s in hits if i >= 0]
             if hits:

@@ -43,8 +43,9 @@ class Weights {
   int64_t stored_expert_bytes(int i, bool down) const;
   void read_experts(int i, bool down, int e0, int n, uint8_t* host) const;
   void tile_experts(int i, bool down, int n, const uint8_t* dev, uint8_t* dst, cudaStream_t s) const;
-  static constexpr int kExpertBatch = 64;
+  static constexpr int kExpertBatch = 16;
   void drop_cache() const;
+  void free_stage();  // the load-time buffers (allocated again when needed)
 
  private:
   struct Src {  // a release tensor and how its rows map to the GGUF's

@@ -116,6 +116,8 @@ size_t host_ram_available();
 // Fails unless `bytes` more of pinned host memory (for `what`) leave QJET_RAM_RESERVE_GIB (default 2) of host RAM
 // available: pinned memory cannot be swapped out, and a host that swaps stalls everything.
 void host_ram_check(size_t bytes, const std::string& what);
+// The same as a question.
+bool host_ram_fits(size_t bytes);
 
 // QJET_KV_RAM_GIB (default 0: none): pinned host memory for KV pages moved out of VRAM (the prefix cache's least
 // recently used checkpoints, before they would be dropped), in bytes.
