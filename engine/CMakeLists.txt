@@ -94,6 +94,17 @@ qjet_add_model(qwen4 qwen4 qwen4
   src/models/qwen4/capi.cc
 )
 
+# NemoChonk Nano 95B A7B (GGUF architecture nemochonk; Mistral's params.json): libnemochonk.so / nemochonk.dll.
+qjet_add_model(nemochonk nemochonk nemochonk
+  src/models/nemochonk/mx.cu
+  src/models/nemochonk/ops.cu
+  src/models/nemochonk/gdn.cu
+  src/models/nemochonk/weights.cc
+  src/models/nemochonk/model.cc
+  src/models/nemochonk/seqs.cc
+  src/models/nemochonk/capi.cc
+)
+
 # Muse Glimmer 1.5 30B (config.json model_type muse_glimmer): libglimmer.so / glimmer.dll.
 qjet_add_model(glimmer glimmer glimmer
   src/models/glimmer/ops.cu

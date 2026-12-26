@@ -1,0 +1,247 @@
+// C ABI of libnemochonk.so: the engine entry points with the names and arguments of libq27.so's (engine/python/q27lib.py
+// drives either); the model-independent ones are common/capi.cc.
+#include "capi.h"
+
+#include <algorithm>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+
+#include "common.h"
+#include "model.h"
+
+using namespace q27;
+using namespace q27::capi;
+
+namespace q27 {
+template <class Mt>
+size_t gdn_chunk_ws_bytes(int T);
+template <class Mt>
+void gdn_chunked(const float* q, const float* k, float* v, const float* g, const float* beta, int T, int pos0,
+                 float* state, float* o, void* ws, cudaStream_t s);
+template <class Mt>
+void gdn_recurrent(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
+                   float* state, float* o, cudaStream_t s);
+}  // namespace q27
+
+namespace {
+NemoChonkModel* G(void* m) { return static_cast<NemoChonkModel*>(m); }
+double env_double(const char* name, double dflt) {
+  const char* e = getenv(name);
+  return e && *e ? atof(e) : dflt;
+}
+}  // namespace
+
+extern "C" {
+
+// model_dir: the release's directory or a GGUF file. kv_type and draft_dir are not used (the KV is the release's FP8).
+// From the environment: MAX_SEQS (1), STATE_HOST_CACHE (GiB, 0: no prefix cache), CHECKPOINT_INTERVAL (8192),
+// KV_POOL_TOKENS (0: a full sequence, 32K more with several sequences or the prefix cache).
+void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type, const char* draft_dir) {
+  (void)kv_type, (void)draft_dir;
+  NemoChonkModel* m = nullptr;
+  guard([&] {
+    NemoChonkModel::Options o;
+    o.path = model_dir;
+    if (max_tokens > 0) o.max_tokens = max_tokens;
+    if (prefill_chunk > 0) o.prefill_chunk = prefill_chunk;
+    o.max_seqs = std::clamp(int(env_double("MAX_SEQS", 1)), 1, 64);
+    o.state_cache_gib = std::max(0.0, env_double("STATE_HOST_CACHE", 0));
+    o.checkpoint_interval = std::max(64, int(env_double("CHECKPOINT_INTERVAL", 8192)) / 64 * 64);
+    o.kv_pool_tokens = std::max(0, int(env_double("KV_POOL_TOKENS", 0)));
+    m = new NemoChonkModel(o);
+  });
+  return m;
+}
+void q27_destroy(void* m) { delete G(m); }
+int q27_reset(void* m) {
+  return guard([&] { G(m)->reset(); });
+}
+int q27_pos(void* m) { return G(m)->pos(); }
+int q27_max_tokens(void* m) { return G(m)->max_tokens(); }
+int q27_configure(void* m) {
+  return guard([&] { G(m)->configure(); });
+}
+
+int q27_prefill(void* m, const int32_t* ids, int n, int budget, int spec, int* done) {
+  (void)spec;
+  return guard([&] { *done = G(m)->prefill(ids, n, budget); });
+}
+int q27_forward_sample(void* m, const int32_t* ids, int n, float temperature, int top_k, float top_p, uint64_t seed,
+                       float min_p, float presence, float frequency, int logprobs, int32_t* out, int masked,
+                       int biased) {
+  return guard([&] {
+    NemoChonkModel::Sampling smp;
+    smp.temperature = temperature, smp.top_k = top_k, smp.top_p = top_p, smp.min_p = min_p;
+    smp.presence = presence, smp.frequency = frequency, smp.seed = seed, smp.logprobs = logprobs;
+    smp.masked = masked != 0, smp.biased = biased != 0;
+    *out = G(m)->forward_sample(ids, n, smp);
+  });
+}
+void* q27_mask_rows(void* m, int* words, int* rows) {
+  *words = NemoChonkModel::kMaskWords, *rows = NemoChonkModel::kMaskRows;
+  return G(m)->mask_rows();
+}
+int q27_logprobs(void* m, int lane, int* top, float* lp, int32_t* top_id, float* top_lp) {
+  (void)lane;
+  const Logprobs& l = G(m)->logprobs();
+  *top = l.n ? l.top : 0;
+  memcpy(lp, l.lp, sizeof l.lp);
+  memcpy(top_id, l.top_id, sizeof l.top_id);
+  memcpy(top_lp, l.top_lp, sizeof l.top_lp);
+  return l.n;
+}
+int q27_penalty_init(void* m, const int32_t* ids, int n) {
+  return guard([&] { G(m)->penalty_init(ids, n); });
+}
+int q27_bias_set(void* m, const int32_t* ids, const float* vals, int n, int eos_before) {
+  return guard([&] { G(m)->bias_set(ids, vals, n, eos_before); });
+}
+
+// (no drafter, no batched steps yet)
+int q27_has_draft(void*) { return 0; }
+int q27_spec_block(void*) { return 1; }
+int q27_last_step_block(void*) { return 1; }
+int q27_max_lanes(void*) { return 1; }
+int q27_has_vision(void*) { return 0; }
+int q27_mm_dim(void*) { return NemoChonkModel::M::kHidden; }
+
+int q27_park_slots(void* m) { return G(m)->park_slots(); }
+int q27_seq_park(void* m, int* area) {
+  return guard([&] { *area = G(m)->seq_park(); });
+}
+int q27_seq_unpark(void* m, int area) {
+  return guard([&] { G(m)->seq_unpark(area); });
+}
+int q27_seq_swap(void* m, int area) {
+  return guard([&] { G(m)->seq_swap(area); });
+}
+int q27_seq_drop(void* m, int area) {
+  return guard([&] { G(m)->seq_drop(area); });
+}
+int q27_seq_suspend(void* m, int area) {
+  return guard([&] { G(m)->seq_suspend(area); });
+}
+int q27_prefix_begin(void* m, const int32_t* ids, int n, const int32_t* at, int nat, int spec, int* cached) {
+  (void)spec;
+  return guard([&] { *cached = G(m)->prefix_begin(ids, n, at, nat); });
+}
+int q27_checkpoint(void* m) {
+  return guard([&] { G(m)->checkpoint(); });
+}
+int q27_cache_grow(void* m, int n, int* added) {
+  return guard([&] { *added = G(m)->cache_grow(n); });
+}
+int q27_cache_stats(void* m, int64_t* out) {
+  return guard([&] { G(m)->cache_stats(out); });
+}
+int q27_memory_report(void* m, char* buf, int cap) {
+  std::string r;
+  if (guard([&] { r = G(m)->memory_report(); }) != 0) return -1;
+  if (cap > 0) {
+    const size_t n = std::min(r.size(), size_t(cap - 1));
+    memcpy(buf, r.data(), n);
+    buf[n] = 0;
+  }
+  return int(r.size());
+}
+int q27_device_memory(void* m, int64_t* out) {
+  return guard([&] { G(m)->device_memory(out); });
+}
+int q27_kv_lend(void*, int64_t, int* id) {
+  *id = -1;
+  return 0;
+}
+int q27_kv_unlend(void*, int) { return 0; }
+int64_t q27_kv_lent(void*) { return 0; }
+
+int q27_forward_topk(void* m, const int32_t* ids, int n, int k, int32_t* out_ids, float* out_logp) {
+  return guard([&] {
+    auto* model = static_cast<NemoChonkModel*>(m);
+    const int p0 = model->pos();
+    model->forward_topk(ids, n, k, [&](int pos, const int32_t* ti, const float* tl) {
+      memcpy(out_ids + size_t(pos - p0) * size_t(k), ti, size_t(k) * 4);
+      memcpy(out_logp + size_t(pos - p0) * size_t(k), tl, size_t(k) * 4);
+    });
+  });
+}
+int q27_forward_last_topk(void* m, const int32_t* ids, int n, int k, int32_t* out_ids, float* out_logp) {
+  return guard([&] {
+    static_cast<NemoChonkModel*>(m)->forward_topk(
+        ids, n, k,
+        [&](int, const int32_t* ti, const float* tl) {
+          memcpy(out_ids, ti, size_t(k) * 4);
+          memcpy(out_logp, tl, size_t(k) * 4);
+        },
+        true);
+  });
+}
+
+// ---- kernel wrappers for the tests (engine/tests/test_nemochonk.py)
+int64_t nct_mx_bytes(int f, int64_t N, int64_t K) { return nc::mx_bytes(nc::Mx(f), N, K); }
+int nct_mx_tile(int f, int from, const uint8_t* src, const uint8_t* scales, int64_t rows, int K, uint8_t* dst) {
+  return kernel([&] { nc::mx_tile(nc::Mx(f), nc::MxSrc(from), src, scales, rows, K, dst, ts()); });
+}
+int nct_mx_quant(const float* x, int rows, int K, uint8_t* q, uint8_t* e, bf16* b) {
+  return kernel([&] { nc::mx_quant(x, K, rows, K, {q, e, b}, ts()); });
+}
+// d [rows][N], the partials (part: 8 per split at most) summed.
+int nct_mx_gemm(int f, int rows, int N, int K, uint8_t* q, uint8_t* e, bf16* b, const uint8_t* w, float* part, float* d) {
+  return kernel([&] {
+    nc::Part p;
+    p.p = part, p.rows = rows, p.N = N;
+    p.splits = nc::mx_gemm(nc::Mx(f), rows, N, K, {q, e, b}, w, part, ts());
+    nc::Out o;
+    o.x = d;
+    nc::reduce(p, false, o, ts());
+  });
+}
+int nct_read_norm(const float* h, int T, const float* read, const float* w, float* x) {
+  return kernel([&] {
+    nc::Out o;
+    o.x = x;
+    nc::read_norm(h, T, read, w, o, ts());
+  });
+}
+// The attention layer's kernels on a fresh cache of T cells at pos0 (pages 0, 1, ... of pool): qkv [T][4608], ik [T][128],
+// iq [T][512], iw [T][16].
+int nct_mqa(const float* qkv, const float* ik, const float* iq, const float* iw, const float* nw, const float* nb, int T,
+            const int* pos0, const int* pt, int len, uint8_t* pool, int32_t* sel, int32_t* nsel, void* ws, float* out) {
+  return kernel([&] {
+    const nc::Seq sq{pos0, pt};
+    auto part = [&](const float* p, int N) {
+      nc::Part r;
+      r.p = p, r.rows = T, r.N = N;
+      return r;
+    };
+    nc::kv_store(qkv, 4608, 4096, 4352, part(ik, 128), nw, nb, T, sq, pool, ts());
+    nc::select_cells(part(iq, 512), part(iw, 16), T, len, sq, pool, sel, nsel, ws, ts());
+    nc::Out o;
+    o.x = out;
+    nc::attention(qkv, 4608, T, sel, nsel, sq, pool, o, ws, ts());
+  });
+}
+// A GDP layer's mixer between its projections: qkvz [T][18432], ab [T][96] -> out [T][1536], the states updated in place.
+// steps: 3 T rows of scratch for q, k [3072], v, o [1536], g, beta [24]; ws: the chunked rule's, null: step by step.
+int nct_gdp(const float* qkvz, const float* ab, const float* conv_w, const float* a, const float* dt, const float* norm,
+            int T, int pos0, float* conv, float* ssm, float* q, float* k, float* v, float* g, float* b, float* o, void* ws,
+            float* out) {
+  using M = NemoChonk95B;
+  return kernel([&] {
+    nc::Part p;
+    p.p = ab, p.rows = T, p.N = M::kGdpAb;
+    nc::gdp_prep(qkvz, M::kGdpIn, p, conv, conv_w, a, dt, T, q, k, v, g, b, ts());
+    nc::gdp_conv_state(qkvz, M::kGdpIn, T, conv, conv, ts());
+    if (ws) gdn_chunked<M>(q, k, v, g, b, T * M::kUpdates, pos0 * M::kUpdates, ssm, o, ws, ts());
+    else gdn_recurrent<M>(q, k, v, g, b, T * M::kUpdates, ssm, o, ts());
+    nc::Out r;
+    r.x = out;
+    nc::gdp_out(o, qkvz + M::kConvDim, M::kGdpIn, norm, T, r, ts());
+  });
+}
+int64_t nct_gdn_ws_bytes(int T) { return int64_t(gdn_chunk_ws_bytes<NemoChonk95B>(T * NemoChonk95B::kUpdates)); }
+int64_t nct_mqa_ws_bytes(int T, int len) {
+  return int64_t(std::max(nc::select_ws_bytes(T, len), nc::attention_ws_bytes(T)));
+}
+
+}  // extern "C"
