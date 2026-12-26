@@ -23,7 +23,7 @@ namespace {
 
 using M = NemoChonk95B;
 constexpr float kTanhP[7] = {NC_TANH_P}, kTanhQ[4] = {NC_TANH_Q};
-constexpr int kSegSteps = kMxSeg / 32;
+constexpr int kSegSteps = mx_seg(Mx::W4) / 32;
 constexpr int kUpTiles = M::kExpertInter / 16, kDownTiles = M::kLatent / 16;
 constexpr int kUpChunk = 16, kDownChunk = 4;  // tiles a piece of work
 constexpr int kUpChunks = kUpTiles / kUpChunk, kDownChunks = kDownTiles / kDownChunk;

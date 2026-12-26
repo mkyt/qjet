@@ -1,6 +1,6 @@
 // Matrix products of the release's formats (mx.cu): weights in MXFP8 (E4M3 codes, a power-of-two scale per 32 values),
 // MXFP4 (E2M1 codes, the same scales) or BF16, against MXFP8 (BF16 for BF16 weights) activations, on the FP8
-// (BF16) tensor cores. One kernel for decode, prefill and the routed experts: K is summed in segments of kMxSeg
+// (BF16) tensor cores. One kernel for decode, prefill and the routed experts: K is summed in segments of mx_seg
 // values, the segments in order, whether one CTA runs them all or many CTAs share them, so a row's outputs depend on
 // neither the rows beside it nor the launch.
 #pragma once
@@ -14,7 +14,7 @@ namespace q27::nc {
 
 enum class Mx : int { W8 = 0, W4 = 1, B16 = 2 };
 
-constexpr int kMxSeg = 512;
+constexpr int mx_seg(Mx f) { return f == Mx::B16 ? 256 : 512; }
 // The device layout: tiles of 16 rows, each the K / 32 steps' codes (a step: 16 x 32 values ordered as the 32 lanes'
 // MMA fragments) then its scales (4 steps a word, [K / 128][16 rows]). N a multiple of 16, K of 128.
 constexpr int64_t mx_step_bytes(Mx f) { return f == Mx::W8 ? 512 : f == Mx::W4 ? 256 : 1024; }
@@ -42,7 +42,7 @@ void mx_quant(const float* x, int64_t ld, int rows, int K, const MxAct& a, cudaS
 
 // d = a . w^T for `rows` rows. Few rows: the segments are split over CTAs and part gets the partials [splits][rows][N]
 // (the return value: the splits; mx_ops add them in order), with 1 split part is the product.
-int mx_splits(int rows, int K);
+int mx_splits(Mx f, int rows, int K);
 int mx_gemm(Mx f, int rows, int N, int K, const MxAct& a, const uint8_t* w, float* part, cudaStream_t s);
 // Routed experts: tab [experts] the device-readable address of each expert's matrix (VRAM or mapped host memory).
 // _each: assignment i on its own CTAs, expert eids[i], activation row i / div. _grouped: rows grouped by expert

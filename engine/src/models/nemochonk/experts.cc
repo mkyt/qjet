@@ -35,7 +35,7 @@ void NemoChonkModel::place_experts() {
   bool tier = (!ce || !*ce || atoi(ce) != 0) && nc::CpuExperts::supported();
   for (int i : moe_)
     for (const nc::Linear& x : layers_[size_t(i)].ex) tier = tier && x.mx && x.f == nc::Mx::W4;
-  constexpr int kSpare = 8;
+  constexpr int kSpare = nc::ExpertMoves::kMost;
   const size_t staging = 2 * widest * nc::Weights::kExpertBatch + (size_t(64) << 20);
   double room = double(fr) - margin * kGiB - double(staging);
   if (vb && *vb) room = std::min(room, atof(vb) * kGiB);

@@ -211,6 +211,8 @@ class NemoChonkModel {
   static constexpr int kCounters = 1 << 17;
   int32_t* counters_ = nullptr;
   int counters_at_ = 0;
+  static constexpr int kFlows = 12;
+  int32_t* flow_ctl_ = nullptr;  // [kFlows][Flow::kCtl]
   bool step_joined_ = false;
   // The routed experts' branch: from the normed residual before the block's mixer; the end (after the mixer, so that the
   // CPU's experts take the time of it) -> routed_.

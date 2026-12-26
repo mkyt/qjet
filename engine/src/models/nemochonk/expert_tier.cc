@@ -27,9 +27,10 @@ ExpertTier::ExpertTier(Places p, int threads) : p_(std::move(p)) {
   Q27_CUDA(cudaMalloc(&tick_d_, L * 4));
   Q27_CUDA(cudaMemset(tick_d_, 0, L * 4));
   tick_.assign(L, 0), prio_.assign(L * kE, 0.f), is_wanted_.assign(L * kE, 0);
-  Q27_CUDA(cudaStreamCreateWithFlags(&ms_, cudaStreamNonBlocking));
-  Q27_CUDA(cudaEventCreateWithFlags(&done_, cudaEventDisableTiming));
-  Q27_CUDA(cudaEventCreateWithFlags(&flipped_, cudaEventDisableTiming));
+  mapped(list_, list_d_, 1);
+  list_->bytes = p_.bytes;
+  Q27_CUDA(cudaMalloc(&copied_d_, 8));
+  Q27_CUDA(cudaMemset(copied_d_, 0, 8));
   cpu_ = std::make_unique<CpuExperts>(threads);
   thread_ = std::thread([this] { loop(); });
 }
@@ -41,11 +42,8 @@ ExpertTier::~ExpertTier() {
   }
   cv_.notify_all();
   thread_.join();
-  cudaStreamSynchronize(ms_);
-  cudaEventDestroy(done_), cudaEventDestroy(flipped_);
-  cudaStreamDestroy(ms_);
-  cudaFree(tick_d_);
-  cudaFreeHost(mail_), cudaFreeHost(reply_), cudaFreeHost(fail_);
+  cudaFree(tick_d_), cudaFree(copied_d_);
+  cudaFreeHost(list_), cudaFreeHost(mail_), cudaFreeHost(reply_), cudaFreeHost(fail_);
 }
 
 ExpertLink ExpertTier::link(int layer) const {
@@ -65,7 +63,6 @@ void ExpertTier::expect(int first, int count, int T, cudaStream_t s) {
       Q27_CUDA(cudaHostGetDevicePointer(&d, m.h, 0));
       patch.add(m.cold, static_cast<const uint8_t*>(d), p_.up_bytes);
     }
-    Q27_CUDA(cudaEventRecord(flipped_, s));  // (the steps that read the old places)
     patch_places(patch, p_.tab, s);
     it.flip = true;
     state_.store(kFlipping, std::memory_order_relaxed);
@@ -90,8 +87,7 @@ void ExpertTier::loop() {
   auto last = Clock::now();
   for (;;) {
     if (pending_.load(std::memory_order_acquire) == 0) {
-      if (state_.load(std::memory_order_relaxed) == kCopying && cudaEventQuery(done_) == cudaSuccess)
-        state_.store(kReady, std::memory_order_release);
+      copied();
       if (Clock::now() - last < kSpin) {
         _mm_pause();
         std::lock_guard<std::mutex> g(mu_);
@@ -119,7 +115,14 @@ void ExpertTier::loop() {
   }
 }
 
-// The moves in flight are done: the tables of the step that follows name the new places.
+void ExpertTier::copied() {
+  if (state_.load(std::memory_order_relaxed) == kCopying &&
+      reinterpret_cast<std::atomic<uint32_t>*>(&list_->done)->load(std::memory_order_acquire) == list_->goal)
+    state_.store(kReady, std::memory_order_release);
+}
+
+// The moves in flight are done: the tables of the step that follows name the new places. (The old ones are free for the
+// next moves: the kernels that copy those come after this step's first, which waited for the steps before.)
 void ExpertTier::apply() {
   for (const Move& m : moving_) {
     p_.spare_host.push_back(p_.host[size_t(m.hot)]), p_.spare_vram.push_back(p_.vram[size_t(m.cold)]);
@@ -128,7 +131,6 @@ void ExpertTier::apply() {
   }
   moved_ += moving_.size();
   moving_.clear();
-  Q27_CUDA(cudaStreamWaitEvent(ms_, flipped_, 0));  // (the next copies overwrite the places the steps before read)
   state_.store(kNone, std::memory_order_relaxed);
 }
 
@@ -184,8 +186,7 @@ void ExpertTier::serve(const Item& it) {
     }
     hits_ += uint64_t(hits), misses_ += uint64_t(n);
   }
-  if (state_.load(std::memory_order_relaxed) == kCopying && cudaEventQuery(done_) == cudaSuccess)
-    state_.store(kReady, std::memory_order_release);
+  copied();
   if (state_.load(std::memory_order_relaxed) == kNone && moves_) start_moves();
 }
 
@@ -197,7 +198,7 @@ void ExpertTier::start_moves() {
     return true;
   }), wanted_.end());
   if (wanted_.empty()) return;
-  const size_t most = std::min({p_.spare_vram.size(), p_.spare_host.size(), wanted_.size(), size_t(PlacePatch::kMax / 2)});
+  const size_t most = std::min({p_.spare_vram.size(), p_.spare_host.size(), wanted_.size(), size_t(ExpertMoves::kMost)});
   auto hotter = [&](int a, int b) { return prio_[size_t(a)] > prio_[size_t(b)]; };
   std::partial_sort(wanted_.begin(), wanted_.begin() + std::ptrdiff_t(most), wanted_.end(), hotter);
   // The coldest experts in VRAM, as many (a heap of the lowest: its top the highest of them).
@@ -210,20 +211,26 @@ void ExpertTier::start_moves() {
   }
   std::sort(cold.begin(), cold.end());
   for (size_t k = 0; k < most && k < cold.size(); k++) {
-    if (prio_[size_t(wanted_[k])] <= cold[k].first) break;
+    if (prio_[size_t(wanted_[k])] <= 2.f * cold[k].first) break;  // (a move costs the RAM what two uses there do)
     Move m;
     m.hot = wanted_[k], m.cold = cold[k].second;
     m.v = p_.spare_vram.back(), m.h = p_.spare_host.back();
     p_.spare_vram.pop_back(), p_.spare_host.pop_back();
-    Q27_CUDA(cudaMemcpyAsync(m.v, p_.host[size_t(m.hot)], size_t(p_.bytes), cudaMemcpyHostToDevice, ms_));
-    Q27_CUDA(cudaMemcpyAsync(m.h, p_.vram[size_t(m.cold)], size_t(p_.bytes), cudaMemcpyDeviceToHost, ms_));
+    const size_t i = moving_.size();
+    void *hot = nullptr, *host = nullptr;
+    Q27_CUDA(cudaHostGetDevicePointer(&hot, p_.host[size_t(m.hot)], 0));
+    Q27_CUDA(cudaHostGetDevicePointer(&host, m.h, 0));
+    list_->hot[i] = static_cast<const uint8_t*>(hot), list_->vram[i] = m.v;
+    list_->cold[i] = p_.vram[size_t(m.cold)], list_->host[i] = static_cast<uint8_t*>(host);
     moving_.push_back(m);
   }
   for (int i : wanted_) is_wanted_[size_t(i)] = 0;
   wanted_.clear();
   if (moving_.empty()) return;
-  Q27_CUDA(cudaEventRecord(done_, ms_));
+  list_->chunks = uint32_t(moving_.size()) * uint32_t((p_.bytes + ExpertMoves::kChunk - 1) / ExpertMoves::kChunk);
   state_.store(kCopying, std::memory_order_relaxed);
+  auto* goal = reinterpret_cast<std::atomic<uint32_t>*>(&list_->goal);
+  goal->store(goal->load(std::memory_order_relaxed) + list_->chunks, std::memory_order_release);
 }
 
 }  // namespace q27::nc

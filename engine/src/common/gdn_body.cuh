@@ -12,10 +12,14 @@ namespace {
 constexpr int kCols = 32, kGroups = 8;
 // (st_in / st_out: the state before / after the T tokens; the same pointer updates it in place; st_out null: not
 // written.)
-template <class M, bool kOut = true>
+struct GdnNow {
+  __device__ __forceinline__ void operator()() const {}
+};
+// (ready: called between the load of the state and the first use of the tokens)
+template <class M, bool kOut = true, class W = GdnNow>
 __device__ __forceinline__ void gdn_recurrent_body(int h, int c0, const float* q, const float* k, const float* v, const float* g,
                                                    const float* beta, int T, const float* st_in, float* st_out,
-                                                   float* o) {
+                                                   float* o, const W& ready = W()) {
   constexpr int kRows = M::kKDim / kGroups;
   int c = threadIdx.x % kCols, r = threadIdx.x / kCols;
   int kh = h / (M::kVHeads / M::kKHeads);
@@ -24,6 +28,7 @@ __device__ __forceinline__ void gdn_recurrent_body(int h, int c0, const float* q
   const float* st = st_in + int64_t(h) * M::kKDim * M::kVDim;
 #pragma unroll
   for (int i = 0; i < kRows; i++) S[i] = st[(r * kRows + i) * M::kVDim + c0 + c];
+  ready();
   for (int t = 0; t < T; t++) {
     __syncthreads();
     if (threadIdx.x < M::kKDim)

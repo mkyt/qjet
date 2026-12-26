@@ -137,14 +137,14 @@ void mx_quant(const float* x, int64_t ld, int rows, int K, const MxAct& a, cudaS
   Q27_CUDA(cudaGetLastError());
 }
 
-int mx_splits(int rows, int K) { return rows > 32 ? 1 : (K + kMxSeg - 1) / kMxSeg; }
+int mx_splits(Mx f, int rows, int K) { return rows > 32 ? 1 : (K + mx_seg(f) - 1) / mx_seg(f); }
 
 int mx_gemm(Mx f, int rows, int N, int K, const MxAct& a, const uint8_t* w, float* part, cudaStream_t s) {
   if (rows == 0) return 1;
   check(f, N, K, a);
-  const int splits = mx_splits(rows, K);
+  const int splits = mx_splits(f, rows, K);
   GemmArgs p = {};
-  p.rows = rows, p.N = N, p.K = K, p.segs = splits > 1 ? 1 : (K + kMxSeg - 1) / kMxSeg, p.div = 1;
+  p.rows = rows, p.N = N, p.K = K, p.segs = splits > 1 ? 1 : (K + mx_seg(f) - 1) / mx_seg(f), p.div = 1;
   set_act(p, f, a), p.w = w, p.part = part;
   const int G = rows <= 8 ? 1 : rows <= 16 ? 2 : rows <= 32 ? 4 : rows <= 64 ? 8 : 16;
   launch(f, G, dim3(row_blocks(N), (rows + 8 * G - 1) / (8 * G), splits), p, s);
@@ -154,7 +154,7 @@ int mx_gemm(Mx f, int rows, int N, int K, const MxAct& a, const uint8_t* w, floa
 int mx_experts_each(Mx f, int n, int N, int K, const MxAct& a, int div, const int32_t* eids, const uint8_t* const* tab,
                     float* part, cudaStream_t s, const uint8_t* skip, size_t skip_bytes) {
   check(f, N, K, a);
-  const int splits = (K + kMxSeg - 1) / kMxSeg;
+  const int splits = (K + mx_seg(f) - 1) / mx_seg(f);
   GemmArgs p = {};
   p.rows = n, p.N = N, p.K = K, p.segs = 1, p.div = div;
   set_act(p, f, a), p.tab = tab, p.eids = eids, p.part = part;
@@ -167,7 +167,7 @@ void mx_experts_grouped(Mx f, int ntiles, int N, int K, const MxAct& a, const in
                         const uint8_t* const* tab, float* d, cudaStream_t s) {
   check(f, N, K, a);
   GemmArgs p = {};
-  p.rows = 0, p.N = N, p.K = K, p.segs = (K + kMxSeg - 1) / kMxSeg, p.div = 1;
+  p.rows = 0, p.N = N, p.K = K, p.segs = (K + mx_seg(f) - 1) / mx_seg(f), p.div = 1;
   set_act(p, f, a), p.tab = tab, p.tiles = tiles, p.map = map;
   p.part = d;
   launch(f, kMxGroupRows / 8, dim3(row_blocks(N), ntiles, 1), p, s);

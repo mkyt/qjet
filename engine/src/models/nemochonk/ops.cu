@@ -42,7 +42,7 @@ __global__ void publish_kernel(const int32_t* ids, const __grid_constant__ MxAct
 }
 
 __global__ void combine_kernel(const __grid_constant__ Part y, const int32_t* slot, const float* w, const float* nw,
-                               Out out, const __grid_constant__ ExpertLink k, const int32_t* ids) {
+                               const __grid_constant__ Out out, const __grid_constant__ ExpertLink k, const int32_t* ids) {
   pdl_trigger();
   pdl_wait();
   combine_body(y, slot, w, nw, out, k, ids, blockIdx.x);
@@ -85,59 +85,10 @@ __global__ void embed_kernel(const bf16* table, const bf16* mm, const int32_t* i
           __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u[j]));
 }
 
-struct Reads {
-  float c[kS];
-};
-// A block a token, a thread per 32 values.
-__global__ void read_norm_kernel(const float* h, Reads rd, const float* w, Out o) {
+__global__ void port_kernel(const __grid_constant__ PortOp p) {
   pdl_trigger();
   pdl_wait();
-  const int64_t t = blockIdx.x;
-  const int b = threadIdx.x;
-  float v[32], sq = 0.f;
-#pragma unroll
-  for (int j = 0; j < 8; j++) {
-    float4 a = make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll
-    for (int s = 0; s < kS; s++) {
-      const float4 x = reinterpret_cast<const float4*>(h + (t * kS + s) * kD + b * 32)[j];
-      a.x += rd.c[s] * x.x, a.y += rd.c[s] * x.y, a.z += rd.c[s] * x.z, a.w += rd.c[s] * x.w;
-    }
-    v[4 * j] = a.x, v[4 * j + 1] = a.y, v[4 * j + 2] = a.z, v[4 * j + 3] = a.w;
-  }
-#pragma unroll
-  for (int j = 0; j < 32; j++) sq += v[j] * v[j];
-  const float r = rsqrtf(block_sum(sq) / kD + M::kEps);
-#pragma unroll
-  for (int j = 0; j < 8; j++) {
-    const float4 g = reinterpret_cast<const float4*>(w + b * 32)[j];
-    v[4 * j] *= r * g.x, v[4 * j + 1] *= r * g.y, v[4 * j + 2] *= r * g.z, v[4 * j + 3] *= r * g.w;
-  }
-  emit32(o, t, kD, b, v);
-}
-
-struct Writes {
-  float mix[kS][kS], w[kS];
-};
-__global__ void write_back_kernel(float* h, int T, const __grid_constant__ Writes c, Part y0, Part y1) {
-  pdl_trigger();
-  pdl_wait();
-  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= int64_t(T) * kD) return;
-  const int64_t t = i / kD;
-  const int n = int(i % kD);
-  float y = at(y0, t, n);
-  if (y1.p) y += at(y1, t, n);
-  float x[kS];
-#pragma unroll
-  for (int s = 0; s < kS; s++) x[s] = h[(t * kS + s) * kD + n];
-#pragma unroll
-  for (int r = 0; r < kS; r++) {
-    float v = c.w[r] * y;
-#pragma unroll
-    for (int s = 0; s < kS; s++) v += c.mix[r][s] * x[s];
-    h[(t * kS + r) * kD + n] = v;
-  }
+  p.run(blockIdx.x);
 }
 
 __global__ void copy_cols_kernel(Part in, int n, float* dst, int ld, int col) {
@@ -182,21 +133,15 @@ __global__ void conv_commit_kernel(const float* x, int rows, const LaneMap* lm, 
 
 // ---------------------------------------------------------------- the cache
 
-__global__ void layer_norm_kernel(const float* x, const float* w, const float* bias, Out o) {
+__global__ void layer_norm_kernel(const float* x, const float* w, const float* bias, const __grid_constant__ Out o) {
   pdl_trigger();
   pdl_wait();
-  const int64_t t = blockIdx.x;
-  const int b = threadIdx.x;
-  float v[32], sum = 0.f, sq = 0.f;
+  float4 v[kFours], lw[kFours], lb[kFours];
+  load_row(lw, w), load_row(lb, bias);
 #pragma unroll
-  for (int j = 0; j < 32; j++) v[j] = x[t * kD + b * 32 + j], sum += v[j];
-  const float mean = block_sum(sum) / kD;
-#pragma unroll
-  for (int j = 0; j < 32; j++) v[j] -= mean, sq += v[j] * v[j];
-  const float r = rsqrtf(block_sum(sq) / kD + M::kIdxEps);
-#pragma unroll
-  for (int j = 0; j < 32; j++) v[j] = v[j] * r * w[b * 32 + j] + bias[b * 32 + j];
-  emit32(o, t, kD, b, v);
+  for (int r = 0; r < kFours; r++) v[r] = reinterpret_cast<const float4*>(x)[int64_t(blockIdx.x) * (kD / 4) + r * kStepThreads + threadIdx.x];
+  layer_norm_row(v, lw, lb);
+  emit_row(o, blockIdx.x, v);
 }
 
 // ---------------------------------------------------------------- the indexer
@@ -666,19 +611,16 @@ void embed(const bf16* table, const bf16* mm, const int32_t* ids, int T, float* 
 }
 
 void read_norm(const float* h, int T, const float* read, const float* w, const Out& out, cudaStream_t s) {
-  Reads r;
-  for (int i = 0; i < kS; i++) r.c[i] = read[i];
-  launch_pdl(read_norm_kernel, dim3(T), dim3(kD / 32), 0, s, h, r, w, out);
+  PortWork p;
+  p.h = const_cast<float*>(h), p.T = T, p.reads = 1, p.read[0] = read, p.norm[0] = w, p.out[0] = out;
+  launch_pdl(port_kernel, dim3(T), dim3(kStepThreads), 0, s, PortOp(p));
   Q27_CUDA(cudaGetLastError());
 }
 
 void write_back(float* h, int T, const float* mix, const float* write, const Part& y0, const Part& y1, cudaStream_t s) {
-  Writes c;
-  for (int r = 0; r < kS; r++) {
-    c.w[r] = write[r];
-    for (int k = 0; k < kS; k++) c.mix[r][k] = mix[r * kS + k];
-  }
-  launch_pdl(write_back_kernel, per_item(int64_t(T) * kD, 256), dim3(256), 0, s, h, T, c, y0, y1);
+  PortWork p;
+  p.h = h, p.T = T, p.mix = mix, p.write = write, p.y0 = y0, p.y1 = y1;
+  launch_pdl(port_kernel, dim3(T), dim3(kStepThreads), 0, s, PortOp(p));
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -707,7 +649,7 @@ void gdp_conv_state(const float* qkvz, int ld, int T, const float* conv, float* 
 }
 
 void gdp_out(const float* o, const float* z, int ldz, const float* w, int T, const Out& out, cudaStream_t s) {
-  launch_pdl(gdp_out_kernel, per_item(int64_t(T) * M::kVHeads, 32), dim3(32), 0, s, o, z, ldz, w, T, out);
+  launch_pdl(gdp_out_kernel, per_item(int64_t(T) * (M::kGv / 4), 128), dim3(128), 0, s, o, z, ldz, w, T, out);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -718,7 +660,7 @@ void kv_store(const float* qkv, int ld, int k_at, int v_at, const Part& ik, cons
 }
 
 void layer_norm(const float* x, int T, const float* w, const float* b, const Out& out, cudaStream_t s) {
-  launch_pdl(layer_norm_kernel, dim3(T), dim3(kD / 32), 0, s, x, w, b, out);
+  launch_pdl(layer_norm_kernel, dim3(T), dim3(kStepThreads), 0, s, x, w, b, out);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -802,7 +744,7 @@ void patch_places(const PlacePatch& p, const uint8_t** tab, cudaStream_t s) {
 
 void combine(const Part& y, const int32_t* slot, const float* w, const float* nw, int T, const Out& out,
              cudaStream_t s, const ExpertLink& link, const int32_t* ids) {
-  launch_pdl(combine_kernel, dim3(T), dim3(M::kExpertsUsed * (M::kLatent / 32)), 0, s, y, slot, w, nw, out, link, ids);
+  launch_pdl(combine_kernel, dim3(T), dim3(kStepThreads), 0, s, y, slot, w, nw, out, link, ids);
   Q27_CUDA(cudaGetLastError());
 }
 

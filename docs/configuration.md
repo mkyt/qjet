@@ -1017,7 +1017,7 @@ All default to the faster setting. Except those marked static, they can be switc
 | `NEMOCHONK_ADAPT=1` | `libnemochonk.so`: an expert in host memory that a decode step picks trades places with the least used one in VRAM, a prompt chunk moves the few used clearly more (where an expert is does not change the output); `0` keeps the placement of the load |
 | `NEMOCHONK_CPU_EXPERTS=1` | `libnemochonk.so` with MXFP4 experts on a CPU with AVX2: the CPU computes the experts of a decode step that are in host memory while the GPU computes the others (the same bits either way), and the experts used most move into VRAM in the background; `0`: the GPU exchanges or reads them over PCIe |
 | `NEMOCHONK_CPU_THREADS` | `libnemochonk.so`: threads that compute experts (default: two less than the CPU has, at most 12) |
-| `NEMOCHONK_JOIN=1` | `libnemochonk.so`: a decode step's work that can run at the same time goes in one launch; `0` launches its kernels one after the other (the same bits) |
+| `NEMOCHONK_JOIN=1` | `libnemochonk.so`: a decode step's work that can run at the same time goes in one launch; `0` launches its kernels one after the other (slower; the results differ in rounding, and the experts in host memory stay there) |
 | `NEMOCHONK_DRAFTS=3` | `libnemochonk.so`: tokens the MTP block drafts per step, 0 to 3 (`SPEC=none` sets 0) |
 | `NEMOCHONK_GRAPH=1` | `libnemochonk.so`: decode steps as captured CUDA graphs; `0` launches their kernels one by one |
 | `QWEN4_GRAPH_STATS` | Set to 1 to log cumulative lane graph calls, first-use misses, captures, replays and capacity evictions on engine shutdown. Leave unset to disable. |

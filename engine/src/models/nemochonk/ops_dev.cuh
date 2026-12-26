@@ -48,6 +48,175 @@ __device__ __forceinline__ void emit32(const Out& o, int64_t t, int K, int b, co
   if (o.a.i) store_mi8(v, o.a.i + i * 32, o.a.ie + i);
 }
 
+// The kernels of rows below: a thread per four consecutive values, 256 (or whole warps) a block. (One that holds more
+// takes twice the registers and code, and a step's kernels run so briefly that they wait for their instructions.)
+// Four values of a product: number g of row t.
+__device__ __forceinline__ float4 load4(const Part& p, int64_t t, int g) {
+  const float4* q = reinterpret_cast<const float4*>(p.p) + t * (p.N / 4) + g;
+  float4 v = *q;
+  for (int k = 1; k < p.splits; k++) {
+    const float4 x = q[k * (int64_t(p.rows) * p.N / 4)];
+    v.x += x.x, v.y += x.y, v.z += x.z, v.w += x.w;
+  }
+  return v;
+}
+// Into the formats of the next product; i: the four values' number in the output (i % 8 == lane % 8, all lanes active).
+__device__ __forceinline__ void emit4(const Out& o, int64_t i, const float4& v) {
+  if (o.x) reinterpret_cast<float4*>(o.x)[i] = v;
+  if (o.a.b) reinterpret_cast<uint2*>(o.a.b)[i] = make_uint2(pack_bf16(v.x, v.y), pack_bf16(v.z, v.w));
+  if (!o.a.q && !o.a.i) return;
+  float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+  for (int k = 4; k > 0; k >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, k));
+  const bool first = threadIdx.x % 8 == 0;
+  if (o.a.q) {
+    const uint8_t e = e8m0_for(m);
+    const float c = e8m0_inv(e);
+    reinterpret_cast<uint32_t*>(o.a.q)[i] = pack_e4m3x4(v.x * c, v.y * c, v.z * c, v.w * c);
+    if (first) o.a.e[i / 8] = e;
+  }
+  if (o.a.i) {
+    const int s = min(max(int(__float_as_uint(m) >> 23) - 6, 1), 253);
+    const float c = __uint_as_float(uint32_t(254 - s) << 23);
+    auto code = [&](float x) { return uint32_t(min(max(int(rintf(x * c)), -127), 127)) & 255u; };
+    reinterpret_cast<uint32_t*>(o.a.i)[i] = code(v.x) | code(v.y) << 8 | code(v.z) << 16 | code(v.w) << 24;
+    if (first) o.a.ie[i / 8] = uint8_t(s);
+  }
+}
+__device__ __forceinline__ float sum4(const float4& v) { return v.x + v.y + v.z + v.w; }
+__device__ __forceinline__ float sq4(const float4& v) { return v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w; }
+__device__ __forceinline__ float block_sum8(float v) {  // (a block of eight warps)
+  __shared__ float s[8];
+  v = warp_sum(v);
+  if (threadIdx.x % 32 == 0) s[threadIdx.x / 32] = v;
+  __syncthreads();
+  v = 0.f;
+#pragma unroll
+  for (int i = 0; i < 8; i++) v += s[i];
+  __syncthreads();
+  return v;
+}
+
+// A body calls ready() between the loads of its constants and states and the first use of its inputs: in a flow (step.cu)
+// it waits there for the inputs, and what comes from the memory is on the way by then.
+struct Now {
+  __device__ __forceinline__ void operator()() const {}
+};
+constexpr int kFours = kD / 4 / kStepThreads;  // a thread's float4 of a row
+__device__ __forceinline__ void load_row(float4* v, const float* x) {
+#pragma unroll
+  for (int r = 0; r < kFours; r++) v[r] = reinterpret_cast<const float4*>(x)[r * kStepThreads + threadIdx.x];
+}
+// RMSNorm(v) * w; LayerNorm(v) * w + b
+__device__ __forceinline__ void rms_row(float4* v, const float4* w) {
+  float s = 0.f;
+#pragma unroll
+  for (int r = 0; r < kFours; r++) s += sq4(v[r]);
+  s = rsqrtf(block_sum8(s) / kD + M::kEps);
+#pragma unroll
+  for (int r = 0; r < kFours; r++) v[r].x *= s * w[r].x, v[r].y *= s * w[r].y, v[r].z *= s * w[r].z, v[r].w *= s * w[r].w;
+}
+__device__ __forceinline__ void layer_norm_row(float4* v, const float4* w, const float4* b) {
+  float s = 0.f;
+#pragma unroll
+  for (int r = 0; r < kFours; r++) s += sum4(v[r]);
+  const float m = block_sum8(s) / kD;
+  s = 0.f;
+#pragma unroll
+  for (int r = 0; r < kFours; r++) v[r].x -= m, v[r].y -= m, v[r].z -= m, v[r].w -= m, s += sq4(v[r]);
+  s = rsqrtf(block_sum8(s) / kD + M::kIdxEps);
+#pragma unroll
+  for (int r = 0; r < kFours; r++) {
+    v[r].x = v[r].x * s * w[r].x + b[r].x, v[r].y = v[r].y * s * w[r].y + b[r].y;
+    v[r].z = v[r].z * s * w[r].z + b[r].z, v[r].w = v[r].w * s * w[r].w + b[r].w;
+  }
+}
+__device__ __forceinline__ void emit_row(const Out& o, int64_t t, const float4* v) {
+#pragma unroll
+  for (int r = 0; r < kFours; r++) emit4(o, t * (kD / 4) + r * kStepThreads + threadIdx.x, v[r]);
+}
+
+// PortWork (ops.h) with its small matrices; a block a token.
+struct PortOp {
+  float* h;
+  int T, reads;
+  bool write;
+  float mix[kS][kS], wr[kS], rd[2][kS];
+  Part y0, y1;
+  const float* norm[2];
+  Out out[2];
+  const float *ln_w, *ln_b;
+  Out ln;
+  explicit PortOp(const PortWork& x) : h(x.h), T(x.T), reads(x.reads), write(x.mix != nullptr), y0(x.y0), y1(x.y1),
+                                       norm{x.norm[0], x.norm[1]}, out{x.out[0], x.out[1]}, ln_w(x.ln_w), ln_b(x.ln_b), ln(x.ln) {
+    for (int r = 0; r < kS; r++) {
+      wr[r] = write ? x.write[r] : 0.f;
+      for (int k = 0; k < kS; k++) mix[r][k] = write ? x.mix[r * kS + k] : 0.f;
+      for (int i = 0; i < 2; i++) rd[i][r] = i < reads ? x.read[i][r] : 0.f;
+    }
+  }
+  static int blocks(const PortWork& x) { return x.T; }
+  static __device__ __forceinline__ void axpy(float4& a, float c, const float4& x) { a.x += c * x.x, a.y += c * x.y, a.z += c * x.z, a.w += c * x.w; }
+  template <class W = Now>
+  __device__ __forceinline__ void run(int t, const W& ready = W()) const {
+    float4 x[kFours][kS], v[kFours], n[2][kFours];
+    if (reads > 0) load_row(n[0], norm[0]);
+    if (reads > 1) load_row(n[1], norm[1]);
+    // (in the shared memory: for the registers they are too many)
+    __shared__ float4 s_ln[2][kFours][kStepThreads];
+    if (ln_w)
+#pragma unroll
+      for (int r = 0; r < kFours; r++) {
+        const int c = r * kStepThreads + threadIdx.x;
+        s_ln[0][r][threadIdx.x] = reinterpret_cast<const float4*>(ln_w)[c];
+        s_ln[1][r][threadIdx.x] = reinterpret_cast<const float4*>(ln_b)[c];
+      }
+    ready();
+    float4* h4 = reinterpret_cast<float4*>(h) + int64_t(t) * kS * (kD / 4) + threadIdx.x;
+#pragma unroll
+    for (int r = 0; r < kFours; r++)
+#pragma unroll
+      for (int s = 0; s < kS; s++) x[r][s] = h4[s * (kD / 4) + r * kStepThreads];
+    if (write) {
+#pragma unroll
+      for (int r = 0; r < kFours; r++) v[r] = load4(y0, t, r * kStepThreads + threadIdx.x);
+      if (y1.p)
+#pragma unroll
+        for (int r = 0; r < kFours; r++) axpy(v[r], 1.f, load4(y1, t, r * kStepThreads + threadIdx.x));
+#pragma unroll
+      for (int r = 0; r < kFours; r++) {
+        float4 o[kS];
+#pragma unroll
+        for (int i = 0; i < kS; i++) {
+          o[i] = make_float4(wr[i] * v[r].x, wr[i] * v[r].y, wr[i] * v[r].z, wr[i] * v[r].w);
+#pragma unroll
+          for (int s = 0; s < kS; s++) axpy(o[i], mix[i][s], x[r][s]);
+        }
+#pragma unroll
+        for (int i = 0; i < kS; i++) x[r][i] = o[i], h4[i * (kD / 4) + r * kStepThreads] = o[i];
+      }
+    }
+#pragma unroll
+    for (int i = 1; i >= 0; i--) {  // (the second one first: the experts' chain is the longer one)
+      if (i >= reads) continue;
+#pragma unroll
+      for (int r = 0; r < kFours; r++) {
+        v[r] = make_float4(0.f, 0.f, 0.f, 0.f);
+#pragma unroll
+        for (int s = 0; s < kS; s++) axpy(v[r], rd[i][s], x[r][s]);
+      }
+      rms_row(v, n[i]);
+      emit_row(out[i], t, v);
+    }
+    if (ln_w) {
+      float4 lw[kFours], lb[kFours];
+#pragma unroll
+      for (int r = 0; r < kFours; r++) lw[r] = s_ln[0][r][threadIdx.x], lb[r] = s_ln[1][r][threadIdx.x];
+      layer_norm_row(v, lw, lb);
+      emit_row(ln, t, v);
+    }
+  }
+};
+
 __device__ __forceinline__ void reduce_body(Part in, bool relu2, Out o, int64_t i) {
   if (i >= int64_t(in.rows) * (in.N / 32)) return;
   const int64_t stride = int64_t(in.rows) * in.N;
@@ -72,59 +241,97 @@ __device__ __forceinline__ void reduce_body(Part in, bool relu2, Out o, int64_t 
   emit32(o, i / (in.N / 32), in.N, int(i % (in.N / 32)), v);
 }
 
-// A thread per (token, head).
-__device__ __forceinline__ void gdp_out_body(const float* o, const float* z, int ldz, const float* w, int T, Out out, int64_t i) {
-  constexpr int H = M::kVHeads, D = M::kVDim;
-  if (i >= int64_t(T) * H) return;
-  const int64_t t = i / H;
-  const int h = int(i % H);
-  const float* src = o + ((t * M::kUpdates + M::kUpdates - 1) * H + h) * D;
-  float v[D], sq = 0.f;
-#pragma unroll
-  for (int d = 0; d < D; d++) v[d] = src[d] * siluf(z[t * ldz + h * D + d]), sq += v[d] * v[d];
-  const float r = rsqrtf(sq / D + M::kEps);
-#pragma unroll
-  for (int d = 0; d < D; d++) v[d] *= r * w[h * D + d];
-#pragma unroll
-  for (int b = 0; b < D / 32; b++) emit32(out, t, H * D, h * (D / 32) + b, v + 32 * b);
+// Half a warp per (token, head), i: the thread among all.
+template <class W = Now>
+__device__ __forceinline__ void gdp_out_body(const float* o, const float* z, int ldz, const float* w, int T, const Out& out, int64_t i, const W& ready = W()) {
+  constexpr int H = M::kVHeads, D = M::kVDim, L = D / 4;
+  static_assert(L == 16 && H % 2 == 0);
+  const int64_t t = i / (H * L);
+  const int d = int(i % (H * L));
+  const float4 n = reinterpret_cast<const float4*>(w)[d];
+  ready();
+  if (t >= T) return;
+  const float4 a = reinterpret_cast<const float4*>(o)[(t * M::kUpdates + M::kUpdates - 1) * (H * L) + d];
+  const float4 g = *reinterpret_cast<const float4*>(z + t * ldz + d * 4);
+  float4 v = make_float4(a.x * siluf(g.x), a.y * siluf(g.y), a.z * siluf(g.z), a.w * siluf(g.w));
+  float s = sq4(v);
+  for (int k = L / 2; k > 0; k >>= 1) s += __shfl_xor_sync(0xffffffffu, s, k);
+  s = rsqrtf(s / D + M::kEps);
+  v.x *= s * n.x, v.y *= s * n.y, v.z *= s * n.z, v.w *= s * n.w;
+  emit4(out, i, v);
 }
 
-// Warp per token: lane l holds experts l + 32 j.
-__device__ __forceinline__ void route_body(const Part& logits, const float* bias, int T, int32_t* ids, float* w, int t) {
+// A warp a token.
+template <class W = Now>
+__device__ __forceinline__ void route_body(const Part& logits, const float* bias, int T, int32_t* ids, float* w, int t, const W& ready = W()) {
   constexpr int J = M::kExperts / 32, K = M::kExpertsUsed;
   const int lane = threadIdx.x % 32;
+  float4 bs[J / 4];
+#pragma unroll
+  for (int g = 0; g < J / 4; g++) bs[g] = reinterpret_cast<const float4*>(bias)[g * 32 + lane];
+  ready();
   if (t >= T) return;
+  // (value j is expert at(j): four in a row, 32 lanes of them, J / 4 times)
+  auto expert = [&](int j) { return 4 * (j / 4 * 32 + lane) + j % 4; };
   float sc[J], v[J];
 #pragma unroll
-  for (int j = 0; j < J; j++) sc[j] = sigmoidf(at(logits, t, lane + 32 * j)), v[j] = sc[j] + bias[lane + 32 * j];
-  float top[K];
-  int topi[K];
-#pragma unroll
-  for (int k = 0; k < K; k++) {
-    float bv = -INFINITY;
-    int bi = INT_MAX;
-#pragma unroll
-    for (int j = 0; j < J; j++)
-      if (v[j] > bv) bv = v[j], bi = lane + 32 * j;
-    for (int o = 16; o > 0; o >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
-      const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
-      if (ov > bv || (ov == bv && oi < bi)) bv = ov, bi = oi;
-    }
-    float s = 0.f;
-#pragma unroll
-    for (int j = 0; j < J; j++)
-      if (lane + 32 * j == bi) s = sc[j], v[j] = -INFINITY;
-    top[k] = __shfl_sync(0xffffffffu, s, bi % 32), topi[k] = bi;
+  for (int g = 0; g < J / 4; g++) {
+    const float4 x = load4(logits, t, g * 32 + lane), b = bs[g];
+    sc[4 * g] = sigmoidf(x.x), sc[4 * g + 1] = sigmoidf(x.y), sc[4 * g + 2] = sigmoidf(x.z), sc[4 * g + 3] = sigmoidf(x.w);
+    v[4 * g] = sc[4 * g] + b.x, v[4 * g + 1] = sc[4 * g + 1] + b.y, v[4 * g + 2] = sc[4 * g + 2] + b.z, v[4 * g + 3] = sc[4 * g + 3] + b.w;
   }
-  if (lane == 0) {
+  // (`|` and `&` below: `||` and `&&` become a branch a value, in which the lanes part.)
+  // The K-th of the lanes' best values bounds the K-th of all from below: the few values from there on are ranked among
+  // themselves (of equals the lowest expert is first).
+  struct alignas(16) Candidate {
+    float v, s;
+    int expert;
+  };
+  constexpr int kMost = K * J;  // candidates (more only if many are equal), and a place for what is none
+  __shared__ alignas(16) float s_best[kStepThreads / 32][32];
+  __shared__ Candidate s_c[kStepThreads / 32][kMost + 1];
+  __shared__ float s_s[kStepThreads / 32][K];
+  const int warp = threadIdx.x / 32;
+  float top = v[0];
+#pragma unroll
+  for (int j = 1; j < J; j++) top = fmaxf(top, v[j]);
+  s_best[warp][lane] = top;
+  __syncwarp();
+  int before = 0;
+#pragma unroll
+  for (int o = 0; o < 32; o += 4) {
+    const float4 x = *reinterpret_cast<const float4*>(&s_best[warp][o]);
+    before += int(x.x > top | (x.x == top & o < lane)) + int(x.y > top | (x.y == top & o + 1 < lane)) +
+              int(x.z > top | (x.z == top & o + 2 < lane)) + int(x.w > top | (x.w == top & o + 3 < lane));
+  }
+  const uint32_t kth = __ballot_sync(0xffffffffu, before == K - 1);
+  const float floor = __shfl_sync(0xffffffffu, top, __ffs(kth) - 1);
+  int n = 0;
+#pragma unroll
+  for (int j = 0; j < J; j++) {
+    const uint32_t m = __ballot_sync(0xffffffffu, v[j] >= floor);
+    const int at = v[j] >= floor ? n + __popc(m & ((1u << lane) - 1u)) : kMost;
+    *reinterpret_cast<float4*>(&s_c[warp][min(at, kMost)]) = make_float4(v[j], sc[j], __int_as_float(expert(j)), 0.f);
+    n += __popc(m);
+  }
+  n = min(n, kMost);
+  __syncwarp();
+  for (int c = lane; c < n; c += 32) {  // (a candidate a lane; there are about ten)
+    const float4 x = *reinterpret_cast<const float4*>(&s_c[warp][c]);
+    const int e = __float_as_int(x.z);
+    int rank = 0;
+    for (int i = 0; i < n; i++) {
+      const float4 y = *reinterpret_cast<const float4*>(&s_c[warp][i]);
+      rank += int(y.x > x.x | (y.x == x.x & __float_as_int(y.z) < e));
+    }
+    if (rank < K) ids[t * K + rank] = e, s_s[warp][rank] = x.y;
+  }
+  __syncwarp();
+  if (lane < K) {
     float sum = 0.f;
 #pragma unroll
-    for (int k = 0; k < K; k++) sum += top[k];
-#pragma unroll
-    for (int k = 0; k < K; k++) {
-      ids[t * K + k] = topi[k], w[t * K + k] = top[k] / sum * M::kRoutedScale;
-    }
+    for (int k = 0; k < K; k++) sum += s_s[warp][k];
+    w[t * K + lane] = s_s[warp][lane] / sum * M::kRoutedScale;
   }
 }
 
@@ -141,96 +348,103 @@ __device__ __forceinline__ void publish_body(const int32_t* ids, const MxAct& la
   if (threadIdx.x == 0) *const_cast<volatile uint32_t*>(&k.mail->tick) = ++*k.tick;
 }
 
-// A block a token, a thread per assignment and 32 values.
-__device__ __forceinline__ void combine_body(const Part& y, const int32_t* slot, const float* w, const float* nw, Out out, const ExpertLink& k, const int32_t* ids, int64_t t) {
-  constexpr int A = M::kExpertsUsed, B = M::kLatent / 32;
-  __shared__ float sv[A][M::kLatent];
-  __shared__ float red[B];
-  const int j = threadIdx.x / B, b = threadIdx.x % B;
-  const int64_t a = t * A + j;
-  bool cpu = false;
-  if (k.reply) {
-    cpu = size_t(k.tab[ids[a]] - k.host) < k.host_bytes;
-    if (cpu && b == 0) {  // (one thread an expert polls)
-      const uint32_t want = *k.tick;
-      const long long t0 = clock64();
-      while (*const_cast<volatile uint32_t*>(&k.reply->tick[k.layer]) != want)
-        if (clock64() - t0 > 20000000000ll) {  // (about 8 s: the host is gone)
-          *const_cast<volatile uint32_t*>(k.fail) = 1;
-          break;
-        }
-    }
-    __syncthreads();
+// A block a token (its last two warps idle, but in every barrier).
+template <class W = Now>
+__device__ __forceinline__ void combine_body(const Part& y, const int32_t* slot, const float* w, const float* nw, const Out& out, const ExpertLink& k, const int32_t* ids, int64_t t, const W& ready = W()) {
+  constexpr int A = M::kExpertsUsed, G = M::kLatent / 4;
+  static_assert(G % 32 == 0 && G <= kStepThreads && A <= 32);
+  __shared__ const float4* from[A];
+  __shared__ bool cpu[A];
+  const int i = threadIdx.x;
+  const float4 n = i < G ? reinterpret_cast<const float4*>(nw)[i] : make_float4(0.f, 0.f, 0.f, 0.f);
+  ready();
+  if (i < A) {
+    const int64_t a = t * A + i;
+    cpu[i] = k.reply && size_t(k.tab[ids[a]] - k.host) < k.host_bytes;
+    from[i] = reinterpret_cast<const float4*>(cpu[i] ? k.reply->y[a] : y.p + int64_t(slot ? slot[a] : a) * y.N);
+  }
+  __syncthreads();
+  if (k.reply && i == 0) {
+    bool any = false;
+    for (int j = 0; j < A; j++) any |= cpu[j];
+    const uint32_t want = *k.tick;
+    const long long t0 = clock64();
+    while (any && *const_cast<volatile uint32_t*>(&k.reply->tick[k.layer]) != want)
+      if (clock64() - t0 > 20000000000ll) {  // (about 8 s: the host is gone)
+        *const_cast<volatile uint32_t*>(k.fail) = 1;
+        break;
+      }
     __threadfence_system();
   }
-  float v[32], sq = 0.f;
-#pragma unroll
-  for (int d = 0; d < 32; d++) v[d] = 0.f;
-  const int64_t stride = int64_t(y.rows) * y.N;
-  const float4* p = reinterpret_cast<const float4*>(cpu ? k.reply->y[a] + b * 32 : y.p + int64_t(slot ? slot[a] : a) * y.N + b * 32);
-  const int splits = cpu ? 1 : y.splits;
-  for (int c = 0; c < splits; c += 4) {  // (the loads of four partials at once)
-    float4 x[4][8];
-#pragma unroll
-    for (int i = 0; i < 4; i++)
-#pragma unroll
-      for (int d = 0; d < 8; d++) x[i][d] = c + i < splits ? p[(c + i) * (stride / 4) + d] : make_float4(0.f, 0.f, 0.f, 0.f);
-#pragma unroll
-    for (int i = 0; i < 4; i++)
-#pragma unroll
-      for (int d = 0; d < 8; d++) v[4 * d] += x[i][d].x, v[4 * d + 1] += x[i][d].y, v[4 * d + 2] += x[i][d].z, v[4 * d + 3] += x[i][d].w;
-  }
-#pragma unroll
-  for (int d = 0; d < 32; d++) sv[j][b * 32 + d] = v[d] * w[a];
   __syncthreads();
-  if (j) return;
+  float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+  if (i < G) {
+    float4 x[A];
 #pragma unroll
-  for (int d = 0; d < 32; d++) {
-    v[d] = 0.f;
+    for (int j = 0; j < A; j++) x[j] = from[j][i];
+    if (y.splits > 1)
+      for (int j = 0; j < A; j++)
+        for (int c = 1; c < y.splits && !cpu[j]; c++) {
+          const float4 p = from[j][i + c * (int64_t(y.rows) * y.N / 4)];
+          x[j].x += p.x, x[j].y += p.y, x[j].z += p.z, x[j].w += p.w;
+        }
 #pragma unroll
-    for (int i = 0; i < A; i++) v[d] += sv[i][b * 32 + d];
-    sq += v[d] * v[d];
+    for (int j = 0; j < A; j++) PortOp::axpy(v, w[t * A + j], x[j]);
   }
-  red[b] = sq;
-  __syncwarp(0xffffffu);
-  float sum = 0.f;
-#pragma unroll
-  for (int i = 0; i < B; i++) sum += red[i];
-  const float r = rsqrtf(sum / M::kLatent + M::kEps);
-#pragma unroll
-  for (int d = 0; d < 32; d++) v[d] *= r * nw[b * 32 + d];
-  emit32(out, t, M::kLatent, b, v);
+  const float s = rsqrtf(block_sum8(sq4(v)) / M::kLatent + M::kEps);
+  if (i >= G) return;
+  v.x *= s * n.x, v.y *= s * n.y, v.z *= s * n.z, v.w *= s * n.w;
+  emit4(out, t * G + i, v);
 }
 
 // Block (token, head): 5 warps: q, k of the 3 updates (4 channels a thread), v (warp 4: 6 a thread).
 constexpr int kPrepThreads = 160;
 // x(t, c): channel c of row t; alpha(t, h), beta(t, i): the raw rows.
-template <class X, class A, class B>
-__device__ __forceinline__ void gdp_prep_body(const X& x, const A& alpha, const B& raw_beta, const float* conv, const float* cw, const float* a, const float* dt, float* q, float* k, float* v, float* g, float* beta, const LaneMap* lm, int64_t stride, int t, int h) {
-  constexpr int H = M::kKHeads, R = M::kUpdates, DK = M::kKDim, DV = M::kVDim, W = M::kConvK;
+template <class X, class A, class B, class W = Now>
+__device__ __forceinline__ void gdp_prep_body(const X& x, const A& alpha, const B& raw_beta, const float* conv, const float* cw, const float* a, const float* dt, float* q, float* k, float* v, float* g, float* beta, const LaneMap* lm, int64_t stride, int t, int h, const W& ready = W()) {
+  constexpr int H = M::kKHeads, R = M::kUpdates, DK = M::kKDim, DV = M::kVDim, C = M::kConvK;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int dep = lm ? lm->depth[t] : t;  // rows of the sequence before it in the call
   if (lm) conv += lm->slot[t] * stride;
-  auto channel = [&](int c) {
-    float y = 0.f;
+  // A thread's channels: 4 of q or a k (warps 0 .. 3), 2 of each v
+  constexpr int NK = DK / 32, NV = DV / 32, N = R * NV;
+  static_assert(NK <= N);
+  const int n = warp < 4 ? NK : N;
+  int at[N];
+  float f[N][C], old[N][C - 1];
 #pragma unroll
-    for (int i = 0; i < W; i++) {
-      const int p = i - (W - 1);
-      y += cw[c * W + i] * (dep + p < 0 ? conv[c * (W - 1) + dep + p + W - 1] : x(t + p, c));
+  for (int i = 0; i < N; i++) {
+    at[i] = warp == 0 ? h * DK + lane * NK + i
+            : warp < 4 ? M::kQ + ((warp - 1) * H + h) * DK + lane * NK + i
+                       : M::kQ + R * M::kQ + (i / NV * H + h) * DV + lane * NV + i % NV;
+#pragma unroll
+    for (int j = 0; j < C; j++) f[i][j] = i < n ? cw[at[i] * C + j] : 0.f;
+#pragma unroll
+    for (int j = 0; j < C - 1; j++) old[i][j] = i < n && dep + j < C - 1 ? conv[at[i] * (C - 1) + dep + j] : 0.f;
+  }
+  const float a_h = a[h], dt_h = dt[h];
+  ready();
+  float y[N];
+#pragma unroll
+  for (int i = 0; i < N; i++) {
+    y[i] = 0.f;
+#pragma unroll
+    for (int j = 0; j < C; j++) {
+      const int p = j - (C - 1);  // (the row's distance)
+      if (i < n) y[i] += f[i][j] * (dep + p < 0 ? old[i][j < C - 1 ? j : 0] : x(t + p, at[i]));
     }
-    return siluf(y);
-  };
+    y[i] = siluf(y[i]);
+  }
   const int64_t row = int64_t(t) * R;
   if (warp < 4) {
-    const int c0 = warp == 0 ? h * DK : M::kQ + ((warp - 1) * H + h) * DK;
-    float y[DK / 32], sq = 0.f;
+    float sq = 0.f;
 #pragma unroll
-    for (int i = 0; i < DK / 32; i++) y[i] = channel(c0 + lane * (DK / 32) + i), sq += y[i] * y[i];
+    for (int i = 0; i < NK; i++) sq += y[i] * y[i];
     float r = rsqrtf(warp_sum(sq) + 1e-6f);
     if (warp == 0) r *= 0.08838834764831845f;  // 1 / sqrt(128)
 #pragma unroll
-    for (int i = 0; i < DK / 32; i++) {
-      const int d = lane * (DK / 32) + i;
+    for (int i = 0; i < NK; i++) {
+      const int d = lane * NK + i;
       if (warp == 0) {
 #pragma unroll
         for (int u = 0; u < R; u++) q[((row + u) * H + h) * DK + d] = u == R - 1 ? y[i] * r : 0.f;
@@ -241,15 +455,10 @@ __device__ __forceinline__ void gdp_prep_body(const X& x, const A& alpha, const 
     return;
   }
 #pragma unroll
-  for (int u = 0; u < R; u++) {
-    const int c0 = M::kQ + R * M::kQ + (u * H + h) * DV;
-#pragma unroll
-    for (int i = 0; i < DV / 32; i++)
-      v[((row + u) * H + h) * DV + lane * (DV / 32) + i] = channel(c0 + lane * (DV / 32) + i);
-  }
+  for (int i = 0; i < N; i++) v[((row + i / NV) * H + h) * DV + lane * NV + i % NV] = y[i];
   if (lane < R) {
     beta[(row + lane) * H + h] = sigmoidf(raw_beta(t, lane * H + h));
-    g[(row + lane) * H + h] = lane ? 0.f : softplusf(alpha(t, h) + dt[h]) * a[h];
+    g[(row + lane) * H + h] = lane ? 0.f : softplusf(alpha(t, h) + dt_h) * a_h;
   }
 }
 

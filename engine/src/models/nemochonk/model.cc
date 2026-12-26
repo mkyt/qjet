@@ -228,6 +228,7 @@ void NemoChonkModel::alloc_buffers() {
   tok_d_ = dalloc_t<int32_t>(nc::kStepRows, "decode steps");
   counters_ = dalloc_t<int32_t>(kCounters, "decode steps");
   Q27_CUDA(cudaMemset(counters_, 0, size_t(kCounters) * 4));
+  flow_ctl_ = dalloc_t<int32_t>(size_t(kFlows) * nc::Flow::kCtl, "decode steps");
   draft_d_ = dalloc_t<int32_t>(size_t(M::kDrafts) * kMaxLanes, "decode steps");
   rep_rows_ = max_lanes() * (1 + drafts_);
   const size_t rr = size_t(gdps_) * size_t(rep_rows_), rs = rr * M::kUpdates;
@@ -304,7 +305,7 @@ Part NemoChonkModel::mul(const Linear& l, const In& x, int T, int row0) {
   p.rows = T, p.N = l.N;
   const int64_t r = int64_t(row0) * x.K;
   if (l.mx) {
-    float* d = static_cast<float*>(scratch(size_t(nc::mx_splits(T, l.K)) * size_t(T) * size_t(l.N) * 4));
+    float* d = static_cast<float*>(scratch(size_t(nc::mx_splits(l.f, T, l.K)) * size_t(T) * size_t(l.N) * 4));
     nc::MxAct a = x.o.a;
     if (a.q) a.q += r, a.e += r / 32;
     if (a.b) a.b += r;
@@ -378,12 +379,12 @@ NemoChonkModel::Routed NemoChonkModel::routed_begin(const Layer& L, const In& x,
   if (T <= kFewT && up.mx && dn.mx) {
     Part u;
     u.rows = A, u.N = M::kExpertInter;
-    float* up_p = static_cast<float*>(scratch(size_t(nc::mx_splits(1, up.K)) * size_t(A) * size_t(up.N) * 4));
+    float* up_p = static_cast<float*>(scratch(size_t(nc::mx_splits(up.f, 1, up.K)) * size_t(A) * size_t(up.N) * 4));
     u.splits = nc::mx_experts_each(up.f, A, up.N, up.K, lat.o.a, kA, eids, L.tab[0], up_p, s_,
                                    cpu ? ex_host_ : nullptr, cpu ? ex_host_bytes_ : 0), u.p = up_p;
     In mid = in(A, M::kExpertInter, needs(dn));
     nc::reduce(u, true, mid.o, s_);
-    float* dn_p = static_cast<float*>(scratch(size_t(nc::mx_splits(1, dn.K)) * size_t(A) * size_t(dn.N) * 4));
+    float* dn_p = static_cast<float*>(scratch(size_t(nc::mx_splits(dn.f, 1, dn.K)) * size_t(A) * size_t(dn.N) * 4));
     y.splits = nc::mx_experts_each(dn.f, A, dn.N, dn.K, mid.o.a, 1, eids, L.tab[1], dn_p, s_,
                                    cpu ? ex_host_ : nullptr, cpu ? ex_host_bytes_ : 0), y.p = dn_p;
   } else {
@@ -550,8 +551,7 @@ void NemoChonkModel::finish_product(nc::Product& p) {
   p.counters = counters_ + counters_at_, counters_at_ += c;
 }
 
-// Each block: the choice of the experts before the mixer, their products next to the mixer's, their sum as late as the
-// shared expert's last product allows (the CPU has its experts done by then).
+// The layers between two attention layers as one launch (step.h).
 void NemoChonkModel::forward_step(const View& v) {
   const int T = v.T, A = T * kA;
   constexpr int R = M::kUpdates;
@@ -582,85 +582,90 @@ void NemoChonkModel::forward_step(const View& v) {
     if (!L.gdp) o.iq = in(T, kD, needs(L.idx_q)), w.ln_w = L.iqn_w, w.ln_b = L.iqn_b, w.ln = o.iq.o;
     if (L.moe) o.moe = in(T, kD, needs(L.gate) | needs(L.lat_down)), w.read[1] = L.moe_read, w.norm[1] = L.pre_norm, w.out[1] = o.moe.o, w.reads = 2;
   };
-  auto pf = [](std::initializer_list<const Mat*> ms) {
-    nc::Prefetch p;
-    for (const Mat* m : ms)
-      for (const Piece& q : *m) p.add(q.l.w, q.l.bytes());
-    return p;
-  };
+  const uint8_t* skip = tier_ ? ex_host_ : nullptr;
+  const size_t skip_bytes = tier_ ? ex_host_bytes_ : 0;
   used_ = 0;
   nc::embed(embed_, mm_, ids_d_, T, h_, s_);
+  Q27_CUDA(cudaMemsetAsync(flow_ctl_, 0, size_t(kFlows) * nc::Flow::kCtl * 4, s_));
+  nc::Flow f;
+  int flows = 0;
+  auto go = [&] {
+    Q27_CHECK(flows < kFlows, "too many flows");
+    f.moves(tier_ ? tier_->moves() : nc::MovesLink{});
+    f.launch(flow_ctl_ + flows++ * nc::Flow::kCtl, s_);
+  };
   nc::PortWork first;
   first.h = h_, first.T = T;
   reads(0, first, cur);
-  nc::step_port(first, {}, s_);
-  const uint8_t* skip = tier_ ? ex_host_ : nullptr;
-  const size_t skip_bytes = tier_ ? ex_host_bytes_ : 0;
+  int at = f.add(first, {});  // the task that wrote cur
   for (int i = 0; i < M::kLayers; i++) {
     const Layer& L = layers_[size_t(i)];
-    nc::Product p[nc::kProducts];
-    int n = 0;
     int32_t* ids = nullptr;
     float *ew = nullptr, *ey = nullptr;
-    In mid;
+    int routed = -1, published = -1;
     nc::ExpertLink link;
-    nc::Publish pub;
     // An expert's matrix a row: d 0 or 1
-    auto expert = [&](int d, const In& x, const nc::Out& out) {
-      nc::Product& e = p[n++];
-      e = {};
+    auto expert = [&](int d, const In& x, const nc::Out& out, nc::Flow::Deps after) {
+      nc::Product e;
       e.f = Mx::W4, e.rows = A, e.N = L.ex[d].N, e.K = L.ex[d].K, e.a = x.o.a, e.tab = L.tab[d], e.eids = ids, e.div = d ? 1 : kA;
       e.skip = skip, e.skip_bytes = skip_bytes, e.relu2 = d == 0, e.out = out;
       finish_product(e);
+      return f.add(e, after);
     };
-    // The experts of the step and their input, then their first matrices next to the mixer's
-    if (L.moe) {
+    In mid, lat;
+    int route = -1, lowered = -1;
+    if (L.moe) {  // (first: the longest chain of short tasks)
       float* g = f32(size_t(T) * kE);
-      const In lat = in(T, M::kLatent, kMi8);
-      p[0] = product(L.gate[0].l, cur.moe, T, to(g)), p[1] = product(L.lat_down[0].l, cur.moe, T, lat.o);
-      nc::step_products(p, 2, nc::Publish{}, pf({&L.in}), s_);
+      lat = in(T, M::kLatent, kMi8);
+      const int gate = f.add(product(L.gate[0].l, cur.moe, T, to(g)), {at});
+      lowered = f.add(product(L.lat_down[0].l, cur.moe, T, lat.o), {at});
       ids = static_cast<int32_t*>(scratch(size_t(A) * 4)), ew = f32(size_t(A));
       nc::Route r;
-      r.logits = g, r.bias = L.bias, r.T = T, r.ids = ids, r.w = ew;
-      nc::step_route(r, {}, s_);
-      if (tier_) link = expert_link(L), pub.ids = ids, pub.lat = lat.o.a, pub.T = T, pub.link = link;
-      mid = in(A, M::kExpertInter, kMi8);
-      expert(0, lat, mid.o);
+      r.logits = g, r.bias = L.bias, r.tab = L.tab[0], r.T = T, r.ids = ids, r.w = ew;
+      route = f.add(r, {gate});
+      if (tier_) {
+        nc::Publish u;
+        link = expert_link(L), u.ids = ids, u.lat = lat.o.a, u.T = T, u.link = link;
+        published = f.add(u, {route, lowered});
+      }
     }
+    // (last among what can run: they fill the waits of the chain mixer - shared expert)
+    auto experts_up = [&] {
+      if (L.moe) mid = in(A, M::kExpertInter, kMi8), routed = expert(0, lat, mid.o, {route, lowered});
+    };
     auto second = [&] {
-      n = 0;
-      if (L.moe) ey = f32(size_t(A) * M::kLatent), expert(1, mid, to(ey));
+      if (L.moe) ey = f32(size_t(A) * M::kLatent), routed = expert(1, mid, to(ey), {routed});
     };
     float* y = f32(size_t(T) * kD);
+    int mixed;
     if (L.gdp) {
       const int64_t r = int64_t(L.state) * rep_rows_, r3 = r * R;
       nc::GdpPrep g;
       float* x = rep_x_ + r * M::kGdpIn;
       float *al = f32(size_t(T) * size_t(L.ab[0].l.N)), *be = f32(size_t(T) * size_t(L.ab[1].l.N));
-      p[n++] = product(L.in[0].l, cur.mix, T, to(x));
-      p[n++] = product(L.ab[0].l, cur.mix, T, to(al)), p[n++] = product(L.ab[1].l, cur.mix, T, to(be));
-      nc::step_products(p, n, pub, {}, s_);
+      const int a0 = f.add(product(L.ab[0].l, cur.mix, T, to(al)), {at}), a1 = f.add(product(L.ab[1].l, cur.mix, T, to(be)), {at});
+      const int pin = f.add(product(L.in[0].l, cur.mix, T, to(x)), {at});
       g.x = x, g.alpha = al, g.beta = be, g.ld_a = L.ab[0].l.N, g.ld_b = L.ab[1].l.N;
       g.conv = v.conv + L.state * nc::kConvState, g.conv_w = L.conv_w, g.a = L.a, g.dt = L.dt, g.T = T;
       g.q = f32(size_t(T) * R * M::kQ), g.k = rep_k_ + r3 * M::kQ, g.v = rep_v_ + r3 * M::kGv, g.g = rep_g_ + r3 * M::kKHeads;
       g.b = rep_b_ + r3 * M::kKHeads, g.lm = lm, g.stride = stride_;
-      second();
-      nc::step_products(p, n, g, nc::KvStore{}, pf({&L.out}), s_);
+      const int prep = f.add(g, {pin, a0, a1});
       nc::GdpSteps t;
       t.q = g.q, t.k = g.k, t.v = g.v, t.g = g.g, t.b = g.b, t.lm = lm, t.lanes = v.lanes, t.ssm = v.ssm + L.state * nc::kSsmState;
       t.stride = stride_, t.o = f32(size_t(T) * R * M::kGv);
-      nc::step_products(p, 0, t, pf({&L.up}), s_);
-      In o = in(T, M::kGv, needs(L.out));
-      nc::gdp_out(t.o, x + M::kConvDim, M::kGdpIn, L.o_norm, T, o.o, s_);
-      p[0] = product(L.out[0].l, o, T, to(y));
-      nc::step_products(p, 1, nc::Publish{}, {}, s_);
+      const int steps = f.add(t, {prep});
+      const In o = in(T, M::kGv, needs(L.out));
+      nc::GdpOut u;
+      u.o = t.o, u.z = x + M::kConvDim, u.ldz = M::kGdpIn, u.w = L.o_norm, u.T = T, u.out = o.o;
+      const int gated = f.add(u, {steps});
+      mixed = f.add(product(L.out[0].l, o, T, to(y)), {gated});
     } else {
       constexpr int Q = M::kHeads * M::kHeadDim, W = Q + 2 * M::kHeadDim;
       float *x = f32(size_t(T) * W), *ik = f32(size_t(T) * size_t(L.idx_k[0].l.N)), *iw = f32(size_t(T) * size_t(L.idx_w[0].l.N));
       float* iq = f32(size_t(T) * size_t(L.idx_q[0].l.N));
-      p[n++] = product(L.in[0].l, cur.mix, T, to(x)), p[n++] = product(L.idx_k[0].l, cur.mix, T, to(ik));
-      p[n++] = product(L.idx_w[0].l, cur.mix, T, to(iw)), p[n++] = product(L.idx_q[0].l, cur.iq, T, to(iq));
-      nc::step_products(p, n, pub, {}, s_);
+      const int a0 = f.add(product(L.in[0].l, cur.mix, T, to(x)), {at}), a1 = f.add(product(L.idx_k[0].l, cur.mix, T, to(ik)), {at});
+      f.add(product(L.idx_w[0].l, cur.mix, T, to(iw)), {at}), f.add(product(L.idx_q[0].l, cur.iq, T, to(iq)), {at});
+      experts_up();
       auto part = [&](const float* q, const Mat& m) {
         Part o;
         o.p = q, o.rows = T, o.N = m[0].l.N;
@@ -669,43 +674,45 @@ void NemoChonkModel::forward_step(const View& v) {
       nc::KvStore k;
       k.x = x, k.ld = W, k.k_at = Q, k.v_at = Q + M::kHeadDim, k.ik = part(ik, L.idx_k), k.nw = L.ikn_w, k.nb = L.ikn_b, k.T = T;
       k.sq = v.sq, k.pool = kv_ + int64_t(L.state) * pool_.pages() * nc::kPageBytes;
-      second();
-      nc::step_products(p, n, nc::GdpPrep{}, k, pf({&L.out, &L.up}), s_);
+      f.add(k, {a0, a1});
+      go();
       int32_t *sel = static_cast<int32_t*>(scratch(size_t(T) * M::kIdxTopK * 4)), *nsel = static_cast<int32_t*>(scratch(size_t(T) * 4));
       nc::select_cells(part(iq, L.idx_q), part(iw, L.idx_w), T, v.len, v.sq, k.pool, sel, nsel, scratch(nc::select_ws_bytes(T, v.len)), s_);
-      In o = in(T, Q, needs(L.out));
+      const In o = in(T, Q, needs(L.out));
       nc::attention(x, W, T, sel, nsel, v.sq, k.pool, o.o, scratch(nc::attention_ws_bytes(T)), s_);
-      p[0] = product(L.out[0].l, o, T, to(y));
-      nc::step_products(p, 1, nc::Publish{}, {}, s_);
+      routed = published = -1;  // (of the launch before)
+      mixed = f.add(product(L.out[0].l, o, T, to(y)), {});
     }
     nc::PortWork w;
     w.h = h_, w.T = T, w.mix = L.mixer.mix, w.write = L.mixer.write, w.y0 = rows(y);
     if (L.moe || L.mlp) {
-      // The shared expert (or the MLP), the experts' sum next to its first matrix
       const In x = in(T, kD, needs(L.up)), a = in(T, L.up[0].l.N, needs(L.down));
       w.reads = 1, w.read[0] = L.ff.read, w.norm[0] = L.ff_norm, w.out[0] = x.o;
-      nc::step_port(w, pf({&L.down}), s_);
-      p[0] = product(L.up[0].l, x, T, a.o, true);
-      nc::Combine c;
-      In zi;
-      if (L.moe) {
-        zi = in(T, M::kLatent, needs(L.lat_up));
-        c.y = ey, c.w = ew, c.nw = L.routed_norm, c.T = T, c.out = zi.o, c.link = link, c.ids = ids;
-      }
-      nc::step_products(p, 1, c, {}, s_);
-      n = 0;
+      const int read = f.add(w, {mixed});
       float *d = f32(size_t(T) * kD), *z = f32(size_t(T) * kD);
-      p[n++] = product(L.down[0].l, a, T, to(d));
-      if (L.moe) p[n++] = product(L.lat_up[0].l, zi, T, to(z));
-      nc::step_products(p, n, nc::Publish{}, {}, s_);
+      int lifted = -1;
+      const int up = f.add(product(L.up[0].l, x, T, a.o, true), {read});
+      const int down = f.add(product(L.down[0].l, a, T, to(d)), {up});
+      if (L.moe) {
+        if (L.gdp) experts_up();
+        second();
+        const In zi = in(T, M::kLatent, needs(L.lat_up));
+        nc::Combine c;
+        c.y = ey, c.w = ew, c.nw = L.routed_norm, c.T = T, c.out = zi.o, c.link = link, c.ids = ids;
+        lifted = f.add(product(L.lat_up[0].l, zi, T, to(z)), {f.add(c, {routed, published})});
+      }
       w = {};
       w.h = h_, w.T = T, w.mix = L.ff.mix, w.write = L.ff.write, w.y0 = rows(d);
       if (L.moe) w.y1 = rows(z);
+      reads(i + 1, w, nxt);
+      at = f.add(w, {down, lifted});
+    } else {
+      reads(i + 1, w, nxt);
+      at = f.add(w, {mixed});
     }
-    reads(i + 1, w, nxt);
-    nc::step_port(w, {}, s_);
     cur = nxt;
   }
+  go();
   used_ = 0;
 }
 

@@ -1,8 +1,11 @@
-// A decode step's launches (step.cu): the work of ops.h and mx.h that can run at the same time, in one launch. A block
-// of the kernels takes about 1 us of latencies whatever it computes, so a step of small launches one after the other
-// is slow; and while the short ones run, prefetches stream the next products' weights into the L2 cache. The results
-// have the bits of the separate launches (the same device code).
+// A decode step's work (that of ops.h and mx.h) as tasks of one resident launch (step.cu). Launched one after the other,
+// the small kernels between the products leave the memory idle: each takes about 1 us of latencies whatever it computes,
+// and nothing runs next to it. Here every free block takes an item of the first task that can run; one that finds none
+// loads the weights of a product to come into its registers, or prefetches them into the L2 cache. The short tasks have
+// blocks of their own, and so have the copies of experts that move between the memories (ExpertMoves).
 #pragma once
+
+#include <initializer_list>
 
 #include "mx.h"
 #include "ops.h"
@@ -26,11 +29,11 @@ struct Product {
   bool relu2 = false;
   Out out;
 };
-constexpr int kProducts = 6;
 
 struct Route {
   const float* logits = nullptr;  // [T][kExperts]
   const float* bias = nullptr;
+  const uint8_t* const* tab = nullptr;  // the layer's [2][kExperts] addresses, for the L2 cache
   int T = 0;
   int32_t* ids = nullptr;
   float* w = nullptr;
@@ -75,36 +78,45 @@ struct KvStore {
   Seq sq;
   uint8_t* pool = nullptr;
 };
-// The residual streams between two parts of the network: write_back of a branch's output (y0, y1), then read_norm for
-// up to two branches, and layer_norm of the first one's row.
-struct PortWork {
-  float* h = nullptr;
+struct GdpOut {
+  const float *o = nullptr, *z = nullptr;  // [T][kUpdates][kGv], [T][ldz]
+  int ldz = 0;
+  const float* w = nullptr;
   int T = 0;
-  const float *mix = nullptr, *write = nullptr;  // (null: nothing to write)
-  Part y0, y1;
-  int reads = 0;
-  const float* read[2] = {nullptr, nullptr};  // [kStreams] (host)
-  const float* norm[2] = {nullptr, nullptr};
-  Out out[2];
-  const float *ln_w = nullptr, *ln_b = nullptr;
-  Out ln;
+  Out out;
 };
-// Weights to stream into the L2 cache.
-struct Prefetch {
-  const uint8_t* p[4] = {};
-  int64_t bytes[4] = {};
-  int n = 0;
-  void add(const uint8_t* q, int64_t b) { if (n < 4 && b > 0) p[n] = q, bytes[n++] = b; }
-};
+
 int product_splits(const Product& p);
 int product_counters(const Product& p);
 
-// The stages of a step, each one launch. Unused work: no product, T 0.
-void step_port(const PortWork& w, const Prefetch& pf, cudaStream_t s);
-void step_route(const Route& r, const Prefetch& pf, cudaStream_t s);
-void step_products(const Product* p, int n, const Publish& u, const Prefetch& pf, cudaStream_t s);
-void step_products(const Product* p, int n, const GdpPrep& g, const KvStore& k, const Prefetch& pf, cudaStream_t s);
-void step_products(const Product* p, int n, const GdpSteps& g, const Prefetch& pf, cudaStream_t s);
-void step_products(const Product* p, int n, const Combine& c, const Prefetch& pf, cudaStream_t s);
+// The tasks of one launch. A task runs after the tasks `after` (their numbers, from add). Of the tasks that can run, a
+// free block takes an item of the first one added: what others wait for should come before what can fill their waits.
+class Flow {
+ public:
+  struct Args;
+  static constexpr int kTasks = 104, kDeps = 3;
+  static constexpr int kCtl = 32 + 8 * kTasks;  // int32 of a launch's control block, 0 when it starts
+  using Deps = std::initializer_list<int>;       // (-1: none)
+  Flow();
+  ~Flow();
+  int add(const Product& p, Deps after);
+  int add(const PortWork& w, Deps after);
+  int add(const Route& r, Deps after);
+  int add(const Publish& u, Deps after);
+  int add(const Combine& c, Deps after);
+  int add(const GdpPrep& g, Deps after);
+  int add(const GdpSteps& g, Deps after);
+  int add(const GdpOut& g, Deps after);
+  int add(const KvStore& k, Deps after);
+  void moves(const MovesLink& m);  // (the launches to come copy experts too)
+  bool empty() const;
+  void launch(int32_t* ctl, cudaStream_t s);  // (empties the flow)
+
+ private:
+  template <class W>
+  int put(int kind, const W& w, int items, Deps after);
+  Args* a_;
+  int group_ = 1;
+};
 
 }  // namespace q27::nc

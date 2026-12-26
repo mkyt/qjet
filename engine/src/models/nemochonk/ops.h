@@ -64,6 +64,21 @@ struct LaneMap {
 constexpr int64_t kConvState = int64_t(M::kConvDim) * (M::kConvK - 1);
 constexpr int64_t kSsmState = int64_t(M::kVHeads) * M::kKDim * M::kVDim;
 
+// The residual streams between two parts of the network: write_back of a branch's output (y0, y1), then read_norm for
+// up to two branches, and layer_norm of the first one's row.
+struct PortWork {
+  float* h = nullptr;
+  int T = 0;
+  const float *mix = nullptr, *write = nullptr;  // (null: nothing to write)
+  Part y0, y1;
+  int reads = 0;
+  const float* read[2] = {nullptr, nullptr};  // [kStreams] (host)
+  const float* norm[2] = {nullptr, nullptr};
+  Out out[2];
+  const float *ln_w = nullptr, *ln_b = nullptr;
+  Out ln;
+};
+
 // ---- GDP. Steps: the 3 T rows of the delta-rule kernels, token t's update u in row 3 t + u.
 // qkvz [T][kGdpIn] (ld apart): the causal convolution over [state | q k v] and SiLU, then q, k l2-normalized (q in the
 // token's last row / sqrt(kKDim), zeros in the others), v, beta = sigmoid(ab), g = softplus(alpha + dt) * a in the first
@@ -148,6 +163,25 @@ struct ExpertReply {
   alignas(64) uint32_t tick[64];  // [layer]
   alignas(64) float y[kStepRows * M::kExpertsUsed][M::kLatent];
 };
+// Experts to move between steps, in mapped host memory: expert k's bytes go from hot[k] (host memory) to vram[k] and
+// those of another from cold[k] (VRAM) to host[k]. A step's joined launches (step.h) copy them beside their products, in
+// chunks: on WSL2 a copy engine's work and the kernels' do not overlap, and a step would wait for the copies.
+struct ExpertMoves {
+  static constexpr int kMost = 48;
+  static constexpr int64_t kChunk = 32768;
+  // Chunks up to which all are to be copied, counted from the start; those of this list; bytes a move.
+  alignas(64) uint32_t goal;
+  uint32_t chunks;
+  int64_t bytes;
+  alignas(64) uint32_t done;  // (the GPU's: = goal once all are copied)
+  alignas(64) const uint8_t* hot[kMost];
+  const uint8_t* cold[kMost];
+  uint8_t *vram[kMost], *host[kMost];
+};
+struct MovesLink {
+  ExpertMoves* list = nullptr;  // (device address)
+  uint32_t* count = nullptr;    // (device memory) [2]: chunks taken, copied
+};
 struct ExpertLink {
   ExpertMail* mail = nullptr;    // (device addresses of mapped host memory)
   ExpertReply* reply = nullptr;
@@ -161,7 +195,7 @@ struct ExpertLink {
 void publish(const int32_t* ids, const MxAct& lat, int T, const ExpertLink& k, cudaStream_t s);
 // Entries of the experts' table tab [layer][2][kExperts].
 struct PlacePatch {
-  static constexpr int kMax = 32;
+  static constexpr int kMax = 2 * ExpertMoves::kMost;
   int n = 0;
   int at[kMax];
   const uint8_t *up[kMax], *down[kMax];

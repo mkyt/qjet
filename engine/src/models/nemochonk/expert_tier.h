@@ -4,8 +4,8 @@
 // publish, combine). The results have the same bits wherever an expert is (expert_math.h).
 //
 // The experts used most move into VRAM between steps: the hottest ones the last steps found in host memory are copied to
-// spare slots while the GPU works (and the coldest ones in VRAM to spare host slots, both directions at once); the next
-// step's table names the new places and the old ones become the spare slots.
+// spare slots by the steps' kernels, beside their products (and the coldest ones in VRAM to spare host slots); the next
+// step's table then names the new places and the old ones become the spare slots.
 #pragma once
 
 #include <atomic>
@@ -38,6 +38,7 @@ class ExpertTier {
   ExpertLink link(int layer) const;   // what the kernels of a layer get
   // Before a step on s of T rows through the layers [first, first + count): moves that are complete take effect.
   void expect(int first, int count, int T, cudaStream_t s);
+  MovesLink moves() const { return {list_d_, copied_d_}; }  // what the steps' joined launches copy
   void set_moves(bool on) { moves_ = on; }
   void idle();                        // waits until the thread has answered everything
   void check() const;                 // fails when the GPU gave up waiting
@@ -60,6 +61,7 @@ class ExpertTier {
   void loop();
   void serve(const Item& it);
   void apply();
+  void copied();
   void start_moves();
 
   Places p_;
@@ -75,8 +77,8 @@ class ExpertTier {
   std::vector<int> wanted_;           // experts the last steps found in host memory
   std::vector<uint8_t> is_wanted_;
   // Moves in flight
-  cudaStream_t ms_ = nullptr;
-  cudaEvent_t done_ = nullptr, flipped_ = nullptr;
+  ExpertMoves *list_ = nullptr, *list_d_ = nullptr;
+  uint32_t* copied_d_ = nullptr;      // (device) MovesLink::count
   std::vector<Move> moving_;
   enum { kNone, kCopying, kReady, kFlipping };
   std::atomic<int> state_{kNone};
