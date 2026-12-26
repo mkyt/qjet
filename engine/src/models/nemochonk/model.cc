@@ -215,6 +215,8 @@ void NemoChonkModel::place_experts() {
   const size_t staging = 3 * widest * nc::Weights::kExpertBatch;
   double room = double(fr) - margin * kGiB - double(staging);
   if (vb && *vb) room = std::min(room, atof(vb) * kGiB);
+  if (const char* b = getenv("VRAM_BUDGET_GIB"); b && *b)  // (of the whole engine: what the rest took is gone)
+    room = std::min(room, atof(b) * kGiB - double(free_at_start_ - std::min(fr, free_at_start_)) - double(staging));
   room = std::max(room, 0.0);
   const double share = std::min(1.0, room / double(all));
   std::vector<int> nv(layers_.size(), 0);

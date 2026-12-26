@@ -115,12 +115,61 @@ def anthropic_format(body):
     return ("json", fmt["schema"])
 
 
+def checked(lark):
+    """The llguidance grammar of a Lark text; ValueError when llguidance cannot take it."""
+    g = llguidance.LLMatcher.grammar_from_lark(lark)
+    failed, msgs = llguidance.LLMatcher.validate_grammar_with_warnings(g)
+    if failed:
+        raise ValueError(f"the output format cannot be used: {msgs[0]}")
+    return g
+
+
+def nemochonk_grammar(spec, marks, thinking, names):
+    """The grammar of a NemoChonk answer from its first token: (thinking) the reasoning if the model opens one, then the
+    format or calls of the tools `names`; spec None: calls only. marks: the ids of [THINK], [/THINK], [TOOL_CALLS],
+    [ARGS]."""
+    think, end, call, args = marks
+    out, rules = format_rule(spec) if spec else (None, "")
+    ways = (["out"] if spec else []) + (["call+"] if names else [])
+    lark = f"start: {'think? ' if thinking else ''}/[ \\t\\r\\n]{{0,{LEAD_WS_MAX}}}/ ({' | '.join(ways)})\n"
+    if thinking:
+        lark += f"think: <[{think}]> /(.|\\n)*/ <[{end}]>\n"
+    if names:
+        lark += (f"call: <[{call}]> ({' | '.join(json.dumps(n, ensure_ascii=False) for n in names)}) <[{args}]> args\n"
+                 + 'args: %json {"type": "object"}\n')
+    if spec:
+        lark += "out: " + out + "\n"
+    return checked(lark + rules)
+
+
 def grammar(spec, lead_ws=False, calls=None, glimmer=None):
     """The llguidance grammar of a spec. lead_ws: whitespace may come first (after the reasoning, the template's blank
     line). calls: (id of <tool_call>, id of </tool_call>) when the model may call tools instead (tool_choice auto):
     the output is then the format or tool calls. glimmer: ((ids of <|start|>, <|message|>, <|eom|>), calls) for Muse
     Glimmer's messages after the reasoning: a message to the user with the format, or (calls) messages to tools.
     Raises ValueError for a format llguidance cannot take."""
+    out, rules = format_rule(spec)
+    lead = f"/[ \\t\\r\\n]{{0,{LEAD_WS_MAX}}}/ " if lead_ws else ""
+    if glimmer:
+        (start, message, eom), may_call = glimmer
+        lark = ("start: answer" + (" | calls" if may_call else "") + "\n"
+                + f'answer: <[{start}]> "assistant to=user" <[{message}]> out\n'
+                + "out: " + out + "\n")
+        if may_call:  # (a message to another recipient, then anything: the output parser takes the calls)
+            lark += f'calls: <[{start}]> "assistant to=" (<[{start}]> | <[{message}]> | <[{eom}]> | /(.|\\n)+/)*\n'
+    else:
+        lark = ("start: " + lead + "body\n"
+                + "body: out" + (" | calls" if calls else "") + "\n"
+                + "out: " + out + "\n")
+        if calls:
+            a, b = calls
+            lark += f"calls: <[{a}]> (<[{a}]> | <[{b}]> | /(.|\\n)+/)*\n"
+    lark += rules
+    return checked(lark)
+
+
+def format_rule(spec):
+    """(the right side of a Lark rule for a spec, the rules it uses)."""
     kind, v = spec
     rules = ""
     if kind == "json":
@@ -138,24 +187,4 @@ def grammar(spec, lead_ws=False, calls=None, glimmer=None):
         if n != 1:
             raise ValueError("structured_outputs.grammar: one start rule is required")
         out = "user_start"
-    lead = f"/[ \\t\\r\\n]{{0,{LEAD_WS_MAX}}}/ " if lead_ws else ""
-    if glimmer:
-        (start, message, eom), may_call = glimmer
-        lark = ("start: answer" + (" | calls" if may_call else "") + "\n"
-                + f'answer: <[{start}]> "assistant to=user" <[{message}]> out\n'
-                + "out: " + out + "\n")
-        if may_call:  # (a message to another recipient, then anything: the output parser takes the calls)
-            lark += f'calls: <[{start}]> "assistant to=" (<[{start}]> | <[{message}]> | <[{eom}]> | /(.|\\n)+/)*\n'
-    else:
-        lark = ("start: " + lead + "body\n"
-                + "body: out" + (" | calls" if calls else "") + "\n"
-                + "out: " + out + "\n")
-        if calls:
-            a, b = calls
-            lark += f"calls: <[{a}]> (<[{a}]> | <[{b}]> | /(.|\\n)+/)*\n"
-    lark += rules
-    g = llguidance.LLMatcher.grammar_from_lark(lark)
-    failed, msgs = llguidance.LLMatcher.validate_grammar_with_warnings(g)
-    if failed:
-        raise ValueError(f"the output format cannot be used: {msgs[0]}")
-    return g
+    return out, rules

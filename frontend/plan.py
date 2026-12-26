@@ -147,9 +147,11 @@ def want_options(model, values, hardware=None):
 
 def has_draft(spec, weights=None):
     """Whether the draft of spec is downloaded (for Qwen4-35B-A3B weights: a drafter of theirs, any spec)."""
-    from launch import is_qwen4
+    from launch import is_nemochonk, is_qwen4
     from qwen27b import paths
 
+    if weights and is_nemochonk(weights):  # (the checkpoint's own MTP block)
+        return True
     if weights and is_qwen4(weights):
         return paths.qwen4_drafts(paths.gguf_path(weights)) is not None
     try:

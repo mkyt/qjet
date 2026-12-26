@@ -43,8 +43,13 @@ QWEN4_DFLASH2 = ("RadixArk/Qwen4-35B-A3B-Dflash2", "cb9d9b21871526620506c9a6fb4d
 # its DFlash 2 drafter (W4A16 NVFP4).
 GLIMMER = ("meta-models/Muse-Glimmer-1.5-30B-NVFP4", "10be8b0abc62ea899ac715f7d9ad29517b203604")
 GLIMMER_DFLASH2 = ("meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", "29586efd3008f8df8f0c6fd573ec283e3cd85e43")
+# NemoChonk Nano 95B A7B (libnemochonk, model_type nemochonk): Mistral's release (MXFP4 experts, the rest FP8, the MTP
+# block built in; params.json and tekken.json instead of Hugging Face's files: nemochonk_model_dir). GGUFs of it, unsloth's or
+# ISTA's, are named like any.
+NEMOCHONK = ("mistralai/NemoChonk-Nano-95B-A7B-Preview", "001e8a39c5a0559a4da5683056bcc5547f0a2a18")
+NEMOCHONK_TEMPLATE = pathlib.Path(__file__).with_name("templates") / "nemochonk.jinja"  # (neither ships one we use)
 # Words in the repository names of the models served (the Windows fix of the links, unreadable_repos)
-MODEL_WORDS = ("qwen3.8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b")
+MODEL_WORDS = ("qwen3.8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b", "nemochonk-nano")
 
 
 # Development copy on the Linux file system (gitignored): the HF cache on /mnt/d loads at ~1.1 GB/s,
@@ -150,21 +155,24 @@ def gguf_model_type(path) -> str | None:
 
 
 def model_type(weights: str) -> str:
-    """The model WEIGHTS name (qwen3_5: Qwen3.8-27B, qwen4_moe: Qwen4-35B-A3B, muse_glimmer: Muse Glimmer 1.5 30B): a
-    GGUF's by its header, a checkpoint's by its config.json (glimmer: Muse Glimmer's tested one), else Qwen3.8-27B's.
+    """The model WEIGHTS name (qwen3_5: Qwen3.8-27B, qwen4_moe: Qwen4-35B-A3B, muse_glimmer: Muse Glimmer 1.5 30B,
+    nemochonk: NemoChonk Nano 95B A7B): a GGUF's by its header, a checkpoint's by its config.json (glimmer, nemochonk: the
+    tested ones), else Qwen3.8-27B's.
     FileNotFoundError when a GGUF is not downloaded."""
     gguf = gguf_path(weights)
     if gguf:
         return gguf_model_type(gguf) or "qwen3_5"
     if weights == "glimmer":
         return "muse_glimmer"
+    if weights == "nemochonk":
+        return "nemochonk"
     if weights in WEIGHT_VARIANTS:
         return "qwen3_5"
     try:
         cfg = json.loads((engine_target(weights) / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError, FileNotFoundError):
         return "qwen3_5"
-    return "muse_glimmer" if cfg.get("model_type") == "muse_glimmer" else "qwen3_5"
+    return cfg["model_type"] if cfg.get("model_type") in ("muse_glimmer", "nemochonk") else "qwen3_5"
 
 
 # Files a GGUF stands for that the server reads from a model directory, made from its header (gguf_model_dir): the
@@ -175,7 +183,7 @@ PREPROCESSOR = dict(_PREPROCESSOR, size={"longest_edge": 16777216, "shortest_edg
                     image_processor_type="Qwen2VLImageProcessorFast")
 VIDEO_PREPROCESSOR = dict(_PREPROCESSOR, size={"longest_edge": 25165824, "shortest_edge": 4096},
                           video_processor_type="Qwen3VLVideoProcessor")
-GGUF_DIR_VERSION = 2  # (made again when what gguf_model_dir writes changes)
+GGUF_DIR_VERSION = 3  # (made again when what gguf_model_dir writes changes)
 
 
 def gguf_model_dir(gguf) -> pathlib.Path:
@@ -184,10 +192,16 @@ def gguf_model_dir(gguf) -> pathlib.Path:
     tokens and the sampling defaults), config.json (model_type and the GGUF) and the image processors' configs. Made
     once per file, under $HF_HOME/qjet/gguf/ (a temporary directory when that cannot be written)."""
     gguf = pathlib.Path(gguf).resolve()
-    st = gguf.stat()
-    key = hashlib.sha256(f"{GGUF_DIR_VERSION}\0{gguf}\0{st.st_size}\0{st.st_mtime_ns}".encode()).hexdigest()[:16]
-    name = f"{gguf.name.removesuffix('.gguf')}-{key}"
-    for base in (HF_HUB.parent / "qjet" / "gguf", pathlib.Path(tempfile.gettempdir()) / "qjet-gguf"):
+    return _made_dir("gguf", gguf, gguf.name.removesuffix(".gguf"), _write_gguf_dir)
+
+
+def _made_dir(kind, src, title, write):
+    """The directory write(src, directory) fills, made once per state of the file src: $HF_HOME/qjet/<kind>/<title>-<key>
+    (a temporary directory when that cannot be written)."""
+    st = src.stat()
+    key = hashlib.sha256(f"{GGUF_DIR_VERSION}\0{src}\0{st.st_size}\0{st.st_mtime_ns}".encode()).hexdigest()[:16]
+    name = f"{title}-{key}"
+    for base in (HF_HUB.parent / "qjet" / kind, pathlib.Path(tempfile.gettempdir()) / f"qjet-{kind}"):
         out = base / name
         if (out / "config.json").is_file():
             return out
@@ -196,19 +210,21 @@ def gguf_model_dir(gguf) -> pathlib.Path:
             tmp = pathlib.Path(tempfile.mkdtemp(dir=base, prefix=".tmp-"))
         except OSError:
             continue
-        _write_gguf_dir(gguf, tmp)
+        write(src, tmp)
         try:
             os.replace(tmp, out)
         except OSError:  # (another process made it first)
             import shutil
             shutil.rmtree(tmp, ignore_errors=True)
         return out
-    raise OSError(f"cannot write the model directory of {gguf} ({HF_HUB.parent / 'qjet'})")
+    raise OSError(f"cannot write the model directory of {src} ({HF_HUB.parent / 'qjet'})")
 
 
 def _write_gguf_dir(gguf, out):
     kv, _ = ggufmeta.header(gguf)
     mt = ggufmeta.model_type(kv)
+    if mt == "nemochonk":
+        return _write_nemochonk_dir(out, ggufmeta.tokenizer_json(kv), {"gguf": str(gguf), "name": kv.get("general.name")})
     tokens = kv.get("tokenizer.ggml.tokens") or []
     eos = [kv["tokenizer.ggml.eos_token_id"]]
     if "<|endoftext|>" in tokens and tokens.index("<|endoftext|>") not in eos:  # (generation_config.json's second)
@@ -225,6 +241,51 @@ def _write_gguf_dir(gguf, out):
              "preprocessor_config.json": PREPROCESSOR, "video_preprocessor_config.json": VIDEO_PREPROCESSOR}
     for f, v in files.items():
         (out / f).write_text(json.dumps(v, ensure_ascii=False, indent=1), encoding="utf-8")
+
+
+def _write_nemochonk_dir(out, tokenizer, config):
+    """The model directory of NemoChonk Nano: its tokenizer, the chat template (reference/qwen27b/templates), the release's
+    sampling defaults."""
+    from . import tekken
+
+    files = {"tokenizer.json": tokenizer,
+             "tokenizer_config.json": dict(tekken.TOKENIZER_CONFIG, chat_template=NEMOCHONK_TEMPLATE.read_text(encoding="utf-8")),
+             "generation_config.json": {"eos_token_id": 2, "do_sample": True, "temperature": 1.0, "top_p": 1.0, "min_p": 0.005},
+             "config.json": dict(config, model_type="nemochonk")}
+    for f, v in files.items():
+        (out / f).write_text(json.dumps(v, ensure_ascii=False, indent=None if f == "tokenizer.json" else 1), encoding="utf-8")
+
+
+def nemochonk_release(path) -> bool:
+    """Whether a directory is a NemoChonk Nano release (Mistral's files: params.json, tekken.json)."""
+    try:
+        p = json.loads((path / "params.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return "hybrid_layer_pattern" in p and "gdp" in p and (path / "tekken.json").is_file()
+
+
+def nemochonk_complete(path) -> bool:
+    """Whether every file of a NemoChonk Nano release is there (its index names the shards)."""
+    try:
+        index = json.loads((path / "consolidated.safetensors.index.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return nemochonk_release(path) and all((path / f).is_file() for f in set(index["weight_map"].values()))
+
+
+def nemochonk_model_dir(release) -> pathlib.Path:
+    """The model directory the server reads for a NemoChonk Nano release (gguf_model_dir's counterpart); its config.json
+    names the release the engine opens."""
+    from . import tekken
+
+    def write(src, out):
+        spec = tekken.convert(json.loads(src.read_text(encoding="utf-8")))
+        _write_nemochonk_dir(out, spec, {"release": str(src.parent), "name": "NemoChonk Nano 95B A7B"})
+
+    return _made_dir("nemochonk", pathlib.Path(release).resolve() / "tekken.json", "nemochonk-nano-95b-a7b", write)
+
+
 # Another checkpoint of the model on the Hugging Face Hub, e.g. a fine-tune quantized like NVIDIA's (modelopt) or
 # QUASAR (compressed-tensors): "org/name" (its main branch) or "org/name@revision" (a commit, branch or tag).
 HF_REPO = re.compile(r"[\w.-]+/[\w.-]+(@[\w.-]+)?")
@@ -299,8 +360,8 @@ def gguf_path(weights: str):
 
 
 def gguf_problem(path) -> str | None:
-    """None if the server runs a GGUF: the Qwen3.8-27B text model or Qwen4-35B-A3B (in two files) in block types the
-    engine runs, with Qwen's vocabulary and a chat template (ggufmeta.vocabulary_problem)."""
+    """None if the server runs a GGUF: the Qwen3.8-27B text model, Qwen4-35B-A3B (in two files) or NemoChonk Nano in block
+    types the engine runs, with the model's vocabulary (ggufmeta.vocabulary_problem)."""
     try:
         kv, tensors = ggufmeta.header(path)
     except (OSError, ValueError, KeyError) as e:
@@ -391,17 +452,24 @@ def engine_target(weights: str = "nvidia") -> pathlib.Path:
             return path
     if weights == "glimmer":  # Muse Glimmer 1.5 30B (libglimmer)
         return snapshot(*GLIMMER)
+    if weights == "nemochonk":  # NemoChonk Nano 95B A7B (libnemochonk)
+        path = snapshot(*NEMOCHONK)
+        if not nemochonk_complete(path):
+            raise FileNotFoundError(f"{NEMOCHONK[0]} is not downloaded completely (scripts/download_weights.py --weights nemochonk)")
+        return nemochonk_model_dir(path)
     if weights not in ("nvidia", "quasar"):
         repo = hf_repo(weights)
-        return repo_snapshot(*repo) if repo else pathlib.Path(weights)
+        path = repo_snapshot(*repo) if repo else pathlib.Path(weights)
+        return nemochonk_model_dir(path) if nemochonk_release(path) else path
     if weights == "quasar":
         os.environ["Q27_LM_HEAD_CKPT"] = str(snapshot(*TARGET))
         return snapshot(*QUASAR)
     return snapshot(*TARGET)
 
 
-# What a checkpoint's own repository is, for removal(): the weight variants and Muse Glimmer by name.
-VARIANT_REPOS = {"gdnfp4": GDNFP4, "nvidia": TARGET, "quasar": QUASAR, "bf16": BF16, "glimmer": GLIMMER}
+# What a checkpoint's own repository is, for removal(): the weight variants, Muse Glimmer and NemoChonk by name.
+VARIANT_REPOS = {"gdnfp4": GDNFP4, "nvidia": TARGET, "quasar": QUASAR, "bf16": BF16, "glimmer": GLIMMER,
+                 "nemochonk": NEMOCHONK}
 
 
 def _blob_key(path: pathlib.Path):

@@ -71,3 +71,46 @@ def test_parser(text, thinking, want, step, marked):
 def test_forced():
     assert forced_call("named", "f") == "[TOOL_CALLS]f[ARGS]" and forced_call("required", None) == "[TOOL_CALLS]"
     assert forced_call("auto", None) is None
+
+
+# ------------------------------------------------------------ structured output (llguidance on the model's own marks)
+
+SMALL = {"[THINK]": 34, "[/THINK]": 35, "[TOOL_CALLS]": 9, "[ARGS]": 32, "</s>": 2}
+
+
+@pytest.fixture(scope="module")
+def matcher():
+    llguidance = pytest.importorskip("llguidance")
+    tokenizers = pytest.importorskip("tokenizers")
+    import json
+
+    from qwen27b import tekken
+
+    names = {v: k for k, v in SMALL.items()}
+    chars = [tekken.byte_chars()[b] for b in range(256)]
+    tok = tokenizers.Tokenizer.from_str(json.dumps(tekken.tokenizer_json(
+        [names.get(i, f"<SPECIAL_{i}>") for i in range(40)], chars, [], ".+|\\s+")))
+    lltok = llguidance.LLTokenizer(tok.to_str(), eos_token=[2])
+
+    def takes(grammar, text):
+        """Whether the grammar takes the text and may end there."""
+        m = llguidance.LLMatcher(lltok, grammar)
+        ids = tok.encode(text).ids
+        return m.validate_tokens(ids) == len(ids) and m.consume_tokens(ids) and m.is_accepting()
+
+    return takes
+
+
+def test_grammar(matcher):
+    import structured
+
+    marks = [SMALL[t] for t in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]")]
+    spec = ("json", {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]})
+    g = structured.nemochonk_grammar(spec, marks, True, ["f"])
+    assert matcher(g, '{"a": 1}') and matcher(g, '[THINK]so\n{[/THINK]{"a": 1}')
+    assert matcher(g, '[THINK]x[/THINK][TOOL_CALLS]f[ARGS]{"b": 2}')
+    assert not matcher(g, "text") and not matcher(g, '[TOOL_CALLS]g[ARGS]{}') and not matcher(g, "[THINK]x")
+    g = structured.nemochonk_grammar(None, marks, True, ["f", "g"])  # (tool_choice required)
+    assert matcher(g, '[THINK]x[/THINK][TOOL_CALLS]g[ARGS]{}[TOOL_CALLS]f[ARGS]{"x": [1]}') and not matcher(g, "{}")
+    g = structured.nemochonk_grammar(("choice", ["yes", "no"]), marks, False, [])
+    assert matcher(g, "yes") and not matcher(g, "[THINK]x[/THINK]yes")

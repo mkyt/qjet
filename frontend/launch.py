@@ -15,7 +15,7 @@ import threading
 
 from qwen27b.paths import (DFLASH2, DRAFTS, DSPINE, GLIMMER_DFLASH2, WEIGHT_VARIANTS, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem,
                            model_type, qwen4_spec_drafts, snapshot, unreadable_repos)
-CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16"), "spec": ("dspine", "dflash2", "none"), "vision": ("host", "fp8", "bf16", "off"),
+CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16"), "spec": ("dspine", "dflash2", "mtp", "none"), "vision": ("host", "fp8", "bf16", "off"),
            "act_a4x2": ("off", "decode", "all")}
 # Q27_ACT_A4X2, the quality mode (two-term NVFP4 activations): off = one term (the default, fastest), decode = in the
 # decode / verify GEMMs only (prefill unchanged), all = every NVFP4 GEMM (prefill about -40%). The engine takes these
@@ -24,6 +24,7 @@ MAX_SEQS = 8                # (the engine's lanes of a batched step)
 QWEN4_MAX_SEQS = 32         # Qwen4-35B-A3B supports up to 32 batched lanes (qw4::kMaxLanes)
 MAX_CONTEXT = 262144        # max_position_embeddings of the checkpoint
 QWEN4_MAX_CONTEXT = 1048576  # Qwen4-35B-A3B's native context (past the VRAM with QWEN4_KV_RAM_GIB)
+LONG_CONTEXT = ("qwen4_moe", "muse_glimmer", "nemochonk")  # (models with a native context of 1,048,576)
 MIN_BUDGET_GIB = 4.0
 # The values the page shows a plan for, besides the current one.
 VARIANTS = {"max_seqs": tuple(range(1, MAX_SEQS + 1)), "max_tokens": (32768, 65536, 131072, 196608, 262144),
@@ -104,7 +105,7 @@ def is_qwen4(weights):
 
 
 def family(weights):
-    """The model of weights (paths.model_type: qwen3_5, qwen4_moe, muse_glimmer); qwen3_5 when they are not
+    """The model of weights (paths.model_type: qwen3_5, qwen4_moe, muse_glimmer, nemochonk); qwen3_5 when they are not
     downloaded."""
     try:
         return model_type(weights)
@@ -115,6 +116,11 @@ def family(weights):
 def is_glimmer(weights):
     """Whether weights are Muse Glimmer 1.5 30B's (libglimmer)."""
     return family(weights) == "muse_glimmer"
+
+
+def is_nemochonk(weights):
+    """Whether weights are NemoChonk Nano's (libnemochonk): the release or a GGUF."""
+    return family(weights) == "nemochonk"
 
 
 def default_max_seqs(weights):
@@ -130,8 +136,9 @@ def max_seqs_cap(weights):
 
 def default_kv_dtype(weights):
     """KV_DTYPE when unset: nvfp4, Qwen4-35B-A3B fp8 (its quality gate: FP8 KV about f16's KL against llama.cpp,
-    NVFP4 +35%), Muse Glimmer fp8 for its global layers (KL to SGLang as BF16's, NVFP4 +10%; 1M tokens fit)."""
-    return "fp8" if is_qwen4(weights) or is_glimmer(weights) else "nvfp4"
+    NVFP4 +35%), Muse Glimmer fp8 for its global layers (KL to SGLang as BF16's, NVFP4 +10%; 1M tokens fit), NemoChonk
+    fp8 (what the release is trained for, the only one)."""
+    return "nvfp4" if family(weights) == "qwen3_5" else "fp8"
 
 
 def default_max_tokens(weights):
@@ -141,8 +148,16 @@ def default_max_tokens(weights):
 
 def spec_choices(model):
     """The SPEC values of a model family: DSpine is a drafter of Qwen3.8-27B only (Qwen4-35B-A3B and Muse Glimmer:
-    their own drafter, dflash2, or none)."""
-    return CHOICES["spec"] if model in (None, "qwen3_5") else ("dflash2", "none")
+    their own drafter, dflash2, or none; NemoChonk: the checkpoint's MTP block, mtp, or none)."""
+    if model == "nemochonk":
+        return ("mtp", "none")
+    return ("dspine", "dflash2", "none") if model in (None, "qwen3_5") else ("dflash2", "none")
+
+
+def choices_of(model):
+    """CHOICES for a model family (NemoChonk: FP8 KV, no vision tower yet)."""
+    own = {"kv_dtype": ("fp8",), "vision": ("off",)} if model == "nemochonk" else {}
+    return dict(CHOICES, spec=spec_choices(model), **own)
 
 
 def default_spec_of(weights):
@@ -150,6 +165,8 @@ def default_spec_of(weights):
     none), else default_spec()."""
     if is_glimmer(weights):
         return "dflash2" if downloaded(GLIMMER_DFLASH2) else "none"
+    if is_nemochonk(weights):
+        return "mtp"
     return "dflash2" if is_qwen4(weights) else default_spec()
 
 
@@ -160,7 +177,7 @@ def env_settings():
     budget = env("VRAM_BUDGET_GIB")
     return {"weights": env("WEIGHTS", "gdnfp4"), "kv_dtype": env("KV_DTYPE") or default_kv_dtype(env("WEIGHTS", "gdnfp4")),
             "spec": os.environ.get("SPEC") or default_spec_of(env("WEIGHTS", "gdnfp4")),
-            "vision": env("VISION") or "host",
+            "vision": env("VISION") or ("off" if is_nemochonk(env("WEIGHTS", "gdnfp4")) else "host"),
             "max_seqs": max(1, min(int(env("MAX_SEQS") or default_max_seqs(env("WEIGHTS", "gdnfp4"))),
                                    max_seqs_cap(env("WEIGHTS", "gdnfp4")))),
             "max_tokens": int(env("MAX_TOKENS") or default_max_tokens(env("WEIGHTS", "gdnfp4"))), "vram_budget_gib": float(budget) if budget else None,
@@ -203,7 +220,9 @@ def model_dir(weights):
 
 def template_of(weights):
     """Where the chat template of weights comes from: the GGUF file of a GGUF (its tokenizer.chat_template), else the
-    model directory."""
+    model directory (NemoChonk's GGUFs too: the server's own template, paths.NEMOCHONK_TEMPLATE)."""
+    if is_nemochonk(weights):
+        return model_dir(weights)
     return gguf_path(weights) or model_dir(weights)
 
 
@@ -278,12 +297,12 @@ class Launch:
             if why and ("tokenizer" in why or "another model" in why):
                 raise ValueError(f"weights: {why}")
         model = getattr(self, "model", None)
-        if s["spec"] == "dspine" and "dspine" not in spec_choices(model):
+        if s["spec"] == "dspine" and "dflash2" in spec_choices(model) and "dspine" not in spec_choices(model):
             s["spec"] = "dflash2"  # (a file from before DSpine was Qwen3.8-27B's only: these models ran their drafter)
-        for k, values in dict(CHOICES, spec=spec_choices(model)).items():
+        for k, values in choices_of(model).items():
             if s[k] not in values:
                 raise ValueError(f"{k}: one of {', '.join(values)}")
-        top = QWEN4_MAX_CONTEXT if getattr(self, "model", None) in ("qwen4_moe", "muse_glimmer") else MAX_CONTEXT
+        top = QWEN4_MAX_CONTEXT if getattr(self, "model", None) in LONG_CONTEXT else MAX_CONTEXT
         top_seqs = QWEN4_MAX_SEQS if getattr(self, "model", None) == "qwen4_moe" else MAX_SEQS
         for k, lo, hi in (("max_seqs", 1, top_seqs), ("max_tokens", 2048, top)):
             v = s[k]
@@ -327,6 +346,10 @@ class Launch:
             # (DFlash 2 by default) when spec is not none, only that one (the other's VRAM goes to the KV).
             model = str(gg)
             draft = qwen4_spec_drafts(gg) if s["spec"] != "none" else None
+        if fam == "nemochonk":  # (libnemochonk opens the release or the GGUF; its drafter is the checkpoint's MTP block)
+            model = str(gg) if gg else json.loads((path / "config.json").read_text(encoding="utf-8"))["release"]
+            draft = "mtp" if s["spec"] != "none" else None
+            env["NEMOCHONK_DRAFTS"] = os.environ.get("NEMOCHONK_DRAFTS") if draft else "0"
         return dict(self.base, model=model, model_dir=str(path), model_type=fam,
                     weights=s["weights"], draft=str(draft) if draft else None,
                     max_tokens=s["max_tokens"], kv_dtype=kv_dtype,
@@ -343,7 +366,7 @@ class Launch:
         out, jobs = [None] * len(settings_list), {}
         with self.lock:
             for i, s in enumerate(settings_list):
-                if family(s["weights"]) == "qwen4_moe":  # (libqwen4 has no memory planner)
+                if family(s["weights"]) in ("qwen4_moe", "nemochonk"):  # (libraries without a memory planner)
                     out[i] = {"error": "the model is sized when the engine loads (no planner)", "unplanned": True}
                     continue
                 try:
@@ -375,8 +398,8 @@ class Launch:
 
     def plans(self, s, device):
         """The plan of settings s and, for each setting, the plans with one value changed (the page's choices)."""
-        variants = {"weights": self.weights_list(), **CHOICES, "spec": spec_choices(self.model), **VARIANTS}
-        if self.model in ("qwen4_moe", "muse_glimmer"):
+        variants = {"weights": self.weights_list(), **choices_of(self.model), **VARIANTS}
+        if self.model in LONG_CONTEXT:
             variants["max_tokens"] = VARIANTS["max_tokens"] + (524288, QWEN4_MAX_CONTEXT)
         listed = [s]
         for k, values in variants.items():

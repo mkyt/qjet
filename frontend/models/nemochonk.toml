@@ -1,0 +1,38 @@
+# NemoChonk Nano 95B A7B (Mistral 5 Nano): what the configurator shows of the model (frontend/catalog.py).
+family = "nemochonk"
+name = "NemoChonk Nano 95B A7B"
+summary = ["95B MoE (7B active), experts partly in host RAM", "8 requests at once, text only", "Needs 32 GB of RAM"]
+base_repos = ["mistralai/NemoChonk-Nano-95B-A7B-Preview"]
+default_profile = "nemochonk-nano"
+max_tokens = 1048576
+max_seqs = [1, 8]
+kv_dtypes = ["fp8"]
+specs = ["mtp", "none"]
+host_ram = false
+quality_mode = false
+# The tokenizer and chat templates a checkpoint is compared with (download_weights.py --check): digests of
+# qwen27b/ggufmeta.py's vocabulary_digest and template_digest (the server renders with its own template).
+vocabulary = "03dca7699e18e2dd"
+added_tokens = "9402d1539422cdfe"
+
+[templates]                            # chat templates by digest
+efbd88e232fd71fa = "unsloth's GGUF"
+6088f7246d94a720 = "ISTA-DASLab's GGUF"
+
+[files]
+
+[[checkpoints]]
+weights = "nemochonk"
+label = "MXFP4 / FP8 (Mistral)"
+repo = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
+format = "mxfp4"
+size_gb = 63.3
+default = true
+profile = "nemochonk-nano"
+
+[[checkpoints]]
+weights = "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS"
+label = "GGUF GSQ-RCO IQ3_XXS (ISTA-DASLab)"
+repo = "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
+format = "gguf"
+size_gb = 37.0

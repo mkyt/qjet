@@ -235,12 +235,15 @@ def test_schema_defaults_are_the_codes():
 
     assert server.DEFAULTS["temperature"] == 1.0 and server.DEFAULTS["top_p"] == 0.95 and server.DEFAULTS["top_k"] == 20
     assert config.BY_KEY["engine.max_seqs"].default == {"qwen3_5": launch.default_max_seqs("gdnfp4"), "qwen4_moe": 4,
-                                                        "muse_glimmer": 8}
+                                                        "muse_glimmer": 8, "nemochonk": 8}
     assert config.BY_KEY["engine.kv_dtype"].default["qwen3_5"] == launch.default_kv_dtype("gdnfp4")
     assert config.BY_KEY["engine.max_tokens"].default == {"qwen3_5": launch.default_max_tokens("gdnfp4"),
                                                           "qwen4_moe": launch.MAX_CONTEXT,
-                                                          "muse_glimmer": launch.default_max_tokens("glimmer")}
+                                                          "muse_glimmer": launch.default_max_tokens("glimmer"),
+                                                          "nemochonk": launch.default_max_tokens("nemochonk")}
     assert config.BY_KEY["engine.kv_dtype"].default["muse_glimmer"] == launch.default_kv_dtype("glimmer")
+    assert config.BY_KEY["engine.kv_dtype"].default["nemochonk"] == launch.default_kv_dtype("nemochonk")
+    assert config.BY_KEY["model.spec"].default["nemochonk"] == launch.default_spec_of("nemochonk")
     assert config.BY_KEY["engine.max_tokens"].hi == launch.QWEN4_MAX_CONTEXT
     assert config.BY_KEY["engine.max_seqs"].hi == launch.QWEN4_MAX_SEQS
     assert config.BY_KEY["engine.act_a4x2"].choices == launch.CHOICES["act_a4x2"]

@@ -156,6 +156,8 @@ def present(weights):
             return True
         if weights == "glimmer":
             return (paths.snapshot(*paths.GLIMMER) / "config.json").is_file()
+        if weights == "nemochonk":  # (without making its model directory)
+            return paths.nemochonk_complete(paths.snapshot(*paths.NEMOCHONK))
         target = paths.engine_target(weights)
         return (target / "config.json").is_file()
     except (FileNotFoundError, ValueError, KeyError, OSError):

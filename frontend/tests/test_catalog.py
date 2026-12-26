@@ -26,7 +26,7 @@ def test_models_match_the_code():
     models = catalog.models()
     assert list(models) == list(config.FAMILIES)
     caps = {"qwen3_5": (launch.MAX_CONTEXT, launch.MAX_SEQS), "qwen4_moe": (launch.QWEN4_MAX_CONTEXT, launch.QWEN4_MAX_SEQS),
-            "muse_glimmer": (launch.QWEN4_MAX_CONTEXT, launch.MAX_SEQS)}
+            "muse_glimmer": (launch.QWEN4_MAX_CONTEXT, launch.MAX_SEQS), "nemochonk": (launch.QWEN4_MAX_CONTEXT, launch.MAX_SEQS)}
     shipped = {p.stem for p in config.PROFILE_DIR.glob("*.toml")}
     for fam, m in models.items():
         assert (m["max_tokens"], m["max_seqs"][1]) == caps[fam], fam
@@ -38,7 +38,7 @@ def test_models_match_the_code():
         assert len(defaults) == 1, fam
         for c in m["checkpoints"]:
             assert c.get("profile") is None or c["profile"] in shipped, c
-            assert c["format"] in ("nvfp4", "gguf"), c
+            assert c["format"] in ("nvfp4", "mxfp4", "gguf"), c
         assert sum(1 for x in models.values() if x.get("recommended")) == 1
 
 
@@ -49,6 +49,7 @@ def test_schema_json_for_a_model():
     rows = {r["key"]: r for r in catalog.schema_json("qwen3_5")}
     assert "engine.kv_ram_gib" not in rows and rows["engine.act_a4x2"]["group"] == "quality"
     assert rows["model.spec"]["choices"] == ["dspine", "dflash2", "none"]
+    assert {r["key"]: r for r in catalog.schema_json("nemochonk")}["model.spec"]["choices"] == ["mtp", "none"]
     for fam in ("qwen4_moe", "muse_glimmer"):  # (DSpine is a drafter of Qwen3.8-27B only)
         assert {r["key"]: r for r in catalog.schema_json(fam)}["model.spec"]["choices"] == ["dflash2", "none"]
     assert {r["key"]: r for r in catalog.schema_json("qwen4_moe")}["model.drafter"]["choices"] == ["dflash:7", "mtp:3", "none"]

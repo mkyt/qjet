@@ -160,6 +160,8 @@ class Scheduler:
         # Q27_SPEC_EXTEND, its rows too). Several paths verify a
         # trie: not reported.
         self.draft_block = 7 if int(os.environ.get("Q27_SPEC_PATHS") or 1) <= 1 else 0
+        if cfg.get("model_type") == "nemochonk":  # (the MTP block's depth)
+            self.draft_block = self.engine.spec_block - 1
         self.engine_seqs = max(1, min(cfg["max_seqs"], self.engine.park_slots + 1))
         self.max_seqs = self.engine_seqs  # the target number of running requests (<= engine_seqs)
         self.admit_kv, self.kv_reserve, self.min_tps = True, 4096, 0.0
@@ -465,6 +467,9 @@ class Scheduler:
         by a question: the next question about it shares the document). The end of the generation is saved
         after it."""
         starts = [i for i, t in enumerate(prompt) if t == self.im_start]
+        if self.user is None:  # (NemoChonk: the mark opens a user message, the generation prompt is the end)
+            b = next((i + 1 for i in range(len(prompt) - 1, starts[-1], -1) if prompt[i] in self.breaks), 0) if starts else 0
+            return sorted({*starts[:1], *starts[-1:], len(prompt), b, reusable} - {0})
         at = set(starts[1:2] + starts[-2:])
         if len(starts) >= 2 and starts[-2] + 1 < len(prompt) and prompt[starts[-2] + 1] == self.user:
             # (positions are rounded down to 64 in the engine: the generation prompt's start can land past the end of

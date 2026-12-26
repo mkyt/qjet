@@ -16,7 +16,7 @@ is decided while it runs: a target number, room in the KV pool, MIN_SEQ_TPS). If
 dies (a CUDA error), requests in flight fail with 503, /health answers 503 and a new engine is started.
 Requests are cancelled when the client disconnects or a stop string matches.
 
-    python frontend/server.py [--port 8000] [--max-tokens 262144] [--kv-dtype nvfp4|fp8k_nvfp4v|fp8|bf16] [--spec dspine|dflash2|none]
+    python frontend/server.py [--port 8000] [--max-tokens 262144] [--kv-dtype nvfp4|fp8k_nvfp4v|fp8|bf16] [--spec dspine|dflash2|mtp|none]
 """
 
 import argparse
@@ -50,15 +50,17 @@ import structured  # noqa: E402
 import worker  # noqa: E402
 from glimmer_chat import GLIMMER_EFFORT, GLIMMER_MARKS, GlimmerParser, with_empty_reasoning  # noqa: E402
 from glimmer_chat import forced_call as glimmer_forced_call  # noqa: E402
+from nemochonk_chat import NEMOCHONK_EFFORT, NEMOCHONK_MARKS, NemoChonkParser  # noqa: E402
+from nemochonk_chat import forced_call as nemochonk_forced_call  # noqa: E402
 from launch import (CONFIG_KEYS, ENGINE_ENV_DEFAULTS, Launch, default_kv_dtype, default_max_seqs, default_max_tokens, default_spec,  # noqa: E402,F401
-                    default_spec_of, env_settings, gguf_check, is_glimmer, is_qwen4, max_seqs_cap, model_dir, model_type,
+                    default_spec_of, env_settings, gguf_check, is_glimmer, is_nemochonk, is_qwen4, max_seqs_cap, model_dir, model_type,
                     set_engine_env, template_of)
 from stats import HUB, request_meta  # noqa: E402
 from chat import (MARKS, QWEN4_EFFORT, REASONING_EFFORT, STOP_REASON, THINK_END, AnthropicError,  # noqa: E402,F401
                   OutputParser, _partial_suffix, mark_strings, anthropic_messages, anthropic_template_kwargs,
                   forced_call, new_id, normalize_messages,
                   openai_call, parse_output, parse_tool_calls, responses_messages, responses_template_kwargs,
-                  split_reasoning, template_kwargs, thinking_signature, tool_choice_of)
+                  split_reasoning, template_kwargs, thinking_signature, tool_choice_of, tool_schemas)
 
 MODEL_NAME = os.environ.get("SERVED_MODEL_NAME") or "qwen3.8-27b"
 # The defaults of a request's options: generation_config.json of the checkpoint (sampling), else the profile's
@@ -895,9 +897,10 @@ class Server:
 
     @property
     def efforts(self):
-        """The reasoning_effort values of the engine's model (chat.REASONING_EFFORT, QWEN4_EFFORT, GLIMMER_EFFORT)."""
+        """The reasoning_effort values of the engine's model (chat.REASONING_EFFORT, QWEN4_EFFORT, GLIMMER_EFFORT,
+        NEMOCHONK_EFFORT)."""
         t = self.engine.cfg.get("model_type")
-        return QWEN4_EFFORT if t == "qwen4_moe" else GLIMMER_EFFORT if t == "muse_glimmer" else REASONING_EFFORT
+        return {"qwen4_moe": QWEN4_EFFORT, "muse_glimmer": GLIMMER_EFFORT, "nemochonk": NEMOCHONK_EFFORT}.get(t, REASONING_EFFORT)
 
     @property
     def glimmer(self):
@@ -905,13 +908,18 @@ class Server:
         return (getattr(getattr(self, "engine", None), "cfg", None) or {}).get("model_type") == "muse_glimmer"
 
     @property
+    def nemochonk(self):
+        """NemoChonk's chat format (nemochonk_chat.py): `[THINK]` and `[TOOL_CALLS]`."""
+        return (getattr(getattr(self, "engine", None), "cfg", None) or {}).get("model_type") == "nemochonk"
+
+    @property
     def marks(self):
         """The control tokens the output parser splits at, as the detokenizer writes them (chat.MARKS)."""
-        return GLIMMER_MARKS if self.glimmer else MARKS
+        return GLIMMER_MARKS if self.glimmer else NEMOCHONK_MARKS if self.nemochonk else MARKS
 
     def parser(self, thinking, tools):
         """The output parser of a chat request (tools: None when calls are not parsed)."""
-        return (GlimmerParser if self.glimmer else OutputParser)(thinking, tools, marked=True)
+        return (GlimmerParser if self.glimmer else NemoChonkParser if self.nemochonk else OutputParser)(thinking, tools, marked=True)
 
     def use_template_of(self, weights):
         """Renders prompts with the chat template of `weights` from here on (an engine start on them; their tokenizer
@@ -966,6 +974,9 @@ class Server:
         if self.glimmer:  # (after the first message, the reasoning: its <|eom|>; thinking off: at once)
             text = glimmer_forced_call(*choice)
             return None if text is None else (self.tok.token_id("<|eom|>") if thinking else None, self.encode(text))
+        if self.nemochonk:  # (with thinking: constrain()'s grammar, as the model may answer without reasoning)
+            text = None if thinking else nemochonk_forced_call(*choice)
+            return None if text is None else (None, self.encode(text))
         text = forced_call(*choice)
         if text is None:
             return None
@@ -979,6 +990,8 @@ class Server:
         forced tool call has no format. raw: the completions API's text (no chat format around it)."""
         try:
             spec = fmt()
+            if self.nemochonk and not raw:
+                return self.nemochonk_grammar(spec, choice, tools, thinking)
             if spec is None or choice[0] in ("required", "named"):
                 return None
             if self.glimmer and not raw:  # (the answer: a message to the user after the reasoning, or tool calls)
@@ -991,6 +1004,16 @@ class Server:
         except ValueError as e:
             raise ApiError(400, str(e)) from None
         return {"grammar": g, "grammar_after": self.tok.token_id(THINK_END) if thinking else None}
+
+    def nemochonk_grammar(self, spec, choice, tools, thinking):
+        """constrain() for NemoChonk: one grammar from the first token on, `[THINK]...[/THINK]` included, since the model
+        chooses whether to reason. A forced tool call without thinking is force()'s."""
+        forced = choice[0] in ("required", "named")
+        if (spec is None and not forced) or (forced and not thinking):
+            return None
+        names = [choice[1]] if choice[0] == "named" else list(tool_schemas(tools)) if tools and choice[0] != "none" else []
+        ids = [self.tok.token_id(t) for t in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]")]
+        return {"grammar": structured.nemochonk_grammar(None if forced else spec, ids, thinking, names), "grammar_after": None}
 
     def limit(self, n_prompt, anthropic=False):
         left = self.max_tokens - n_prompt - SPEC_MARGIN
@@ -2017,8 +2040,9 @@ def model_setup(cli=None):
                 "admit_kv": bool(opt("admit_kv", "ADMIT_KV", int, 1)), "kv_reserve": opt("kv_reserve", "KV_RESERVE_TOKENS", int, 4096),
                 "decode_share": opt("decode_share", "DECODE_SHARE", float, 0.5),
                 "quantum_ms": opt("quantum_ms", "SCHED_QUANTUM_MS", float, 50.0),
-                "batch_decode": bool(opt("batch_decode", "BATCH_DECODE", int, 1)), "im_start": tok.token_id("<|im_start|>") or tok.token_id("<|start|>"),
-                "user": tok.encode("user")[0], "breaks": tok.paragraph_breaks(),
+                "batch_decode": bool(opt("batch_decode", "BATCH_DECODE", int, 1)), "im_start": tok.token_id("<|im_start|>") or tok.token_id("<|start|>") or tok.token_id("[INST]"),
+                # (None: the mark itself opens a user message, NemoChonk's [INST])
+                "user": None if tok.token_id("[INST]") is not None else tok.encode("user")[0], "breaks": tok.paragraph_breaks(),
                 "engine_python": str(ROOT / "engine/python"), "tokenizer": str(pathlib.Path(path) / "tokenizer.json")}
         # Images by default with the vision tower in pinned host memory (no KV pool cost); the library default is off.
         spec_set = opt("spec", "SPEC", str, None)
@@ -2040,7 +2064,7 @@ def model_setup(cli=None):
         note = ("the DSpine draft (the default) is not downloaded, so the DFlash2 draft is used: "
                 "scripts/download-weights.sh gets DSpine (4.1 GB), or set SPEC=dflash2 to keep DFlash2")
     name = env("SERVED_MODEL_NAME") or ("qwen4-35b-a3b" if qwen4 else "muse-glimmer-1.5-30b" if is_glimmer(weights)
-                                        else "qwen3.8-27b")
+                                        else "nemochonk-nano-95b-a7b" if is_nemochonk(weights) else "qwen3.8-27b")
     return types.SimpleNamespace(weights=weights, qwen4=qwen4, tok=tok, launch=launch, cfg=cfg, max_tokens=max_tokens,
                                  model_name=name, note=note, derived=derived)
 
@@ -2156,7 +2180,7 @@ def main():
     ap.add_argument("--prefill-chunk", type=int, help="PREFILL_CHUNK")
     ap.add_argument("--kv-dtype", choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"],
                     help="default: nvfp4, fp8 for Qwen4-35B-A3B (bf16: f16 there)")
-    ap.add_argument("--spec", choices=["dspine", "dflash2", "none"],
+    ap.add_argument("--spec", choices=["dspine", "dflash2", "mtp", "none"],
                     help="the draft model (default: DSpine; Qwen4-35B-A3B: on, its drafter is QWEN4_SPEC's)")
     ap.add_argument("--weights",
                     help="gdnfp4 (default): GDN projections in NVFP4, attention FP8 (Phase Q, scripts/build-gdnfp4.sh); nvidia: "

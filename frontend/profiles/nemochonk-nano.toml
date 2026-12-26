@@ -1,0 +1,21 @@
+# NemoChonk Nano 95B A7B (Mistral's release: MXFP4 experts, the rest FP8) with its MTP block, FP8 KV, up to 8 requests at
+# once. The experts the VRAM does not hold stay in pinned host memory (about 20 GB of RAM with 32 GB of VRAM). Text only.
+# The sampling defaults are the release's.
+description = "NemoChonk Nano 95B A7B, MTP, FP8 KV, 256K context, experts partly in host RAM"
+
+[model]
+weights = "nemochonk"
+spec = "mtp"
+vision = "off"
+
+[engine]
+kv_dtype = "fp8"
+max_tokens = 262144
+max_seqs = 8
+state_host_cache = 2.0
+
+[request_defaults]
+temperature = 1.0
+top_p = 1.0
+top_k = 0
+min_p = 0.005

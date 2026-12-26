@@ -21,6 +21,7 @@ Q4_K_M, or its only model file). Before a download its header (a few MB) is chec
     (not with VISION=off), llama.cpp's MTP GGUF of the repository with QWEN4_SPEC=mtp:D (of unsloth's repository: the
     updated one, paths.QWEN4_MTP, at its own commit), and the DFlash 2 drafter
     (paths.QWEN4_DFLASH2) unless SPEC=none.
+NemoChonk Nano 95B A7B (--weights nemochonk or its repository, 63 GB; a GGUF of it is named like any): the release alone.
 Muse Glimmer 1.5 30B (--weights glimmer or its repository): the checkpoint and its DFlash 2 drafter
 (paths.GLIMMER_DFLASH2; not with --no-draft).
 Either way the tokenizer, the chat template and the end-of-turn tokens come from the GGUF (Qwen's vocabulary).
@@ -518,6 +519,9 @@ def safetensors_compat(repo, commit, snap, names, sizes, listing):
     """compat() of a repository of safetensors files: config.json says the model and the format, the engine's plan of
     the headers whether it runs (without the engine library: not checked), tokenizer.json and the template how they
     compare."""
+    if repo == paths.NEMOCHONK[0]:  # (Mistral's files; the engine checks the shapes when it loads them)
+        return {"format": "mxfp4", "family": "nemochonk", "ok": True, "why": None, "bytes": sum(sizes.get(p, 0) for p in names),
+                "download": missing_bytes(snap, names, sizes)}
     if "config.json" not in names:
         return {"format": None, "why": "no config.json and no GGUF model file: not a checkpoint the server reads"}
     cfg = json.loads(small_file(repo, commit, "config.json", snap))
@@ -566,6 +570,8 @@ def compat(weights, all_quants=False):
         repo, rev = VARIANT_PINS[weights][0][:2]
     elif weights == "glimmer":
         repo, rev = paths.GLIMMER
+    elif weights == "nemochonk":
+        repo, rev = paths.NEMOCHONK
     elif spec:
         repo, rev, quant = spec[1], spec[2] or "main", spec[3]
     elif r := paths.hf_repo(weights):
@@ -673,6 +679,8 @@ def main():
         if model == "qwen4_moe":
             if main and not args.no_draft:
                 add((*paths.QWEN4_DFLASH2, None, None))
+        elif model == "nemochonk":
+            pass  # (its MTP block is in the file)
         elif main and not args.no_draft:
             add(draft27)
 
@@ -685,6 +693,10 @@ def main():
             add((paths.GLIMMER[0], rev or paths.GLIMMER[1], "check-main" if main else "check", None))
             if main and not args.no_draft:
                 add((*paths.GLIMMER_DFLASH2, None, None))
+        elif w == "nemochonk" or (paths.hf_repo(w) or ("",))[0] == paths.NEMOCHONK[0]:
+            # NemoChonk Nano: the tested revision unless one is named; its drafter (the MTP block) is part of it
+            rev = (paths.hf_repo(w) or (None, None))[1] if w != "nemochonk" else None
+            add((paths.NEMOCHONK[0], rev or paths.NEMOCHONK[1], None, None))
         elif w in VARIANT_PINS or w == "bf16":
             add(*[(pin[0], pin[1], None, pin[2] if len(pin) > 2 else None) for pin in VARIANT_PINS.get(w, [paths.BF16])])
             if main and not args.no_draft:
@@ -739,7 +751,7 @@ def main():
             model = ggufmeta.model_type(kv)
             wanted = ggufmeta.parts(only)
             pinned_mtp = mtp and model == "qwen4_moe" and repo == paths.QWEN4_MTP[0]
-            wanted += ggufmeta.companions(names, only, mmproj=vision, mtp=mtp and model == "qwen4_moe" and not pinned_mtp)
+            wanted += ggufmeta.companions(names, only, mmproj=vision and model != "nemochonk", mtp=mtp and model == "qwen4_moe" and not pinned_mtp)
             if pinned_mtp:  # (unsloth's updated MTP GGUF, whichever commit the model files are at: paths.QWEN4_MTP)
                 add((paths.QWEN4_MTP[0], paths.QWEN4_MTP[1], None, paths.QWEN4_MTP[2]))
             needs(model, main)

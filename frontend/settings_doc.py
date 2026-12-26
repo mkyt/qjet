@@ -59,12 +59,14 @@ DETAILS = {
         "that the engine takes it) or `scripts/download-weights.sh --repo ORG/NAME` (see [Other "
         "checkpoints](#other-checkpoints)). A GGUF of Qwen4-35B-A3B, named the same way, e.g. "
         "`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` (both files, the n-gram table in pinned host memory: 11.5 GB of "
-        "RAM), with RadixArk's DFlash 2 drafter (`libqwen4.so`; see [Qwen4-35B-A3B](#qwen4-35b-a3b)). Or a model "
+        "RAM), with RadixArk's DFlash 2 drafter (`libqwen4.so`; see [Qwen4-35B-A3B](#qwen4-35b-a3b)). `nemochonk`: Mistral's "
+        "release of NemoChonk Nano 95B A7B, or a GGUF of it (see [NemoChonk Nano](#nemochonk-nano-95b-a7b)). Or a model "
         "directory inside the container. From Python: `qwen27b.weights.engine_target(...)`; scripts take `--weights`"),
     "model.spec": (
         "`dspine` (speculative decoding with the DSpine draft, `tencent/Qwen3.8-27B-DSpine-b16`: blocks of up to 16, "
         "adaptive width; Qwen3.8-27B only), `dflash2` (the DFlash2 draft, blocks of 8; Qwen4-35B-A3B: the drafter "
-        "`drafter` names, Muse Glimmer: its DFlash 2 drafter) or `none`. A `dspine` of a Qwen4-35B-A3B or Muse Glimmer "
+        "`drafter` names, Muse Glimmer: its DFlash 2 drafter), `mtp` (NemoChonk: the MTP block of the checkpoint, up to 3 "
+        "drafts per step) or `none`. A `dspine` of a Qwen4-35B-A3B or Muse Glimmer "
         "profile counts as `dflash2`. Unset with only DFlash2 downloaded "
         "(a checkout from before DSpine became the default), the server uses DFlash2 and logs a warning; "
         "`scripts/download-weights.sh` gets DSpine"),
@@ -85,7 +87,7 @@ DETAILS = {
         "Muse Glimmer 1.5 30B: `host` keeps its tower's MXFP8 / NVFP4 matrices (1.6 GB) in pinned host "
         "memory, copied a layer ahead and widened to BF16 on the GPU, `fp8` and `bf16` keep the same matrices in "
         "VRAM: the same output and speed (a 1036x1036 image, 1,369 tokens: 175 ms); its workspace (0.58 GiB) is its "
-        "own"),
+        "own. NemoChonk Nano: `off` only (text)"),
     "model.mmproj": (
         "A GGUF of either model: the mmproj GGUF of the vision tower (images and videos; `VISION`), BF16. Default: "
         "the first `mmproj*.gguf` by name next to the model GGUF or in its parent directory (unsloth's "
@@ -105,10 +107,11 @@ DETAILS = {
         "the tokens of FP8 (589,888 against 339,968 at 262K with gdnfp4), prefills as fast or faster (+1 / +6 / +9% "
         "at 19K / 73K / 194K, P7-8), and costs a little KL against the BF16 original (0.0470 against 0.0445 with FP8 "
         "KV, both measured with the one-term `lm_head`); GSM8K, the Japanese set and needle retrieval are the same. "
+        "NemoChonk Nano: FP8 only, which the release is trained with. "
         "BFCL `parallel` is about 3 points lower than FP8 on short prompts and the same after 32K / 96K of agent "
         "context (P4-11, P7-8, P7-9)"),
     "engine.max_tokens": (
-        "Context limit of one request (at most 262,144; Qwen4-35B-A3B 1,048,576, past what the VRAM holds with "
+        "Context limit of one request (at most 262,144; Muse Glimmer and NemoChonk 1,048,576; Qwen4-35B-A3B 1,048,576, past what the VRAM holds with "
         "`QWEN4_KV_RAM_GIB`). If the KV pool cannot hold it, `MAX_TOKENS_FIT` lowers it; the value in effect is in "
         "the startup log (`max_tokens ... lowered to`) and in `/v1/models` (`max_model_len`)"),
     "engine.max_tokens_fit": (
