@@ -262,7 +262,7 @@ class NemoChonkModel {
   void flush_pending(Seq& s);        // the pending hidden rows but the last into the MTP block's cache
   void step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts, bool more);
   void plan_step(const int32_t* lanes, int n, bool masked_drafts, bool more);
-  void draft_step();
+  void draft_step(bool whole);         // whole: all the planned drafts, however unlikely
   int plan_lane(int row) const;      // the planned step's lane of a row
   void sample_rows(const float* logits, int r0, int T, const Seq& q, int lane, uint64_t* keys, int32_t* out);
   Seq& lane_seq(int a) { return a < 0 ? seq_ : areas_[size_t(a)].seq; }
@@ -374,6 +374,7 @@ class NemoChonkModel {
   int32_t *keep_ = nullptr, *keep_d_ = nullptr;  // [kMaxLanes]
   int32_t *tok_d_ = nullptr, *draft_d_ = nullptr;  // [kStepRows] the rows' tokens; [kDrafts][kMaxLanes]
   int32_t *tok_ = nullptr, *draft_ = nullptr;      // (pinned)
+  float *prob_ = nullptr, *prob_d_ = nullptr;      // (mapped) the last draft's probability
   // A step's inputs of the delta rule, for commit: [layer][rep_rows_][..]
   int rep_rows_ = 0;
   float *rep_x_ = nullptr, *rep_k_ = nullptr, *rep_v_ = nullptr, *rep_g_ = nullptr, *rep_b_ = nullptr;

@@ -37,6 +37,9 @@ size_t sift_ws_bytes();
 Sift sift_build(const uint8_t* w, uint8_t* mem, uint8_t* ws, const float* const* norms, int n, cudaStream_t s);
 // logits [T][V]: those within margin[t] of row t's largest (and some others), the rest -inf. x: the activations in fp32,
 // a: in MXFP8.
+// p[r] = the probability of token ids[r] by row r of logits [T][V] at temperature t[r] (<= 0: at 1), of drafts: p in mapped
+// memory, there when the stream is done.
+void draft_probs(const float* logits, int T, const int32_t* ids, const float* t, float* p, cudaStream_t s);
 void sift_head(const Sift& f, const float* x, const MxAct& a, int T, const float* margin, float* logits, cudaStream_t s);
 
 }  // namespace q27::nc

@@ -96,6 +96,7 @@ NemoChonkModel::~NemoChonkModel() {
   for (float* p : slot_mem_) cudaFreeHost(p);
   if (mask_host_) cudaFreeHost(mask_host_);
   if (lp_) cudaFreeHost(lp_);
+  if (prob_) cudaFreeHost(prob_);
   for (void* p : {static_cast<void*>(io_), static_cast<void*>(keep_), static_cast<void*>(tok_), static_cast<void*>(draft_)})
     if (p) cudaFreeHost(p);
   for (void* p : owned_) cudaFree(p);
@@ -235,6 +236,8 @@ void NemoChonkModel::alloc_buffers() {
   // Decode steps
   auto pinned = [](auto*& p, size_t n) { Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&p), n * sizeof(*p), cudaHostAllocDefault)); };
   pinned(io_, 1), pinned(keep_, kMaxLanes), pinned(tok_, nc::kStepRows), pinned(draft_, size_t(M::kDrafts) * kMaxLanes);
+  Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&prob_), 4, cudaHostAllocMapped));
+  Q27_CUDA(cudaHostGetDevicePointer(reinterpret_cast<void**>(&prob_d_), prob_, 0));
   io_d_ = dalloc_t<Io>(1, "decode steps"), keep_d_ = dalloc_t<int32_t>(kMaxLanes, "decode steps");
   tok_d_ = dalloc_t<int32_t>(nc::kStepRows, "decode steps");
   counters_ = dalloc_t<int32_t>(kCounters, "decode steps");

@@ -15,6 +15,11 @@ namespace q27 {
 
 namespace {
 constexpr float kDraftMinP = 0.05f;  // a draft's least probability, of the likeliest's: few logits to compute (sift.h)
+// How often the model takes a draft its block gave the probability p (measured: hardly less for p = 0.8 than for 0.3).
+float taken(float p) { return p >= 0.95f ? 0.8f : p >= 0.85f ? 0.6f : p >= 0.35f ? 0.33f : 0.22f; }
+// A row pays when the step gets to it and keeps its token this often, a draft (its pass and its row) when the step gets
+// that far this often: the time of either next to that of a token.
+constexpr float kRowPays = 0.25f, kDraftPays = 0.7f;
 }  // namespace
 
 NemoChonkModel::View NemoChonkModel::lane_view(const std::vector<LaneRow>& lanes, nc::LaneMap* m, const nc::LaneMap* dev) {
@@ -172,8 +177,10 @@ void NemoChonkModel::plan_step(const int32_t* lanes, int n, bool masked_drafts, 
 }
 
 // The MTP block's part of the planned step: the pending rows' KV, then the drafts.
-void NemoChonkModel::draft_step() {
-  const Plan& p = plan_;
+void NemoChonkModel::draft_step(bool whole) {
+  Plan& p = plan_;
+  const bool confident = !whole;
+  float reach = 1.f;
   std::vector<LaneRow> ctx;
   std::vector<View> dr;
   View c;
@@ -226,13 +233,26 @@ void NemoChonkModel::draft_step() {
       const Seq& q = qs[z];
       sample_rows(logits_, z, 1, q, 0, io_d_->dkeys[d], draft_d_ + d * kMaxLanes);
     }
+    if (p.n > 1 || !sift || !confident) continue;
+    // One sequence: no more drafts than are likely to be kept
+    nc::draft_probs(logits_, 1, draft_d_ + d * kMaxLanes, &qs[0].smp.temperature, prob_d_, s_);
+    sync();
+    const float get = reach * taken(*prob_);
+    const int D = get >= kRowPays ? d + 1 : d;
+    reach = get;
+    if (D == d + 1 && (reach >= kDraftPays || D == p.maxd)) continue;
+    const Seq& q = lane_seq(p.lanes[0]);
+    p.D[0] = D, p.more = 0;
+    p.ver = lane_view({{q.slot, q.pos, 1 + D, 0}}, &io_->ver, &io_d_->ver);
+    Q27_CUDA(cudaMemcpyAsync(&io_d_->ver, &io_->ver, sizeof io_->ver, cudaMemcpyHostToDevice, s_));
+    break;
   }
 }
 
 void NemoChonkModel::spec_draft_lanes(const int32_t* lanes, int n, int32_t* chain) {
   std::fill(chain, chain + size_t(n) * kSpecBlock, -1);
   plan_step(lanes, n, true, false);
-  draft_step();
+  draft_step(true);
   Q27_CUDA(cudaMemcpyAsync(draft_, draft_d_, size_t(M::kDrafts) * kMaxLanes * 4, cudaMemcpyDeviceToHost, s_));
   sync();
   for (int z = 0; z < n; z++) {
@@ -252,7 +272,7 @@ int NemoChonkModel::spec_step(int32_t* out) {
 void NemoChonkModel::step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts, bool more) {
   bool ready = plan_.ready && plan_.n == n;
   for (int z = 0; ready && z < n; z++) ready = lanes[plan_.at[z]] == plan_.lanes[z];
-  if (!ready) plan_step(lanes, n, false, more), draft_step();
+  if (!ready) plan_step(lanes, n, false, more), draft_step(!more);
   plan_.ready = false;
   const Plan& p = plan_;
   for (int z = 0; z < n; z++)

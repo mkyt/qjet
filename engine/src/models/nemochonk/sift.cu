@@ -339,6 +339,32 @@ __global__ void __launch_bounds__(kSegs * 32) sift_exact_kernel(Sift f, const ui
   }
 }
 
+// Block x of kProbBlocks of row y: its part of the sum of exp((l - l[id]) / t); the last one writes the inverse.
+constexpr int kProbBlocks = 16;
+__global__ void draft_probs_kernel(const float* logits, const int32_t* ids, const __grid_constant__ Margins t, float* sums, float* p) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int kN = V / 4 / kProbBlocks / 256;
+  const int r = blockIdx.y;
+  const float* l = logits + int64_t(r) * V;
+  const float own = l[ids[r]], inv = t.v[r] > 0.f ? 1.f / t.v[r] : 1.f;
+  float s[1] = {0.f};
+  const float4* at = reinterpret_cast<const float4*>(l) + blockIdx.x * (V / 4 / kProbBlocks) + threadIdx.x;
+#pragma unroll 8
+  for (int i = 0; i < kN; i++) {
+    const float4 v = at[i * 256];
+    if (fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w)) == -INFINITY) continue;
+    s[0] += expf((v.x - own) * inv) + expf((v.y - own) * inv) + expf((v.z - own) * inv) + expf((v.w - own) * inv);
+  }
+  block_reduce<8, 1>(s);
+  if (threadIdx.x == 0) {
+    float* a = sums + 2 * r;  // (the sum, the blocks that have added to it)
+    atomicAdd(a, s[0]);
+    if (__nv_atomic_fetch_add(reinterpret_cast<int32_t*>(a + 1), 1, __NV_ATOMIC_ACQ_REL, __NV_THREAD_SCOPE_DEVICE) == kProbBlocks - 1)
+      p[r] = 1.f / a[0], a[0] = 0.f, *reinterpret_cast<int32_t*>(a + 1) = 0;
+  }
+}
+
 constexpr size_t up(size_t n) { return (n + 255) / 256 * 256; }
 }  // namespace
 
@@ -378,6 +404,20 @@ Sift sift_build(const uint8_t* w, uint8_t* mem, uint8_t* ws, const float* const*
   Q27_CUDA(cudaGetLastError());
   Q27_CUDA(cudaStreamSynchronize(s));
   return f;
+}
+
+void draft_probs(const float* logits, int T, const int32_t* ids, const float* t, float* p, cudaStream_t s) {
+  static float* sums = [] {
+    float* q = nullptr;
+    Q27_CUDA(cudaMalloc(&q, Sift::kRows * 8));
+    Q27_CUDA(cudaMemset(q, 0, Sift::kRows * 8));
+    return q;
+  }();
+  Q27_CHECK(T >= 1 && T <= Sift::kRows, "draft_probs: rows");
+  Margins m = {};
+  std::copy(t, t + T, m.v);
+  launch_pdl(draft_probs_kernel, dim3(kProbBlocks, T), dim3(256), 0, s, logits, ids, m, sums, p);
+  Q27_CUDA(cudaGetLastError());
 }
 
 void sift_head(const Sift& f, const float* x, const MxAct& a, int T, const float* margin, float* logits, cudaStream_t s) {
