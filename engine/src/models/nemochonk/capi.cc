@@ -297,7 +297,7 @@ int nct_expert(const uint8_t* up, const uint8_t* down, int T, int8_t* q, uint8_t
     nc::Experts a, b;
     a.work = b.work = reinterpret_cast<nc::ExpertWork*>(m), a.nwork = b.nwork = reinterpret_cast<int32_t*>(m + 1024), a.T = b.T = T;
     a.in.i = q, a.in.ie = e, a.out.a.i = mid_q, a.out.a.ie = mid_e;
-    b.ids = reinterpret_cast<int32_t*>(m + 1056), b.tab = reinterpret_cast<const uint8_t* const*>(m + 4096);  // (experts 0)
+    a.ids = b.ids = reinterpret_cast<int32_t*>(m + 1056), a.tab = b.tab = reinterpret_cast<const uint8_t* const*>(m + 4096);  // (experts 0)
     b.down = true, b.in = a.out.a, b.out.x = y;
     nc::Flow f;
     f.add(b, {f.add(a, {})});

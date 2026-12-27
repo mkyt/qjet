@@ -745,8 +745,8 @@ RAM to a small stage, 32 at a time, and runs each over all its rows, so an exper
 (about 19 GB in 0.36 s; the rest of a layer runs in chunks of 1,024 tokens). A checkpoint inside a pass does not end it: each
 layer's state after the chunk that ends there is saved. In a decode step the CPU computes them (`cpu_experts.cc`, AVX2) while the GPU computes its own: a
 layer's kernel leaves the choices and the activations in host memory, a thread answers with the results and a sequence
-number the GPU waits for. A step's rows are grouped by expert over the whole step, so an expert's weights are read once
-however many rows use it. Only 14% of the activations between an expert's two matrices are nonzero, so the second matrix is
+number the GPU waits for. The rows of a step of more than 8 are grouped by expert over the whole step, so an expert's weights
+are read once however many rows use it. Only 14% of the activations between an expert's two matrices are nonzero, so the second matrix is
 stored by columns in both memories, and the CPU and a step's kernel read the columns of those alone (64 rows of a column
 are one 32-byte sector of the GPU's memory); a prompt's pass turns them back into the tensor cores' order as it loads them. Both sides compute the same integer products and round alike (`expert_math.h`), so the output
 does not depend on where an expert is. The experts found in RAM most often in the last steps trade places with the
@@ -755,9 +755,13 @@ Which experts start in VRAM comes from a table of how often each is used over a 
 (`expert_uses.inc`, written by `scripts/nemochonk_expert_uses.py`), so the first answers move fewer.
 An expert in RAM costs a step 0.03 to 0.04 ms; the bandwidth of the host's memory is the floor.
 
-**A decode step.** A step takes 5 to 9 ms and has hundreds of short kernels, so launches would dominate. A
+**A decode step.** A step takes 4 to 7 ms and has hundreds of short kernels, so launches would dominate. A
 step's work that can run at the same time goes in one launch whose blocks take items from a list (`step.cu`), captured
-as a CUDA graph; an item reads its weights into the L2 cache ahead of the products. The output matrix (262,144 rows) is
+as a CUDA graph; an item reads its weights into the L2 cache ahead of the products. A block loads the weights through a
+ring in shared memory and starts on the next item's while it finishes this one's. Steps of up to 8 rows have a kernel of
+their own: an item is one row's use of an expert, with no sorting by expert, and a recurrent layer's convolution, state
+update and output are one item. It leaves out the code for many rows, since the compiler assigns registers over the whole
+kernel and code that never runs made the rest spill. The output matrix (262,144 rows) is
 read only where it matters: a 2-bit copy of it (220 MiB) gives every logit approximately, and the full product runs for
 the rows that can still be sampled, within 8 standard deviations of the copy's error (`sift.cu`; 0.17 instead of
 0.51 ms). A request without `top_k`, `top_p` and `min_p` draws by a race: each token's score is its logit over the temperature

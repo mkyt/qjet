@@ -1001,6 +1001,7 @@ int Flow::add(const Product& q, Deps after) {
 int Flow::add(const PortWork& w, Deps after) { return put(kPort, PortOp(w), PortOp::blocks(w), after); }
 int Flow::add(const Route& w, Deps after) { return put(kRoute, RouteOp(w), RouteOp::blocks(w), after); }
 int Flow::add(const Experts& w, Deps after) {
+  Q27_CHECK(w.T <= kFewRows ? w.ids && w.tab : w.work && w.nwork, "flow: an experts task without its assignments");
   group_ = std::max(group_, group_of(w.T));
   return put(kExperts, ExpertsOp(w), ExpertsOp::blocks(w), after);
 }
