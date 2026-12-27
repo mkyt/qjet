@@ -660,23 +660,22 @@ The runs are [results/](results/) `20261220-*-glimmer-*.json`.
 ## NemoChonk Nano 95B A7B
 
 `WEIGHTS=nemochonk` (Mistral's release, `QJET_PROFILE=nemochonk-nano`) with its defaults: FP8 KV cache, MTP drafts and
-lookup, `MAX_SEQS=8`, `MAX_TOKENS=131072`. Measured on 2026-12-27 on `main` (no release yet; concurrency and GSM8K
-at `b94d402`, the rest at `2ee9426`), the same GPU and 400 W power limit. WSL2 has 31 GiB of RAM (Core Ultra 9 285K, DDR5-4800): 22.4 GiB of the experts are in VRAM, 23.8 GiB in
-host memory, and the engine shortened its prompt passes from 16,384 to 4,096 tokens to leave room for the server.
+lookup, `MAX_SEQS=8`, `MAX_TOKENS=131072`. Measured on 2026-12-27 on `main` (no release yet; GSM8K at an earlier
+commit), the same GPU and 400 W power limit. WSL2 has 40 GB of RAM (Core Ultra 9 285K, DDR5-4800): 21.7 GiB of the
+experts are in VRAM, 24.6 GiB in host memory, and prompts run in passes of 16,384 tokens.
 
 | Through the server | NemoChonk Nano, MXFP4 |
 | --- | ---: |
-| Decode, one request: code / JSON / prose (tok/s, median of 3) | 233 / 237 / 213 |
-| ... range | 230–237 / 226–240 / 194–218 |
-| Concurrent, sum at C=1 / 4 / 8 (tok/s; reasoning prompt, 4,096 tokens each, 1 run) | 250 / 425 / 570 |
-| Prefill of 18.3K / 68.8K tokens (tok/s, cold) | 5,510 / 6,112 |
-| Time to first token, cold / the same prompt again | 3.33 / 0.16 s, 11.25 / 0.21 s |
+| Decode, one request: code / JSON / prose (tok/s, median of 3) | 229 / 236 / 210 |
+| ... range | 201–230 / 221–240 / 192–218 |
+| Concurrent, sum at C=1 / 4 / 8 (tok/s; reasoning prompt, 4,096 tokens each, 1 run) | 246 / 422 / 565 |
+| Prefill of 18.3K / 68.8K tokens (tok/s, cold) | 7,488 / 8,176 |
+| Time to first token, cold / the same prompt again | 2.45 / 0.18 s, 8.41 / 0.17 s |
 | GSM8K, 100 questions, 8 at once | 93 / 100 |
 
 While another request decodes, a prompt runs 4,096 tokens at a time: beside a 16K-token prompt the longest pause of the
-other's stream was 0.61 s. With more free host RAM the passes are longer. With the server's RAM reserve lowered for the
-test, the engine alone read the 14.9K-token prompt of the table below at 8,263 tok/s in passes of 16,384 tokens, and
-8,192 tokens in one pass at 7,127.
+other's stream was 0.59 s. With 32 GB for WSL2 the passes shrink to 4,096 tokens: 5,510 / 6,112 tok/s and 3.33 / 11.25 s
+to the first token for the same two prompts.
 
 The model always reasons, so the decode runs return the reasoning (`enable_thinking` true): most of their 1,024 tokens
 are reasoning about the task, also for JSON. These numbers cannot be compared row by row with the other models', which
@@ -687,18 +686,26 @@ answer directly.
 [Basalt](https://github.com/jesdga95/basalt) `d2c6d8d` (2026-12-26, `--kv int8 --seed 1`, otherwise its defaults) and
 QJet, on Basalt's own three prompts and its 14.9K-token prompt, each engine in-process and started cold, one run:
 
-| tok/s | Basalt, defaults | Basalt, `--ram-reserve-mib 256` | QJet | QJet without speculation |
+| tok/s, WSL2 with 40 GB | Basalt, `--ram-reserve-mib 1024` | QJet |
+| --- | ---: | ---: |
+| Conversation (1,200 tokens) | 223 | 214 |
+| Structured output (about 7,500 tokens) | 1,012 | 902 |
+| Prose (1,200 tokens) | 242 | 228 |
+| Prefill, 14.9K tokens | 3,591 | 8,288 |
+
+Both hold all experts in VRAM and RAM here (Basalt 216 of 512 a layer in VRAM). Basalt decodes 4 to 12% faster, QJet
+reads the prompt 2.3 times as fast. With 32 GB for WSL2 (the same day):
+
+| tok/s, WSL2 with 32 GB | Basalt, defaults | Basalt, `--ram-reserve-mib 256` | QJet | QJet without speculation |
 | --- | ---: | ---: | ---: | ---: |
-| Conversation (1,200 tokens) | 62 | 99 | 223 | 172 |
-| Structured output (about 7,500 tokens; without speculation 1,200) | 399 | 565 | 906 | 195 |
-| Prose (up to 1,200 tokens) | 91 | 105 | 230 | 180 |
+| Conversation | 62 | 99 | 223 | 172 |
+| Structured output (without speculation 1,200 tokens) | 399 | 565 | 906 | 195 |
+| Prose | 91 | 105 | 230 | 180 |
 | Prefill, 14.9K tokens | 1,078 | | 5,113 | |
 
-Basalt too splits the experts between VRAM and RAM when RAM is short. With its defaults 7.1 GiB of them did not fit in
-either here and were read from the SSD; with the smallest RAM reserve tried 4.0 GiB, since it keeps room for the file
-cache as long as any expert stays in the file. On a PC whose RAM holds every expert
-Basalt's documentation gives 269 tok/s without speculation, 401 / 1,770 / 372
-with it and a 16K prefill at 14,565 tok/s, all higher than QJet's numbers here. QJet has not been measured on such a PC.
+There Basalt read 7.1 GiB of the experts (4.0 GiB with the smaller reserve) from the SSD. On a PC whose RAM holds a copy
+of every expert Basalt's documentation gives 401 / 1,770 / 372 tok/s and a 16K prefill at 14,565 tok/s; QJet has not
+been measured on such a PC.
 
 ### NemoChonk Nano: reproduce
 
