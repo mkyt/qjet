@@ -309,7 +309,8 @@ void NemoChonkModel::alloc_buffers() {
     for (const nc::Linear& x : L.ex) passes_ = passes_ && (!L.moe || (x.mx && x.f == Mx::W4));
   if (!passes_) chunk_ = std::min(chunk_, 2048);
   const int asked = chunk_;
-  while (chunk_ >= 2048 && !fits(kServerRam)) chunk_ /= 2;
+  // (passes of 4096 tokens take little more than chunks: 0.2 GiB)
+  while (chunk_ >= (passes_ ? 8192 : 2048) && !fits(kServerRam)) chunk_ /= 2;
   while (chunk_ >= 512 && !fits(0)) chunk_ /= 2;
   if (!fits(0)) chunk_ = asked;  // (place_experts says what is missing)
   if (chunk_ != asked) log("nemochonk: prompts in passes of %d tokens instead of %d: host memory is short", chunk_, asked);

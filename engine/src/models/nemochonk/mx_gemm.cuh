@@ -49,7 +49,7 @@ struct GemmArgs {
   const uint8_t* w;             // one matrix, or
   const uint8_t* const* tab;    // the experts'
   const int32_t* eids;          // _each: row r's expert
-  const int4* tiles;            // _grouped
+  const int4* tiles;            // _grouped (mx.cu)
   const int32_t* map;           // activation row of row r (null: r / div)
   int div;
   const uint8_t* skip;
@@ -75,11 +75,7 @@ __device__ __forceinline__ void mx_gemm_body(const GemmArgs& p, int bx, int by, 
   const uint8_t* w = p.w;
   int first = p.eids ? by : by * 8 * G;
   int count = p.eids ? 1 : min(8 * G, p.rows - first);
-  if (p.tiles) {
-    const int4 t = p.tiles[by];
-    if (t.x < 0) return;
-    w = p.tab[t.x], first = t.y, count = min(8 * G, t.z - t.y);
-  } else if (p.eids) {
+  if (p.eids) {
     w = p.tab[p.eids[first]];
     if (size_t(w - p.skip) < p.skip_bytes) return;
   }
@@ -90,7 +86,7 @@ __device__ __forceinline__ void mx_gemm_body(const GemmArgs& p, int bx, int by, 
 #pragma unroll
   for (int g = 0; g < G; g++) {
     const int r = g * 8 + r0;
-    ar[g] = r < count ? (p.map ? p.map[first + r] : (first + r) / p.div) : -1;
+    ar[g] = r < count ? (first + r) / p.div : -1;
   }
   // (int8: a lane scales its own results, rows r0 and r0 + 8 of the tile by columns 2 t4 and 2 t4 + 1 of the group)
   int64_t cr[F == Mx::W4 ? G : 1][2];
@@ -100,7 +96,7 @@ __device__ __forceinline__ void mx_gemm_body(const GemmArgs& p, int bx, int by, 
 #pragma unroll
       for (int i = 0; i < 2; i++) {
         const int r = g * 8 + 2 * t4 + i;
-        cr[g][i] = r < count ? (p.map ? p.map[first + r] : (first + r) / p.div) : -1;
+        cr[g][i] = r < count ? (first + r) / p.div : -1;
       }
   const int steps = p.K / 32, seg_steps = mx_seg(F) / 32;
   const int st0 = bz * p.segs * seg_steps, st1 = min(steps, st0 + p.segs * seg_steps);
