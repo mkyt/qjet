@@ -131,6 +131,7 @@ SIGNATURES = {
     "q27_checkpoint": ([P], I),
     "q27_cache_stats": ([P, P], I),
     "q27_cache_grow": ([P, I, P], I),
+    "q27_info": ([P, ctypes.c_char_p, I], I),
     "q27_memory_report": ([P, ctypes.c_char_p, I], I),
     "q27_device_memory": ([P, P], I),
     "q27_has_vision": ([P], I),
@@ -644,21 +645,30 @@ class Engine:
                 "back_from_ram", "pool_mapped_pages", "experts_lent_mib", "staging_lent_mib")
         return dict(zip(keys, out))
 
+    def _text(self, fn):
+        """The text an entry point (engine, buffer, capacity) -> length writes."""
+        cap = 1 << 16
+        while True:
+            buf = ctypes.create_string_buffer(cap)
+            n = getattr(lib(), fn)(self.h, buf, cap)
+            if n < 0:
+                self._check(n, fn)
+            if n < cap:
+                return buf.value.decode()
+            cap = n + 1
+
+    def info(self):
+        """What a caller has to know of the model (common/capi.h EngineInfo): {"vocab", "prefill_chunk", "prefill_shared",
+        "image_tokens", "image_input": "rgb" | "image", "counts_drafts", "lane_cost"}."""
+        kinds = {"image_input": str, "counts_drafts": lambda v: v == "1", "lane_cost": float}
+        return {k: kinds.get(k, int)(v) for k, v in (line.split("\t") for line in self._text("q27_info").splitlines())}
+
     def memory_report(self):
         """The memory pools: {"pools": [{"name", "host", "bytes", "items": [(what, bytes)]}], "slots": state cache
         slots, "checkpoint_bytes": bytes of one, "kv_page_bytes" (Qwen4)}. Fixed once the engine is created (with
         QWEN4_EXPERTS_LEND, cache_stats' pool_mapped_pages and experts_lent_mib give the KV pool and experts now)."""
-        cap = 1 << 20
-        while True:
-            buf = ctypes.create_string_buffer(cap)
-            n = lib().q27_memory_report(self.h, buf, cap)
-            if n < 0:
-                self._check(n, "q27_memory_report")
-            if n < cap:
-                break
-            cap = n + 1
         pools, out = {}, {"pools": [], "slots": 0, "checkpoint_bytes": 0}
-        for line in buf.value.decode().splitlines():
+        for line in self._text("q27_memory_report").splitlines():
             f = line.split("\t")
             if f[0] == "pool":
                 pools[f[1]] = {"name": f[1], "host": f[2] == "1", "bytes": int(f[3]), "items": []}

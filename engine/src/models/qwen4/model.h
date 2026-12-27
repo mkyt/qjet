@@ -45,6 +45,8 @@ class Qwen4Model {
   void reset();
   int pos() const { return pos_; }
   int max_tokens() const { return max_tokens_; }
+  int prefill_chunk() const { return chunk_; }
+  int image_tokens() const { return image_tokens_; }
   // Runs n tokens; for every position (last_only: the last) the top-k next-token log-probs, handed to
   // sink(position, ids, logp).
   void forward_topk(const int32_t* ids, int n, int k,

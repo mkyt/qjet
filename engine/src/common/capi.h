@@ -40,6 +40,24 @@ inline int guard(F&& f) {
   }
 }
 
+// Copies text into buf [cap] with a terminating 0; returns its length (>= cap: it was cut).
+int text_out(const std::string& text, char* buf, int cap);
+
+// What q27_info answers. A new key needs a line in info_text and one in q27lib.py's Engine.info.
+struct EngineInfo {
+  int vocab = 0;           // token ids are below it
+  int prefill_chunk = 0;   // tokens of a prefill pass as the engine runs them (it may have lowered q27_create's)
+  int prefill_shared = 0;  // the same while other requests wait for their steps, or with images: at most prefill_chunk
+  int image_tokens = 0;    // rows of the image table (IMAGE_TOKENS; 0: no vision tower)
+  // How the vision tower takes an image: "rgb" resized to the grid by the caller (q27_mm_encode_rgb), "image" as it is
+  // (q27_mm_encode_image).
+  const char* image_input = "rgb";
+  bool counts_drafts = true;  // a step's rows less one are the tokens drafted (not when several drafts share the rows)
+  // The time of a batched step grows by this share of its fixed part with each lane: n lanes take (1 + lane_cost * n).
+  double lane_cost = 0;
+};
+std::string info_text(const EngineInfo& i);
+
 // Whether the process's CUDA context is lost: after a fault, or a reset of a GPU engine by the driver (a job that
 // hung), every call returns the sticky error, the creation of a stream too. (No device or driver: nothing to lose.)
 bool cuda_lost();

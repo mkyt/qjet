@@ -60,6 +60,9 @@ class Model {
   void configure();  // re-reads the Q27_* switches from the environment (see model.cc)
   int pos() const { return pos_; }
   int max_tokens() const { return opt_.max_tokens; }  // (after fit_max_tokens)
+  int prefill_chunk() const { return opt_.prefill_chunk; }
+  int image_tokens() const { return opt_.image_tokens; }
+  int spec_paths() const { return spec_paths_; }
 
   // Runs ids[0..n) after the tokens already in the sequence. For each position p the callback gets
   // the top-k (ids, log-probs) of the next token. k <= 64.

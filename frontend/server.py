@@ -242,7 +242,7 @@ class Images:
                     raise ApiError(400, "NemoChonk Nano takes images, not videos")
                 gh, gw = self.proc.cells(size, self.max_pixels)
                 spans.append((len(out), gh, gw + 1))  # (each line's end is a column of its own)
-                srcs.append(("image", raw, None, self.proc.norm, "engine"))
+                srcs.append(("image", raw, None, self.proc.norm))
                 out.extend(image_token_ids(raw + repr((gh, gw)).encode(), gh * (gw + 1), 262144))
                 continue
             if kind == "image":
@@ -789,18 +789,15 @@ class Generation:
     def _stopped_timings(self):
         """A stop string ended the request. The engine's report follows the cancel only after its next step, which
         the response does not wait for (a closed-loop client would lose that much decode time per request): the
-        timings are the prompt side the engine sent after the prefill ("prefilled") and the verify steps since then,
-        one "tok" each, timed here."""
+        timings are the prompt side the engine sent after the prefill ("prefilled"), the verify steps since then, one
+        "tok" each, timed here, and the draft counts it sends before each step's "tok" ("drafts")."""
         p, toks = self.prefilled, self.toks
         if p is None or not toks:
             return
-        steps = len(toks) - 1  # (the first is the prefill's token)
-        accepted = sum(n for _, n in toks[1:]) - steps if p["draft_block"] else 0  # (a step: accepted drafts + 1)
+        drafted, accepted = self.drafts or (p["drafted"], p["draft_accepted"])
         self.timings = {"computed_tokens": p["computed_tokens"], "prefill_s": p["prefill_s"], "ttft": p["ttft"],
                         "total": p["ttft"] + toks[-1][0] - self.first_tok,
-                        "drafted": p["drafted"] + steps * p["draft_block"], "draft_accepted": p["draft_accepted"] + accepted}
-        if self.drafts:  # (exact: the steps' own block lengths)
-            self.timings["drafted"], self.timings["draft_accepted"] = self.drafts
+                        "drafted": drafted, "draft_accepted": accepted}
 
     @property
     def usage(self):

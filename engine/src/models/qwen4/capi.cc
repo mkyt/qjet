@@ -252,15 +252,20 @@ int q27_cache_grow(void* m, int n, int* added) {
 int q27_cache_stats(void* m, int64_t* out) {
   return guard([&] { static_cast<Qwen4Model*>(m)->cache_stats(out); });
 }
+int q27_info(void* m, char* buf, int cap) {
+  const Qwen4Model& x = *static_cast<Qwen4Model*>(m);
+  EngineInfo i;
+  i.vocab = Qwen4Model::M::kVocab, i.prefill_chunk = x.prefill_chunk();
+  i.prefill_shared = x.prefill_chunk();
+  i.image_tokens = x.has_vision() ? x.image_tokens() : 0;
+  i.lane_cost = 0.098;  // 777 / 1,213 / 1,678 / 2,118 tok/s in all with 4 / 8 / 16 / 32 lanes
+  return text_out(info_text(i), buf, cap);
+}
+
 int q27_memory_report(void* m, char* buf, int cap) {
   std::string r;
   if (const int rc = guard([&] { r = static_cast<Qwen4Model*>(m)->memory_report(); }); rc != 0) return rc;
-  if (cap > 0) {
-    const size_t n = std::min(r.size(), size_t(cap - 1));
-    memcpy(buf, r.data(), n);
-    buf[n] = 0;
-  }
-  return int(r.size());
+  return text_out(r, buf, cap);
 }
 int q27_device_memory(void* m, int64_t* out) {
   return guard([&] { static_cast<Qwen4Model*>(m)->device_memory(out); });

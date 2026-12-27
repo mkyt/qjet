@@ -79,7 +79,7 @@ def prompt(rng, n_images, n_videos=0):
 
 def scheduler(engine, rows, chunk):
     s = object.__new__(worker.Scheduler)
-    s.engine, s.image_tokens, s.chunk = engine, rows, chunk
+    s.engine, s.info = engine, {"image_tokens": rows, "image_input": "rgb", "prefill_chunk": chunk, "prefill_shared": chunk}
     return s
 
 

@@ -53,16 +53,16 @@ def test_draft_counts_only_with_drafts():
 def test_verify_step_counts_drafts_as_llama_cpp():
     sch = object.__new__(worker.Scheduler)
     s = worker.Seq(1, {"ids": [1], "max_new": 8, "temperature": 0.0, "top_k": 20, "top_p": 1.0}, 0.0)
-    sch.draft_block = 7
+    sch.info = {"counts_drafts": True}
     sent = []
     sch.send = lambda *m: sent.append(m)
-    sch.count_draft(s, [5])          # all rejected: only the bonus token
-    sch.count_draft(s, [1, 2, 3, 4])
+    sch.count_draft(s, [5], 7)          # all rejected: only the bonus token
+    sch.count_draft(s, [1, 2, 3, 4], 7)
     assert (s.drafted, s.draft_accepted) == (14, 3)
     sch.count_draft(s, [1, 2], 15)   # a DSpine step of 16 rows (the adaptive width)
     assert (s.drafted, s.draft_accepted) == (29, 4) and sent[-1] == ("drafts", 1, 29, 4)
-    sch.draft_block = 0              # several paths: no count of drafts, so the server leaves them out
-    sch.count_draft(s, [1, 2])
+    sch.info = {"counts_drafts": False}  # several paths: no count of drafts, so the server leaves them out
+    sch.count_draft(s, [1, 2], 7)
     assert s.drafted == 29 and len(sent) == 3
 
 
@@ -82,14 +82,14 @@ def stopped(*msgs):
     return gen
 
 
-def prefilled(drafted=0, accepted=0, block=7):
+def prefilled(drafted=0, accepted=0):
     return ("prefilled", {"ttft": 0.2, "prefill_s": 0.1, "computed_tokens": 900, "drafted": drafted,
-                          "draft_accepted": accepted, "draft_block": block})
+                          "draft_accepted": accepted})
 
 
 def test_stop_string_timings_without_waiting_for_the_engine():
     # the prefill's token at t=10.0, then verify steps of 3 and 1 tokens: 2 steps, 14 drafts, 2 accepted
-    gen = stopped(("tok", 10.0, 1), prefilled(), ("tok", 10.5, 3), ("tok", 11.0, 1))
+    gen = stopped(("tok", 10.0, 1), prefilled(), ("drafts", 7, 2), ("tok", 10.5, 3), ("drafts", 14, 2), ("tok", 11.0, 1))
     assert dict(gen.timings, total=round(gen.timings["total"], 9)) == {
         "computed_tokens": 900, "prefill_s": 0.1, "ttft": 0.2, "total": 1.2, "drafted": 14, "draft_accepted": 2}
     t = gen.timing_fields["timings"]
@@ -98,8 +98,8 @@ def test_stop_string_timings_without_waiting_for_the_engine():
 
 def test_stop_string_timings_after_a_preemption():
     # preempted after 2 steps: the new prefill's info has the drafts so far, the decode time runs from the first token
-    gen = stopped(("tok", 10.0, 1), prefilled(), ("tok", 10.5, 3), ("tok", 11.0, 1),
-                  ("tok", 13.0, 1), prefilled(drafted=14, accepted=2), ("tok", 13.5, 2))
+    gen = stopped(("tok", 10.0, 1), prefilled(), ("drafts", 7, 2), ("tok", 10.5, 3), ("drafts", 14, 2), ("tok", 11.0, 1),
+                  ("tok", 13.0, 1), prefilled(drafted=14, accepted=2), ("drafts", 21, 3), ("tok", 13.5, 2))
     assert (gen.timings["drafted"], gen.timings["draft_accepted"]) == (21, 3)
     assert abs(gen.timings["total"] - 3.7) < 1e-9
 
@@ -111,7 +111,7 @@ def test_stop_string_timings_take_the_workers_draft_counts():
 
 
 def test_stop_string_timings_without_drafts_or_reports():
-    gen = stopped(("tok", 10.0, 1), prefilled(block=0), ("tok", 10.5, 1))
+    gen = stopped(("tok", 10.0, 1), prefilled(), ("tok", 10.5, 1))
     assert (gen.timings["drafted"], gen.timings["draft_accepted"]) == (0, 0)
     assert "draft_n" not in gen.timing_fields["timings"]
     assert stopped(("tok", 10.0, 1)).timing_fields == {}  # (no "prefilled" yet)

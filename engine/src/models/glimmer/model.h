@@ -54,6 +54,8 @@ class GlimmerModel {
   void reset();
   int pos() const { return seq_.pos; }
   int max_tokens() const { return opt_.max_tokens; }
+  int prefill_chunk() const { return opt_.prefill_chunk; }
+  int image_tokens() const { return image_tokens_; }
   // Runs n tokens; for every position (last_only: the last) the top-k next-token log-probs (k <= 64), handed to
   // sink(position, ids, logp).
   void forward_topk(const int32_t* ids, int n, int k,

@@ -57,6 +57,8 @@ class NemoChonkModel {
   void reset();
   int pos() const { return seq_.pos; }
   int max_tokens() const { return max_tokens_; }
+  int prefill_chunk() const { return chunk_; }  // (lowered when host memory is short)
+  int image_tokens() const { return image_tokens_; }
   // Runs ids; f(position, ids, log-probs) with the k most likely next tokens, for every position or the last one.
   using TopkFn = std::function<void(int, const int32_t*, const float*)>;
   void forward_topk(const int32_t* ids, int n, int k, const TopkFn& f, bool last_only = false);

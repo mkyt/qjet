@@ -32,6 +32,28 @@ bool cuda_lost() {
          e != cudaErrorInitializationError && e != cudaErrorStartupFailure && e != cudaErrorMemoryAllocation;
 }
 
+int text_out(const std::string& text, char* buf, int cap) {
+  if (cap > 0) {
+    const size_t n = std::min(text.size(), size_t(cap - 1));
+    memcpy(buf, text.data(), n);
+    buf[n] = 0;
+  }
+  return int(text.size());
+}
+
+std::string info_text(const EngineInfo& i) {
+  std::string out;
+  auto line = [&](const char* key, const std::string& v) { out += std::string(key) + "\t" + v + "\n"; };
+  line("vocab", std::to_string(i.vocab));
+  line("prefill_chunk", std::to_string(i.prefill_chunk));
+  line("prefill_shared", std::to_string(std::min(i.prefill_shared, i.prefill_chunk)));
+  line("image_tokens", std::to_string(i.image_tokens));
+  line("image_input", i.image_input);
+  line("counts_drafts", i.counts_drafts ? "1" : "0");
+  line("lane_cost", std::to_string(i.lane_cost));
+  return out;
+}
+
 }  // namespace q27::capi
 
 namespace {

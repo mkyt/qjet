@@ -50,19 +50,8 @@ STATS_IDLE = 5.0      # s between them while idle
 PREFILL_AGING = 2000  # tokens a waiting prompt's rest counts as shorter per second it has waited (no starvation)
 
 
-def step_ms(n):
-    """Time of a batched step for n requests (short contexts, gdnfp4 + KV nvfp4, P7-11: 12.40 / 13.76 / 16.39 /
-    21.99 ms for 1 / 2 / 4 / 8): scales a measured rate per request to a number of requests not measured yet."""
-    return 11.1 + 1.36 * n
-
-
 class ImageError(Exception):
     """An image or video of the request cannot be decoded (the client's error: 400)."""
-
-
-VOCAB = 248320  # rows of the engine's embedding table (kVocab; Glimmer's ids are all below it)
-PASS_TURN = 4096  # tokens a NemoChonk prompt runs at a time with images, or while other requests wait for their steps
-VOCABS = {"nemochonk": 262144}  # (those of other model types)
 
 
 def log(msg):
@@ -146,8 +135,6 @@ class Seq:
 
 
 class Scheduler:
-    vocab = VOCAB
-
     def __init__(self, conn, cfg):
         from q27lib import Engine, EngineError, KvFull
 
@@ -160,14 +147,9 @@ class Scheduler:
         self.engine = Engine(cfg["model"], max_tokens=cfg["max_tokens"], prefill_chunk=cfg["prefill_chunk"],
                              kv_dtype=cfg["kv_dtype"], draft=cfg.get("draft"))
         self.spec = cfg.get("draft") is not None and self.engine.has_draft
-        # Draft tokens are reported for chains (the block's rows but the first; DSpine's single steps: 7 or 15 by the
-        # adaptive width, batched steps 7) and best-first trees (Q27_SPEC_TREE: their nodes; with the lookup extension,
-        # Q27_SPEC_EXTEND, its rows too). Several paths verify a
-        # trie: not reported.
-        self.draft_block = 7 if int(os.environ.get("Q27_SPEC_PATHS") or 1) <= 1 else 0
-        self.vocab = VOCABS.get(cfg.get("model_type"), VOCAB)
-        if cfg.get("model_type") == "nemochonk":  # (the MTP block's depth)
-            self.draft_block = self.engine.spec_block - 1
+        # What depends on the model comes from the engine (EngineInfo in engine/src/common/capi.h has the meanings).
+        # Draft tokens are reported as a step's verified rows but the first, where that is what was drafted.
+        self.info = self.engine.info()
         self.engine_seqs = max(1, min(cfg["max_seqs"], self.engine.park_slots + 1))
         self.max_seqs = self.engine_seqs  # the target number of running requests (<= engine_seqs)
         self.admit_kv, self.kv_reserve, self.min_tps = True, 4096, 0.0
@@ -176,8 +158,6 @@ class Scheduler:
         self.blocked = None      # why the first waiting request waits ("kv", "speed") or None
         self.held_until = (None, 0.0)  # (request, time): skip checking it again until then
         self.batch = cfg.get("batch_decode", True) and self.engine.max_lanes > 1
-        self.chunk, self.passes = cfg["prefill_chunk"], cfg.get("model_type") == "nemochonk"
-        self.image_tokens = int(os.environ.get("IMAGE_TOKENS") or 16384)  # (the engine's image table: rows)
         self.share = cfg["decode_share"]
         self.quantum = cfg["quantum_ms"] / 1000.0
         self.eos = set(cfg["eos"])
@@ -232,8 +212,8 @@ class Scheduler:
             s = Seq(rid, req, time.time())
             array.array("i", s.prompt)  # (integers that fit int32)
             # (an image's positions hold ids above the vocabulary: image_tokens.image_token_ids)
-            if s.prompt and (min(s.prompt) < 0 or (max(s.prompt) >= self.vocab and not s.images)):
-                raise ValueError(f"a prompt token id is out of the vocabulary (0..{self.vocab - 1})")
+            if s.prompt and (min(s.prompt) < 0 or (max(s.prompt) >= self.info["vocab"] and not s.images)):
+                raise ValueError(f"a prompt token id is out of the vocabulary (0..{self.info['vocab'] - 1})")
         except (TypeError, ValueError, KeyError, OverflowError) as e:
             self.send("error", rid, f"bad request: {e}", 400)
             return
@@ -336,9 +316,8 @@ class Scheduler:
         while self.returns:
             self.engine.kv_unlend(self.returns.popleft())
 
-    @staticmethod
-    def decode(s, key, sessions=0, g=0):
-        """The pixels of image `key` (imageproc.rgb) or the frames of video ("video", k) from its pair g on
+    def decode(self, s, key, sessions=0, g=0):
+        """The pixels of image `key` (imageproc) or the frames of video ("video", k) from its pair g on
         (videoproc.frames; only the samples from the closed key frame before them are decoded)."""
         spans, srcs, videos = s.images
         if isinstance(key, tuple):
@@ -349,7 +328,9 @@ class Scheduler:
         import imageproc
 
         _, raw, size, _, *resample = srcs[key]  # (Muse Glimmer: its filter, imageproc.GlimmerImageProcessor)
-        return imageproc.rgb_as_is(raw) if resample == ["engine"] else imageproc.rgb(raw, size, *resample)
+        if self.info["image_input"] == "image":
+            return imageproc.rgb_as_is(raw)
+        return imageproc.rgb(raw, size, *resample)
 
     def drop_decoding(self, s):
         for f in s.decoding.values():
@@ -434,7 +415,8 @@ class Scheduler:
         if not below:
             return float("inf")
         m = max(below)
-        return self.rate(m) * step_ms(m) / step_ms(n)
+        cost = self.info["lane_cost"]
+        return self.rate(m) * (1 + cost * m) / (1 + cost * n)
 
     def rate(self, n):
         tokens, seconds = self.rates[n]
@@ -683,6 +665,7 @@ class Scheduler:
         near one prefill call, so a request may hold any number of images; an image the prompt passes again (a
         cache miss: a new prefix_begin) is encoded again."""
         spans, srcs, _ = s.images
+        table = self.info["image_tokens"]
         size = [gh * gw for _, gh, gw in spans]
         need = [i for i, (start, _, _) in enumerate(spans) if start < hi and start + size[i] > lo]
         for k in list(s.mm_frames):  # (the frames of a video the prompt has passed)
@@ -691,9 +674,9 @@ class Scheduler:
         new = [i for i in need if i not in s.mm_rows]
         if not new:
             return
-        if sum(size[i] for i in need) > self.image_tokens:
+        if sum(size[i] for i in need) > table:
             raise ImageError(f"the images near positions {lo}..{hi} take {sum(size[i] for i in need)} tokens, "
-                             f"more than IMAGE_TOKENS ({self.image_tokens}; the server's setting)")
+                             f"more than IMAGE_TOKENS ({table}; the server's setting)")
 
         def units(idx):
             """Images to encode together: an image alone, a video's consecutive pairs."""
@@ -715,7 +698,7 @@ class Scheduler:
                     if row + n <= a:
                         break
                     row = max(row, b)
-                if row + n > self.image_tokens:
+                if row + n > table:
                     return None
                 used = sorted(used + [(row, row + n)])
                 out.append((u, row))
@@ -732,7 +715,7 @@ class Scheduler:
             src = srcs[u[0]]
             if src[0] == "image":
                 px = self.pixels(s, u[0])
-                if src[-1] == "engine":  # (NemoChonk: with its size, the engine resizes it)
+                if self.info["image_input"] == "image":  # (as it is, with its size: the engine resizes it)
                     self.engine.mm_encode_image(u[0], *px, src[3])
                 else:
                     self.engine.mm_encode_rgb(u[0], px, src[3])
@@ -755,9 +738,8 @@ class Scheduler:
         rest = s.eng_ids[s.fed:]
         # (the turn's time includes the vision tower: the engine runs the chunks asynchronously, and the encode waits
         # for the previous chunk, so the two cannot be told apart without another synchronization)
-        chunk = self.chunk
-        if self.passes and (s.images or any(o is not s for o in self.alive)):
-            chunk = min(chunk, PASS_TURN)  # (a long pass holds the others up for two seconds; the image table)
+        shared = s.images or any(o is not s for o in self.alive)
+        chunk = self.info["prefill_shared" if shared else "prefill_chunk"]
         if s.images:  # (Engine.prefill runs whole chunks up to the budget: under two chunks)
             self.mm_ready(s, s.fed, s.fed + (len(rest) if len(rest) <= chunk else min(len(rest), 2 * chunk)))
         if len(rest) > chunk:
@@ -800,7 +782,7 @@ class Scheduler:
             # it, rather than wait for "done", which follows the cancel only after the engine's next step.
             self.send("prefilled", s.rid, {"ttft": s.first_token - s.arrival, "prefill_s": s.prefill_s,
                                            "computed_tokens": s.computed, "drafted": s.drafted,
-                                           "draft_accepted": s.draft_accepted, "draft_block": self.draft_block if self.spec else 0})
+                                           "draft_accepted": s.draft_accepted})
         self.m["q27:prefill_tokens_total"] += fed - fed0
         if any(o.phase == DECODE for o in self.alive if o is not s):
             self.credit += self.share * dt
@@ -860,8 +842,7 @@ class Scheduler:
             new = self.engine.spec_step_lanes(lanes)
             self.m["q27:spec_verify_calls_total"] += len(seqs)
             self.m["q27:batched_steps_total"] += 1
-            blocks = ([max(1, self.engine.last_lane_block(z) or 8) - 1 for z in range(len(seqs))]
-                      if self.spec else None)
+            blocks = [max(1, self.engine.last_lane_block(z)) - 1 for z in range(len(seqs))] if self.spec else None
             lps = [self.engine.logprobs(z) if s.logprobs >= 0 else None for z, s in enumerate(seqs)]
             for z, (s, toks) in enumerate(zip(seqs, new)):
                 s.steps += 1
@@ -879,10 +860,10 @@ class Scheduler:
         if has_prefill:
             self.credit -= dt
 
-    def count_draft(self, s, toks, drafted=7):
+    def count_draft(self, s, toks, drafted):
         """A verify step's tokens are the accepted drafts and the bonus token. The server gets the counts so far too
         (the timings of a request a stop string ends before the engine reports it)."""
-        if not self.draft_block:
+        if not self.info["counts_drafts"]:
             return
         s.drafted += drafted
         s.draft_accepted += len(toks) - 1

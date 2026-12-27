@@ -118,7 +118,10 @@ library that misses a required function does not link, and `engine/tests_cpu/tes
 of `engine/python/q27lib.py` against it. A return code tells what a failure means: the request is at fault (that request
 fails), the KV pool is full (another sequence gives way), the client's video cannot be used (HTTP 400), host memory is
 short (that request fails), or the engine is unusable, as after any CUDA error (the engine process ends and the server
-starts a new one).
+starts a new one). What differs between the models, `q27_info` answers: the vocabulary, the length of a prefill pass
+as the engine runs it (whole, and shared with other requests), the rows of the image table, how the vision tower takes an
+image, whether a step's rows count its drafts, and how a step's time grows with its lanes. The scheduler
+(`frontend/worker.py`) asks and has no branch by model.
 
 ## 4. Weights
 

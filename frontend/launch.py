@@ -48,7 +48,7 @@ ENV_NAMES = {"weights": "WEIGHTS", "kv_dtype": "KV_DTYPE", "spec": "SPEC", "visi
              "max_tokens": "MAX_TOKENS", "vram_budget_gib": "VRAM_BUDGET_GIB", "act_a4x2": "Q27_ACT_A4X2"}
 
 
-PASS_TURN = 4096  # (worker.py)
+PASS_TURN = 4096  # (the longest prompt pass that shares the GPU with other requests: q27_info's prefill_shared of NemoChonk)
 IMAGE_TOKENS = 16384  # (the engine's image table without IMAGE_TOKENS, unless the images need more: set_engine_env)
 
 

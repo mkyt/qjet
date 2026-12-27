@@ -56,6 +56,10 @@ QJET_REQUIRED(void, q27_destroy, (void* m))
 // Re-reads the experiment switches of the environment (drops captured graphs).
 QJET_REQUIRED(int, q27_configure, (void* m))
 
+// What a caller has to know of the model, "<key>\t<value>" lines, into buf [cap] as q27_memory_report (fixed once the
+// engine is created; common/capi.h EngineInfo has the keys).
+QJET_REQUIRED(int, q27_info, (void* m, char* buf, int cap))
+
 // ---------------------------------------------------------------- the running sequence
 
 // Drops the running sequence (its pages go back).

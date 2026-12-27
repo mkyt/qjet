@@ -58,3 +58,10 @@ def test_errors_by_code(monkeypatch, code, error):
     assert type(e.value).__name__ == error
     # What ends the engine process is what is neither the request's fault nor a full pool (worker.Scheduler._guarded).
     assert isinstance(e.value, (q27lib.EngineError, q27lib.KvFull)) == (code != -4)
+
+
+def test_info_is_parsed_by_key(monkeypatch):
+    text = "vocab\t248320\nimage_input\trgb\ncounts_drafts\t0\nlane_cost\t0.122500\n"
+    monkeypatch.setattr(q27lib.Engine, "_text", lambda self, fn: text)
+    info = q27lib.Engine.info(object.__new__(q27lib.Engine))
+    assert info == {"vocab": 248320, "image_input": "rgb", "counts_drafts": False, "lane_cost": 0.1225}

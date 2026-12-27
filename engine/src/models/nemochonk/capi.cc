@@ -224,15 +224,22 @@ int q27_cache_grow(void* m, int n, int* added) {
 int q27_cache_stats(void* m, int64_t* out) {
   return guard([&] { G(m)->cache_stats(out); });
 }
+int q27_info(void* m, char* buf, int cap) {
+  const NemoChonkModel& x = *G(m);
+  EngineInfo i;
+  i.vocab = NemoChonkModel::M::kVocab, i.prefill_chunk = x.prefill_chunk();
+  // (a pass of 16,384 tokens holds the others up for two seconds)
+  i.prefill_shared = 4096;
+  i.image_tokens = x.has_vision() ? x.image_tokens() : 0;
+  i.image_input = "image";
+  i.lane_cost = 0.34;  // 649 / 824 tok/s in all with 4 / 8 lanes
+  return text_out(info_text(i), buf, cap);
+}
+
 int q27_memory_report(void* m, char* buf, int cap) {
   std::string r;
   if (const int rc = guard([&] { r = G(m)->memory_report(); }); rc != 0) return rc;
-  if (cap > 0) {
-    const size_t n = std::min(r.size(), size_t(cap - 1));
-    memcpy(buf, r.data(), n);
-    buf[n] = 0;
-  }
-  return int(r.size());
+  return text_out(r, buf, cap);
 }
 int q27_device_memory(void* m, int64_t* out) {
   return guard([&] { G(m)->device_memory(out); });

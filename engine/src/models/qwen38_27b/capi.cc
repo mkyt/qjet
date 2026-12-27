@@ -283,17 +283,23 @@ int q27_cache_grow(void* m, int n, int* added) {
   return guard([&] { *added = static_cast<Model*>(m)->grow_state_cache(n); });
 }
 
+int q27_info(void* m, char* buf, int cap) {
+  const Model& x = *static_cast<Model*>(m);
+  EngineInfo i;
+  i.vocab = dims::kVocab, i.prefill_chunk = x.prefill_chunk();
+  i.prefill_shared = x.prefill_chunk();
+  i.image_tokens = x.has_vision() ? x.image_tokens() : 0;
+  i.counts_drafts = x.spec_paths() == 1;  // (Q27_SPEC_PATHS: a trie of several drafts)
+  i.lane_cost = 1.36 / 11.1;  // 12.40 / 13.76 / 16.39 / 21.99 ms for 1 / 2 / 4 / 8 lanes (P7-11)
+  return text_out(info_text(i), buf, cap);
+}
+
 // Memory (stats UI): the pool report (Model::memory_report) copied into buf[0..cap) with a terminating 0;
 // returns its length (call again with a larger buffer when it is >= cap), or -1 on an error.
 int q27_memory_report(void* m, char* buf, int cap) {
   std::string r;
   if (const int rc = guard([&] { r = static_cast<Model*>(m)->memory_report(); }); rc != 0) return rc;
-  if (cap > 0) {
-    const size_t n = std::min(r.size(), size_t(cap - 1));
-    memcpy(buf, r.data(), n);
-    buf[n] = 0;
-  }
-  return int(r.size());
+  return text_out(r, buf, cap);
 }
 
 // out[4]: device bytes free now, total, free when the engine started, VRAM budget of the pools.

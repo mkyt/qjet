@@ -31,6 +31,7 @@ class Conn:
 def scheduler(engine, seqs=8, **cfg):
     s = object.__new__(worker.Scheduler)
     s.engine, s.conn, s.engine_seqs, s.max_seqs = engine, Conn(), seqs, seqs
+    s.info = {"vocab": 248320, "lane_cost": 0.25, "prefill_chunk": 16384, "prefill_shared": 4096}
     s.admit_kv, s.kv_reserve, s.min_tps = True, 4096, 0.0
     s.rates, s.blocked, s.held_until = {}, None, (None, 0.0)
     s.alive, s.waiting, s.m = [], collections.deque(), collections.Counter()
@@ -119,7 +120,7 @@ def test_speed_floor():
     new = seq(9, 64)
     assert sch.admit(new)              # nothing measured yet
     sch.rates = {3: [120.0, 1.0]}
-    pred = 120.0 * worker.step_ms(3) / worker.step_ms(4)
+    pred = 120.0 * (1 + 0.25 * 3) / (1 + 0.25 * 4)
     assert abs(sch.predicted_rate(4) - pred) < 1e-9 and pred > 100
     assert sch.admit(new)
     sch.rates[4] = [95.0, 1.0]         # measured beats the scaled estimate
@@ -236,7 +237,7 @@ def test_malformed_request_fails_alone():
     sch = scheduler(FakeEngine(free=10_000))
     base = {"max_new": 8, "temperature": 1.0, "top_k": 20, "top_p": 0.95}
     for rid, req in enumerate([dict(base, ids=[1, 2], seed=[1]), dict(base, ids=[1, -5]),
-                               dict(base, ids=[1, worker.VOCAB]), dict(base, ids=[1, 2.5]), dict(base, ids=[2**40])]):
+                               dict(base, ids=[1, sch.info["vocab"]]), dict(base, ids=[1, 2.5]), dict(base, ids=[2**40])]):
         sch.submit(rid, req)
         assert sch.conn.sent[-1][:2] == ("error", rid) and sch.conn.sent[-1][-1] == 400
     assert not sch.waiting
@@ -323,3 +324,20 @@ def test_idle_cache_growth_stops_when_no_slot_was_added():
     for _ in range(5):
         sch.poll(True)
     assert sch.cache_full and eng.calls == 3
+
+
+def test_prefill_chunk_is_the_engines_and_shorter_beside_other_requests():
+    class PrefillEngine(FakeEngine):
+        def prefill(self, ids, budget, spec):
+            self.budget = budget
+            return budget
+
+    sch = scheduler(PrefillEngine(free=100))
+    sch.load, sch.spec, sch.share, sch.credit = lambda s: None, False, 0.5, 0.0
+    a, b = seq(1, 40_000), seq(2, 40_000)
+    sch.alive = [a]
+    sch.prefill_turn(a)
+    assert sch.engine.budget == 16384
+    sch.alive = [a, b]
+    sch.prefill_turn(a)
+    assert sch.engine.budget == 4096 and a.fed == 16384 + 4096
