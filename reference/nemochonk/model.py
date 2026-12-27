@@ -47,6 +47,20 @@ def fp8_blocks(x, block):
     return (q * s).reshape(x.shape)
 
 
+def nvfp4_blocks(x):
+    """x as the engine's NVFP4 KV rows (engine/src/models/nemochonk/ops_dev.cuh): a power-of-two scale per 128 values,
+    under it E2M1 values with an E4M3 scale per 16."""
+    g = x.reshape(-1, 128)
+    s = pow2_scale(g.abs().amax(-1, keepdim=True))
+    b = (g / torch.where(s == 0, torch.ones_like(s), s)).reshape(-1, 8, 16)
+    amax = b.abs().amax(-1, keepdim=True) / 6
+    e = torch.floor(torch.log2(amax.clamp(min=2.0**-6)))
+    scale = torch.round(amax / 2.0**(e - 3)) * 2.0**(e - 3)
+    c = torch.where(scale > 0, b / scale.where(scale > 0, 1), 0).clamp(-6, 6)
+    ce = torch.floor(torch.log2(c.abs().clamp(min=1)))
+    return (torch.round(c / 2.0**(ce - 1)) * 2.0**(ce - 1) * scale * s[..., None]).reshape(x.shape)
+
+
 @dataclass
 class SeqState:
     pos: int = 0
@@ -61,7 +75,7 @@ class NemoChonkReference:
         self.ck, self.cfg = weights, weights.config
         self.device = torch.device(device)
         self.act_quant = act_quant
-        self.kv_dtype = kv_dtype  # "fp8" (the release's rows) | "f16" (llama.cpp's default) | "bf16" | "fp32"
+        self.kv_dtype = kv_dtype  # "fp8" (the release's rows) | "nvfp4" | "fp8k_nvfp4v" | "f16" (llama.cpp's default) | "bf16" | "fp32"
         self.idx_fp8 = idx_fp8    # the indexer's queries and keys in FP8 (the release); False: as computed (llama.cpp)
         self.block = 512          # queries per attention block
 
@@ -75,8 +89,10 @@ class NemoChonkReference:
     def mm(self, name, x):
         return self.act(name, x) @ self.w(name).T
 
-    def store(self, x):
-        if self.kv_dtype == "fp8":
+    def store(self, x, key):
+        if self.kv_dtype == "nvfp4" or (self.kv_dtype == "fp8k_nvfp4v" and not key):
+            return nvfp4_blocks(x)
+        if self.kv_dtype in ("fp8", "fp8k_nvfp4v"):
             return fp8_blocks(x, 128)
         return x.to({"f16": torch.float16, "bf16": torch.bfloat16}.get(self.kv_dtype, torch.float32)).float()
 
@@ -121,7 +137,7 @@ class NemoChonkReference:
         c, p, T = self.cfg, f"blk.{i}.", x.shape[0]
         H, D = c.n_heads, c.head_dim
         q = self.mm(p + "attn_q.weight", x).reshape(T, H, D)
-        k, v = self.store(self.mm(p + "attn_k.weight", x)), self.store(self.mm(p + "attn_v.weight", x))
+        k, v = self.store(self.mm(p + "attn_k.weight", x), True), self.store(self.mm(p + "attn_v.weight", x), False)
         ik = layer_norm(self.mm(p + "indexer.attn_k.weight", x), self.w(p + "indexer.k_norm.weight"),
                         self.w(p + "indexer.k_norm.bias"), c.idx_eps)
         iq = layer_norm(x, self.w(p + "indexer.q_norm.weight"), self.w(p + "indexer.q_norm.bias"), c.idx_eps)

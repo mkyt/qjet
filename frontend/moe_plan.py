@@ -141,7 +141,7 @@ def plan(model, settings, free, ram=(None, None), path=None, env=None):
     seqs, ctx = settings["max_seqs"], settings["max_tokens"]
     cache = float(env.get("STATE_HOST_CACHE") or 0)
     pool = max(ctx, int(env.get("KV_POOL_TOKENS") or 0) or ctx + (split["pool_more_tokens"] if seqs > 1 or cache > 0 else 0))
-    kv, states = pool * split["kv_bytes_per_token"] / GIB, seqs * split["state_gib"]
+    kv, states = pool * model["kv_bytes_per_token"][settings.get("kv_dtype") or model["kv_dtypes"][0]] / GIB, seqs * split["state_gib"]
     widest = c["experts_gib"] / split["layers"] / split["experts"]  # (about: a layer's experts differ in a GGUF)
     spare = split["spare_experts"] * widest if cpu else 0
     staging = 32 * widest + 1 / 16

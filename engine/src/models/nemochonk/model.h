@@ -2,7 +2,7 @@
 // memory (each expert in one of them; the products read either in place, so where an expert lies changes no output),
 // several sequences (one running, the others parked), the prefix cache, sampling, speculative decoding with the
 // checkpoint's MTP block, batched steps. A sequence's state is the GDP layers' recurrent state and convolution inputs
-// (31.6 MB, whatever its length) in a slot of its own and the attention layers' KV pages (about 5.8 KB a token). The computation is reference/nemochonk/model.py's.
+// (31.6 MB, whatever its length) in a slot of its own and the attention layers' KV pages (FP8: about 5.8 KB a token). The computation is reference/nemochonk/model.py's.
 #pragma once
 
 #include <algorithm>
@@ -34,6 +34,7 @@ class NemoChonkModel {
   struct Options {
     std::string path;           // the release's directory or a GGUF file
     int max_tokens = 32768;     // a sequence's capacity
+    KvType kv = KvType::FP8;    // KV_DTYPE: FP8, NVFP4 or FP8_NVFP4 (ops.h kv_layout)
     int prefill_chunk = 1024;   // tokens a pass over a prompt runs at most (run_chunk)
     int max_seqs = 1;           // sequences held at once (MAX_SEQS): the running one and max_seqs - 1 parked
     double state_cache_gib = 0;      // STATE_HOST_CACHE: pinned slots of the checkpoints' states (0: no prefix cache)
@@ -393,7 +394,9 @@ class NemoChonkModel {
   // Sequence state
   float* slots_ = nullptr;         // [max_seqs][stride_]: ops.h's slots
   int64_t stride_ = 0;
-  uint8_t* kv_ = nullptr;          // [mqa layer][pool page][kPageBytes]; page 0: unmapped table entries
+  uint8_t* kv_ = nullptr;          // [mqa layer][pool page][kvl_.bytes]; page 0: unmapped table entries
+  nc::KvLayout kvl_ = nc::kv_layout(KvType::FP8);
+  uint8_t* kv_of(int layer) const { return kv_ + int64_t(layer) * pool_.pages() * kvl_.bytes; }  // (an MQA layer's)
   int pages_ = 0;                  // logical pages of a sequence
   int *pt_ = nullptr;              // [slots][pages_]
   size_t state_bytes() const { return size_t(stride_) * 4; }

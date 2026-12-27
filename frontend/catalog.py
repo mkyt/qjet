@@ -8,7 +8,7 @@ A model's file:
   model), default_profile (the shipped profile a choice of the model starts from), max_tokens,
   vram_max_tokens (the longest context without host RAM, when lower), max_seqs = [low, high], kv_dtypes, specs,
   drafters (model.drafter values), video (false: images only), [split] (experts split between VRAM and host RAM: moe_plan.py), host_ram (whether host RAM can take KV or weights), quality_mode (engine.act_a4x2),
-  [kv_bytes_per_token] (by engine.kv_dtype: plan.py sizes the KV in host RAM from it), vocabulary and added_tokens
+  [kv_bytes_per_token] (by engine.kv_dtype: plan.py sizes the KV in host RAM from it, moe_plan.py the KV), vocabulary and added_tokens
   (digests of the tokenizer: qwen27b/ggufmeta.py's vocabulary_digest), [templates] ({digest: name} of the chat
   templates known), [files] (GB another choice downloads: dspine, dflash2, mtp, mmproj) and [[checkpoints]]: weights
   (the WEIGHTS value), label, repo, format (nvfp4, gguf), size_gb, vram_gib (GiB of VRAM the weights take: plan.py

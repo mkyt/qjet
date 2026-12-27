@@ -222,8 +222,8 @@ int NemoChonkModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, i
         throw KvFull("nemochonk: the KV pool is out of pages");
       }
       for (int l = 0; l < mqas_; l++) {
-        uint8_t* base = kv_ + int64_t(l) * pool_.pages() * nc::kPageBytes;
-        Q27_CUDA(cudaMemcpyAsync(base + int64_t(dst) * nc::kPageBytes, base + int64_t(src) * nc::kPageBytes, nc::kPageBytes,
+        uint8_t* base = kv_of(l);
+        Q27_CUDA(cudaMemcpyAsync(base + int64_t(dst) * kvl_.bytes, base + int64_t(src) * kvl_.bytes, size_t(kvl_.bytes),
                                  cudaMemcpyDeviceToDevice, s_));
       }
       pool_.unref(src);
@@ -294,7 +294,7 @@ std::string NemoChonkModel::memory_report() const {
   o << "pool\tstate cache\t1\t" << slots << "\n";
   if (slots) o << "item\tstate cache\tprefix cache states (STATE_HOST_CACHE)\t" << slots << "\n";
   o << "slots\t" << slot_mem_.size() << "\t" << state_bytes() << "\n";
-  o << "kvpage\t" << size_t(mqas_) * nc::kPageBytes << "\n";
+  o << "kvpage\t" << size_t(mqas_) * size_t(kvl_.bytes) << "\n";
   return o.str();
 }
 

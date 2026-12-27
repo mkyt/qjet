@@ -179,8 +179,8 @@ __global__ void __launch_bounds__(256) idx_score_kernel(const uint32_t* codes, c
   if (sq.lm) T = tk0 + sq.lm->pair_n[blockIdx.y];
   const int p0 = sq.pos(t0 + tk0) - tk0, last = p0 + T - 1;  // row 0's position, had it been the sequence's; the last
   if (c0 > last || last < M::kIdxTopK) return;      // (every token of the round sees at most kIdxTopK cells)
-  const uint8_t* page = pool + int64_t(sq.table(t0 + tk0)[c0 / kP]) * kPageBytes;
-  const uint8_t* k = page + kIAt + (c0 % kP + r0) * M::kIdxDim + t4 * 4;
+  const uint8_t* page = pool + int64_t(sq.table(t0 + tk0)[c0 / kP]) * sq.kv.bytes;
+  const uint8_t* k = page + sq.kv.idx + (c0 % kP + r0) * M::kIdxDim + t4 * 4;
   float acc[G][4];
 #pragma unroll
   for (int g = 0; g < G; g++)
@@ -200,7 +200,8 @@ __global__ void __launch_bounds__(256) idx_score_kernel(const uint32_t* codes, c
       mma_e4m3_16832(acc[g], a, b);
     }
   }
-  const float s0 = e8m0_value(page[kIeAt + c0 % kP + r0]), s1 = e8m0_value(page[kIeAt + c0 % kP + r0 + 8]);
+  const uint8_t* se = page + sq.kv.idx_e + c0 % kP + r0;
+  const float s0 = e8m0_value(se[0]), s1 = e8m0_value(se[8]);
 #pragma unroll
   for (int g = 0; g < G; g++) {
     const int tk = tk0 + 2 * g + t4 / 2, h = t4 % 2 * 2;  // the lane's columns: heads h, h + 1 of token tk
@@ -300,14 +301,31 @@ __global__ void __launch_bounds__(kSelThreads) idx_select_kernel(const uint32_t*
 // largest score m, l = sum exp(score - m), and the values' sum [256].
 constexpr int kAttnTile = 32, kAttnTiles = 2, kAttnSplits = M::kIdxTopK / (kAttnTile * kAttnTiles);  // 32
 constexpr int kPartRow = M::kHeadDim + 2;
+// Four values' codes of a K or V row, and the scales of its NVFP4 blocks.
+template <bool F4>
+struct KvCodes {
+  using Word = uint32_t;
+  static __device__ __forceinline__ float4 floats(Word x) { return e4m3x4_to_float4(x); }
+};
+template <>
+struct KvCodes<true> {
+  using Word = uint16_t;
+  static __device__ __forceinline__ float4 floats(Word x) { return e2m1x4_to_float4(x); }
+};
+template <KvType KV>
 __global__ void __launch_bounds__(256) attn_kernel(const float* q, int ld, int t0, const int32_t* sel,
                                                    const int32_t* nsel, Seq sq, const uint8_t* pool, float* part) {
   pdl_trigger();
   pdl_wait();
   constexpr int D = M::kHeadDim, H = M::kHeads, C = kAttnTile;
   __shared__ __align__(16) float sq_[H][D];
-  __shared__ uint32_t sk[D / 4][C];            // K codes, transposed: a lane reads its cell's column
-  __shared__ __align__(8) uint32_t sv[C][D / 4];
+  constexpr KvLayout L = kv_layout(KV);
+  constexpr bool K4 = kv_fp4(KV, true), V4 = kv_fp4(KV, false);
+  using KC = KvCodes<K4>;
+  using VC = KvCodes<V4>;
+  __shared__ __align__(4) typename KC::Word sk[D / 4][C];  // K codes, transposed: a lane reads its cell's column
+  __shared__ __align__(8) typename VC::Word sv[C][D / 4];
+  __shared__ float sk4[K4 ? kFp4Scales : 1][C], sv4[V4 ? kFp4Scales : 1][C];  // the NVFP4 blocks' scales
   __shared__ float se[4][C];                   // the scales of K's halves and V's
   __shared__ float sp[H][C];
   const int t = t0 + blockIdx.x, split = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
@@ -324,16 +342,38 @@ __global__ void __launch_bounds__(256) attn_kernel(const float* q, int ld, int t
       __syncthreads();
       if (lane < cells) {  // warp w stages 32 bytes of K and V of each cell
         const int p = sel[int64_t(t) * M::kIdxTopK + b + lane], c = p % kP;
-        const uint8_t* page = pool + int64_t(sq.table(t)[p / kP]) * kPageBytes;
+        const uint8_t* page = pool + int64_t(sq.table(t)[p / kP]) * L.bytes;
+        const int w0 = warp * 8;
+        if constexpr (K4) {
+          const uint4 kx = *reinterpret_cast<const uint4*>(page + c * (D / 2) + warp * 16);
+          const uint32_t u[4] = {kx.x, kx.y, kx.z, kx.w};
 #pragma unroll
-        for (int h = 0; h < 2; h++) {
-          const uint4 kx = reinterpret_cast<const uint4*>(page + c * D + warp * 32)[h];
-          const uint4 vx = reinterpret_cast<const uint4*>(page + kVAt + c * D + warp * 32)[h];
-          const int w0 = warp * 8 + h * 4;
-          sk[w0][lane] = kx.x, sk[w0 + 1][lane] = kx.y, sk[w0 + 2][lane] = kx.z, sk[w0 + 3][lane] = kx.w;
-          sv[lane][w0] = vx.x, sv[lane][w0 + 1] = vx.y, sv[lane][w0 + 2] = vx.z, sv[lane][w0 + 3] = vx.w;
+          for (int i = 0; i < 4; i++) sk[w0 + 2 * i][lane] = uint16_t(u[i]), sk[w0 + 2 * i + 1][lane] = uint16_t(u[i] >> 16);
+          const uint16_t s = *reinterpret_cast<const uint16_t*>(page + L.k4 + c * kFp4Scales + warp * 2);
+          sk4[2 * warp][lane] = e4m3_to_float(uint8_t(s)), sk4[2 * warp + 1][lane] = e4m3_to_float(uint8_t(s >> 8));
+        } else {
+#pragma unroll
+          for (int h = 0; h < 2; h++) {
+            const uint4 kx = reinterpret_cast<const uint4*>(page + c * D + warp * 32)[h];
+            const int w = w0 + h * 4;
+            sk[w][lane] = kx.x, sk[w + 1][lane] = kx.y, sk[w + 2][lane] = kx.z, sk[w + 3][lane] = kx.w;
+          }
         }
-        if (warp < 4) se[warp][lane] = e8m0_value(page[(warp < 2 ? kKeAt : kVeAt) + 2 * c + warp % 2]);
+        if constexpr (V4) {
+          const uint4 vx = *reinterpret_cast<const uint4*>(page + L.v + c * (D / 2) + warp * 16);
+          reinterpret_cast<uint2*>(&sv[lane][w0])[0] = make_uint2(vx.x, vx.y);
+          reinterpret_cast<uint2*>(&sv[lane][w0])[1] = make_uint2(vx.z, vx.w);
+          const uint16_t s = *reinterpret_cast<const uint16_t*>(page + L.v4 + c * kFp4Scales + warp * 2);
+          sv4[2 * warp][lane] = e4m3_to_float(uint8_t(s)), sv4[2 * warp + 1][lane] = e4m3_to_float(uint8_t(s >> 8));
+        } else {
+#pragma unroll
+          for (int h = 0; h < 2; h++) {
+            const uint4 vx = reinterpret_cast<const uint4*>(page + L.v + c * D + warp * 32)[h];
+            const int w = w0 + h * 4;
+            sv[lane][w] = vx.x, sv[lane][w + 1] = vx.y, sv[lane][w + 2] = vx.z, sv[lane][w + 3] = vx.w;
+          }
+        }
+        if (warp < 4) se[warp][lane] = e8m0_value(page[(warp < 2 ? L.ke : L.ve) + 2 * c + warp % 2]);
       }
       __syncthreads();
       float sc[2] = {0.f, 0.f};
@@ -344,7 +384,11 @@ __global__ void __launch_bounds__(256) attn_kernel(const float* q, int ld, int t
 #pragma unroll 8
         for (int i = 0; i < D / 8; i++) {
           const int w = half * (D / 8) + i;
-          const float4 k = e4m3x4_to_float4(sk[w][lane]);
+          float4 k = KC::floats(sk[w][lane]);
+          if constexpr (K4) {
+            const float s = sk4[w / 4][lane];
+            k.x *= s, k.y *= s, k.z *= s, k.w *= s;
+          }
 #pragma unroll
           for (int h = 0; h < 2; h++) {
             const float4 x = *reinterpret_cast<const float4*>(&sq_[2 * warp + h][4 * w]);
@@ -368,9 +412,16 @@ __global__ void __launch_bounds__(256) attn_kernel(const float* q, int ld, int t
       __syncwarp();
       const int half = lane / 16;  // (the lane's 8 dimensions: 8 lane ..)
       for (int c = 0; c < cells; c++) {
-        const uint2 vw = *reinterpret_cast<const uint2*>(&sv[c][2 * lane]);
-        const float4 a = e4m3x4_to_float4(vw.x), b4 = e4m3x4_to_float4(vw.y);
-        const float ve = se[2 + half][c];
+        float4 a, b4;
+        float ve = se[2 + half][c];
+        if constexpr (V4) {
+          const uint32_t vw = *reinterpret_cast<const uint32_t*>(&sv[c][2 * lane]);
+          a = VC::floats(uint16_t(vw)), b4 = VC::floats(uint16_t(vw >> 16));
+          ve *= sv4[lane / 2][c];
+        } else {
+          const uint2 vw = *reinterpret_cast<const uint2*>(&sv[c][2 * lane]);
+          a = VC::floats(vw.x), b4 = VC::floats(vw.y);
+        }
 #pragma unroll
         for (int h = 0; h < 2; h++) {
           const float pw = sp[2 * warp + h][c] * ve;
@@ -707,7 +758,9 @@ void attention(const float* q, int ld, int T, const int32_t* sel, const int32_t*
   float* part = static_cast<float*>(ws);
   for (int t0 = 0; t0 < T; t0 += kSelRows) {
     const int n = std::min(kSelRows, T - t0);
-    launch_pdl(attn_kernel, dim3(n, kAttnSplits), dim3(256), 0, s, q, ld, t0, sel, nsel, sq, pool, part);
+    const auto k = sq.kv.type == KvType::NVFP4 ? attn_kernel<KvType::NVFP4>
+                   : sq.kv.type == KvType::FP8_NVFP4 ? attn_kernel<KvType::FP8_NVFP4> : attn_kernel<KvType::FP8>;
+    launch_pdl(k, dim3(n, kAttnSplits), dim3(256), 0, s, q, ld, t0, sel, nsel, sq, pool, part);
     Q27_CUDA(cudaGetLastError());
     launch_pdl(attn_combine_kernel, per_item(int64_t(n) * M::kHeads * (M::kHeadDim / 32), 128), dim3(128), 0, s, part,
                t0, n, out);

@@ -6,7 +6,7 @@ base_repos = ["mistralai/NemoChonk-Nano-95B-A7B-Preview"]
 default_profile = "nemochonk-nano"
 max_tokens = 1048576
 max_seqs = [1, 8]
-kv_dtypes = ["fp8"]
+kv_dtypes = ["fp8", "fp8k_nvfp4v", "nvfp4"]
 specs = ["mtp", "none"]
 host_ram = false
 quality_mode = false
@@ -15,6 +15,11 @@ video = false                          # images only
 # qwen27b/ggufmeta.py's vocabulary_digest and template_digest (the server renders with its own template).
 vocabulary = "03dca7699e18e2dd"
 added_tokens = "9402d1539422cdfe"
+
+[kv_bytes_per_token]                   # by engine.kv_dtype: the KV pages of the 9 attention layers, FP8 indexer keys in each
+fp8 = 5805
+fp8k_nvfp4v = 4797
+nvfp4 = 3789
 
 [templates]                            # chat templates by digest
 efbd88e232fd71fa = "unsloth's GGUF"
@@ -27,7 +32,6 @@ layers = 29                            # layers with experts, the MTP block's in
 experts = 512                          # of a layer
 mtp_experts_gib = 1.51                 # the MTP block's (a GGUF repository has them in a file of their own)
 spare_experts = 48                     # free slots with the CPU computing experts
-kv_bytes_per_token = 5805              # FP8, all layers
 pool_more_tokens = 32768               # of the KV pool, with several requests or a prefix cache
 state_gib = 0.0313                     # a request's recurrent states
 other_gib = 0.42                       # decode steps' buffers and tables

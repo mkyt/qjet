@@ -739,6 +739,12 @@ Householder updates a token), 8 with sparse multi-query attention (an indexer pi
 mixture of 512 experts of which a token uses 10. Three residual streams are read as learned sums and written with a
 scale; an MTP block after the last one drafts 3 tokens.
 
+**KV cache.** Pages of 64 tokens, 9 attention layers (the MTP block's included), one K and one V row of 256 values and an
+FP8 indexer key of 128 per token and layer. `fp8` is the release's format: E4M3 with a power-of-two scale per 128 values,
+5,805 bytes a token. `nvfp4` keeps that scale and stores the values under it as E2M1 with an E4M3 scale per 16 (3,789
+bytes); `fp8k_nvfp4v` does so for V only (4,797). The attention kernel reads the codes as they are, one instance of it per
+type; the indexer, and so the choice of positions, works on FP8 keys with all three.
+
 **Experts in two places.** The routed experts (46 GiB in MXFP4) do not fit in VRAM. Each is in VRAM or in pinned host
 memory, never in both, so a PC with 32 GB of RAM for the engine holds them. A prompt
 runs in passes of up to 16,384 tokens: each layer routes all of the pass's tokens, then copies the experts it needs from

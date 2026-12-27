@@ -1,5 +1,5 @@
 """NemoChonk's kernels (libnemochonk) against reference/nemochonk/model.py: the MXFP8 / MXFP4 / BF16 products, the
-residual read, and the sparse attention layer with its FP8 cache and indexer."""
+residual read, and the sparse attention layer with its cache (each KV type) and indexer."""
 
 import ctypes
 import pathlib
@@ -9,7 +9,7 @@ import pytest
 import torch
 
 import q27lib
-from nemochonk.model import NemoChonkReference, SeqState, fp8_blocks, layer_norm, pow2_scale, rms
+from nemochonk.model import NemoChonkReference, SeqState, fp8_blocks, layer_norm, nvfp4_blocks, rms
 from nemochonk.weights import unpack_mxfp4
 
 dev = "cuda"
@@ -38,7 +38,8 @@ def lib():
     lib.nct_sift_bytes.argtypes, lib.nct_sift_bytes.restype = [I], I64
     lib.nct_sift.argtypes = [P, P, P, P, P, P, P, I, P, P, P, P, P]
     lib.nct_read_norm.argtypes = [P, I, P, P, P]
-    lib.nct_mqa.argtypes = [P, P, P, P, P, P, I, P, P, I, P, P, P, P, P]
+    lib.nct_mqa.argtypes = [P, P, P, P, P, P, I, P, P, I, P, P, P, P, P, I]
+    lib.nct_kv_page_bytes.argtypes = [I]
     lib.nct_mqa_ws_bytes.argtypes, lib.nct_mqa_ws_bytes.restype = [I, I], I64
     lib.nct_gdp.argtypes = [P] * 6 + [I, I] + [P] * 10
     lib.nct_gdn_ws_bytes.argtypes, lib.nct_gdn_ws_bytes.restype = [I], I64
@@ -238,16 +239,22 @@ def test_read_norm(lib):
     torch.testing.assert_close(out, want, rtol=1e-5, atol=1e-6)
 
 
+@pytest.mark.parametrize("kv", ["fp8", "fp8k_nvfp4v", "nvfp4"])
 @pytest.mark.parametrize("chunks", [[300], [64, 1, 1, 200, 7], [2040, 5, 1, 1, 30], [2048, 1500, 1, 3, 100]])
-def test_sparse_attention(lib, chunks):
+def test_sparse_attention(lib, chunks, kv):
     """Positions in chunks against one reference pass: the selected cells, and the attention over them."""
     T = sum(chunks)
     g = torch.Generator().manual_seed(T)
     r = lambda *s: torch.randn(*s, generator=g).to(dev)  # noqa: E731
     qkv, ik, iq, iw = r(T, 4608), r(T, 128), r(T, 512), r(T, 16)
     nw, nb = r(128).abs(), r(128) * 0.1
+    kv = q27lib.Engine.KV_TYPES[kv]
+    page = lib.nct_kv_page_bytes(kv)
+    assert page == 64 * {1: 645, 2: 421, 3: 533}[kv]
+    qkv[5, 4352:4480] = 0  # (rows and blocks of zeros, of small values)
+    qkv[6, 4096:4112], qkv[7, 4352:] = 0, qkv[7, 4352:] * 1e-6
     pt = torch.randperm((T + 63) // 64, generator=g).int().to(dev)
-    pool = torch.zeros(((T + 63) // 64) * 64 * (2 * 256 + 128 + 5), dtype=torch.uint8, device=dev)
+    pool = torch.zeros(((T + 63) // 64) * page, dtype=torch.uint8, device=dev)
     sel = torch.empty(T, 2048, dtype=torch.int32, device=dev)
     nsel = torch.empty(T, dtype=torch.int32, device=dev)
     out = torch.empty(T, 4096, device=dev)
@@ -257,9 +264,10 @@ def test_sparse_attention(lib, chunks):
         ws = torch.empty(lib.nct_mqa_ws_bytes(n, at + n), dtype=torch.uint8, device=dev)
         a = [t[at:at + n].contiguous() for t in (qkv, ik, iq, iw)]
         ok(lib, lib.nct_mqa(*(t.data_ptr() for t in a), nw.data_ptr(), nb.data_ptr(), n, pos.data_ptr(), pt.data_ptr(), at + n,
-                            pool.data_ptr(), sel[at:].data_ptr(), nsel[at:].data_ptr(), ws.data_ptr(), out[at:].data_ptr()))
+                            pool.data_ptr(), sel[at:].data_ptr(), nsel[at:].data_ptr(), ws.data_ptr(), out[at:].data_ptr(), kv))
         at += n
-    k, v = fp8_blocks(qkv[:, 4096:4352], 128), fp8_blocks(qkv[:, 4352:], 128)
+    k = (nvfp4_blocks if kv == 2 else lambda x: fp8_blocks(x, 128))(qkv[:, 4096:4352])
+    v = (fp8_blocks(qkv[:, 4352:], 128) if kv == 1 else nvfp4_blocks(qkv[:, 4352:]))
     ikn = fp8_blocks(layer_norm(ik, nw, nb, 1e-6), 128)
     iqn = fp8_blocks(iq.reshape(T, 4, 128), 128)
     hidden = torch.ones(T, T, dtype=torch.bool, device=dev).triu(1)

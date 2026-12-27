@@ -122,7 +122,7 @@ def split_fit(model, values, vram_total, ram_total, ctx=None):
         return None
     s = {"weights": weights, "max_tokens": ctx or values.get("engine.max_tokens") or model["max_tokens"],
          "max_seqs": values.get("engine.max_seqs") or model["max_seqs"][1], "vision": values.get("model.vision") or "disk", "spec": values.get("model.spec"),
-         "vram_budget_gib": values.get("engine.vram_budget_gib")}
+         "vram_budget_gib": values.get("engine.vram_budget_gib"), "kv_dtype": values.get("engine.kv_dtype")}
     names = {"STATE_HOST_CACHE": "engine.state_host_cache", "PREFILL_CHUNK": "engine.prefill_chunk",
              "KV_POOL_TOKENS": "engine.kv_pool_tokens", "QJET_RAM_RESERVE_GIB": "server.ram_reserve_gib"}
     return moe_plan.plan(model, s, vram_total - CONTEXT_VRAM, (ram_total, None),

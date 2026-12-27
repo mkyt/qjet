@@ -36,6 +36,16 @@ def test_the_split_is_the_engines(weights, ctx, seqs, env, vram, ram, tok_s):
     assert p["device"] <= 30.2 * GiB
 
 
+def test_the_kv_type_sets_the_kvs_size():
+    s = {"weights": RELEASE, "max_tokens": 1048576, "max_seqs": 8, "vision": "disk", "vram_budget_gib": None}
+    plans = {t: moe_plan.plan(MODEL, dict(s, kv_dtype=t), 30.2 * GiB, (39.2 * GiB, None), env={}) for t in MODEL["kv_dtypes"]}
+    assert plans["fp8"] == moe_plan.plan(MODEL, s, 30.2 * GiB, (39.2 * GiB, None), env={})
+    kv = {t: p["pools"]["kv"] / GiB for t, p in plans.items()}
+    assert kv == pytest.approx({"fp8": 5.85, "fp8k_nvfp4v": 4.83, "nvfp4": 3.82}, abs=0.01)
+    ram = [plans[t]["experts"]["ram"] for t in ("fp8", "fp8k_nvfp4v", "nvfp4")]
+    assert ram == sorted(ram, reverse=True) and ram[0] - ram[2] == pytest.approx(2.03 * GiB, abs=0.1 * GiB)
+
+
 def test_short_host_ram(monkeypatch):
     monkeypatch.setattr(moe_plan, "platform", lambda: "wsl")
     # A 32 GB WSL2: shorter prompt passes, and it runs; 1M tokens and 16 GB do not; the GGUF runs with 16 GB.

@@ -36,16 +36,19 @@ double env_double(const char* name, double dflt) {
 
 extern "C" {
 
-// model_dir: the release's directory or a GGUF file. kv_type and draft_dir are not used (the KV is the release's FP8).
+// model_dir: the release's directory or a GGUF file. kv_type: KvType (kernels.h); BF16,
+// which there is none of, is FP8 (the callers' default). draft_dir is not used.
 // From the environment: MAX_SEQS (1), STATE_HOST_CACHE (GiB, 0: no prefix cache), CHECKPOINT_INTERVAL (8192),
 // KV_POOL_TOKENS (0: a full sequence, 32K more with several sequences or the prefix cache).
 void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type, const char* draft_dir) {
-  (void)kv_type, (void)draft_dir;
+  (void)draft_dir;
   NemoChonkModel* m = nullptr;
   guard([&] {
     NemoChonkModel::Options o;
     o.path = model_dir;
     if (max_tokens > 0) o.max_tokens = max_tokens;
+    Q27_CHECK(kv_type >= 0 && kv_type <= int(KvType::FP8_NVFP4), "unknown KV type");
+    if (KvType(kv_type) != KvType::BF16) o.kv = KvType(kv_type);
     if (prefill_chunk > 0) o.prefill_chunk = prefill_chunk;
     o.max_seqs = std::clamp(int(env_double("MAX_SEQS", 1)), 1, kMaxLanes);
     o.state_cache_gib = std::max(0.0, env_double("STATE_HOST_CACHE", 0));
@@ -385,12 +388,14 @@ int nct_read_norm(const float* h, int T, const float* read, const float* w, floa
     nc::read_norm(h, T, read, w, o, ts());
   });
 }
-// The attention layer's kernels on a fresh cache of T cells at pos0 (pages 0, 1, ... of pool): qkv [T][4608], ik [T][128],
+// The attention layer's kernels on a fresh cache of T cells at pos0 (pages 0, 1, ... of pool, nct_kv_page_bytes(kv) each): qkv [T][4608], ik [T][128],
 // iq [T][512], iw [T][16].
+int nct_kv_page_bytes(int kv) { return nc::kv_layout(KvType(kv)).bytes; }
 int nct_mqa(const float* qkv, const float* ik, const float* iq, const float* iw, const float* nw, const float* nb, int T,
-            const int* pos0, const int* pt, int len, uint8_t* pool, int32_t* sel, int32_t* nsel, void* ws, float* out) {
+            const int* pos0, const int* pt, int len, uint8_t* pool, int32_t* sel, int32_t* nsel, void* ws, float* out, int kv) {
   return kernel([&] {
-    const nc::Seq sq{pos0, pt};
+    nc::Seq sq{pos0, pt};
+    sq.kv = nc::kv_layout(KvType(kv));
     auto part = [&](const float* p, int N) {
       nc::Part r;
       r.p = p, r.rows = T, r.N = N;

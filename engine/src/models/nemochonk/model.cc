@@ -258,11 +258,13 @@ void NemoChonkModel::alloc_buffers() {
   areas_.resize(size_t(opt_.max_seqs - 1));
   max_slots_ = int(opt_.state_cache_gib * kGiB / double(state_bytes()));
   pages_ = max_tokens_ / kPageTokens;
+  Q27_CHECK(opt_.kv != KvType::BF16, "NemoChonk's KV cache is FP8, NVFP4 or FP8 K with NVFP4 V");
+  kvl_ = nc::kv_layout(opt_.kv);
   // (the pool: one full sequence at least; with other sequences or checkpoints 32K tokens more, and page 0)
   const int more = opt_.max_seqs > 1 || max_slots_ > 0 ? 32768 : 0;
   const int pool = std::max(pages_, (opt_.kv_pool_tokens > 0 ? opt_.kv_pool_tokens : max_tokens_ + more) / kPageTokens) + 1;
   pool_.init(pool);
-  kv_ = dalloc_t<uint8_t>(size_t(mqas_) * size_t(pool) * nc::kPageBytes, "KV cache");
+  kv_ = dalloc_t<uint8_t>(size_t(mqas_) * size_t(pool) * size_t(kvl_.bytes), "KV cache");
   const size_t rows = size_t(opt_.max_seqs);
   pt_ = dalloc_t<int>(rows * size_t(pages_), "page table");
   Q27_CUDA(cudaMemset(pt_, 0, rows * size_t(pages_) * 4));
@@ -322,7 +324,8 @@ void NemoChonkModel::alloc_buffers() {
   h_ = dalloc_t<float>(T * M::kStreams * kD, "residual"), routed_ = dalloc_t<float>(T * kD, "routed output");
   Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&ids_h_), T * 4, cudaHostAllocDefault));
   scratch_ = dalloc_t<uint8_t>(scratch_bytes_, "scratch");
-  log("nemochonk: KV %.2f GiB (%d tokens), buffers %.2f GiB", double(mqas_) * pool * nc::kPageBytes / kGiB, (pool - 1) * kPageTokens,
+  log("nemochonk: KV %s %.2f GiB (%d tokens), buffers %.2f GiB", opt_.kv == KvType::FP8 ? "fp8" : opt_.kv == KvType::NVFP4 ? "nvfp4" : "fp8k_nvfp4v",
+      double(mqas_) * pool * kvl_.bytes / kGiB, (pool - 1) * kPageTokens,
       (scratch_bytes_ + T * kD * 16 + size_t(kHeadRows) * M::kVocab * 4) / kGiB);
 }
 
@@ -533,18 +536,20 @@ Part NemoChonkModel::mqa(const Layer& L, const In& x, const View& w, bool kv_onl
   constexpr int Q = M::kHeads * M::kHeadDim, W = Q + 2 * M::kHeadDim;
   const int T = w.T, len = w.len;
   const float* qkv = dense(mul(L.in, x, T));
-  uint8_t* pool = kv_ + int64_t(L.state) * pool_.pages() * nc::kPageBytes;
-  nc::kv_store(qkv, W, Q, Q + M::kHeadDim, mul(L.idx_k, x, T), L.ikn_w, L.ikn_b, T, w.sq, pool, s_);
+  uint8_t* pool = kv_of(L.state);
+  nc::Seq sq = w.sq;
+  sq.kv = kvl_;
+  nc::kv_store(qkv, W, Q, Q + M::kHeadDim, mul(L.idx_k, x, T), L.ikn_w, L.ikn_b, T, sq, pool, s_);
   if (kv_only) return {};
   In iq = in(T, kD, needs(L.idx_q));
   nc::layer_norm(x.o.x, T, L.iqn_w, L.iqn_b, iq.o, s_);
   ready(iq, T);
   int32_t* sel = static_cast<int32_t*>(scratch(size_t(T) * M::kIdxTopK * 4));
   int32_t* nsel = static_cast<int32_t*>(scratch(size_t(T) * 4));
-  nc::select_cells(mul(L.idx_q, iq, T), mul(L.idx_w, x, T), T, len, w.sq, pool, sel, nsel,
+  nc::select_cells(mul(L.idx_q, iq, T), mul(L.idx_w, x, T), T, len, sq, pool, sel, nsel,
                    scratch(nc::select_ws_bytes(T, len)), s_);
   In y = in(T, Q, needs(L.out));
-  nc::attention(qkv, W, T, sel, nsel, w.sq, pool, y.o, scratch(nc::attention_ws_bytes(T)), s_);
+  nc::attention(qkv, W, T, sel, nsel, sq, pool, y.o, scratch(nc::attention_ws_bytes(T)), s_);
   ready(y, T);
   return mul(L.out, y, T);
 }
@@ -874,13 +879,13 @@ void NemoChonkModel::forward_step(const View& v) {
       };
       nc::KvStore k;
       k.x = x, k.ld = W, k.k_at = Q, k.v_at = Q + M::kHeadDim, k.ik = part(ik, L.idx_k), k.nw = L.ikn_w, k.nb = L.ikn_b, k.T = T;
-      k.sq = v.sq, k.pool = kv_ + int64_t(L.state) * pool_.pages() * nc::kPageBytes;
+      k.sq = v.sq, k.sq.kv = kvl_, k.pool = kv_of(L.state);
       f.add(k, {a0, a1});
       go();
       int32_t *sel = static_cast<int32_t*>(scratch(size_t(T) * M::kIdxTopK * 4)), *nsel = static_cast<int32_t*>(scratch(size_t(T) * 4));
-      nc::select_cells(part(iq, L.idx_q), part(iw, L.idx_w), T, v.len, v.sq, k.pool, sel, nsel, scratch(nc::select_ws_bytes(T, v.len)), s_);
+      nc::select_cells(part(iq, L.idx_q), part(iw, L.idx_w), T, v.len, k.sq, k.pool, sel, nsel, scratch(nc::select_ws_bytes(T, v.len)), s_);
       const In o = in(T, Q, needs(L.out));
-      nc::attention(x, W, T, sel, nsel, v.sq, k.pool, o.o, scratch(nc::attention_ws_bytes(T)), s_);
+      nc::attention(x, W, T, sel, nsel, k.sq, k.pool, o.o, scratch(nc::attention_ws_bytes(T)), s_);
       routed = published = -1;  // (of the launch before)
       mixed = f.add(product(L.out[0].l, o, T, to(y)), {});
     }

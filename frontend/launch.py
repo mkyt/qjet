@@ -145,7 +145,7 @@ def max_seqs_cap(weights):
 def default_kv_dtype(weights):
     """KV_DTYPE when unset: nvfp4, Qwen4-35B-A3B fp8 (its quality gate: FP8 KV about f16's KL against llama.cpp,
     NVFP4 +35%), Muse Glimmer fp8 for its global layers (KL to SGLang as BF16's, NVFP4 +10%; 1M tokens fit), NemoChonk
-    fp8 (what the release is trained for, the only one)."""
+    fp8 (what the release is trained for)."""
     return "nvfp4" if family(weights) == "qwen3_5" else "fp8"
 
 
@@ -164,9 +164,9 @@ def spec_choices(model):
 
 
 def choices_of(model):
-    """CHOICES for a model family (NemoChonk: FP8 KV, the vision tower read from the checkpoint or in host memory;
+    """CHOICES for a model family (NemoChonk: no BF16 KV; the vision tower read from the checkpoint or in host memory;
     only NemoChonk has VISION=disk)."""
-    own = {"kv_dtype": ("fp8",), "vision": ("disk", "host", "off")} if model == "nemochonk" else {
+    own = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8"), "vision": ("disk", "host", "off")} if model == "nemochonk" else {
         "vision": tuple(v for v in CHOICES["vision"] if v != "disk")}
     return dict(CHOICES, spec=spec_choices(model), **own)
 

@@ -41,6 +41,7 @@ def main():
     ap.add_argument("--n", type=int, default=96, help="tokens per sequence")
     ap.add_argument("--max-tokens", type=int, default=8192)
     ap.add_argument("--prefill-chunk", type=int, default=1024)
+    ap.add_argument("--kv-dtype", default="fp8", choices=["fp8", "fp8k_nvfp4v", "nvfp4"])
     ap.add_argument("--graph-check", action="store_true")
     args = ap.parse_args()
     suites = args.suites.split(",")
@@ -50,7 +51,7 @@ def main():
     from q27lib import Engine
 
     t0 = time.time()
-    eng = Engine(args.model, max_tokens=args.max_tokens, prefill_chunk=args.prefill_chunk)
+    eng = Engine(args.model, max_tokens=args.max_tokens, prefill_chunk=args.prefill_chunk, kv_dtype=args.kv_dtype)
     mem = eng.device_memory()
     print(f"loaded in {time.time() - t0:.0f} s, {mem['free'] / 2**30:.2f} GiB of VRAM free", flush=True)
     prompts = {}

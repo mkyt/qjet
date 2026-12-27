@@ -107,9 +107,10 @@ DETAILS = {
         "the tokens of FP8 (589,888 against 339,968 at 262K with gdnfp4), prefills as fast or faster (+1 / +6 / +9% "
         "at 19K / 73K / 194K, P7-8), and costs a little KL against the BF16 original (0.0470 against 0.0445 with FP8 "
         "KV, both measured with the one-term `lm_head`); GSM8K, the Japanese set and needle retrieval are the same. "
-        "NemoChonk Nano: FP8 only, which the release is trained with. "
         "BFCL `parallel` is about 3 points lower than FP8 on short prompts and the same after 32K / 96K of agent "
-        "context (P4-11, P7-8, P7-9)"),
+        "context (P4-11, P7-8, P7-9). NemoChonk Nano: `fp8` (the format the release is trained with, the default), "
+        "`fp8k_nvfp4v` or `nvfp4`, no `bf16`: 5.7 / 4.7 / 3.7 KiB per token, and what the KV cache leaves free holds "
+        "more experts (`nvfp4` frees 2 GiB at 1M tokens)"),
     "engine.max_tokens": (
         "Context limit of one request (at most 262,144; Muse Glimmer and NemoChonk 1,048,576; Qwen4-35B-A3B 1,048,576, past what the VRAM holds with "
         "`QWEN4_KV_RAM_GIB`). If the KV pool cannot hold it, `MAX_TOKENS_FIT` lowers it; the value in effect is in "

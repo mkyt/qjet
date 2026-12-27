@@ -480,8 +480,6 @@ __device__ __forceinline__ void gdp_prep_body(const X& x, const A& alpha, const 
 }
 
 constexpr int kP = kPageTokens;
-constexpr int kVAt = kP * M::kHeadDim, kIAt = 2 * kVAt, kKeAt = kIAt + kP * M::kIdxDim, kVeAt = kKeAt + 2 * kP,
-              kIeAt = kVeAt + 2 * kP;
 
 // Codes of 128 values (a warp, 4 a lane) under one scale; returns the scale's code.
 __device__ __forceinline__ uint8_t warp_fp8(const float* v, uint32_t* codes) {
@@ -495,21 +493,67 @@ __device__ __forceinline__ uint8_t warp_fp8(const float* v, uint32_t* codes) {
   return e;
 }
 
+__device__ __forceinline__ float e4m3_to_float(uint8_t x) { return float(__half(__nv_cvt_fp8_to_halfraw(x, __NV_E4M3))); }
+
+// The same 128 values as NVFP4 under the warp's power-of-two scale (returned): a lane's 4 codes and the E4M3 scale of its
+// 16 values (4 lanes). The E8M0 scale brings the largest value near E4M3's end, so the scales of small rows keep their
+// precision.
+__device__ __forceinline__ uint8_t warp_fp4(const float* v, uint16_t* codes, uint8_t* scale) {
+  float a16 = 0.f;
+#pragma unroll
+  for (int i = 0; i < 4; i++) a16 = fmaxf(a16, fabsf(v[i]));
+  a16 = fmaxf(a16, __shfl_xor_sync(0xffffffffu, a16, 1));
+  a16 = fmaxf(a16, __shfl_xor_sync(0xffffffffu, a16, 2));
+  float amax = a16;
+  for (int o = 16; o > 2; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+  const uint8_t e = e8m0_for(amax);
+  const float inv = e8m0_inv(e);
+  *scale = __nv_cvt_float_to_fp8(a16 * inv * (1.f / 6.f), __NV_SATFINITE, __NV_E4M3);
+  const float s = e4m3_to_float(*scale), r = s != 0.f ? 1.f / s : 0.f;
+  *codes = uint16_t(cvt_e2m1x2(v[0] * inv * r, v[1] * inv * r) | (cvt_e2m1x2(v[2] * inv * r, v[3] * inv * r) << 8));
+  return e;
+}
+// Four E2M1 codes as floats.
+__device__ __forceinline__ float4 e2m1x4_to_float4(uint32_t x) {
+  uint32_t lo, hi;
+  asm("{\n.reg .b8 a, b;\n"
+      "cvt.u8.u32 a, %2;\n"
+      "cvt.u8.u32 b, %3;\n"
+      "cvt.rn.f16x2.e2m1x2 %0, a;\n"
+      "cvt.rn.f16x2.e2m1x2 %1, b;\n}"
+      : "=r"(lo), "=r"(hi)
+      : "r"(x & 0xffu), "r"((x >> 8) & 0xffu));
+  const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&lo));
+  const float2 g = __half22float2(*reinterpret_cast<const __half2*>(&hi));
+  return make_float4(f.x, f.y, g.x, g.y);
+}
+
 // Block per token, 5 warps: K's two halves, V's, the indexer's key.
 // x(t, c): column c of row t of q | k | v.
 template <class X>
 __device__ __forceinline__ void kv_store_body(const X& x, int k_at, int v_at, const Part& ik, const float* nw, const float* nb, Seq sq, uint8_t* pool, int t) {
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
   const int p = sq.pos(t), c = p % kP;
-  uint8_t* page = pool + int64_t(sq.table(t)[p / kP]) * kPageBytes;
+  const KvLayout& l = sq.kv;
+  uint8_t* page = pool + int64_t(sq.table(t)[p / kP]) * l.bytes;
   float v[4];
   uint32_t codes;
   if (warp < 4) {
 #pragma unroll
     for (int i = 0; i < 4; i++) v[i] = x(t, (warp < 2 ? k_at : v_at) + (warp % 2) * 128 + lane * 4 + i);
-    const uint8_t e = warp_fp8(v, &codes);
-    *reinterpret_cast<uint32_t*>(page + (warp < 2 ? 0 : kVAt) + c * M::kHeadDim + (warp % 2) * 128 + lane * 4) = codes;
-    if (lane == 0) page[(warp < 2 ? kKeAt : kVeAt) + 2 * c + warp % 2] = e;
+    uint8_t e;
+    const int d = c * M::kHeadDim + (warp % 2) * 128 + lane * 4;  // (the lane's first value among the page's)
+    if (kv_fp4(l.type, warp < 2)) {
+      uint16_t c4;
+      uint8_t s4;
+      e = warp_fp4(v, &c4, &s4);
+      *reinterpret_cast<uint16_t*>(page + (warp < 2 ? 0 : l.v) + d / 2) = c4;
+      if (lane % 4 == 0) page[(warp < 2 ? l.k4 : l.v4) + d / 16] = s4;
+    } else {
+      e = warp_fp8(v, &codes);
+      *reinterpret_cast<uint32_t*>(page + (warp < 2 ? 0 : l.v) + d) = codes;
+    }
+    if (lane == 0) page[(warp < 2 ? l.ke : l.ve) + 2 * c + warp % 2] = e;
     return;
   }
   float mean = 0.f, var = 0.f;
@@ -522,8 +566,8 @@ __device__ __forceinline__ void kv_store_body(const X& x, int k_at, int v_at, co
 #pragma unroll
   for (int i = 0; i < 4; i++) v[i] = v[i] * r * nw[lane * 4 + i] + nb[lane * 4 + i];
   const uint8_t e = warp_fp8(v, &codes);
-  *reinterpret_cast<uint32_t*>(page + kIAt + c * M::kIdxDim + lane * 4) = codes;
-  if (lane == 0) page[kIeAt + c] = e;
+  *reinterpret_cast<uint32_t*>(page + l.idx + c * M::kIdxDim + lane * 4) = codes;
+  if (lane == 0) page[l.idx_e + c] = e;
 }
 
 }  // namespace

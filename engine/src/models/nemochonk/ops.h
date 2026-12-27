@@ -1,5 +1,5 @@
 // NemoChonk's own kernels (ops.cu) around the matrix products (mx.h, common/gguf.cu): the 3-stream residual, the GDP
-// layer's pre / post processing around the shared delta-rule kernels, sparse attention with its FP8 KV and indexer, MoE
+// layer's pre / post processing around the shared delta-rule kernels, sparse attention with its KV cache and indexer, MoE
 // routing. fp32 arithmetic, written to match reference/nemochonk/model.py.
 #pragma once
 
@@ -101,9 +101,31 @@ void gdp_conv_state(const float* qkvz, int ld, int T, const float* conv, float* 
 void gdp_out(const float* o, const float* z, int ldz, const float* w, int T, const Out& out, cudaStream_t s);
 
 // ---- sparse attention. The cache is paged: pt (device), entry i the pool page of positions kPageTokens i ..; a page's
-// cells of one layer are kPageBytes: the K codes [64][256], V codes [64][256], indexer codes [64][128], then the scales
-// (E8M0) K [64][2], V [64][2], indexer [64].
-constexpr int kPageBytes = kPageTokens * (2 * M::kHeadDim + M::kIdxDim + 5);
+// cells of one layer are KvLayout::bytes. A row of K or V has a power-of-two scale (E8M0) per 128 values, as the
+// release's FP8; its values are E4M3 (FP8), or NVFP4: E2M1 with an E4M3 scale per 16 values besides (kFp4Scales a row).
+// The indexer's keys are FP8 with either. In a page: the K codes [64][256 or 128 bytes], V codes, indexer codes
+// [64][128], K's and V's NVFP4 scales [64][16], then the E8M0 scales K [64][2], V [64][2], indexer [64].
+constexpr int kFp4Scales = M::kHeadDim / 16;
+constexpr bool kv_fp4(KvType t, bool k) { return t == KvType::NVFP4 || (t == KvType::FP8_NVFP4 && !k); }
+struct KvLayout {
+  KvType type = KvType::FP8;
+  int v = 0, idx = 0, k4 = 0, v4 = 0, ke = 0, ve = 0, idx_e = 0, bytes = 0;  // (offsets in a page; its size)
+};
+constexpr KvLayout kv_layout(KvType t) {
+  constexpr int P = kPageTokens;
+  const bool k = kv_fp4(t, true), v = kv_fp4(t, false);
+  KvLayout l;
+  l.type = t;
+  l.v = P * M::kHeadDim / (k ? 2 : 1);
+  l.idx = l.v + P * M::kHeadDim / (v ? 2 : 1);
+  l.k4 = l.idx + P * M::kIdxDim;
+  l.v4 = l.k4 + (k ? P * kFp4Scales : 0);
+  l.ke = l.v4 + (v ? P * kFp4Scales : 0);
+  l.ve = l.ke + 2 * P;
+  l.idx_e = l.ve + 2 * P;
+  l.bytes = l.idx_e + P;
+  return l;
+}
 // Row t is position pos0 + t of the sequence (pos0 on the device: launches do not depend on it).
 // lm: row t is the map's instead (pt: slot 0's table, slots `pages` entries apart; pairs: the map's row pairs).
 struct Seq {
@@ -112,6 +134,7 @@ struct Seq {
   const LaneMap* lm = nullptr;
   int pages = 0;
   int pairs = 0;
+  KvLayout kv = kv_layout(KvType::FP8);
 #ifdef __CUDACC__
   __device__ int pos(int t) const { return lm ? lm->pos[t] : *pos0 + t; }
   __device__ const int* table(int t) const { return lm ? pt + int64_t(lm->slot[t]) * pages : pt; }

@@ -748,6 +748,10 @@ gate without an explicit decision, recorded below with its numbers.
   drafting 1 / 2 / 3 tokens gave 212 / 208 / 198 tok/s on conversation; choosing by the probabilities 219.
 - **PN-8: lookup by number patterns.** Copying the text after an earlier match gave 5% on structured output; continuing
   the period with its numbers advanced took it from 372 to 911 tok/s.
+- **PN-13: NVFP4 KV under a power-of-two scale.** E4M3 block scales alone lose precision on rows of small values, and the
+  other models' NVFP4 rows have no scale above them. The FP8 rows' scale per 128 values stays, for 4 bytes a token and
+  layer. FP8 stays the default: at 128K the types decode alike, and the release is trained with it. BF16 is
+  not offered: it would take VRAM from the experts for a precision the model was not trained to have.
 - **PN-12: 128K context by default.** At 262K the KV cache pushes more experts into RAM, and a 32 GB PC swapped.
 
 ## Not done

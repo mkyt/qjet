@@ -681,6 +681,27 @@ The model always reasons, so the decode runs return the reasoning (`enable_think
 are reasoning about the task, also for JSON. These numbers cannot be compared row by row with the other models', which
 answer directly.
 
+### NemoChonk Nano: KV cache types
+
+`KV_DTYPE` on 2026-12-27, in-process, `MAX_SEQS=8`. Next-token log loss over 21,500 tokens of fixed text (English and
+Japanese prose, Python, C++), and its difference to FP8, which the release is trained with, with the standard error:
+
+| | `fp8` | `fp8k_nvfp4v` | `nvfp4` |
+| --- | ---: | ---: | ---: |
+| KV cache, bytes per token | 5,805 | 4,797 | 3,789 |
+| Log loss, English prose (4,096 tokens) | 1.962 | +0.002 ± 0.002 | +0.001 ± 0.002 |
+| Log loss, Japanese prose (16,384 tokens) | 2.007 | +0.001 ± 0.001 | +0.003 ± 0.001 |
+| Log loss, Python and C++ (512 tokens each) | 1.535, 1.079 | +0.006, -0.003 (± 0.006) | +0.006, -0.003 (± 0.007) |
+| KL divergence to the FP8 run, the four texts | | 0.006–0.012 | 0.006–0.014 |
+| Experts in host RAM at 128K / 1M (GiB) | 24.6 / 29.0 | 24.5 / – | 24.4 / 27.6 |
+| Decode at 128K, conversation / JSON / prose (tok/s, 1 run) | 311 / 1,315 / 300 | 287 / 1,290 / 299 | 298 / 1,291 / 294 |
+| ... at 1M | 279 / 1,215 / 272 | – | 262 / 1,216 / 274 |
+| Prefill of 14.9K tokens at 128K / 1M (tok/s) | 8,179 / 6,257 | 8,218 / – | 8,253 / 7,955 |
+
+The sampled answers differ between the types, and with them the accepted drafts; a step takes
+about the same time (6.1 / 6.3 / 6.1 ms on conversation at 128K, 6.8 / – / 6.9 ms at 1M). At 1M the VRAM that `nvfp4` leaves kept
+prompt passes of 16,384 tokens within the host RAM (40 GB for WSL2), where FP8 fell back to 8,192: that is its faster prefill.
+
 ### NemoChonk Nano: Basalt on the same PC
 
 [Basalt](https://github.com/jesdga95/basalt) `d2c6d8d` (2026-12-26, `--kv int8 --seed 1`, otherwise its defaults) and
