@@ -716,8 +716,18 @@ gate without an explicit decision, recorded below with its numbers.
 - **PN-9: activations in shared memory.** With eight warps each reading a 128 x 128 block's activations through the L1, the
   products ran at a tenth of the tensor cores' rate. Loading them once a block, with `ldmatrix`, halved the products'
   time; smaller blocks only helped where the result has one block of columns.
-- **PN-9: experts chosen by recent use.** A fixed table of the most used experts, from recorded text, helped only for the
-  first steps after a start; use with a half-life of 8 steps decides alone.
+- **PN-9: experts chosen by recent use, from a start by average use.** Use with a half-life of 8 steps decides the moves.
+  Most of a short answer's misses come in its first 60 steps (159 experts in RAM a step against 15 later), so the experts
+  start where a table of their use over 36 prompts puts them: 8.2 -> 7.6 ms a step on conversation.
+- **PN-9: an expert's weights read once a step.** Grouping a step's rows by expert only within 8 rows read 183 experts a
+  layer in 32-row steps; over the whole step it is 101: 18.0 -> 14.6 ms.
+- **PN-9: the CPU's second product by columns.** 14% of the activations between an expert's two matrices are nonzero. With
+  that matrix stored by columns the CPU skips the rest: 51 -> 34 microseconds for that product.
+- **PN-9: top_k 0 draws from the whole vocabulary.** It was cut at the 64 best tokens. A draw by Gumbel noise needs only
+  the logits that can win it, which the 2-bit copy of the output matrix finds; finding everything that may be in the
+  top 64 would have kept 21,000 rows of 262,144.
+- **PN-9, not taken**: copies in RAM of experts that move (saves 20% of the write-backs, +1%), more CPU threads than 12
+  (slower), lending the prompt passes' buffers to experts (+1% at most).
 - **PN-9: joined launches.** A step was bound by launches and by instruction-cache misses of short kernels, not by
   arithmetic: items that can run together share one kernel with compact loops. Prefetch instructions into the L2 cache
   were mostly dropped by the GPU; real reads are not.

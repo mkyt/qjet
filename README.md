@@ -16,7 +16,7 @@ these models, chosen with one setting, `WEIGHTS`:
 | Qwen3.8-27B, GGUF | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` (or another quantization) | 22.7 GB | 262,144 tokens, KV cache for 521,600 | 341 / 559 / 224 | 3,184 (47.7 s) |
 | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | 37.9 GB | 262,144 tokens with 4 requests at once; **1,048,576** with the KV cache in host RAM | 602 / 713 / 435 | 13,835 (11.0 s) |
 | [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), NVFP4 | `glimmer` | 19.3 GB | **1,048,576** tokens in VRAM, KV cache for 1,491,520 | 321 / 548 / 244 | 8,047 (17.6 s; 141K tokens of its tokenizer) |
-| [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), MXFP4 (on `main`, not in a release yet) | `nemochonk` | 63 GB | 131,072 tokens (up to 1,048,576 with fewer experts in VRAM); half of its experts in host RAM | 229 / 236 / 210 (reasoning) | 8,176 (8.4 s for 69K tokens) |
+| [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), MXFP4 (on `main`, not in a release yet) | `nemochonk` | 63 GB | 131,072 tokens (up to 1,048,576 with fewer experts in VRAM); half of its experts in host RAM | 238 / 248 / 222 (reasoning) | 8,180 (8.4 s for 69K tokens) |
 
 Measured on 2026-12-23 on v0.14.0, each model's defaults, through the server (decode: the median of 3 runs;
 [benchmarks](docs/benchmarks.md#v0140-all-models)); NemoChonk Nano on 2026-12-27
@@ -267,10 +267,10 @@ from Mistral's release (MXFP4 experts, 63 GB) or from a GGUF, with an engine of 
 
 | On one RTX 5090 at 400 W, 40 GB of RAM for WSL2 | NemoChonk Nano, MXFP4 |
 | --- | ---: |
-| Decode, one request: code / JSON / prose, its reasoning included (tok/s) | 229 / 236 / 210 |
-| Concurrent requests, total: 1 / 4 / 8 (tok/s) | 246 / 422 / 565 |
-| Time to first token, 18.3K / 68.8K-token document | 2.5 / 8.4 s |
-| ... the same document again (prefix cache) | 0.18 / 0.17 s |
+| Decode, one request: code / JSON / prose, its reasoning included (tok/s) | 238 / 248 / 222 |
+| Concurrent requests, total: 1 / 4 / 8 (tok/s) | 254 / 470 / 721 |
+| Time to first token, 18.3K / 68.8K-token document | 2.4 / 8.4 s |
+| ... the same document again (prefix cache) | 0.16 / 0.13 s |
 | GSM8K, 100 questions | 93% |
 
 Measured on 2026-12-27 ([benchmarks](docs/benchmarks.md#nemochonk-nano-95b-a7b)).
