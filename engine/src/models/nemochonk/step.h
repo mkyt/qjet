@@ -49,7 +49,7 @@ struct Experts {
   const int32_t* nwork = nullptr;
   bool down = false;
   int T = 0;
-  const int32_t* ids = nullptr;          // down, few rows: Route's ids, tab and skip
+  const int32_t* ids = nullptr;          // few rows, in place of work: Route's ids, tab and skip
   const uint8_t* const* tab = nullptr;
   const uint8_t* skip = nullptr;
   size_t skip_bytes = 0;

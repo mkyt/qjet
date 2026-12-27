@@ -56,13 +56,17 @@ struct RouteOp {
   Route r;
   explicit RouteOp(const Route& x) : r(x) {}
   static int blocks(const Route& x) { return (x.T + 7) / 8; }
-  template <class W>
+  template <int G, class W>
   __device__ __forceinline__ void run(int b, const W& ready) const {
     // (where the experts are: the products' and the CPU's tasks look the chosen ones up)
     const int64_t at = int64_t(threadIdx.x) * 128;
     if (at < 2 * M::kExperts * 8) asm volatile("prefetch.global.L2 [%0];" ::"l"(reinterpret_cast<const uint8_t*>(r.tab) + at));
     __shared__ int32_t s_ids[8 * M::kExpertsUsed];
     __shared__ bool s_last;
+    if constexpr (G == 1) {  // (no lists: ExpertsOp::run)
+      route_body(whole(r.logits, r.T, M::kExperts), r.bias, r.T, r.ids, r.w, b * 8 + threadIdx.x / 32, ready);
+      return;
+    }
     route_body(whole(r.logits, r.T, M::kExperts), r.bias, r.T, r.ids, r.w, b * 8 + threadIdx.x / 32, ready, s_ids);
     const int n = (r.T + 7) / 8;
     if (n > 1) {  // (the block that is done last lists the experts of all)
@@ -149,20 +153,21 @@ struct ExpertsOp {
   static int blocks(const Experts& x) {
     return x.T * M::kExpertsUsed * (x.down ? kDown : kUp);
   }
-  // Returns false when neither this item nor any after it has work. G: the launch's (group_of). With few rows an item of a
-  // second matrix is one assignment's: entries rarely have two, and the code for eight at once takes so many registers
-  // that the compiler spills those of the other bodies too (the whole step took 4% longer).
+  // Returns false when neither this item nor any after it has work. G: the launch's (group_of). With few rows an item is
+  // one assignment's: two rarely choose the same expert, Route need not sort them, and the second matrices' code for eight
+  // at once takes so many registers that the compiler spills those of the other bodies too (the step took 4% longer).
   template <int G, class W>
   __device__ __forceinline__ bool run(int b, const W& ready) const {
     ready();
     const int per = e.down ? kDown : kUp, u = b / per, x = b % per;
-    if constexpr (G == 1)
-      if (e.down) {
-        const uint8_t* w = e.tab[M::kExperts + __ldcg(e.ids + u)];
-        const int16_t of[8] = {int16_t(u), -1, -1, -1, -1, -1, -1, -1};
-        if (!(size_t(w - e.skip) < e.skip_bytes)) columns<1>(w, of, x, 1);
-        return true;
-      }
+    if constexpr (G == 1) {
+      const uint8_t* w = e.tab[(e.down ? M::kExperts : 0) + __ldcg(e.ids + u)];
+      const int16_t of[8] = {int16_t(u), -1, -1, -1, -1, -1, -1, -1};
+      if (size_t(w - e.skip) < e.skip_bytes) return true;  // (the CPU's)
+      if (e.down) columns<1>(w, of, x, 1);
+      else sums(w, of, x);
+      return true;
+    }
     if (u >= __ldcg(e.nwork)) return false;
     const uint4* rec = reinterpret_cast<const uint4*>(e.work + u);
     const uint4 p = __ldcg(rec);
@@ -171,7 +176,7 @@ struct ExpertsOp {
       int16_t a[8];
     } of;
     of.v = __ldcg(rec + 1);
-    if constexpr (G > 1)
+    if constexpr (G > 1)  // (always, here)
       if (e.down) {
         int m = 0;  // (the first ones)
 #pragma unroll
@@ -919,7 +924,7 @@ __global__ void __launch_bounds__(kStepThreads, kResident) flow_kernel(const __g
       case kExperts: more = reinterpret_cast<const ExpertsOp*>(p)->template run<G>(b, ready); break;
       case kProduct: reinterpret_cast<const ProductOp*>(p)->template run<G>(b, ready, Chain{w.ctl + kDone + i, w.ctl + kTaken + i, w.items[i], int(gridDim.x) - kOwners}); break;
       case kPort: reinterpret_cast<const PortOp*>(p)->run(b, ready); break;
-      case kRoute: reinterpret_cast<const RouteOp*>(p)->run(b, ready); break;
+      case kRoute: reinterpret_cast<const RouteOp*>(p)->template run<G>(b, ready); break;
       case kPublish: reinterpret_cast<const PublishOp*>(p)->run(b, ready); break;
       case kCombine: reinterpret_cast<const CombineOp*>(p)->run(b, ready); break;
       case kPrep:  // (a kernel has the tasks of its rows only: see ExpertsOp::run)
