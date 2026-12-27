@@ -660,18 +660,23 @@ The runs are [results/](results/) `20261220-*-glimmer-*.json`.
 ## NemoChonk Nano 95B A7B
 
 `WEIGHTS=nemochonk` (Mistral's release, `QJET_PROFILE=nemochonk-nano`) with its defaults: FP8 KV cache, MTP drafts and
-lookup, `MAX_SEQS=8`, `MAX_TOKENS=131072`. Measured on 2026-12-27 on `main` (`b94d402`, no release yet), the same GPU
-and 400 W power limit. WSL2 has 31 GiB of RAM (Core Ultra 9 285K, DDR5-4800): 22.6 GiB of the experts are in VRAM, 23.7 GiB in
-host memory, and the engine shortened its prompt chunks from 2,048 to 1,024 tokens to leave room for the server.
+lookup, `MAX_SEQS=8`, `MAX_TOKENS=131072`. Measured on 2026-12-27 on `main` (no release yet; concurrency and GSM8K
+at `b94d402`, the rest at `2ee9426`), the same GPU and 400 W power limit. WSL2 has 31 GiB of RAM (Core Ultra 9 285K, DDR5-4800): 22.4 GiB of the experts are in VRAM, 23.8 GiB in
+host memory, and the engine shortened its prompt passes from 16,384 to 4,096 tokens to leave room for the server.
 
 | Through the server | NemoChonk Nano, MXFP4 |
 | --- | ---: |
-| Decode, one request: code / JSON / prose (tok/s, median of 3) | 238 / 242 / 217 |
-| ... range | 234–242 / 234–245 / 201–221 |
+| Decode, one request: code / JSON / prose (tok/s, median of 3) | 233 / 237 / 213 |
+| ... range | 230–237 / 226–240 / 194–218 |
 | Concurrent, sum at C=1 / 4 / 8 (tok/s; reasoning prompt, 4,096 tokens each, 1 run) | 250 / 425 / 570 |
-| Prefill of 18.3K / 68.8K tokens (tok/s, cold) | 1,917 / 2,213 |
-| Time to first token, cold / the same prompt again | 9.57 / 0.19 s, 31.1 / 0.14 s |
+| Prefill of 18.3K / 68.8K tokens (tok/s, cold) | 5,510 / 6,112 |
+| Time to first token, cold / the same prompt again | 3.33 / 0.16 s, 11.25 / 0.21 s |
 | GSM8K, 100 questions, 8 at once | 93 / 100 |
+
+While another request decodes, a prompt runs 4,096 tokens at a time: beside a 16K-token prompt the longest pause of the
+other's stream was 0.61 s. With more free host RAM the passes are longer. With the server's RAM reserve lowered for the
+test, the engine alone read the 14.9K-token prompt of the table below at 8,263 tok/s in passes of 16,384 tokens, and
+8,192 tokens in one pass at 7,127.
 
 The model always reasons, so the decode runs return the reasoning (`enable_thinking` true): most of their 1,024 tokens
 are reasoning about the task, also for JSON. These numbers cannot be compared row by row with the other models', which
@@ -687,7 +692,7 @@ QJet, on Basalt's own three prompts and its 14.9K-token prompt, each engine in-p
 | Conversation (1,200 tokens) | 62 | 99 | 223 | 172 |
 | Structured output (about 7,500 tokens; without speculation 1,200) | 399 | 565 | 906 | 195 |
 | Prose (up to 1,200 tokens) | 91 | 105 | 230 | 180 |
-| Prefill, 14.9K tokens | 1,078 | | 1,502 | |
+| Prefill, 14.9K tokens | 1,078 | | 5,113 | |
 
 Basalt too splits the experts between VRAM and RAM when RAM is short. With its defaults 7.1 GiB of them did not fit in
 either here and were read from the SSD; with the smallest RAM reserve tried 4.0 GiB, since it keeps room for the file
@@ -799,7 +804,8 @@ Notes:
 
 ## Known weak spots
 
-- **NemoChonk Nano's long prompts**: about 2,000 tok/s, since the experts in host RAM cross PCIe for every chunk.
+- **NemoChonk Nano's long prompts** with 32 GB of host RAM: about 6,000 tok/s, half of the time spent copying the
+  experts in host RAM over PCIe, once per 4,096 tokens.
 - **Several long requests decoding at once.** Decode attention is tuned for one long request or several short ones;
   four requests with long contexts each decode slower per request than the bandwidth would allow.
 - **Prefill beyond 100K tokens** slows down as attention takes over (6,149 tok/s at 194K), and is power-bound.

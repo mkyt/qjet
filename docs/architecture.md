@@ -739,8 +739,11 @@ mixture of 512 experts of which a token uses 10. Three residual streams are read
 scale; an MTP block after the last one drafts 3 tokens.
 
 **Experts in two places.** The routed experts (46 GiB in MXFP4) do not fit in VRAM. Each is in VRAM or in pinned host
-memory, never in both, so a PC with 32 GB of RAM for the engine holds them. In a prompt's chunks the GPU reads the ones
-in RAM over PCIe. In a decode step the CPU computes them (`cpu_experts.cc`, AVX2) while the GPU computes its own: a
+memory, never in both, so a PC with 32 GB of RAM for the engine holds them. A prompt
+runs in passes of up to 16,384 tokens: each layer routes all of the pass's tokens, then copies the experts it needs from
+RAM to a small stage, 32 at a time, and runs each over all its rows, so an expert crosses PCIe at most once per pass
+(about 19 GB in 0.36 s; the rest of a layer runs in chunks of 1,024 tokens). A checkpoint inside a pass does not end it: each
+layer's state after the chunk that ends there is saved. In a decode step the CPU computes them (`cpu_experts.cc`, AVX2) while the GPU computes its own: a
 layer's kernel leaves the choices and the activations in host memory, a thread answers with the results and a sequence
 number the GPU waits for. Both sides compute the same integer products and round alike (`expert_math.h`), so the output
 does not depend on where an expert is. The experts found in RAM most often in the last steps trade places with the
@@ -760,7 +763,7 @@ that repeats with a period in which numbers advance by a constant (tables, JSON 
 to 31 tokens. Every row samples with its position's key, so drafts change the speed only.
 
 **Host memory.** The start checks what will be pinned against the memory available: it leaves 3 GiB for the server when
-it can by shortening prompt chunks (their scratch buffers take VRAM from the experts), pins fewer prefix-cache slots,
+it can by shortening a prompt's passes (their buffers take VRAM from the experts), pins fewer prefix-cache slots,
 and reads the vision tower from the disk without leaving it in the file cache.
 
 **Correctness.** Compared with a PyTorch reference written from the release's definition (`reference/nemochonk/`) and with

@@ -709,6 +709,13 @@ gate without an explicit decision, recorded below with its numbers.
   extra copies cut the traffic from 109 to 104 units, not worth the RAM.
 - **PN-9: the CPU computes the experts in RAM.** Reading them over PCIe costs more than computing them where they are.
   Host memory bandwidth is then the floor (0.03 to 0.04 ms an expert).
+- **PN-9: prompts in passes, experts copied by DMA.** Kernels that read the experts in RAM where they are got 36 GB/s, and
+  every 1,024-token chunk read nearly all of them: 1,500 tok/s. A DMA copy gets 53 GB/s, and a pass of 4,096 tokens needs
+  a quarter of the copies. Overlapping the copies with kernels does not work on WSL2. Longer passes take VRAM from
+  the experts (0.3 GiB for 8,192 tokens, 0.9 GiB for 16,384), so host RAM limits them.
+- **PN-9: activations in shared memory.** With eight warps each reading a 128 x 128 block's activations through the L1, the
+  products ran at a tenth of the tensor cores' rate. Loading them once a block, with `ldmatrix`, halved the products'
+  time; smaller blocks only helped where the result has one block of columns.
 - **PN-9: experts chosen by recent use.** A fixed table of the most used experts, from recorded text, helped only for the
   first steps after a start; use with a half-life of 8 steps decides alone.
 - **PN-9: joined launches.** A step was bound by launches and by instruction-cache misses of short kernels, not by

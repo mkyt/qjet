@@ -16,7 +16,7 @@ these models, chosen with one setting, `WEIGHTS`:
 | Qwen3.8-27B, GGUF | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` (or another quantization) | 22.7 GB | 262,144 tokens, KV cache for 521,600 | 341 / 559 / 224 | 3,184 (47.7 s) |
 | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | 37.9 GB | 262,144 tokens with 4 requests at once; **1,048,576** with the KV cache in host RAM | 602 / 713 / 435 | 13,835 (11.0 s) |
 | [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), NVFP4 | `glimmer` | 19.3 GB | **1,048,576** tokens in VRAM, KV cache for 1,491,520 | 321 / 548 / 244 | 8,047 (17.6 s; 141K tokens of its tokenizer) |
-| [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), MXFP4 (on `main`, not in a release yet) | `nemochonk` | 63 GB | 131,072 tokens (up to 1,048,576 with fewer experts in VRAM); half of its experts in host RAM | 238 / 242 / 217 (reasoning) | 2,213 (31.1 s for 69K tokens) |
+| [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), MXFP4 (on `main`, not in a release yet) | `nemochonk` | 63 GB | 131,072 tokens (up to 1,048,576 with fewer experts in VRAM); half of its experts in host RAM | 233 / 237 / 213 (reasoning) | 6,112 (11.3 s for 69K tokens) |
 
 Measured on 2026-12-23 on v0.14.0, each model's defaults, through the server (decode: the median of 3 runs;
 [benchmarks](docs/benchmarks.md#v0140-all-models)); NemoChonk Nano on 2026-12-27
@@ -267,10 +267,10 @@ from Mistral's release (MXFP4 experts, 63 GB) or from a GGUF, with an engine of 
 
 | On one RTX 5090 at 400 W, 32 GB of RAM for the server | NemoChonk Nano, MXFP4 |
 | --- | ---: |
-| Decode, one request: code / JSON / prose, its reasoning included (tok/s) | 238 / 242 / 217 |
+| Decode, one request: code / JSON / prose, its reasoning included (tok/s) | 233 / 237 / 213 |
 | Concurrent requests, total: 1 / 4 / 8 (tok/s) | 250 / 425 / 570 |
-| Time to first token, 18.3K / 68.8K-token document | 9.6 / 31.1 s |
-| ... the same document again (prefix cache) | 0.19 / 0.14 s |
+| Time to first token, 18.3K / 68.8K-token document | 3.3 / 11.3 s |
+| ... the same document again (prefix cache) | 0.16 / 0.21 s |
 | GSM8K, 100 questions | 93% |
 
 Measured on 2026-12-27 ([benchmarks](docs/benchmarks.md#nemochonk-nano-95b-a7b)).
@@ -283,8 +283,8 @@ Measured on 2026-12-27 ([benchmarks](docs/benchmarks.md#nemochonk-nano-95b-a7b))
   decoding of the request alone gives, also in batches of up to 8 (`scripts/nemochonk_test.py`).
 - **It always reasons.** `reasoning_effort` is low, high or max; with thinking off it reasons briefly and the server
   leaves the reasoning out.
-- **Host RAM decides the speed.** With less than about 28 GB free the engine reads prompts in shorter chunks or stops
-  with a message; under WSL2 raise `memory` in `.wslconfig`. The GGUF `IQ3_XXS` (37 GB) needs far less.
+- **Host RAM decides the speed.** With about 28 GB free the engine reads prompts 4,096 tokens at a time, with a few GB more
+  up to 16,384 (5,100 and 8,300 tok/s on a 14.9K-token prompt), and with too little it stops with a message; under WSL2 raise `memory` in `.wslconfig`. The GGUF `IQ3_XXS` (37 GB) needs far less.
 
 ## Requirements
 
