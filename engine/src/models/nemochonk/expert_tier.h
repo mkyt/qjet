@@ -28,6 +28,7 @@ class ExpertTier {
     int64_t up_bytes = 0;             // an expert's first matrix
     std::vector<uint8_t*> vram, host; // [layers][kExperts] its address there (null: in the other one)
     std::vector<uint8_t*> spare_vram, spare_host;
+    std::vector<float> uses;          // [layers][kExperts] a token, what to expect at the start
     const uint8_t** tab = nullptr;    // (device) [layers][2][kExperts]
   };
   ExpertTier(Places p, int threads);

@@ -356,7 +356,7 @@ __device__ __forceinline__ int first_owner(int kind) {
   return kind == kPort ? kWide : kind == kRoute || kind == kPublish ? kWide + 1 : kind == kCombine || kind == kKvStore ? kWide + 2 : kind == kGdpOut ? kWide + 3 : 0;
 }
 // Blocks (on multiprocessors of their own) that copy the experts that move, and take items when there are none.
-constexpr int kMoverSms = 2, kMovers = kMoverSms * kResident;
+constexpr int kMoverSms = 4, kMovers = kMoverSms * kResident;
 constexpr unsigned kPollNs = 64;
 constexpr int kStaged = 96;          // blocks that may wait with weights in their registers (never all: others run what they wait for)
 constexpr int kFetchers = 32;        // blocks that may read a later product's weights into the L2 cache at once

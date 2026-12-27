@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <future>
+#include <numeric>
 
 #include "model.h"
 
@@ -11,9 +12,18 @@ namespace q27 {
 namespace {
 constexpr int kE = NemoChonkModel::M::kExperts;
 constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
+// How often the model uses each expert, over texts of many kinds: 255 sqrt(uses a token).
+constexpr uint8_t kUses[] = {
+#include "expert_uses.inc"
+};
+float uses_a_token(size_t entry) {  // [layer with experts][expert]
+  const float x = entry < sizeof kUses ? float(kUses[entry]) / 255.f : 0.f;
+  return x * x;
+}
 }  // namespace
 
-// What VRAM is left after everything else holds experts (the same share of every layer's), pinned host memory the rest;
+// What VRAM is left after everything else holds experts (the same share of every layer's: those the model uses most),
+// pinned host memory the rest;
 // `fr` bytes are left.
 NemoChonkModel::Split NemoChonkModel::split_experts(size_t fr) const {
   const char* mg = getenv("NEMOCHONK_VRAM_MARGIN_GIB");
@@ -104,6 +114,12 @@ void NemoChonkModel::place_experts() {
     const uint8_t** row = tab_h.data() + 2 * size_t(kE) * l;
     Layer& L = layers_[size_t(i)];
     const int n = nv[size_t(i)];
+    // Expert e: VRAM slot slot[e] of the layer, or host slot slot[e] - n
+    std::vector<int> order(static_cast<size_t>(kE)), slot(static_cast<size_t>(kE));
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return uses_a_token(l * size_t(kE) + size_t(a)) > uses_a_token(l * size_t(kE) + size_t(b)); });
+    std::sort(order.begin(), order.begin() + n), std::sort(order.begin() + n, order.end());
+    for (int k = 0; k < kE; k++) slot[size_t(order[size_t(k)])] = k;
     uint8_t* dev = n ? static_cast<uint8_t*>(dalloc(eb[size_t(i)] * size_t(n), "routed experts")) : nullptr;
     for (int d = 0; d < 2; d++) {
       const size_t b = size_t(L.ex[d].bytes()), off = d ? size_t(L.ex[0].bytes()) : 0;
@@ -113,17 +129,17 @@ void NemoChonkModel::place_experts() {
         Q27_CUDA(cudaMemcpyAsync(raw, host + (at & 1) * sb, size_t(w_->stored_expert_bytes(i, d == 1)) * kB,
                                  cudaMemcpyHostToDevice, s_));
         w_->tile_experts(i, d == 1, kB, raw, tiled, s_);
-        const bool cols = tier && d == 1 && e0 + kB > n;  // (the CPU's layout of those in host memory; what raw held is tiled)
+        const bool cols = tier && d == 1 && n < kE;  // (the CPU's layout of those in host memory; what raw held is tiled)
         if (cols) nc::mx_columns(true, kB, L.ex[1].N, L.ex[1].K, tiled, int64_t(b), raw, int64_t(b), s_);
         for (int e = e0; e < e0 + kB; e++) {
-          const uint8_t* src = (cols && e >= n ? raw : tiled) + size_t(e - e0) * b;
-          // (expert e < n in VRAM slot e; the others in host slot e - n of the layer)
-          uint8_t* dst = e < n ? dev + size_t(e) * eb[size_t(i)] + off : ex_host_ + used + size_t(e - n) * eb[size_t(i)] + off;
-          Q27_CUDA(cudaMemcpyAsync(dst, src, b, e < n ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, s_));
+          const int k = slot[size_t(e)];
+          const uint8_t* src = (cols && k >= n ? raw : tiled) + size_t(e - e0) * b;
+          uint8_t* dst = k < n ? dev + size_t(k) * eb[size_t(i)] + off : ex_host_ + used + size_t(k - n) * eb[size_t(i)] + off;
+          Q27_CUDA(cudaMemcpyAsync(dst, src, b, k < n ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, s_));
           void* dp = dst;
-          if (e >= n) Q27_CUDA(cudaHostGetDevicePointer(&dp, dst, 0));
+          if (k >= n) Q27_CUDA(cudaHostGetDevicePointer(&dp, dst, 0));
           row[size_t(d) * kE + size_t(e)] = static_cast<const uint8_t*>(dp);
-          if (d == 0) (e < n ? at_.vram : at_.host)[l * size_t(kE) + size_t(e)] = dst;
+          if (d == 0) (k < n ? at_.vram : at_.host)[l * size_t(kE) + size_t(e)] = dst;
         }
         Q27_CUDA(cudaStreamSynchronize(s_));
       }
@@ -138,6 +154,7 @@ void NemoChonkModel::place_experts() {
   Q27_CUDA(cudaMemcpy(tab, tab_h.data(), 2 * entries * sizeof(tab_h[0]), cudaMemcpyHostToDevice));
   if (!tier) return;
   at_.up_bytes = layers_[size_t(moe_[0])].ex[0].bytes();
+  for (size_t k = 0; k < entries; k++) at_.uses.push_back(uses_a_token(k));
   auto* sv = static_cast<uint8_t*>(dalloc(spare, "routed experts"));
   for (int k = 0; k < kSpare; k++)
     at_.spare_vram.push_back(sv + size_t(k) * widest), at_.spare_host.push_back(ex_host_ + ram + size_t(k) * widest);

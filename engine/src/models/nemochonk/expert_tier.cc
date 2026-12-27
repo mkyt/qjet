@@ -12,6 +12,8 @@ namespace q27::nc {
 
 namespace {
 using Clock = std::chrono::steady_clock;
+// Uses (kUseHalfLife's sum) a move has to gain: its bytes, read and written, cost the RAM what about three uses there do.
+constexpr float kMoveGain = 2.f;
 constexpr auto kSpin = std::chrono::milliseconds(5);  // the threads sleep after this long without a step
 }  // namespace
 
@@ -28,6 +30,8 @@ ExpertTier::ExpertTier(Places p, int threads) : p_(std::move(p)) {
   Q27_CUDA(cudaMalloc(&tick_d_, L * 4));
   Q27_CUDA(cudaMemset(tick_d_, 0, L * 4));
   tick_.assign(L, 0), prio_.assign(L * kE, 0.f), uses_.assign(L * kE, 0), is_wanted_.assign(L * kE, 0);
+  // (as if a long text had gone before)
+  for (size_t i = 0; i < p_.uses.size(); i++) prio_[i] = p_.uses[i] * kUseHalfLife / 0.693f;
   mapped(list_, list_d_, 1);
   list_->up_bytes = p_.up_bytes;
   Q27_CUDA(cudaMalloc(&copied_d_, 8));
@@ -227,7 +231,7 @@ void ExpertTier::start_moves() {
   }
   std::sort(cold.begin(), cold.end());
   for (size_t k = 0; k < most && k < cold.size(); k++) {
-    if (prio_[size_t(wanted_[k])] <= 2.f * cold[k].first) break;  // (a move costs the RAM what two uses there do)
+    if (prio_[size_t(wanted_[k])] <= cold[k].first + std::max(cold[k].first, kMoveGain * use_)) break;
     Move m;
     m.hot = wanted_[k], m.cold = cold[k].second;
     m.v = p_.spare_vram.back(), m.h = p_.spare_host.back();
