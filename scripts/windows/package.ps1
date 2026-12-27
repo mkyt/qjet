@@ -65,7 +65,8 @@ foreach ($d in "bench\draft-vocab", "engine\python", "frontend") {
 }
 Remove-Item -Recurse -Force (Join-Path $app "frontend\tests")
 New-Item -ItemType Directory -Force "$app\reference\qwen27b", "$app\scripts", "$app\engine\build" | Out-Null
-foreach ($f in "__init__.py", "paths.py", "ggufmeta.py", "image_tokens.py") { Copy-Item "reference\qwen27b\$f" "$app\reference\qwen27b\" }
+foreach ($f in "__init__.py", "paths.py", "ggufmeta.py", "tekken.py", "image_tokens.py") { Copy-Item "reference\qwen27b\$f" "$app\reference\qwen27b\" }
+Copy-Item -Recurse reference\qwen27b\templates "$app\reference\qwen27b\templates"
 Copy-Item scripts\download_weights.py, scripts\windows\start_package.py, scripts\windows\update.ps1 "$app\scripts\"
 Copy-Item engine\build\q27.dll, engine\build\qwen4.dll, engine\build\glimmer.dll, engine\build\nemochonk.dll "$app\engine\build\"
 Copy-Item scripts\windows\package.toml $app  # (the package's defaults, under qjet.toml: frontend/config.py)
