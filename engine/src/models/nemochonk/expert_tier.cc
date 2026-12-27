@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <stdexcept>
 
 namespace q27::nc {
 
@@ -83,7 +84,8 @@ void ExpertTier::check() const {
   const volatile uint32_t* f = fail_;
   if (!f[0]) return;
   const ExpertMail& m = mail_[f[1]];
-  Q27_CHECK(false, "nemochonk: the GPU waited in vain for the experts on the CPU (layer " + std::to_string(f[1]) + ", step " +
+  // (not a failed check, after which an engine goes on: this one has to start again)
+  throw std::runtime_error("nemochonk: the GPU waited in vain for the experts on the CPU (layer " + std::to_string(f[1]) + ", step " +
                        std::to_string(f[2]) + ": answered " + std::to_string(f[3]) + ", now " +
                        std::to_string(reply_[f[1] % 2].tick[f[1]]) + "; mail " + std::to_string(m.tick) + ", read " +
                        std::to_string(tick_[f[1]]) + "; steps waiting " + std::to_string(pending_.load()) + ", moves " +
@@ -159,17 +161,24 @@ void ExpertTier::serve(const Item& it) {
     ExpertReply& r = reply_[l % 2];
     const uint32_t want = ++tick_[size_t(l)];
     const auto t0 = Clock::now();
-    for (int k = 0; reinterpret_cast<std::atomic<uint32_t>*>(&m.tick)->load(std::memory_order_acquire) != want; k++) {
+    uint32_t tick;
+    for (int k = 0; int32_t((tick = reinterpret_cast<std::atomic<uint32_t>*>(&m.tick)->load(std::memory_order_acquire)) - want) < 0; k++) {
       _mm_pause();
       if (k % 4096 == 4095 && Clock::now() - t0 > std::chrono::seconds(20)) return;  // (the step never ran)
     }
+    // The GPU waits for a reply only when it needs one: with all of a layer's experts in VRAM it may have published the
+    // layer's next step before this thread came to read this one (the MTP block runs several times in a row).
+    if (tick != want) continue;
+    // (a copy: the next step may be written over it even now, and then nobody waits for this one's reply)
+    int32_t ids[kStepRows * kA];
+    std::copy(m.ids, m.ids + A, ids);
     int n = 0, rows = 0, hits = 0;
     int job_of[kE];
     const size_t base = size_t(l) * kE;
     // (the assignments of an expert next to each other: counted, then placed)
     int cnt[kE] = {};
     for (int a = 0; a < A; a++) {
-      const int x = m.ids[a];
+      const int x = ids[a];
       prio_[base + size_t(x)] += use_, uses_[base + size_t(x)]++;
       if (cnt[x]++ == 0) {
         if (!p_.host[base + size_t(x)]) hits++;
@@ -180,12 +189,12 @@ void ExpertTier::serve(const Item& it) {
     }
     if (n) {
       for (int a = 0; a < A; a++) {
-        const int x = m.ids[a];
+        const int x = ids[a];
         if (!p_.host[base + size_t(x)] || cnt[x] < 0) continue;
         CpuJob& j = jobs[job_of[x]];
         j.down = j.up + p_.up_bytes, j.n = cnt[x], j.q = q + rows, j.e = e + rows, j.out = out + rows;
         for (int b = a; b < A; b++)
-          if (m.ids[b] == x) q[rows] = m.q[b / kA], e[rows] = m.e[b / kA], out[rows++] = r.y[b];
+          if (ids[b] == x) q[rows] = m.q[b / kA], e[rows] = m.e[b / kA], out[rows++] = r.y[b];
         cnt[x] = -1;
       }
       cpu_->run(jobs, n);
