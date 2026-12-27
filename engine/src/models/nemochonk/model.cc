@@ -33,8 +33,8 @@ constexpr size_t kServerRam = size_t(3) << 30;  // host memory better left to th
 
 NemoChonkModel::NemoChonkModel(const Options& opt)
     : opt_(opt), max_tokens_(int(round_up(opt.max_tokens, kPageTokens))), chunk_(opt.prefill_chunk) {
-  Q27_CHECK(opt.max_tokens >= 16 && chunk_ >= 64 && chunk_ % 64 == 0 && chunk_ <= 8192,
-            "max_tokens >= 16, prefill_chunk a multiple of 64 up to 8192");
+  Q27_CHECK(opt.max_tokens >= 16 && chunk_ >= 64 && chunk_ % 64 == 0 && chunk_ <= kMaxPass,
+            "max_tokens >= 16, prefill_chunk a multiple of 64 up to 16384");
   Q27_CUDA(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
   size_t tot0 = 0;
   Q27_CUDA(cudaMemGetInfo(&free_at_start_, &tot0));
@@ -105,6 +105,7 @@ NemoChonkModel::~NemoChonkModel() {
   if (mm_host_) cudaFreeHost(mm_host_);
   if (ex_host_) cudaFreeHost(ex_host_);
   if (ids_h_) cudaFreeHost(ids_h_);
+  if (pass_) cudaFreeHost(pass_);
   if (s_) cudaStreamDestroy(s_);
 }
 
@@ -217,12 +218,13 @@ void NemoChonkModel::load_layer(int i) {
   }
 }
 
-size_t NemoChonkModel::scratch_need(int chunk) const {
-  const size_t T = size_t(chunk);
+size_t NemoChonkModel::scratch_need(int pass) const {
+  if (passes_ && pass > kChunk) return std::max(scratch_need(kChunk), pass_need(pass));
+  const size_t T = size_t(pass);
   // The largest phase: the experts' hidden rows of a chunk (fp32 products, then their activations), the GDP's steps, the
   // cell selection, or the lm_head's partials.
   const size_t A = T * kA;
-  const size_t experts = A * (size_t(M::kExpertInter) * 11 + size_t(M::kLatent) * 4) + T * kD * 24;
+  const size_t experts = passes_ ? pass_need(pass) : A * (size_t(M::kExpertInter) * 11 + size_t(M::kLatent) * 4) + T * kD * 24;
   const size_t R = M::kUpdates, steps = T * R;
   const size_t gdp = T * (size_t(M::kGdpIn) * 4 * 2 + size_t(kD) * 24 + 4096) +
                      steps * (2 * size_t(M::kQ) + 2 * size_t(M::kGv) + 64) * 4 + gdn_chunk_ws_bytes<M>(int(steps));
@@ -232,10 +234,22 @@ size_t NemoChonkModel::scratch_need(int chunk) const {
   return std::max({experts, gdp, mqa, head, tower_ ? nc::vision_ws_bytes(nc::pv::kMaxPatches) : 0}) + (size_t(16) << 20);
 }
 
-// VRAM of a chunk's buffers.
+// routed_pass's: its rows' choices and results, and the larger of the parts beside them.
+size_t NemoChonkModel::pass_need(int T) const {
+  const size_t t = size_t(T), A = t * kA, D = size_t(kD), rows = std::min<size_t>(A, kExpertRows);
+  size_t eb = 0;
+  for (const Layer& L : layers_)
+    if (L.moe) eb = std::max(eb, size_t(L.ex[0].bytes() + L.ex[1].bytes()));
+  const size_t kept = A * (16 + size_t(M::kLatent) * 4) + t * size_t(M::kLatent) * 2 + (size_t(1) << 20);
+  const size_t before = t * (D * 4 + (size_t(kE) + size_t(M::kLatent)) * 4), after = t * (size_t(M::kLatent) * 4 + D * 4);
+  return kept + std::max({before, after, rows * size_t(M::kExpertInter) * 6 + kStaged * eb});
+}
+
+// VRAM of a pass's buffers.
 size_t NemoChonkModel::chunk_bytes(int chunk) const {
   const size_t T = size_t(chunk);
-  return scratch_need(chunk) + ((T + 1) * kD + T * M::kStreams * kD + T * kD + T) * 4;
+  const size_t rows = passes_ ? std::min<size_t>(T, kChunk) : T;
+  return scratch_need(chunk) + ((rows + 1) * kD + T * M::kStreams * kD + T * kD + T) * 4;
 }
 
 void NemoChonkModel::alloc_buffers() {
@@ -290,14 +304,19 @@ void NemoChonkModel::alloc_buffers() {
     const size_t n = chunk_bytes(chunk_);
     return n < fr && host_ram_fits(split_experts(fr - n).host() + more);
   };
+  passes_ = true;
+  for (const Layer& L : layers_)
+    for (const nc::Linear& x : L.ex) passes_ = passes_ && (!L.moe || (x.mx && x.f == Mx::W4));
+  if (!passes_) chunk_ = std::min(chunk_, 2048);
   const int asked = chunk_;
   while (chunk_ >= 2048 && !fits(kServerRam)) chunk_ /= 2;
   while (chunk_ >= 512 && !fits(0)) chunk_ /= 2;
   if (!fits(0)) chunk_ = asked;  // (place_experts says what is missing)
-  if (chunk_ != asked) log("nemochonk: prompt chunks of %d tokens instead of %d: host memory is short", chunk_, asked);
+  if (chunk_ != asked) log("nemochonk: prompts in passes of %d tokens instead of %d: host memory is short", chunk_, asked);
   const size_t T = size_t(chunk_);
   scratch_bytes_ = scratch_need(chunk_);
-  hid_ = dalloc_t<float>((T + 1) * kD, "MTP");
+  hid_ = dalloc_t<float>((passes_ ? std::min<size_t>(T, kChunk) + 1 : T + 1) * kD, "MTP");
+  if (passes_) Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&pass_), sizeof(PassHost), cudaHostAllocDefault));
   ids_d_ = dalloc_t<int32_t>(T, "token ids");
   h_ = dalloc_t<float>(T * M::kStreams * kD, "residual"), routed_ = dalloc_t<float>(T * kD, "routed output");
   Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&ids_h_), T * 4, cudaHostAllocDefault));
@@ -476,7 +495,7 @@ void NemoChonkModel::routed_end(const Layer& L, const Routed& r, int T) {
 Part NemoChonkModel::gdp(const Layer& L, const View& w) {
   const int T = w.T;
   In x = in(T, kD, needs(L.in) | needs(L.ab));
-  nc::read_norm(h_, T, L.mixer.read, L.norm, x.o, s_);
+  nc::read_norm(h_ + int64_t(w.at) * M::kStreams * kD, T, L.mixer.read, L.norm, x.o, s_);
   ready(x, T);
   constexpr int R = M::kUpdates;
   const int S = T * R;
@@ -552,26 +571,144 @@ void NemoChonkModel::forward(const View& v) {
       ro = routed_begin(L, x, T);
       if (!step) routed_end(L, ro, T), phase();
     }
-    Part y;
-    if (L.gdp) {
-      y = gdp(L, v);
-    } else {
-      In x = in(T, kD, needs(L.in) | needs(L.idx_k) | needs(L.idx_w) | kF32);
-      nc::read_norm(h_, T, L.mixer.read, L.norm, x.o, s_);
-      ready(x, T);
-      y = mqa(L, x, v);
-    }
-    nc::write_back(h_, T, L.mixer.mix, L.mixer.write, y, Part(), s_);
-    if (!L.moe && !L.mlp) continue;
-    if (L.moe && step) routed_end(L, ro, T);
-    if (!step) phase();
-    In x = in(T, kD, needs(L.up));
-    nc::read_norm(h_, T, L.ff.read, L.ff_norm, x.o, s_);
-    ready(x, T);
-    Part r;
-    if (L.moe) r.p = routed_, r.rows = T, r.N = kD;
-    nc::write_back(h_, T, L.ff.mix, L.ff.write, mlp(L, x, T), r, s_);
+    mix(L, v, step ? &ro : nullptr);
   }
+}
+
+// ro: the routed experts' branch still to end (null: routed_ has it, and the scratch is free between the parts).
+void NemoChonkModel::mix(const Layer& L, const View& v, const Routed* ro) {
+  const int T = v.T;
+  float* h = h_ + int64_t(v.at) * M::kStreams * kD;
+  Part y;
+  if (L.gdp) {
+    y = gdp(L, v);
+  } else {
+    In x = in(T, kD, needs(L.in) | needs(L.idx_k) | needs(L.idx_w) | kF32);
+    nc::read_norm(h, T, L.mixer.read, L.norm, x.o, s_);
+    ready(x, T);
+    y = mqa(L, x, v);
+  }
+  nc::write_back(h, T, L.mixer.mix, L.mixer.write, y, Part(), s_);
+  if (!L.moe && !L.mlp) return;
+  if (L.moe && ro) routed_end(L, *ro, T);
+  if (!ro) phase();
+  In x = in(T, kD, needs(L.up));
+  nc::read_norm(h, T, L.ff.read, L.ff_norm, x.o, s_);
+  ready(x, T);
+  Part r;
+  if (L.moe) r.p = routed_ + int64_t(v.at) * kD, r.rows = T, r.N = kD;
+  nc::write_back(h, T, L.ff.mix, L.ff.write, mlp(L, x, T), r, s_);
+}
+
+// ---------------------------------------------------------------- a prompt's pass
+
+std::vector<int> NemoChonkModel::chunk_cuts(int pos, int n) const {
+  std::vector<int> c = {0};
+  const int most = passes_ ? kChunk : n;
+  while (c.back() < n) c.push_back(std::min(n, c.back() + most - (pos + c.back()) % 64));
+  return c;
+}
+
+NemoChonkModel::View NemoChonkModel::part(const View& v, const std::vector<int>& cuts, int j) const {
+  View w = v;
+  w.at = cuts[size_t(j)], w.T = cuts[size_t(j) + 1] - w.at, w.pos = v.pos + w.at, w.len = w.pos + w.T;
+  w.sq.pos0 = &io_d_->cut[j];
+  return w;
+}
+
+void NemoChonkModel::forward_pass(const View& v, const std::vector<int>& cuts) {
+  nc::embed(embed_, mm_, ids_d_, v.T, h_, s_);
+  for (int i = 0; i < M::kLayers; i++) {
+    const Layer& L = layers_[size_t(i)];
+    if (L.moe) routed_pass(L, v.T);
+    for (int j = 0; j + 1 < int(cuts.size()); j++) phase(), mix(L, part(v, cuts, j), nullptr);
+  }
+}
+
+// The routed experts of T rows -> routed_: the bits of routed_begin and routed_end's grouped products.
+void NemoChonkModel::routed_pass(const Layer& L, int T) {
+  const Linear &up = L.ex[0], &dn = L.ex[1];
+  const int A = T * kA, nt = nc::group_tiles(A, nc::kMxGroupRows);
+  phase();
+  auto i32 = [&](size_t n) { return static_cast<int32_t*>(scratch(n * 4)); };
+  int32_t *eids = i32(size_t(A)), *slot = i32(size_t(A)), *map = i32(size_t(A));
+  float* ew = static_cast<float*>(scratch(size_t(A) * 4));
+  int4* tiles = static_cast<int4*>(scratch(size_t(nt) * sizeof(int4)));
+  auto** tab = static_cast<const uint8_t**>(scratch(sizeof(pass_->staged)));
+  const In lat = in(T, M::kLatent, needs(up));
+  float* y = static_cast<float*>(scratch(size_t(A) * M::kLatent * 4));
+  const size_t mark = used_;
+  const In x = in(T, kD, needs(L.gate) | needs(L.lat_down));
+  nc::read_norm(h_, T, L.moe_read, L.pre_norm, x.o, s_);
+  ready(x, T);
+  nc::route(mul(L.gate, x, T), L.bias, T, eids, ew, s_);
+  nc::reduce(mul(L.lat_down, x, T), false, lat.o, s_);
+  nc::group(eids, A, nc::kMxGroupRows, nt, slot, map, tiles, s_);
+  // Which experts run, and where they are
+  Q27_CUDA(cudaMemcpyAsync(pass_->tiles, tiles, size_t(nt) * sizeof(int4), cudaMemcpyDeviceToHost, s_));
+  Q27_CUDA(cudaMemcpyAsync(pass_->tab, L.tab[0], sizeof(pass_->tab), cudaMemcpyDeviceToHost, s_));
+  sync();
+  used_ = mark;
+  const size_t ub = size_t(up.bytes()), eb = ub + size_t(dn.bytes());
+  uint8_t* stage = static_cast<uint8_t*>(scratch(kStaged * eb));
+  float* u = static_cast<float*>(scratch(size_t(std::min(A, kExpertRows)) * M::kExpertInter * 4));
+  const In mid = in(std::min(A, kExpertRows), M::kExpertInter, needs(dn));
+  struct Batch {
+    int t0, t1;                  // tiles
+    std::vector<const uint8_t*> from;  // the experts to copy, stage slot k from[k]
+  };
+  std::vector<Batch> todo;
+  memcpy(pass_->staged, pass_->tab, sizeof(pass_->tab));
+  const int4* t = pass_->tiles;
+  auto last = [&](int i) { return std::min(t[i].y + nc::kMxGroupRows, t[i].z); };
+  for (int i = 0; i < nt && t[i].x >= 0;) {
+    Batch b;
+    b.t0 = i;
+    const int row0 = t[i].y;
+    // (an expert's tiles stay together: its copy is overwritten by the next batch's)
+    while (i < nt && t[i].x >= 0) {
+      int j = i;
+      while (j < nt && t[j].x == t[i].x) j++;
+      const uint8_t* p = pass_->tab[t[i].x];
+      const bool far = p >= ex_host_ && p < ex_host_ + ex_host_bytes_;
+      if (i > b.t0 && (last(j - 1) - row0 > kExpertRows || (far && int(b.from.size()) == kStaged))) break;
+      if (far) {
+        uint8_t* q = stage + b.from.size() * eb;
+        pass_->staged[t[i].x] = q, pass_->staged[kE + t[i].x] = q + ub;
+        b.from.push_back(p);
+      }
+      i = j;
+    }
+    b.t1 = i;
+    todo.push_back(std::move(b));
+  }
+  Q27_CUDA(cudaMemcpyAsync(tab, pass_->staged, sizeof(pass_->staged), cudaMemcpyHostToDevice, s_));
+  for (const Batch& b : todo) {
+    for (size_t k = 0; k < b.from.size();) {
+      size_t m = k + 1;
+      while (m < b.from.size() && b.from[m] == b.from[k] + (m - k) * eb) m++;
+      Q27_CUDA(cudaMemcpyAsync(stage + k * eb, b.from[k], (m - k) * eb, cudaMemcpyHostToDevice, s_));
+      k = m;
+    }
+    // (an expert with more rows than a batch holds: a few tiles at a time)
+    for (int i = b.t0; i < b.t1;) {
+      int j = i;
+      while (j < b.t1 && last(j) - t[i].y <= kExpertRows) j++;
+      const int row0 = t[i].y, rows = last(j - 1) - row0;
+      nc::mx_experts_grouped(up.f, j - i, up.N, up.K, lat.o.a, map, tiles + i, tab, u - int64_t(row0) * up.N, s_);
+      Part p;
+      p.p = u, p.rows = rows, p.N = up.N;
+      nc::reduce(p, true, mid.o, s_);
+      nc::MxAct a;
+      a.i = mid.o.a.i - int64_t(row0) * dn.K, a.ie = mid.o.a.ie - int64_t(row0) * (dn.K / 32);
+      nc::mx_experts_grouped(dn.f, j - i, dn.N, dn.K, a, nullptr, tiles + i, tab + kE, y, s_);
+      i = j;
+    }
+  }
+  used_ = mark;
+  Routed r;
+  r.y.p = y, r.y.rows = A, r.y.N = M::kLatent, r.slot = slot, r.w = ew;
+  routed_end(L, r, T);
 }
 
 // ---------------------------------------------------------------- a decode step
@@ -833,7 +970,7 @@ void NemoChonkModel::head(int row0, int T, float* logits, const float* margin) {
 }
 
 int NemoChonkModel::chunk_cut(int n) const {
-  int T = std::min(n, chunk_ - seq_.pos % 64);
+  int T = std::min(n, chunk_ - seq_.pos % 64);  // (a pass ends where one of its chunks does)
   for (int p : seq_.plan)
     if (p > seq_.pos) return std::min(T, p - seq_.pos);
   return T;
@@ -873,6 +1010,10 @@ void NemoChonkModel::run_chunk(const int32_t* ids, int n) {
     sync();
     memcpy(ids_h_, run.data(), size_t(n) * 4);
     io_->pos = P, io_->mpos = P > 0 ? P - 1 : 0, io_->end = P + n;
+    const std::vector<int> cuts = passes_ && n > kFewT ? chunk_cuts(P, n) : std::vector<int>{0, n};
+    const int parts = int(cuts.size()) - 1;
+    const int skip = seq_.pend ? 0 : 1;  // (no row pending: the sequence's start)
+    for (int j = 0; j < parts; j++) io_->cut[j] = P + cuts[size_t(j)], io_->mcut[j] = std::max(0, io_->cut[j] - 1);
     Q27_CUDA(cudaMemcpyAsync(ids_d_, ids_h_, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
     Q27_CUDA(cudaMemcpyAsync(io_d_, io_, sizeof(Io), cudaMemcpyHostToDevice, s_));
     View v;
@@ -880,20 +1021,24 @@ void NemoChonkModel::run_chunk(const int32_t* ids, int n) {
     v.sq.pos0 = &io_d_->pos, v.sq.pt = pt_ + size_t(seq_.slot) * size_t(pages_);
     v.conv = slot_at(seq_.slot), v.ssm = v.conv + int64_t(gdps_) * nc::kConvState;
     expect_model(n);
-    forward(v);
+    if (passes_ && n > kFewT) forward_pass(v, cuts);
+    else forward(v);
     if (mtp_) {
       // The MTP block's KV of positions P - 1 .. P + n - 2: their hidden rows and the tokens after them.
-      nc::Out o;
-      o.x = hid_ + kD;
-      nc::read_norm(h_, n, head_read_, head_norm_, o, s_);
-      const int skip = seq_.pend ? 0 : 1;  // (no row pending: the sequence's start)
       if (!skip) Q27_CUDA(cudaMemcpyAsync(hid_, pend_at(seq_.slot), size_t(kD) * 4, cudaMemcpyDeviceToDevice, s_));
-      if (n > skip) {
-        View c = v;
-        c.T = n - skip, c.sq.pos0 = &io_d_->mpos;
-        mtp_context(ids_d_ + skip, hid_ + skip * kD, c);
+      for (int j = 0; j < parts; j++) {
+        const int at = cuts[size_t(j)], m = cuts[size_t(j) + 1] - at, k = j == 0 ? skip : 0;
+        nc::Out o;
+        o.x = hid_ + kD;
+        nc::read_norm(h_ + int64_t(at) * M::kStreams * kD, m, head_read_, head_norm_, o, s_);
+        if (m > k) {
+          View c = v;
+          c.T = m - k, c.pos = P + at, c.len = P + at + m, c.sq.pos0 = &io_d_->mcut[j];
+          mtp_context(ids_d_ + at + k, hid_ + k * kD, c);
+        }
+        float* to = j + 1 < parts ? hid_ : pend_at(seq_.slot);
+        Q27_CUDA(cudaMemcpyAsync(to, hid_ + int64_t(m) * kD, size_t(kD) * 4, cudaMemcpyDeviceToDevice, s_));
       }
-      Q27_CUDA(cudaMemcpyAsync(pend_at(seq_.slot), hid_ + int64_t(n) * kD, size_t(kD) * 4, cudaMemcpyDeviceToDevice, s_));
       seq_.pend = 1;
     }
   }
@@ -955,7 +1100,7 @@ void NemoChonkModel::forward_topk(const int32_t* ids, int n, int k, const TopkFn
 int NemoChonkModel::prefill(const int32_t* ids, int n, int budget) {
   int done = 0;
   while (n - done > chunk_ && done < budget) {
-    const int T = chunk_cut(n - done);
+    const int T = chunk_cut(passes_ ? std::min(chunk_, int(round_up(budget - done, kChunk))) - seq_.pos % 64 : n - done);
     run_chunk(ids + done, T);
     done += T;
   }

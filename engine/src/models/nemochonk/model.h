@@ -33,7 +33,7 @@ class NemoChonkModel {
   struct Options {
     std::string path;           // the release's directory or a GGUF file
     int max_tokens = 32768;     // a sequence's capacity
-    int prefill_chunk = 1024;   // tokens per forward chunk at most
+    int prefill_chunk = 1024;   // tokens a pass over a prompt runs at most (run_chunk)
     int max_seqs = 1;           // sequences held at once (MAX_SEQS): the running one and max_seqs - 1 parked
     double state_cache_gib = 0;      // STATE_HOST_CACHE: pinned slots of the checkpoints' states (0: no prefix cache)
     int checkpoint_interval = 8192;  // CHECKPOINT_INTERVAL
@@ -217,6 +217,7 @@ class NemoChonkModel {
   struct View {
     int T = 0, len = 0, lanes = 0;
     int pos = 0;                 // (a chunk's position)
+    int at = 0;                  // the first row's index in h_ and routed_
     nc::Seq sq;
     float *conv = nullptr, *ssm = nullptr;  // the first layer's (lanes: slot 0's)
   };
@@ -241,6 +242,18 @@ class NemoChonkModel {
   };
   Routed routed_begin(const Layer& L, const In& x, int T);
   void routed_end(const Layer& L, const Routed& r, int T);
+  // A prompt's pass: every layer's experts run once for all of its rows, those in host memory copied into VRAM a batch at a
+  // time; the rest of a layer runs in chunks of kChunk rows (cuts: their first rows and the end), whose results do not
+  // depend on the pass around them.
+  static constexpr int kChunk = 1024, kMaxPass = 16384, kMaxCuts = kMaxPass / kChunk + 2;
+  static constexpr int kExpertRows = 8192, kStaged = 32;  // of a batch, at most
+  bool passes_ = false;            // (MXFP4 experts)
+  void forward_pass(const View& v, const std::vector<int>& cuts);
+  void routed_pass(const Layer& L, int T);
+  void mix(const Layer& L, const View& v, const Routed* ro);  // a block's mixer and feed-forward
+  View part(const View& v, const std::vector<int>& cuts, int j) const;
+  std::vector<int> chunk_cuts(int pos, int n) const;
+  size_t pass_need(int T) const;
   nc::ExpertLink expert_link(const Layer& L) const;
   // Before a pass of T rows through the routed layers [first, first + count) (index in moe_) is launched.
   void expect(int first, int count, int T);
@@ -377,6 +390,7 @@ class NemoChonkModel {
     nc::LaneMap ver, ctx, dr[M::kDrafts];
     int32_t pos, mpos, end;                 // a chunk's position, the MTP block's, the length after it
     int32_t pad;
+    int32_t cut[kMaxCuts], mcut[kMaxCuts];  // pos, mpos of a pass's chunks
     int32_t last[kMaxLanes], ctx_ids[nc::kStepRows], more[nc::kStepRows];
     uint64_t keys[nc::kStepRows], dkeys[M::kDrafts][kMaxLanes];
   };
@@ -392,6 +406,11 @@ class NemoChonkModel {
   float *mtp_x_ = nullptr, *mtp_r_ = nullptr, *mtp_h_ = nullptr;  // [kMaxLanes][hidden]
   // Buffers
   int32_t *ids_d_ = nullptr, *ids_h_ = nullptr;
+  struct PassHost {                // a layer's experts in a pass (pinned): tab and tiles as the kernels left them
+    const uint8_t *tab[2 * M::kExperts], *staged[2 * M::kExperts];
+    int4 tiles[M::kExperts + kMaxPass * M::kExpertsUsed / nc::kMxGroupRows];
+  };
+  PassHost* pass_ = nullptr;
   float *h_ = nullptr, *routed_ = nullptr, *logits_ = nullptr;
   uint8_t* scratch_ = nullptr;
   size_t scratch_bytes_ = 0, used_ = 0, peak_ = 0;
