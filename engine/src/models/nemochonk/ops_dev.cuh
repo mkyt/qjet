@@ -359,7 +359,7 @@ __device__ __forceinline__ void publish_body(const int32_t* ids, const MxAct& la
     reinterpret_cast<uint32_t*>(k.mail->e)[i] = __ldcg(reinterpret_cast<const uint32_t*>(lat.ie) + i);
   __threadfence_system();
   __syncthreads();
-  if (threadIdx.x == 0) *const_cast<volatile uint32_t*>(&k.mail->tick) = ++*k.tick;
+  if (threadIdx.x == 0) *const_cast<volatile uint32_t*>(&k.mail->tick) = *k.tick = __ldcg(k.tick) + 1;
 }
 
 // A block a token (its last two warps idle, but in every barrier).
@@ -381,11 +381,14 @@ __device__ __forceinline__ void combine_body(const Part& y, const int32_t* slot,
   if (k.reply && i == 0) {
     bool any = false;
     for (int j = 0; j < A; j++) any |= cpu[j];
-    const uint32_t want = *k.tick;
+    // (past the L1: a launch runs several layers, whose counters share a line it may hold from an earlier one)
+    const uint32_t want = __ldcg(k.tick);
     const long long t0 = clock64();
     while (any && *const_cast<volatile uint32_t*>(&k.reply->tick[k.layer]) != want)
       if (clock64() - t0 > 20000000000ll) {  // (about 8 s: the host is gone)
-        *const_cast<volatile uint32_t*>(k.fail) = 1;
+        volatile uint32_t* f = k.fail;  // (ExpertTier::check says it)
+        f[1] = uint32_t(k.layer), f[2] = want, f[3] = *const_cast<volatile uint32_t*>(&k.reply->tick[k.layer]);
+        f[0] = 1;
         break;
       }
     __threadfence_system();

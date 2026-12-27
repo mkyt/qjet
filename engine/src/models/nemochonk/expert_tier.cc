@@ -23,7 +23,7 @@ ExpertTier::ExpertTier(Places p, int threads) : p_(std::move(p)) {
     Q27_CUDA(cudaHostGetDevicePointer(&q, h, 0));
     d = static_cast<std::remove_reference_t<decltype(d)>>(q);
   };
-  mapped(mail_, mail_d_, L), mapped(reply_, reply_d_, 2), mapped(fail_, fail_d_, 1);
+  mapped(mail_, mail_d_, L), mapped(reply_, reply_d_, 2), mapped(fail_, fail_d_, 4);
   Q27_CUDA(cudaMalloc(&tick_d_, L * 4));
   Q27_CUDA(cudaMemset(tick_d_, 0, L * 4));
   tick_.assign(L, 0), prio_.assign(L * kE, 0.f), uses_.assign(L * kE, 0), is_wanted_.assign(L * kE, 0);
@@ -80,7 +80,14 @@ void ExpertTier::idle() {
 }
 
 void ExpertTier::check() const {
-  Q27_CHECK(!*const_cast<volatile uint32_t*>(fail_), "nemochonk: the GPU waited in vain for the experts on the CPU");
+  const volatile uint32_t* f = fail_;
+  if (!f[0]) return;
+  const ExpertMail& m = mail_[f[1]];
+  Q27_CHECK(false, "nemochonk: the GPU waited in vain for the experts on the CPU (layer " + std::to_string(f[1]) + ", step " +
+                       std::to_string(f[2]) + ": answered " + std::to_string(f[3]) + ", now " +
+                       std::to_string(reply_[f[1] % 2].tick[f[1]]) + "; mail " + std::to_string(m.tick) + ", read " +
+                       std::to_string(tick_[f[1]]) + "; steps waiting " + std::to_string(pending_.load()) + ", moves " +
+                       std::to_string(state_.load()) + ")");
 }
 
 void ExpertTier::loop() {
