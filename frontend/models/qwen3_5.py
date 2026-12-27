@@ -28,10 +28,7 @@ class Qwen38(Model):
 
         return str(path), str(snapshot(*DRAFTS[spec])) if spec in DRAFTS else None
 
-    def has_draft(self, spec, weights):
-        from qwen27b import paths
+    def drafter(self, spec):
+        from qwen27b.paths import DRAFTS, DSPINE
 
-        try:
-            return (paths.snapshot(*paths.DRAFTS.get(spec, paths.DSPINE)) / "config.json").is_file()
-        except FileNotFoundError:
-            return False
+        return DRAFTS.get(spec, DSPINE)

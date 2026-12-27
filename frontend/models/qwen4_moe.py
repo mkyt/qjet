@@ -22,6 +22,11 @@ class Qwen4(Model):
 
         return str(gguf), qwen4_spec_drafts(gguf) or None if spec != "none" else None
 
+    def drafter(self, spec):
+        from qwen27b.paths import QWEN4_DFLASH2
+
+        return QWEN4_DFLASH2  # (the MTP GGUF is a file of the model's repository: scripts/download_weights.py)
+
     def has_draft(self, spec, weights):
         from qwen27b import paths
 

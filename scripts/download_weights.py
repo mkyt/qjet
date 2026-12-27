@@ -68,6 +68,7 @@ sys.path.insert(0, str(ROOT / "reference"))
 sys.path.insert(0, str(ROOT / "frontend"))
 
 import config  # noqa: E402
+import models  # noqa: E402
 
 if __name__ == "__main__":  # (the weights and the draft of the chosen profile, and its HF_HOME)
     try:
@@ -136,18 +137,25 @@ def check_remote(repo, rev, files):
     base = f"{HF}/{repo}/resolve/{rev}/"
     if "chat_template.jinja" not in names and "chat_template" not in json.loads(get(base + "tokenizer_config.json")):
         return "no chat template (chat_template.jinja or tokenizer_config.json)"
+    model = models.of(json.loads(get(base + "config.json")).get("model_type"))
+    if model.planner != "engine":
+        return f"not a format the server reads {model.name} from"
     sys.path.insert(0, str(ROOT / "engine/python"))
-    try:
-        import q27lib
-        q27lib.lib()
-    except (ImportError, OSError) as e:
-        return f"skipped: no engine library ({e})"
     shards = sorted(p for p in names if p.endswith(".safetensors"))
     with tempfile.TemporaryDirectory() as d:
         d = pathlib.Path(d)
         for f in ("config.json", "generation_config.json", "model.safetensors.index.json"):
             if f in names:
                 (d / f).write_bytes(get(base + f))
+        try:  # (the library of this checkpoint's model; a process loads one)
+            import q27lib
+            if q27lib.LIB_PATH and q27lib.library_path(str(d)) != q27lib.LIB_PATH:
+                return "skipped: the engine library of another model is loaded"
+            q27lib.lib(str(d))
+        except (ImportError, OSError) as e:
+            return f"skipped: no engine library ({e})"
+        except RuntimeError as e:  # (no library for its model_type)
+            return str(e).removeprefix(f"{d}: ")
         for f in shards:  # (header only: the plan reads no tensor data)
             url = base + urllib.parse.quote(f)
             n = struct.unpack("<Q", get(url, {"Range": "bytes=0-7"}))[0]
@@ -578,10 +586,8 @@ def compat(weights, all_quants=False):
     quant = None
     if weights in VARIANT_PINS:
         repo, rev = VARIANT_PINS[weights][0][:2]
-    elif weights == "glimmer":
-        repo, rev = paths.GLIMMER
-    elif weights == "nemochonk":
-        repo, rev = paths.NEMOCHONK
+    elif weights in paths.RELEASES:
+        repo, rev = paths.RELEASES[weights]
     elif spec:
         repo, rev, quant = spec[1], spec[2] or "main", spec[3]
     elif r := paths.hf_repo(weights):
@@ -677,57 +683,48 @@ def main():
         return
 
     pins = []
-    draft27 = (*paths.DRAFTS.get(os.environ.get("SPEC") or "dspine", paths.DSPINE), None, None)
     vision = os.environ.get("VISION") != "off"
     mtp = (os.environ.get("QWEN4_SPEC") or "").startswith("mtp")
 
     def add(*new):
         pins.extend(p for p in new if p not in pins)
 
-    def needs(model, main):
-        """The checkpoints a GGUF of `model` (ggufmeta.ARCHS) is served with, besides its own files."""
-        if model == "qwen4_moe":
-            if main and not args.no_draft:
-                add((*paths.QWEN4_DFLASH2, None, None))
-        elif model == "nemochonk":
-            pass  # (its MTP block is in the file or next to it: companions())
-        elif main and not args.no_draft:
-            add(draft27)
+    def add_drafter(family, main):
+        """The drafter the main checkpoint, of the model `family`, is served with, when it is another checkpoint."""
+        pin = models.of(family).drafter(os.environ.get("SPEC"))
+        if main and not args.no_draft and pin:
+            add((*pin, None, None))
 
     for opt, w in [("--weights", args.weights)] + [("--also", a) for a in args.also]:
         spec = ggufmeta.parse(w)
         main = opt == "--weights"
-        if w == "glimmer" or (paths.hf_repo(w) or ("",))[0] == paths.GLIMMER[0]:
-            # Muse Glimmer 1.5 30B: the tested revision unless one is named, and its DFlash 2 drafter (not Qwen's)
-            rev = (paths.hf_repo(w) or (None, None))[1] if w != "glimmer" else None
-            add((paths.GLIMMER[0], rev or paths.GLIMMER[1], "check-main" if main else "check", None))
-            if main and not args.no_draft:
-                add((*paths.GLIMMER_DFLASH2, None, None))
-        elif w == "nemochonk" or (paths.hf_repo(w) or ("",))[0] == paths.NEMOCHONK[0]:
-            # NemoChonk Nano: the tested revision unless one is named; its drafter (the MTP block) is part of it
-            rev = (paths.hf_repo(w) or (None, None))[1] if w != "nemochonk" else None
-            add((paths.NEMOCHONK[0], rev or paths.NEMOCHONK[1], None, None))
+        repo, rev = paths.RELEASES.get(w) or paths.hf_repo(w) or (None, None)
+        release = next((name for name, pin in paths.RELEASES.items() if pin[0] == repo), None)
+        if release:  # (another model's release, by its name or its repository: the tested revision unless one is named)
+            model = models.named(release)
+            check = ("check-main" if main else "check") if model.planner == "engine" else None  # (else checked at the load)
+            add((repo, rev or paths.RELEASES[release][1], check, None))
+            add_drafter(model.family, main)
         elif w in VARIANT_PINS or w == "bf16":
             add(*[(pin[0], pin[1], None, pin[2] if len(pin) > 2 else None) for pin in VARIANT_PINS.get(w, [paths.BF16])])
-            if main and not args.no_draft:
-                add(draft27)
-        elif spec and spec[0] == "repo":  # (a GGUF: its header says what else, needs())
+            add_drafter("qwen3_5", main)
+        elif spec and spec[0] == "repo":  # (a GGUF: its header says which model, add_drafter())
             add((spec[1], spec[2] or "main", "gguf-main" if main else "gguf", spec[3]))
         elif spec:  # (a local .gguf file)
             if not spec[1].is_file():
                 fail(f"{opt}: {w}: no such file")
             try:
-                needs(ggufmeta.model_type(ggufmeta.header(spec[1])[0]), main)
+                add_drafter(ggufmeta.model_type(ggufmeta.header(spec[1])[0]), main)
             except (OSError, ValueError, KeyError) as e:
                 fail(f"{opt}: {w}: {e}")
-        elif repo := paths.hf_repo(w):
-            add((repo[0], repo[1] or "main", "check-main" if main else "check", None))
+        elif repo:
+            add((repo, rev or "main", "check-main" if main else "check", None))
         else:
             fail(f"{opt}: a weight variant ({', '.join(VARIANT_PINS)}), ORG/NAME[@REVISION] or ORG/NAME[@REVISION]:QUANT, "
                      f"not {w!r}")
 
     todo, total, planned = [], 0, 0
-    for repo, rev, check, only in pins:  # (needs() adds to pins while this runs)
+    for repo, rev, check, only in pins:  # (add_drafter() adds to pins while this runs)
         main = bool(check) and check.endswith("-main")
         check = check and check.removesuffix("-main")
         base = paths.HF_HUB / f"models--{repo.replace('/', '--')}"
@@ -749,8 +746,8 @@ def main():
         snap = base / "snapshots" / commit
         if check == "check" and "config.json" not in names and ggufmeta.model_files(names):
             check = "gguf"  # (ORG/NAME of a repository of GGUF files: llama.cpp's default file)
-        elif check == "check" and main and not args.no_draft and repo != paths.GLIMMER[0]:
-            add(draft27)
+        elif check == "check" and "config.json" in names:
+            add_drafter(json.loads(small_file(repo, commit, "config.json", snap)).get("model_type"), main)
         gguf_ok = False
         if check == "gguf":
             try:
@@ -765,7 +762,7 @@ def main():
                                            mtp=not args.no_draft if model == "nemochonk" else mtp and model == "qwen4_moe" and not pinned_mtp)
             if pinned_mtp:  # (unsloth's updated MTP GGUF, whichever commit the model files are at: paths.QWEN4_MTP)
                 add((paths.QWEN4_MTP[0], paths.QWEN4_MTP[1], None, paths.QWEN4_MTP[2]))
-            needs(model, main)
+            add_drafter(model, main)
             missing_names = [p for p in wanted if p not in names]
             if missing_names:
                 fail(f"{repo}@{commit[:7]}: {', '.join(missing_names)} not in the repository")

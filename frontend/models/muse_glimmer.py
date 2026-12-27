@@ -20,22 +20,17 @@ class MuseGlimmer(Model):
                   "<|vid_end|>")
 
     def default_spec(self, downloaded):
-        from qwen27b.paths import GLIMMER_DFLASH2
-
-        return "dflash2" if downloaded(GLIMMER_DFLASH2) else "none"
+        return "dflash2" if downloaded(self.drafter("dflash2")) else "none"
 
     def engine_files(self, weights, path, gguf, spec, env):
-        from qwen27b.paths import GLIMMER_DFLASH2, snapshot
+        from qwen27b.paths import snapshot
 
-        return str(path), str(snapshot(*GLIMMER_DFLASH2)) if spec != "none" else None
+        return str(path), str(snapshot(*self.drafter(spec))) if spec != "none" else None
 
-    def has_draft(self, spec, weights):
-        from qwen27b import paths
+    def drafter(self, spec):
+        from qwen27b.paths import GLIMMER_DFLASH2
 
-        try:
-            return (paths.snapshot(*paths.GLIMMER_DFLASH2) / "config.json").is_file()
-        except FileNotFoundError:
-            return False
+        return GLIMMER_DFLASH2
 
     # ------------------------------------------------------------ chat format
 

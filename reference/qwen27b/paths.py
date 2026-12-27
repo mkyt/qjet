@@ -47,6 +47,7 @@ GLIMMER_DFLASH2 = ("meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", "29586efd
 # block built in; params.json and tekken.json instead of Hugging Face's files: nemochonk_model_dir). GGUFs of it, unsloth's or
 # ISTA's, are named like any.
 NEMOCHONK = ("mistralai/NemoChonk-Nano-95B-A7B-Preview", "001e8a39c5a0559a4da5683056bcc5547f0a2a18")
+RELEASES = {"glimmer": GLIMMER, "nemochonk": NEMOCHONK}  # the other models' tested checkpoints, by their WEIGHTS value
 NEMOCHONK_TEMPLATE = pathlib.Path(__file__).with_name("templates") / "nemochonk.jinja"  # (neither ships one we use)
 # Words in the repository names of the models served (the Windows fix of the links, unreadable_repos)
 MODEL_WORDS = ("qwen3.8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b", "nemochonk-nano")
@@ -477,9 +478,8 @@ def engine_target(weights: str = "nvidia") -> pathlib.Path:
     return snapshot(*TARGET)
 
 
-# What a checkpoint's own repository is, for removal(): the weight variants, Muse Glimmer and NemoChonk by name.
-VARIANT_REPOS = {"gdnfp4": GDNFP4, "nvidia": TARGET, "quasar": QUASAR, "bf16": BF16, "glimmer": GLIMMER,
-                 "nemochonk": NEMOCHONK}
+# What a checkpoint's own repository is, for removal(): the weight variants and the releases.
+VARIANT_REPOS = {"gdnfp4": GDNFP4, "nvidia": TARGET, "quasar": QUASAR, "bf16": BF16, **RELEASES}
 
 
 def _blob_key(path: pathlib.Path):

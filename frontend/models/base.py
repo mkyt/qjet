@@ -85,9 +85,18 @@ class Model:
         FileNotFoundError when a file is missing."""
         raise NotImplementedError
 
+    def drafter(self, spec):
+        """The checkpoint (of qwen27b.paths) that is the drafter of spec, or None: the model's own weights have it."""
+        return None
+
     def has_draft(self, spec, weights):
         """Whether the drafter of spec is downloaded."""
-        raise NotImplementedError
+        from qwen27b import paths
+
+        try:
+            return (paths.snapshot(*self.drafter(spec)) / "config.json").is_file()
+        except FileNotFoundError:
+            return False
 
     def template(self, path, gguf):
         """Where its chat template comes from: the GGUF (its tokenizer.chat_template), else the model directory."""
