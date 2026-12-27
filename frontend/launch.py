@@ -62,10 +62,10 @@ def image_rows(env):
     return 2 * max(num("PREFILL_CHUNK", 2048), PASS_TURN) + 2 * largest
 
 
-def default_prefill_chunk(fam):
+def default_prefill_chunk(fam, model=""):
     """PREFILL_CHUNK when unset: NemoChonk's passes read the experts in host memory once each, so the longest one (the
-    engine takes a shorter one when host memory is short)."""
-    return 16384 if fam == "nemochonk" else 2048
+    engine takes a shorter one when host memory is short). A GGUF of it runs in chunks as the other models."""
+    return 16384 if fam == "nemochonk" and not str(model).endswith(".gguf") else 2048
 
 
 def set_engine_env(root):
@@ -361,7 +361,7 @@ class Launch:
             draft = "mtp" if s["spec"] != "none" else None
             env["NEMOCHONK_DRAFTS"] = os.environ.get("NEMOCHONK_DRAFTS") if draft else "0"
         return dict(self.base, model=model, model_dir=str(path), model_type=fam,
-                    prefill_chunk=self.base.get("prefill_chunk") or default_prefill_chunk(fam),
+                    prefill_chunk=self.base.get("prefill_chunk") or default_prefill_chunk(fam, model),
                     weights=s["weights"], draft=str(draft) if draft else None,
                     max_tokens=s["max_tokens"], kv_dtype=kv_dtype,
                     max_seqs=s["max_seqs"],
