@@ -660,7 +660,7 @@ The runs are [results/](results/) `20261220-*-glimmer-*.json`.
 ## NemoChonk Nano 95B A7B
 
 `WEIGHTS=nemochonk` (Mistral's release, `QJET_PROFILE=nemochonk-nano`) with its defaults: FP8 KV cache, MTP drafts and
-lookup, `MAX_SEQS=8`, `MAX_TOKENS=131072`. Measured on 2026-12-27 on `main` (no release yet; GSM8K at an earlier
+lookup, `MAX_SEQS=8`, `MAX_TOKENS=131072`. Measured on 2026-12-27 on the code before v0.15.0 (GSM8K at an earlier
 commit), the same GPU and 400 W power limit. WSL2 has 40 GB of RAM (Core Ultra 9 285K, DDR5-4800): 21.7 GiB of the
 experts are in VRAM, 24.6 GiB in host memory, and prompts run in passes of 16,384 tokens.
 

@@ -16,7 +16,7 @@ these models, chosen with one setting, `WEIGHTS`:
 | Qwen3.8-27B, GGUF | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` (or another quantization) | 22.7 GB | 262,144 tokens, KV cache for 521,600 | 341 / 559 / 224 | 3,184 (47.7 s) |
 | [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B), GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | 37.9 GB | 262,144 tokens with 4 requests at once; **1,048,576** with the KV cache in host RAM | 602 / 713 / 435 | 13,835 (11.0 s) |
 | [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), NVFP4 | `glimmer` | 19.3 GB | **1,048,576** tokens in VRAM, KV cache for 1,491,520 | 321 / 548 / 244 | 8,047 (17.6 s; 141K tokens of its tokenizer) |
-| [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), MXFP4 (on `main`, not in a release yet) | `nemochonk` | 63 GB | 131,072 tokens (up to 1,048,576 with fewer experts in VRAM); half of its experts in host RAM | 281 / 296 / 264 (reasoning) | 8,023 (8.6 s for 69K tokens) |
+| [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview), MXFP4 | `nemochonk` | 63 GB | 131,072 tokens (up to 1,048,576 with fewer experts in VRAM); half of its experts in host RAM | 281 / 296 / 264 (reasoning) | 8,023 (8.6 s for 69K tokens) |
 
 Measured on 2026-12-23 on v0.14.0, each model's defaults, through the server (decode: the median of 3 runs;
 [benchmarks](docs/benchmarks.md#v0140-all-models)); NemoChonk Nano on 2026-12-27
@@ -262,8 +262,7 @@ Measured on 2026-12-23 on v0.14.0 (each model's defaults), the same scripts and 
 ## NemoChonk Nano 95B A7B
 
 [NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (Mistral 5 Nano, preview) runs
-from Mistral's release (MXFP4 experts, 63 GB) or from a GGUF, with an engine of its own (`libnemochonk.so`). It is on
-`main`, not in a release yet.
+from Mistral's release (MXFP4 experts, 63 GB) or from a GGUF, with an engine of its own (`libnemochonk.so`).
 
 | On one RTX 5090 at 400 W, 40 GB of RAM for WSL2 | NemoChonk Nano, MXFP4 |
 | --- | ---: |
@@ -499,8 +498,8 @@ server then takes no VRAM until the first request and frees it after 30 minutes 
 ([docs/configuration.md](docs/configuration.md#tray-app)). The program is not signed, so Windows may warn about it at the
 first start. To check the download, compare the zip's SHA-256 with the release's, or check its signed
 build provenance with the [GitHub CLI](https://cli.github.com/): `gh attestation verify
-qjet-v0.14.0-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
-`app\engine\build\q27.dll`, `qwen4.dll` and `glimmer.dll` in it).
+qjet-v0.15.0-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
+`app\engine\build\q27.dll`, `qwen4.dll`, `glimmer.dll` and `nemochonk.dll` in it).
 
 Or run `start.cmd`, which keeps the server in a console window and loads the engine at once. The first start downloads
 the weights (23 GB for the default, into the folder; an interrupted download resumes), then the server listens on
