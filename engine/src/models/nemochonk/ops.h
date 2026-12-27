@@ -165,15 +165,18 @@ struct ExpertReply {
   alignas(64) float y[kStepRows * M::kExpertsUsed][M::kLatent];
 };
 // Experts to move between steps, in mapped host memory: expert k's bytes go from hot[k] (host memory) to vram[k] and
-// those of another from cold[k] (VRAM) to host[k]. A step's joined launches (step.h) copy them beside their products, in
+// those of another from cold[k] (VRAM) to host[k], the second matrix between the two layouts
+// (mx_columns). A step's joined launches (step.h) copy them beside their products, in
 // chunks: on WSL2 a copy engine's work and the kernels' do not overlap, and a step would wait for the copies.
 struct ExpertMoves {
   static constexpr int kMost = 48;
   static constexpr int64_t kChunk = 32768;
-  // Chunks up to which all are to be copied, counted from the start; those of this list; bytes a move.
+  static constexpr int kDown = int(mx_column_chunks(M::kLatent, M::kExpertInter)) / 2;  // (two at once)
+  static constexpr int chunks_of(int64_t up_bytes) { return int((up_bytes + kChunk - 1) / kChunk) + kDown; }  // a move's
+  // Chunks up to which all are to be copied, counted from the start; those of this list; bytes of an expert's first matrix.
   alignas(64) uint32_t goal;
   uint32_t chunks;
-  int64_t bytes;
+  int64_t up_bytes;
   alignas(64) uint32_t done;  // (the GPU's: = goal once all are copied)
   alignas(64) const uint8_t* hot[kMost];
   const uint8_t* cold[kMost];

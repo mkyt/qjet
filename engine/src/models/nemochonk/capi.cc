@@ -267,6 +267,10 @@ int64_t nct_mx_bytes(int f, int64_t N, int64_t K) { return nc::mx_bytes(nc::Mx(f
 int nct_mx_tile(int f, int from, const uint8_t* src, const uint8_t* scales, int64_t rows, int K, uint8_t* dst) {
   return kernel([&] { nc::mx_tile(nc::Mx(f), nc::MxSrc(from), src, scales, rows, K, dst, ts()); });
 }
+// An MXFP4 matrix between the device's layout and the CPU's (to: into it).
+int nct_mx_columns(int to, int N, int K, const uint8_t* src, uint8_t* dst) {
+  return kernel([&] { nc::mx_columns(to != 0, 1, N, K, src, 0, dst, 0, ts()); });
+}
 int nct_mx_quant(const float* x, int rows, int K, uint8_t* q, uint8_t* e, bf16* b) {
   return kernel([&] { nc::mx_quant(x, K, rows, K, {q, e, b}, ts()); });
 }
@@ -278,7 +282,7 @@ int nct_mi8_quant(const float* x, int rows, int K, int8_t* q, uint8_t* e) {
     nc::mx_quant(x, K, rows, K, a, ts());
   });
 }
-// One expert on the CPU (host pointers; w: both matrices in the device's layout) for rows of int8 blocks -> y [rows][768].
+// One expert on the CPU (host pointers; up in the device's layout, down by columns) for rows of int8 blocks -> y [rows][768].
 int nct_cpu_expert(const uint8_t* up, const uint8_t* down, int rows, const int8_t* q, const uint8_t* e, float* y, int threads, int repeat) {
   return kernel([&] {
     nc::CpuExperts pool(threads);

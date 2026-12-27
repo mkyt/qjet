@@ -61,68 +61,100 @@ struct RouteOp {
     // (where the experts are: the products' and the CPU's tasks look the chosen ones up)
     const int64_t at = int64_t(threadIdx.x) * 128;
     if (at < 2 * M::kExperts * 8) asm volatile("prefetch.global.L2 [%0];" ::"l"(reinterpret_cast<const uint8_t*>(r.tab) + at));
-    __shared__ int32_t s_ids[ExpertWork::kMost];
+    __shared__ int32_t s_ids[8 * M::kExpertsUsed];
+    __shared__ bool s_last;
     route_body(whole(r.logits, r.T, M::kExperts), r.bias, r.T, r.ids, r.w, b * 8 + threadIdx.x / 32, ready, s_ids);
+    const int n = (r.T + 7) / 8;
+    if (n > 1) {  // (the block that is done last lists the experts of all)
+      __threadfence();
+      __syncthreads();
+      if (threadIdx.x == 0) {
+        s_last = __nv_atomic_fetch_add(r.counter, 1, __NV_ATOMIC_ACQ_REL, __NV_THREAD_SCOPE_DEVICE) == n - 1;
+        if (s_last) *r.counter = 0;
+      }
+    }
     __syncthreads();
-    if (threadIdx.x < 96) list(b, s_ids);
+    if (n == 1 || s_last) list(n == 1 ? s_ids : nullptr);
   }
-  // The block's experts, each once: assignment a's thread lists its expert when no earlier one has it.
-  __device__ __forceinline__ void list(int b, const int32_t* s_ids) const {
-    constexpr int A = M::kExpertsUsed, kM = ExpertWork::kMost;
-    __shared__ uint32_t s_first[3];
-    const int a = threadIdx.x, n = min(8, r.T - b * 8) * A;
-    const bool mine = a < n;
-    const int e = mine ? s_ids[a] : 0;
-    const uint8_t *up = r.tab[e], *down = r.tab[M::kExperts + e];
-    int of[8];
-    bool first = mine;
+  // The step's experts, each with its assignments (s_ids: the ids, when they are this block's).
+  __device__ __forceinline__ void list(const int32_t* s_ids) const {
+    constexpr int kE = M::kExperts, kA = M::kExpertsUsed, kN = kStepThreads, kIds = (kStepRows * kA + kN - 1) / kN;
+    static_assert(kE == 2 * kN && kStepRows <= 32);
+    struct Lists {
+      uint32_t tokens[kE];                 // that chose an expert (bits)
+      int first[kE];                       // its first entry, or -1
+      int before[kStepThreads / 32];
+      int16_t a[kStepRows * kA + 1][8];
+    };
+    auto& m = block_memory<Lists>();
+    const int me = threadIdx.x, lane = me % 32, warp = me / 32, count = r.T * kA;
+    m.tokens[me] = m.tokens[kN + me] = 0u;
+    for (int i = me; i < count; i += kN) *reinterpret_cast<uint4*>(m.a[i]) = make_uint4(~0u, ~0u, ~0u, ~0u);
+    __syncthreads();
+    int id[kIds];
 #pragma unroll
-    for (int t = 0; t < 8; t++) of[t] = -1;
-#pragma unroll 1
-    for (int t = 0; t * A < n; t++) {
-      int at = -1;
-#pragma unroll
-      for (int j = 0; j < A; j++) at = s_ids[t * A + j] == e ? t * A + j : at;
-      first &= at < 0 | at >= a;
-#pragma unroll
-      for (int k = 0; k < 8; k++) of[k] = k == t ? at : of[k];
+    for (int k = 0; k < kIds; k++) {
+      const int i = k * kN + me;
+      if (i >= count) break;
+      id[k] = s_ids ? s_ids[i] : __ldcg(r.ids + i);
+      atomicOr(m.tokens + id[k], 1u << i / kA);
     }
-    first &= !(size_t(up - r.skip) < r.skip_bytes);
-    const uint32_t m = __ballot_sync(0xffffffffu, first);
-    if (a % 32 == 0) s_first[a / 32] = m;
-    sync_first(96);
-    int at = __popc(m & ((1u << a % 32) - 1u));
+    __syncthreads();
+    // Entries: experts 2 me and 2 me + 1
+    const uint8_t* up[2];
+    int entries[2];
 #pragma unroll
-    for (int k = 0; k < 2; k++) at += k < a / 32 ? __popc(s_first[k]) : 0;
-    if (first) {
-      ExpertWork& x = r.work[b * kM + at];
-      x.up = up, x.down = down;
-      union {
-        int16_t h[8];
-        uint4 v;
-      } u;
-#pragma unroll
-      for (int t = 0; t < 8; t++) u.h[t] = int16_t(of[t] < 0 ? -1 : b * kM + of[t]);
-      *reinterpret_cast<uint4*>(x.a) = u.v;
+    for (int k = 0; k < 2; k++) {
+      const uint32_t t = m.tokens[2 * me + k];
+      up[k] = t ? r.tab[2 * me + k] : nullptr;
+      entries[k] = t && !(size_t(up[k] - r.skip) < r.skip_bytes) ? (__popc(t) + 7) / 8 : 0;
     }
-    if (a == 0) r.nwork[b] = __popc(s_first[0]) + __popc(s_first[1]) + __popc(s_first[2]);
+    int sum = entries[0] + entries[1];
+#pragma unroll
+    for (int o = 1; o < 32; o *= 2) {
+      const int x = __shfl_up_sync(0xffffffffu, sum, o);
+      if (lane >= o) sum += x;
+    }
+    if (lane == 31) m.before[warp] = sum;
+    __syncthreads();
+    int at = sum - entries[0] - entries[1];
+#pragma unroll
+    for (int w = 0; w < kStepThreads / 32 - 1; w++) at += w < warp ? m.before[w] : 0;
+    m.first[2 * me] = entries[0] ? at : -1, m.first[2 * me + 1] = entries[1] ? at + entries[0] : -1;
+    if (me == kN - 1) *r.nwork = at + entries[0] + entries[1];
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < kIds; k++) {
+      const int i = k * kN + me;
+      if (i >= count) break;
+      const int f = m.first[id[k]], rank = __popc(m.tokens[id[k]] & ((1u << i / kA) - 1u));
+      if (f >= 0) m.a[f + rank / 8][rank % 8] = int16_t(i);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < 2; k++)
+      for (int j = 0; j < entries[k]; j++) {
+        ExpertWork& x = r.work[at + (k ? entries[0] : 0) + j];
+        x.up = up[k], x.down = r.tab[kE + 2 * me + k];
+        *reinterpret_cast<uint4*>(x.a) = *reinterpret_cast<const uint4*>(m.a[at + (k ? entries[0] : 0) + j]);
+      }
   }
 };
 // The routed experts (Experts). An item is 128 rows of a first matrix or 16 of a second one, all of K: its sums stay in
-// the block. The columns of the products are the 8 tokens of a route block. Segments and their order: mx_gemm_body's.
+// the block. The columns of the products are the entry's assignments. Segments and their order: mx_gemm_body's.
 struct ExpertsOp {
   Experts e;
   static constexpr int kUp = M::kExpertInter / 128, kDown = M::kLatent / 16;
   explicit ExpertsOp(const Experts& x) : e(x) {}
   static int blocks(const Experts& x) {
-    return (x.T <= 8 ? x.T * M::kExpertsUsed : (x.T + 7) / 8 * ExpertWork::kMost) * (x.down ? kDown : kUp);
+    return x.T * M::kExpertsUsed * (x.down ? kDown : kUp);
   }
   // Returns false when neither this item nor any after it has work.
   template <class W>
   __device__ __forceinline__ bool run(int b, const W& ready) const {
     ready();
-    const int per = e.down ? kDown : kUp, u = b / per, x = b % per, g = u / ExpertWork::kMost;
-    if (u % ExpertWork::kMost >= __ldcg(e.nwork + g)) return (g + 1) * 8 < e.T;
+    const int per = e.down ? kDown : kUp, u = b / per, x = b % per;
+    if (u >= __ldcg(e.nwork)) return false;
     const uint4* rec = reinterpret_cast<const uint4*>(e.work + u);
     const uint4 p = __ldcg(rec);
     union {
@@ -130,7 +162,7 @@ struct ExpertsOp {
       int16_t a[8];
     } of;
     of.v = __ldcg(rec + 1);
-    sums(reinterpret_cast<const uint8_t*>(e.down ? uint64_t(p.w) << 32 | p.z : uint64_t(p.y) << 32 | p.x), of.a, g, x);
+    sums(reinterpret_cast<const uint8_t*>(e.down ? uint64_t(p.w) << 32 | p.z : uint64_t(p.y) << 32 | p.x), of.a, x);
     return true;
   }
   // Four steps' MMAs, added up in acc: q [4] the weights' words, sw their rows' scales, b the activations, sa their scales.
@@ -162,16 +194,16 @@ struct ExpertsOp {
     sa[0] = c0 >= 0 ? *reinterpret_cast<const uint32_t*>(in.ie + int64_t(c0) * (K / 32) + st) : 0u;
     sa[1] = c1 >= 0 ? *reinterpret_cast<const uint32_t*>(in.ie + int64_t(c1) * (K / 32) + st) : 0u;
   }
-  // w: the expert's matrix, of: the assignments of its 8 columns, g: the route block, x: the item. One loop, its body once
+  // w: the expert's matrix, of: the assignments of its 8 columns, x: the item. One loop, its body once
   // in the code: a block that comes from another task reads its instructions from the memory, one line after the other,
   // and unrolled that takes longer than the weights.
-  __device__ __forceinline__ void sums(const uint8_t* w, const int16_t* of, int g, int x) const {
+  __device__ __forceinline__ void sums(const uint8_t* w, const int16_t* of, int x) const {
     constexpr int kSeg = mx_seg(Mx::W4) / 128;
     static_assert(M::kExpertInter == 8 * mx_seg(Mx::W4));  // (a second matrix: a warp a segment)
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, r0 = lane / 4, t4 = lane % 4;
     const int K = e.down ? M::kExpertInter : M::kLatent, n = e.down ? kSeg : K / 128, st0 = e.down ? warp * kSeg * 4 : 0;
     w += (e.down ? x : x * 8 + warp) * mx_tile_bytes(Mx::W4, K);
-    auto row = [&](int c) { return e.down || of[c] < 0 ? int(of[c]) : g * 8 + c; };
+    auto row = [&](int c) { return e.down || of[c] < 0 ? int(of[c]) : of[c] / M::kExpertsUsed; };
     const int r = row(r0), c0 = row(2 * t4), c1 = row(2 * t4 + 1);
     constexpr int kAhead = 3;
     uint2 q[kAhead][4];
@@ -370,22 +402,44 @@ __device__ __forceinline__ bool move_chunk(const MovesLink& m) {
   const uint32_t goal = s_goal;
   __syncthreads();
   if (c < 0) return false;
-  const int64_t bytes = m.list->bytes;
-  const int each = int((bytes + ExpertMoves::kChunk - 1) / ExpertMoves::kChunk), k = c / each;
-  const int64_t at = int64_t(c % each) * ExpertMoves::kChunk + int64_t(threadIdx.x) * 16;
-  const uint8_t *hot = m.list->hot[k] + at, *cold = m.list->cold[k] + at;
-  uint8_t *vram = m.list->vram[k] + at, *host = m.list->host[k] + at;
-  constexpr int R = int(ExpertMoves::kChunk / (kStepThreads * 16)), kStride = kStepThreads * 16;
-  const int64_t left = bytes - at;  // (a multiple of 16)
-  uint4 a[R], b[R];
+  const int64_t up = m.list->up_bytes;
+  const int each = ExpertMoves::chunks_of(up), k = c / each, down = c % each - (each - ExpertMoves::kDown);
+  const uint8_t *hot = m.list->hot[k], *cold = m.list->cold[k];
+  uint8_t *vram = m.list->vram[k], *host = m.list->host[k];
+  if (down >= 0) {
+    static_assert(kStepThreads == kColThreads && kColChunk <= kBlockBytes);
+    constexpr int K = M::kExpertInter;
+    const ColumnChunk q[2] = {{2 * down, K}, {2 * down + 1, K}};
+    uint4 a[2][kColEach], b[2][kColEach];
 #pragma unroll
-  for (int r = 0; r < R; r++) {
-    a[r] = b[r] = make_uint4(0, 0, 0, 0);
-    if (r * kStride < left) a[r] = __ldcg(reinterpret_cast<const uint4*>(hot + r * kStride)), b[r] = __ldcg(reinterpret_cast<const uint4*>(cold + r * kStride));
+    for (int j = 0; j < 2; j++) {
+      column_load(false, q[j], K, hot + up, a[j]);
+      column_load(true, q[j], K, cold + up, b[j]);
+    }
+#pragma unroll
+    for (int j = 0; j < 2; j++) {
+      column_store(false, q[j], K, a[j], vram + up, block_bytes());
+      __syncthreads();
+      column_store(true, q[j], K, b[j], host + up, block_bytes());
+      __syncthreads();
+    }
+  } else {
+    const int64_t at = int64_t(c % each) * ExpertMoves::kChunk + int64_t(threadIdx.x) * 16;
+    constexpr int R = int(ExpertMoves::kChunk / (kStepThreads * 16)), kStride = kStepThreads * 16;
+    const int64_t left = up - at;  // (a multiple of 16)
+    uint4 a[R], b[R];
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      a[r] = b[r] = make_uint4(0, 0, 0, 0);
+      if (r * kStride < left) a[r] = __ldcg(reinterpret_cast<const uint4*>(hot + at + r * kStride));
+      if (r * kStride < left) b[r] = __ldcg(reinterpret_cast<const uint4*>(cold + at + r * kStride));
+    }
+#pragma unroll
+    for (int r = 0; r < R; r++) {
+      if (r * kStride < left) *reinterpret_cast<uint4*>(vram + at + r * kStride) = a[r];
+      if (r * kStride < left) *reinterpret_cast<uint4*>(host + at + r * kStride) = b[r];
+    }
   }
-#pragma unroll
-  for (int r = 0; r < R; r++)
-    if (r * kStride < left) *reinterpret_cast<uint4*>(vram + r * kStride) = a[r], *reinterpret_cast<uint4*>(host + r * kStride) = b[r];
   __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0 && __nv_atomic_fetch_add(m.count + 1, 1u, __NV_ATOMIC_ACQ_REL, __NV_THREAD_SCOPE_DEVICE) + 1u == goal) {

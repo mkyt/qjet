@@ -24,9 +24,9 @@ namespace {
 using M = NemoChonk95B;
 constexpr float kTanhP[7] = {NC_TANH_P}, kTanhQ[4] = {NC_TANH_Q};
 constexpr int kSegSteps = mx_seg(Mx::W4) / 32;
-constexpr int kUpTiles = M::kExpertInter / 16, kDownTiles = M::kLatent / 16;
-constexpr int kUpChunk = 16, kDownChunk = 4;  // tiles a piece of work
-constexpr int kUpChunks = kUpTiles / kUpChunk, kDownChunks = kDownTiles / kDownChunk;
+constexpr int kUpTiles = M::kExpertInter / 16;
+constexpr int kUpChunk = 16;                // tiles a piece of work
+constexpr int kUpChunks = kUpTiles / kUpChunk, kDownChunks = M::kLatent / kColRows;
 
 struct Cpu {
   bool avx2 = false, vnni = false;
@@ -39,11 +39,11 @@ struct Cpu {
     const bool fma = r[2] & (1 << 12), os = r[2] & (1 << 27);
     if (top < 7 || !os || (_xgetbv(0) & 6) != 6) return;
     __cpuidex(r, 7, 0);
-    avx2 = fma && (r[1] & (1 << 5));
+    avx2 = fma && (r[1] & (1 << 5)) && (r[1] & (1 << 3));  // (and BMI1)
     if (r[0] >= 1) __cpuidex(r, 7, 1), vnni = avx2 && (r[0] & (1 << 4));
 #else
     __builtin_cpu_init();
-    avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    avx2 = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") && __builtin_cpu_supports("bmi");
     vnni = avx2 && __builtin_cpu_supports("avxvnni");
 #endif
   }
@@ -58,6 +58,7 @@ struct ActRow {
   alignas(32) int8_t q[M::kExpertInter];
   int32_t off[M::kExpertInter / 32];  // 12 x the block's sum (the weights are read as value + 12)
   float s[M::kExpertInter / 32];
+  uint32_t some[M::kExpertInter / 32];  // its values other than 0 (bits, in that order)
 };
 
 inline float scale_of(uint8_t e) {
@@ -79,6 +80,7 @@ NC_TARGET("avx2,fma") void prepare(const int8_t* q, const uint8_t* e, int b0, in
     t = _mm_hadd_epi32(t, t), t = _mm_hadd_epi32(t, t);
     a.off[b] = 12 * _mm_cvtsi128_si32(t);
     a.s[b] = scale_of(e[b]);
+    a.some[b] = ~uint32_t(_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_load_si256(reinterpret_cast<const __m256i*>(a.q + b * 32)), _mm256_setzero_si256())));
   }
 }
 
@@ -142,6 +144,73 @@ void rows(const uint8_t* w, int K, int t0, int t1, const ActRow& a, float* out) 
   for (int t = t0; t < t1; t++) f(w + t * tb, K, a, out + (t - t0) * 16);
 }
 
+// 128 rows by columns (mx.h) by an activation row of values >= 0 -> out[128]: the columns of the values other than 0
+// only. The activation function leaves about one in seven, so most of the matrix is not read from memory, whose
+// bandwidth is what an expert costs. The blocks' sums and their order are the tiles' above.
+NC_TARGET("avx2,fma,bmi") void columns(const uint8_t* w, int K, const ActRow& a, float* out) {
+  const __m256i lut = _mm256_broadcastsi128_si256(_mm_setr_epi8(0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12));
+  const __m256i low = _mm256_set1_epi8(15);
+  constexpr int kG = kColRows / 8, kAhead = 4, kPairs = 10;  // (10 x 2 x 12 x 127 fit 16 bits)
+  const int steps = K / 32;
+  __m256 t[kG], c[kG];
+  for (auto& v : t) v = _mm256_setzero_ps();
+  auto fetch = [&](int b) NC_TARGET("avx2,fma,bmi") {
+    if (b >= steps || !a.some[b]) return;
+    const char* p = reinterpret_cast<const char*>(w) + int64_t(b) * kColRecord;
+    _mm_prefetch(p, _MM_HINT_T0), _mm_prefetch(p + 64, _MM_HINT_T0);
+    for (uint32_t m = a.some[b]; m; m &= m - 1) _mm_prefetch(p + 128 + 64 * _tzcnt_u32(m), _MM_HINT_T0);
+  };
+  for (int b = 0; b < kAhead; b++) fetch(b);
+  for (int s0 = 0; s0 < steps; s0 += kSegSteps) {
+    for (auto& v : c) v = _mm256_setzero_ps();
+    for (int b = s0; b < std::min(steps, s0 + kSegSteps); b++) {
+      fetch(b + kAhead);
+      const uint8_t* p = w + int64_t(b) * kColRecord;
+      uint32_t m = a.some[b];
+      if (!m) continue;  // (adds 0)
+      __m256i sum[kG];
+      for (auto& v : sum) v = _mm256_setzero_si256();
+      while (m) {
+        // h[g][n][u]: the low / high nibbles (rows r, r + 8) of the tiles 4 g + u, 4 g + u + 2
+        __m256i h[2][2][2];
+        for (auto& g : h)
+          for (auto& n : g) n[0] = n[1] = _mm256_setzero_si256();
+        for (int k = 0; k < kPairs && m; k++) {
+          const int i = int(_tzcnt_u32(m));
+          m &= m - 1;
+          const int j = m ? int(_tzcnt_u32(m)) : i, qj = m ? a.q[b * 32 + j] : 0;
+          m &= m - 1;
+          const __m256i q = _mm256_set1_epi16(short(a.q[b * 32 + i] | qj << 8));
+          for (int g = 0; g < 2; g++) {
+            const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 128 + 64 * i + 32 * g));
+            const __m256i y = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p + 128 + 64 * j + 32 * g));
+            for (int n = 0; n < 2; n++) {
+              const __m256i u = _mm256_shuffle_epi8(lut, _mm256_and_si256(n ? _mm256_srli_epi16(x, 4) : x, low));
+              const __m256i v = _mm256_shuffle_epi8(lut, _mm256_and_si256(n ? _mm256_srli_epi16(y, 4) : y, low));
+              h[g][n][0] = _mm256_add_epi16(h[g][n][0], _mm256_maddubs_epi16(q, _mm256_unpacklo_epi8(u, v)));
+              h[g][n][1] = _mm256_add_epi16(h[g][n][1], _mm256_maddubs_epi16(q, _mm256_unpackhi_epi8(u, v)));
+            }
+          }
+        }
+        for (int g = 0; g < 2; g++)
+          for (int n = 0; n < 2; n++)
+            for (int u = 0; u < 2; u++) {
+              __m256i &x = sum[2 * (4 * g + u) + n], &y = sum[2 * (4 * g + u + 2) + n];
+              x = _mm256_add_epi32(x, _mm256_cvtepi16_epi32(_mm256_castsi256_si128(h[g][n][u])));
+              y = _mm256_add_epi32(y, _mm256_cvtepi16_epi32(_mm256_extracti128_si256(h[g][n][u], 1)));
+            }
+      }
+      const __m256 as = _mm256_set1_ps(a.s[b]);
+      for (int g = 0; g < kG; g++) {
+        const __m256i e = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(p + 8 * g)));
+        c[g] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum[g]), _mm256_mul_ps(_mm256_castsi256_ps(_mm256_slli_epi32(e, 23)), as), c[g]);
+      }
+    }
+    for (int g = 0; g < kG; g++) t[g] = _mm256_add_ps(t[g], c[g]);
+  }
+  for (int g = 0; g < kG; g++) _mm256_storeu_ps(out + 8 * g, t[g]);
+}
+
 // The activation function of 32 values (ops.cu relu2f), then an int8 block (mx.cuh store_mi8).
 NC_TARGET("avx2,fma") void relu2_block(const float* x, int8_t* q, uint8_t* e) {
   __m256 v[4], mx = _mm256_setzero_ps();
@@ -170,12 +239,6 @@ NC_TARGET("avx2,fma") void relu2_block(const float* x, int8_t* q, uint8_t* e) {
 }
 
 }  // namespace
-
-void cpu_mx_rows(const uint8_t* w, int K, int t0, int t1, const int8_t* q, const uint8_t* e, float* out) {
-  static thread_local ActRow a;
-  prepare(q, e, 0, K / 32, a);
-  rows(w, K, t0, t1, a, out);
-}
 
 struct CpuExperts::Work {
   struct Row {
@@ -255,11 +318,12 @@ void CpuExperts::help(Work& w) {
       }
       w.left[size_t(j)].fetch_sub(1, std::memory_order_release);
     } else {
-      const int j = (k - up) / kDownChunks, t0 = (k - up) % kDownChunks * kDownChunk;
+      const int j = (k - up) / kDownChunks, c = (k - up) % kDownChunks;
       const CpuJob& job = w.jobs[j];
       while (w.left[size_t(j)].load(std::memory_order_acquire) > 0) _mm_pause();
       for (int r = 0; r < job.n; r++)
-        rows(job.down, M::kExpertInter, t0, t0 + kDownChunk, w.rows[size_t(w.first[size_t(j)] + r)]->mid, job.out[r] + t0 * 16);
+        columns(job.down + int64_t(c) * (M::kExpertInter / 32) * kColRecord, M::kExpertInter, w.rows[size_t(w.first[size_t(j)] + r)]->mid,
+                job.out[r] + c * kColRows);
     }
     w.done.fetch_add(1, std::memory_order_release);
   }

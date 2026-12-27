@@ -24,11 +24,11 @@ struct Product {
   Out out;
 };
 
-// The experts of up to 8 tokens (a block of Route's) that are not the CPU's, each once.
+// An expert that is not the CPU's and up to 8 of the step's assignments of it (10 t + j; -1: none). One that more tokens
+// chose has several entries: its weights are read once an entry.
 struct ExpertWork {
-  static constexpr int kMost = 8 * M::kExpertsUsed;
   const uint8_t *up, *down;
-  int16_t a[8];  // of each token: its assignment (10 t + j) of the expert, or -1
+  int16_t a[8];
 };
 struct Route {
   const float* logits = nullptr;  // [T][kExperts]
@@ -37,8 +37,9 @@ struct Route {
   int T = 0;
   int32_t* ids = nullptr;
   float* w = nullptr;
-  ExpertWork* work = nullptr;  // [blocks][ExpertWork::kMost], and their numbers [blocks]
+  ExpertWork* work = nullptr;  // [T x kExpertsUsed] at most, and their number
   int32_t* nwork = nullptr;
+  int32_t* counter = nullptr;  // 0 (and 0 again afterwards)
   const uint8_t* skip = nullptr;  // (the CPU's experts)
   size_t skip_bytes = 0;
 };

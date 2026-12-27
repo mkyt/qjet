@@ -31,6 +31,7 @@ def lib():
     lib.nct_mx_quant.argtypes = [P, I, I, P, P, P]
     lib.nct_mi8_quant.argtypes = [P, I, I, P, P]
     lib.nct_relu2_i8.argtypes = [P, I, I, P, P]
+    lib.nct_mx_columns.argtypes = [I, I, I, P, P]
     lib.nct_cpu_expert.argtypes = [P, P, I, P, P, P, I, I]
     lib.nct_mx_gemm.argtypes = [I, I, I, I, P, P, P, P, P, P]
     lib.nct_sift_bytes.argtypes, lib.nct_sift_bytes.restype = [I], I64
@@ -167,6 +168,10 @@ def test_cpu_expert_has_the_gpus_bits(lib):
     """An expert (up, the activation function, down) on the CPU and on the GPU."""
     up, _ = make_weights(lib, W4, 4096, 768)
     down, _ = make_weights(lib, W4, 768, 4096)
+    cols, back = torch.empty_like(down), torch.empty_like(down)
+    ok(lib, lib.nct_mx_columns(1, 768, 4096, down.data_ptr(), cols.data_ptr()))
+    ok(lib, lib.nct_mx_columns(0, 768, 4096, cols.data_ptr(), back.data_ptr()))
+    assert torch.equal(back, down) and not torch.equal(cols, down)
     g = torch.Generator().manual_seed(5)
     for T, threads in ((1, 1), (3, 4), (32, 8)):
         x = (torch.randn(T, 768, generator=g) * 60 * torch.exp(torch.randn(T, 768, generator=g))).to(dev)
@@ -180,7 +185,7 @@ def test_cpu_expert_has_the_gpus_bits(lib):
         scale = torch.exp2(me.double() - 127)[..., None]
         assert ((mq.reshape(T, -1, 32).to(torch.int8).double() * scale).reshape(T, -1) - r * r).abs().div(scale.expand(-1, -1, 32).reshape(T, -1)).max() < 1.01
         want = gemm(lib, W4, (mq, me, mq), down, 768).cpu()
-        hu, hd, hq, he, y = up.cpu(), down.cpu(), q.cpu(), e.cpu(), torch.empty(T, 768)
+        hu, hd, hq, he, y = up.cpu(), cols.cpu(), q.cpu(), e.cpu(), torch.empty(T, 768)
         ok(lib, lib.nct_cpu_expert(hu.data_ptr(), hd.data_ptr(), T, hq.data_ptr(), he.data_ptr(), y.data_ptr(), threads, 1))
         assert torch.equal(y, want)
 

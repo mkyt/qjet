@@ -29,6 +29,14 @@ enum class MxSrc : int {
 };
 void mx_tile(Mx f, MxSrc from, const uint8_t* src, const uint8_t* scales, int64_t rows, int K, uint8_t* dst,
              cudaStream_t s);
+// The host layout of an expert's second MXFP4 matrix (cpu_experts.h): the CPU skips the columns whose activations are 0,
+// most of them, so a column's values lie together. Pieces of 128 rows (8 tiles), each K / 32 records of a step: its
+// scales [128 rows], then byte p = 0 .. 31 of the tiles' register r in 64 bytes [8 tiles][8 registers] (a cache line).
+// As many bytes as the tiles; the bytes of kColSteps steps of a piece are the same ones in both.
+constexpr int kColRows = 128, kColRecord = 128 + 32 * 64, kColSteps = 8, kColChunk = kColSteps * kColRecord;
+constexpr int64_t mx_column_chunks(int64_t N, int64_t K) { return N / kColRows * (K / 32 / kColSteps); }
+// `n` matrices, each `stride` (dst_stride) bytes after the one before; to: tiles -> columns, else back.
+void mx_columns(bool to, int n, int N, int K, const uint8_t* src, int64_t stride, uint8_t* dst, int64_t dst_stride, cudaStream_t s);
 
 // Activations of the products: codes [rows][K] and scales [rows][K / 32] (E8M0), or BF16 rows.
 struct MxAct {

@@ -242,7 +242,7 @@ size_t NemoChonkModel::pass_need(int T) const {
     if (L.moe) eb = std::max(eb, size_t(L.ex[0].bytes() + L.ex[1].bytes()));
   const size_t kept = A * (16 + size_t(M::kLatent) * 4) + t * size_t(M::kLatent) * 2 + (size_t(1) << 20);
   const size_t before = t * (D * 4 + (size_t(kE) + size_t(M::kLatent)) * 4), after = t * (size_t(M::kLatent) * 4 + D * 4);
-  return kept + std::max({before, after, rows * size_t(M::kExpertInter) * 6 + kStaged * eb});
+  return kept + std::max({before, after, rows * size_t(M::kExpertInter) * 6 + kStaged * eb * 3 / 2});
 }
 
 // VRAM of a pass's buffers.
@@ -425,6 +425,7 @@ NemoChonkModel::Routed NemoChonkModel::routed_begin(const Layer& L, const In& x,
   nc::route(mul(L.gate, x, T), L.bias, T, eids, ew, s_);
   const Linear &up = L.ex[0], &dn = L.ex[1];
   const bool cpu = tier_ && T <= kFewT;
+  Q27_CHECK(cpu || !tier_, "routed_begin: more rows than a step's");  // (the GPU does not read the CPU's layout)
   if (exchange_ && adapt_)
     nc::exchange_experts(eids, T, L.tab[0], up.bytes(), up.bytes() + dn.bytes(), ex_host_, expert_ram_,
                          prio_ + size_t(L.at) * size_t(kE), exchange_ + L.at, s_);
@@ -667,6 +668,7 @@ void NemoChonkModel::routed_pass(const Layer& L, int T) {
   used_ = mark;
   const size_t ub = size_t(up.bytes()), eb = ub + size_t(dn.bytes());
   uint8_t* stage = static_cast<uint8_t*>(scratch(kStaged * eb));
+  uint8_t* tiled = tier_ ? static_cast<uint8_t*>(scratch(kStaged * (eb - ub))) : nullptr;  // (their second matrices, by columns in host memory)
   float* u = static_cast<float*>(scratch(size_t(std::min(A, kExpertRows)) * M::kExpertInter * 4));
   const In mid = in(std::min(A, kExpertRows), M::kExpertInter, needs(dn));
   struct Batch {
@@ -690,7 +692,7 @@ void NemoChonkModel::routed_pass(const Layer& L, int T) {
       if (i > b.t0 && (last(j - 1) - row0 > kExpertRows || (far && int(b.from.size()) == kStaged))) break;
       if (far) {
         uint8_t* q = stage + b.from.size() * eb;
-        pass_->staged[t[i].x] = q, pass_->staged[kE + t[i].x] = q + ub;
+        pass_->staged[t[i].x] = q, pass_->staged[kE + t[i].x] = tier_ ? tiled + b.from.size() * (eb - ub) : q + ub;
         b.from.push_back(p);
       }
       i = j;
@@ -706,6 +708,8 @@ void NemoChonkModel::routed_pass(const Layer& L, int T) {
       Q27_CUDA(cudaMemcpyAsync(stage + k * eb, b.from[k], (m - k) * eb, cudaMemcpyHostToDevice, s_));
       k = m;
     }
+    if (tier_ && !b.from.empty())
+      nc::mx_columns(false, int(b.from.size()), dn.N, dn.K, stage + ub, int64_t(eb), tiled, int64_t(eb - ub), s_);
     // (an expert with more rows than a batch holds: a few tiles at a time)
     for (int i = b.t0; i < b.t1;) {
       int j = i;
@@ -813,9 +817,10 @@ void NemoChonkModel::forward_step(const View& v) {
       ids = static_cast<int32_t*>(scratch(size_t(A) * 4)), ew = f32(size_t(A));
       nc::Route r;
       r.logits = g, r.bias = L.bias, r.tab = L.tab[0], r.T = T, r.ids = ids, r.w = ew;
-      const size_t blocks = size_t(T + 7) / 8;
-      work = static_cast<nc::ExpertWork*>(scratch(blocks * nc::ExpertWork::kMost * sizeof(nc::ExpertWork)));
-      nwork = static_cast<int32_t*>(scratch(blocks * 4));
+      work = static_cast<nc::ExpertWork*>(scratch(size_t(A) * sizeof(nc::ExpertWork)));
+      nwork = static_cast<int32_t*>(scratch(4));
+      if (counters_at_ == kCounters) counters_at_ = 0;
+      r.counter = counters_ + counters_at_++;
       r.work = work, r.nwork = nwork, r.skip = skip, r.skip_bytes = skip_bytes;
       route = f.add(r, {gate});
       if (tier_) {

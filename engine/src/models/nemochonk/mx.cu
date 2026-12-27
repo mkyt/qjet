@@ -249,6 +249,17 @@ __global__ void mx_tile_kernel(Mx f, MxSrc from, const uint8_t* src, const uint8
     for (int j = 0; j < 2; j++) base[steps * mx_step_bytes(f) + st / 4 * 64 + (r0 + 8 * j) * 4 + st % 4] = sc[j];
 }
 
+// Block per chunk of a matrix (x) and matrix (y).
+__global__ void mx_columns_kernel(bool to, int K, const uint8_t* src, int64_t stride, uint8_t* dst, int64_t dst_stride) {
+  __shared__ alignas(16) uint8_t m[kColChunk];
+  pdl_trigger();
+  pdl_wait();
+  const ColumnChunk c(blockIdx.x, K);
+  uint4 v[kColEach];
+  column_load(to, c, K, src + blockIdx.y * stride, v);
+  column_store(to, c, K, v, dst + blockIdx.y * dst_stride, m);
+}
+
 // Thread per 32 values.
 __global__ void mx_quant_kernel(const float* x, int64_t ld, int rows, int K, MxAct a) {
   pdl_trigger();
@@ -269,6 +280,12 @@ __global__ void mx_quant_kernel(const float* x, int64_t ld, int rows, int K, MxA
 }
 
 }  // namespace
+
+void mx_columns(bool to, int n, int N, int K, const uint8_t* src, int64_t stride, uint8_t* dst, int64_t dst_stride, cudaStream_t s) {
+  Q27_CHECK(N % kColRows == 0 && K % (32 * kColSteps) == 0, "mx_columns: rows a multiple of 128, K of 256");
+  launch_pdl(mx_columns_kernel, dim3(unsigned(mx_column_chunks(N, K)), unsigned(n)), dim3(kColThreads), 0, s, to, K, src, stride, dst, dst_stride);
+  Q27_CUDA(cudaGetLastError());
+}
 
 void mx_tile(Mx f, MxSrc from, const uint8_t* src, const uint8_t* scales, int64_t rows, int K, uint8_t* dst,
              cudaStream_t s) {
