@@ -33,7 +33,8 @@ QWEN4_MODEL = '[model]\nweights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL"\n'
 def test_shipped_profiles_resolve():
     c = config.Config(environ={}, path="/nonexistent/qjet.toml")
     names = c.names()
-    assert {"qwen3.8-27b", "qwen3.8-27b-gguf", "qwen4-35b", "qwen4-35b-1m"} <= set(names)
+    assert {"qwen3.8-27b", "qwen3.8-27b-gguf", "qwen4-35b", "qwen4-35b-1m", "muse-glimmer-30b",
+            "muse-glimmer-30b-gguf"} <= set(names)
     for e in c.profiles():
         assert "error" not in e, e
         assert e["description"]

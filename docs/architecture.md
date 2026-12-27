@@ -713,6 +713,13 @@ tokens.
 | Drafter | DFlash 2 (meta-models' `-assistant`), 5 layers, NVFP4 W4A16 | 1.8 GB of VRAM |
 | Vision tower | MXFP8 and NVFP4 matrices (1.6 GB), widened to BF16 a layer at a time | pinned host memory (`VISION=host`), copied a layer ahead |
 
+**From a GGUF** (`gguf.cc`; llama.cpp's `muse-glimmer`) the matrices stay in their block types, tiled as Qwen3.8-27B's
+([section 4](#4-weights)) and multiplied by the same kernels with q8_1 activations; matrices of one type that
+lie side by side (q, k, v and the gate; the MLP's two) run as one GEMM. The token embedding stays in pinned host memory
+and a step reads its rows from there. Three things differ in the file from the checkpoint: the rows of q and k are
+permuted within each head (undone at load, in the vision tower too), the norms are stored as 1 + w, and the vision
+tower comes in BF16, which the loader rounds to MXFP8 blocks. The drafter shares the GGUF's LM head.
+
 So the whole native context fits on the card: per token only the global layers keep KV, and the sliding layers'
 cost does not grow with the context.
 

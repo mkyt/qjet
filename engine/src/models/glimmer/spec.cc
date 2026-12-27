@@ -117,7 +117,7 @@ void GlimmerModel::draft_block_host() {
 void GlimmerModel::draft_block_ops(bool tree) {
   // The block (anchor, mask x 15) at the anchor's position; its rows are the embedding's (not normed).
   Q27_CUDA(cudaMemcpyAsync(bids_, io_, kSpecBlock * 4, cudaMemcpyHostToDevice, s_));
-  embed_fp4(w_.embed, bids_, kSpecBlock, draft_->x_rows(), s_, draft_embed_norm_);
+  embed(bids_, kSpecBlock, draft_->x_rows(), draft_embed_norm_);
   Q27_CUDA(cudaMemcpyAsync(vids_, bids_, 4, cudaMemcpyDeviceToDevice, s_));
   SpecSampling sp;
   if (tree) sp.tree = tree_rows_;

@@ -9,6 +9,7 @@
 #include "kv_quant.cuh"
 #include "mma.cuh"
 #include "ops.h"
+#include "q8_1.cuh"
 
 namespace q27 {
 namespace glimmer {
@@ -119,6 +120,54 @@ __global__ void norm_bf16_kernel(const float* x, const bf16* w, float eps, bool 
     const float wj = __bfloat162float(w[kb * 16 + j]);
     o[j] = __float2bfloat16(v[j] * r * (offset ? 1.f + wj : wj));
   }
+}
+
+__device__ __forceinline__ void put_q8(const float* v, int t, int kb, int D, int8_t* q, float2* ds) {
+  quant_q8_1_16(v, q + int64_t(t) * D + kb * 16, ds + int64_t(t) * (D / kQ8Block) + kb / 2, kb % 2 == 0);
+}
+
+__global__ void norm_q8_kernel(const float* x, const bf16* w, float eps, bool offset, int8_t* q, float2* ds) {
+  const int t = blockIdx.x, kb = threadIdx.x;
+  float v[16];
+  load16(x + int64_t(t) * M::kHidden + kb * 16, v);
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 16; j++) ss += v[j] * v[j];
+  const float r = rsqrtf(block_sum(ss) / M::kHidden + eps);
+#pragma unroll
+  for (int j = 0; j < 16; j++) {
+    const float wj = __bfloat162float(w[kb * 16 + j]);
+    v[j] = v[j] * r * (offset ? 1.f + wj : wj);
+  }
+  put_q8(v, t, kb, M::kHidden, q, ds);
+}
+
+// A block a row (a thread per 16 values).
+__global__ void quant_q8_bf16_kernel(const bf16* x, int D, int8_t* q, float2* ds) {
+  const int t = blockIdx.x, kb = threadIdx.x;
+  float v[16];
+  load16(x + int64_t(t) * D + kb * 16, v);
+  put_q8(v, t, kb, D, q, ds);
+}
+
+// Row ids[t] of the table in mapped host memory -> out [t][words].
+__global__ void gather_rows_kernel(const uint32_t* table, int words, const int32_t* ids, uint32_t* out) {
+  const uint32_t* src = table + int64_t(ids[blockIdx.x]) * words;
+  uint32_t* dst = out + int64_t(blockIdx.x) * words;
+  for (int i = threadIdx.x; i < words; i += blockDim.x) dst[i] = src[i];
+}
+
+__global__ void embed_rows_kernel(const bf16* rows, float* x, bool normed) {
+  const int t = blockIdx.x, kb = threadIdx.x;
+  float v[16];
+  load16(rows + int64_t(t) * M::kHidden + kb * 16, v);
+  float ss = 0.f;
+#pragma unroll
+  for (int j = 0; j < 16; j++) ss += v[j] * v[j];
+  const float r = normed ? rsqrtf(block_sum(ss) / M::kHidden + M::kEps) : 1.f;
+  float* o = x + int64_t(t) * M::kHidden + kb * 16;
+#pragma unroll
+  for (int j = 0; j < 16; j++) o[j] = __bfloat162float(__float2bfloat16(v[j] * r));
 }
 
 __global__ void post_norm_add_kernel(float* x, const float* y, const bf16* w) {
@@ -1277,9 +1326,10 @@ __global__ void norm_quant_kernel(const float* x, const bf16* w, float input_sca
   quant16(v, input_scale, t, kb, M::kHidden, q, sf);
 }
 
-// x += post_norm(y) as post_norm_add, then the next norm of the new x as norm_bf16 (out) or norm_quant (q, sf): the same
-// arithmetic as the two kernels in a row (bit for bit), one launch and x read once.
-template <bool kQuant>
+// x += post_norm(y) as post_norm_add, then the next norm of the new x as norm_bf16 (out), norm_quant (q, sf) or norm_q8
+// (q, sf: its int8 and float2): the same arithmetic as the two kernels in a row (bit for bit), one launch and x read once.
+enum NextNorm { kToBf16, kToFp4, kToQ8 };
+template <NextNorm kTo>
 __global__ void post_add_norm_kernel(float* x, const float* y, const bf16* wp, const bf16* wn, float eps, bool offset,
                                      float input_scale, bf16* out, uint8_t* q, uint8_t* sf) {
   const int t = blockIdx.x, kb = threadIdx.x;
@@ -1302,7 +1352,11 @@ __global__ void post_add_norm_kernel(float* x, const float* y, const bf16* wp, c
 #pragma unroll
   for (int j = 0; j < 16; j++) s2 += xv[j] * xv[j];
   const float r2 = rsqrtf(block_sum(s2) / M::kHidden + eps);
-  if constexpr (kQuant) {
+  if constexpr (kTo == kToQ8) {
+#pragma unroll
+    for (int j = 0; j < 16; j++) v[j] = xv[j] * r2 * (1.f + wnv[j]);
+    put_q8(v, t, kb, M::kHidden, reinterpret_cast<int8_t*>(q), reinterpret_cast<float2*>(sf));
+  } else if constexpr (kTo == kToFp4) {
 #pragma unroll
     for (int j = 0; j < 16; j++) v[j] = bf16r(xv[j] * r2 * (1.f + wnv[j]));
     quant16(v, input_scale, t, kb, M::kHidden, q, sf);
@@ -1784,14 +1838,45 @@ void tree_keys(const SpecTree* tree, const uint64_t* seed, const int32_t* pos, i
 void post_add_norm_bf16(float* x, const float* y, const bf16* wp, const bf16* wn, int T, float eps, bool offset, bf16* out,
                         cudaStream_t s) {
   if (T == 0) return;
-  post_add_norm_kernel<false><<<T, kRowThreads, 0, s>>>(x, y, wp, wn, eps, offset, 0.f, out, nullptr, nullptr);
+  post_add_norm_kernel<kToBf16><<<T, kRowThreads, 0, s>>>(x, y, wp, wn, eps, offset, 0.f, out, nullptr, nullptr);
   Q27_CUDA(cudaGetLastError());
 }
 
 void post_add_norm_quant(float* x, const float* y, const bf16* wp, const bf16* wn, int T, float input_scale, uint8_t* q,
                          uint8_t* sf, cudaStream_t s) {
   if (T == 0) return;
-  post_add_norm_kernel<true><<<T, kRowThreads, 0, s>>>(x, y, wp, wn, M::kEps, true, input_scale, nullptr, q, sf);
+  post_add_norm_kernel<kToFp4><<<T, kRowThreads, 0, s>>>(x, y, wp, wn, M::kEps, true, input_scale, nullptr, q, sf);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void post_add_norm_q8(float* x, const float* y, const bf16* wp, const bf16* wn, int T, float eps, int8_t* q, float2* ds,
+                      cudaStream_t s) {
+  if (T == 0) return;
+  post_add_norm_kernel<kToQ8><<<T, kRowThreads, 0, s>>>(x, y, wp, wn, eps, true, 1.f, nullptr,
+                                                        reinterpret_cast<uint8_t*>(q), reinterpret_cast<uint8_t*>(ds));
+  Q27_CUDA(cudaGetLastError());
+}
+
+void norm_q8(const float* x, const bf16* w, int T, float eps, bool offset, int8_t* q, float2* ds, cudaStream_t s) {
+  if (T == 0) return;
+  norm_q8_kernel<<<T, kRowThreads, 0, s>>>(x, w, eps, offset, q, ds);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void quant_q8_bf16(const bf16* x, int T, int D, int8_t* q, float2* ds, cudaStream_t s) {
+  Q27_CHECK(D % 512 == 0 && D <= 16384, "quant_q8_bf16: rows of whole warps of 16 values a thread");
+  if (T == 0) return;
+  quant_q8_bf16_kernel<<<T, D / 16, 0, s>>>(x, D, q, ds);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void embed_gg(GgType type, const uint8_t* table, int64_t row_bytes, const int32_t* ids, int T, uint8_t* raw, bf16* dec,
+              float* x, cudaStream_t s, bool normed) {
+  if (T == 0) return;
+  gather_rows_kernel<<<T, 256, 0, s>>>(reinterpret_cast<const uint32_t*>(table), int(row_bytes / 4), ids,
+                                       reinterpret_cast<uint32_t*>(raw));
+  gg_dequant(type, raw, T, M::kHidden, row_bytes, dec, s);
+  embed_rows_kernel<<<T, kRowThreads, 0, s>>>(dec, x, normed);
   Q27_CUDA(cudaGetLastError());
 }
 

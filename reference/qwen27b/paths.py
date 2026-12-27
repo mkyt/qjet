@@ -148,7 +148,7 @@ def qwen4_spec_drafts(gguf=None, spec=None) -> str | None:
 
 
 def gguf_model_type(path) -> str | None:
-    """The model_type of a GGUF file's header (ggufmeta.ARCHS: qwen3_5, qwen4_moe), or None."""
+    """The model_type of a GGUF file's header (ggufmeta.ARCHS), or None."""
     try:
         return ggufmeta.model_type(ggufmeta.header(path)[0])
     except (OSError, ValueError, KeyError):
@@ -187,11 +187,20 @@ VIDEO_PREPROCESSOR = dict(_PREPROCESSOR, size={"longest_edge": 25165824, "shorte
 NEMOCHONK_PREPROCESSOR = {"image_processor_type": "NemoChonkImageProcessor", "patch_size": 14, "merge_size": 2,  # (tekken.json)
                           "max_image_size": 1540, "image_mean": [0.48145466, 0.4578275, 0.40821073],
                           "image_std": [0.26862954, 0.26130258, 0.27577711]}
+# processor_config.json of Muse Glimmer's checkpoint, for a GGUF (which has none)
+_GLIMMER_IMAGE = {"do_convert_rgb": True, "do_normalize": True, "do_rescale": True, "do_resize": True,
+                  "image_mean": [0.5, 0.5, 0.5], "image_std": [0.5, 0.5, 0.5], "merge_size": 2, "patch_size": 14, "resample": 1,
+                  "rescale_factor": 1 / 255, "temporal_patch_size": 2}
+GLIMMER_PROCESSOR = {
+    "image_processor": dict(_GLIMMER_IMAGE, image_processor_type="MuseGlimmerImageProcessor", max_image_tokens=4096),
+    "processor_class": "MuseGlimmerProcessor",
+    "video_processor": dict(_GLIMMER_IMAGE, do_sample_frames=True, fps=2.0, max_video_frame_tokens=256, num_frames=600,
+                            return_metadata=True, video_compression_ratio=4, video_processor_type="MuseGlimmerVideoProcessor")}
 GGUF_DIR_VERSION = 4  # (made again when what gguf_model_dir writes changes)
 
 
 def gguf_model_dir(gguf) -> pathlib.Path:
-    """The model directory the server reads for a GGUF (either model; the engine opens the GGUF): tokenizer.json
+    """The model directory the server reads for a GGUF (of any model; the engine opens the GGUF): tokenizer.json
     (ggufmeta.tokenizer_json), tokenizer_config.json with the chat template, generation_config.json (the end-of-turn
     tokens and the sampling defaults), config.json (model_type and the GGUF) and the image processors' configs. Made
     once per file, under $HF_HOME/qjet/gguf/ (a temporary directory when that cannot be written)."""
@@ -231,8 +240,9 @@ def _write_gguf_dir(gguf, out):
         return _write_nemochonk_dir(out, ggufmeta.tokenizer_json(kv), {"gguf": str(gguf), "name": kv.get("general.name")})
     tokens = kv.get("tokenizer.ggml.tokens") or []
     eos = [kv["tokenizer.ggml.eos_token_id"]]
-    if "<|endoftext|>" in tokens and tokens.index("<|endoftext|>") not in eos:  # (generation_config.json's second)
-        eos.append(tokens.index("<|endoftext|>"))
+    end = "<|eot|>" if mt == "muse_glimmer" else "<|endoftext|>"
+    if end in tokens and tokens.index(end) not in eos:  # (generation_config.json's second)
+        eos.append(tokens.index(end))
     gen = {"eos_token_id": eos, "do_sample": True}
     for k, name in (("temp", "temperature"), ("top_k", "top_k"), ("top_p", "top_p")):
         if isinstance(v := kv.get(f"general.sampling.{k}"), (int, float)):
@@ -242,7 +252,8 @@ def _write_gguf_dir(gguf, out):
              "tokenizer_config.json": dict(special, chat_template=kv.get("tokenizer.chat_template") or ""),
              "generation_config.json": gen,
              "config.json": {"model_type": mt, "gguf": str(gguf), "name": kv.get("general.name")},
-             "preprocessor_config.json": PREPROCESSOR, "video_preprocessor_config.json": VIDEO_PREPROCESSOR}
+             **({"processor_config.json": GLIMMER_PROCESSOR} if mt == "muse_glimmer" else
+                {"preprocessor_config.json": PREPROCESSOR, "video_preprocessor_config.json": VIDEO_PREPROCESSOR})}
     for f, v in files.items():
         (out / f).write_text(json.dumps(v, ensure_ascii=False, indent=1), encoding="utf-8")
 
@@ -371,8 +382,8 @@ def gguf_path(weights: str):
 
 
 def gguf_problem(path) -> str | None:
-    """None if the server runs a GGUF: the Qwen3.8-27B text model, Qwen4-35B-A3B (in two files) or NemoChonk Nano in block
-    types the engine runs, with the model's vocabulary (ggufmeta.vocabulary_problem)."""
+    """None if the server runs a GGUF: the Qwen3.8-27B text model, Qwen4-35B-A3B (in two files), Muse Glimmer or
+    NemoChonk Nano in block types the engine runs, with the model's vocabulary (ggufmeta.vocabulary_problem)."""
     try:
         kv, tensors = ggufmeta.header(path)
     except (OSError, ValueError, KeyError) as e:

@@ -1,7 +1,7 @@
 # Muse Glimmer 1.5 30B
 
 [Muse Glimmer 1.5 30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) runs from meta-models' NVFP4
-checkpoint with an engine of its own (`libglimmer.so`): 52 dense layers, of which 39 attend to a sliding window of 2,048
+checkpoint or from GGUF files with an engine of its own (`libglimmer.so`): 52 dense layers, of which 39 attend to a sliding window of 2,048
 tokens and 13 to the whole context, a sigmoid gate on attention, NVFP4 MLPs and a vision tower of 50 layers.
 
 Contents: [Specification](#specification) · [Weights](#weights) · [How it runs](#how-it-runs) ·
@@ -13,21 +13,27 @@ Contents: [Specification](#specification) · [Weights](#weights) · [How it runs
 | --- | --- |
 | Layers | 52: three with a sliding window of 2,048 tokens and one with attention over the whole context, thirteen times |
 | Dimensions | hidden size 6656, MLP 19,968 |
-| Weight formats | safetensors (NVFP4): **yes** · GGUF: **no** |
+| Weight formats | safetensors (NVFP4): **yes** · GGUF: **yes** |
 | Context | 1,048,576 tokens (the model's limit), the KV cache in VRAM |
 | KV cache | FP8 by default, 6.5 KiB per token (the 13 global layers): 1,491,520 tokens |
 | Requests at once | 8 |
 | Speculative decoding | DFlash 2, 15 tokens a step |
 | Images and videos | yes |
 | Host RAM | at least 16 GB (about 6 GB pinned) |
-| Profile | `muse-glimmer-30b` |
+| Profiles | `muse-glimmer-30b` (NVFP4), `muse-glimmer-30b-gguf` |
 
 Design: [architecture.md](../architecture.md#15-muse-glimmer-15-30b).
 
 ## Weights
 
-Muse Glimmer 1.5 30B (meta-models' NVFP4 checkpoint, 15.7 GB on the GPU) has its own engine library
-(`libglimmer.so`): `WEIGHTS=glimmer` (or the profile `muse-glimmer-30b`) serves the tested revision.
+| `WEIGHTS` | Format | Download, with the drafter | What it is |
+| --- | --- | ---: | --- |
+| `glimmer` | safetensors, NVFP4 | 19.3 GB | meta-models' checkpoint, the tested revision: the fastest |
+| `unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL` | GGUF | 21.4 GB | the same speed class in decode, 0.4 times the prefill ([below](#gguf-files)) |
+| `ORG/NAME[@REVISION]` | safetensors, NVFP4 | | another NVFP4 checkpoint of the model |
+| `ORG/NAME:QUANT`, or a `.gguf` file | GGUF | | another GGUF of the model or a fine-tune |
+
+### NVFP4 (safetensors)
 
 ```bash
 scripts/download-weights.sh --weights glimmer   # the checkpoint and its DFlash 2 drafter, into ./hf
@@ -35,7 +41,32 @@ QJET_PROFILE=muse-glimmer-30b docker compose up -d serve
 ```
 
 The checkpoint is 17.4 GB and its drafter 1.9 GB. `WEIGHTS=ORG/NAME` names another quantized (NVFP4) safetensors
-checkpoint of the model; its headers are checked before the download. GGUF files of this model are not supported.
+checkpoint of the model; its headers are checked before the download.
+
+### GGUF files
+
+```bash
+scripts/download-weights.sh --profile muse-glimmer-30b-gguf   # the GGUF, its mmproj GGUF and the DFlash 2 drafter
+QJET_PROFILE=muse-glimmer-30b-gguf docker compose up -d serve
+```
+
+A GGUF is named as llama.cpp's `-hf` names it ([GGUF files](qwen3.8-27b.md#gguf-files) has the forms and the checks,
+which are the same here). The download is the model file, the repository's mmproj GGUF (the vision tower, 3.9 GB in
+BF16; not with `VISION=off`) and the DFlash 2 drafter (1.9 GB), which drafts for the GGUF as it does for the NVFP4
+checkpoint. The tokenizer, the chat template and the end-of-turn tokens come from the GGUF.
+
+- **Which files run.** One file of llama.cpp's `muse-glimmer` architecture with the block types of
+  [Qwen3.8-27B's GGUFs](qwen3.8-27b.md#gguf-files), also mixed from tensor to tensor. Measured: unsloth's `UD-Q4_K_XL`
+  and `UD-IQ2_XXS` (10.7 GB). BF16 files, NVFP4 inside a GGUF (unsloth's `NVFP4`) and files split in parts are refused
+  before the download.
+- **The same numbers as llama.cpp.** Against llama.cpp on the same file, KL 0.0043 for `UD-Q4_K_XL` (6,656 positions,
+  top-1 97.0%) and 0.0076 for `UD-IQ2_XXS` (2,560 positions).
+- **Not the same model as the NVFP4 checkpoint, to the digit.** The two are different quantizations: KL 0.02–0.07
+  between them on code and English and 0.10–0.44 on the Japanese texts, with llama.cpp as with QJet. Which of them is
+  closer to the unquantized model was not measured.
+- **Memory.** `UD-Q4_K_XL` takes 13.9 GiB of VRAM, the token embedding (0.7 GiB) stays in pinned host memory, and the
+  pool holds 1,605,248 tokens with the profile's settings (NVFP4 checkpoint: 1,491,520). The vision tower's matrices are kept in
+  MXFP8 (1.9 GB, pinned host memory with `VISION=host`).
 
 ## How it runs
 
@@ -134,6 +165,21 @@ v0.14.0 (2026-12-23), each model's defaults, the same scripts and settings ([All
 | Time to first token for the 152K-token document (141K of its tokens) | **17.6 s** | 22.2 s |
 | Context of one request, KV cache in VRAM | **1,048,576 tokens** | 262,144 tokens |
 | BFCL v3, all 1,000 | **93.6%** | 90.1% (GGUF `UD-Q4_K_XL`) |
+
+### GGUF
+
+`muse-glimmer-30b-gguf` (unsloth's `UD-Q4_K_XL`) through the server, 400 W, 2026-12-28, one run (decode: the median of
+3); the NVFP4 column is the table's above:
+
+| | GGUF `UD-Q4_K_XL` | NVFP4 |
+| --- | ---: | ---: |
+| Decode, one request: code / JSON / prose (tok/s) | 318 / 498 / 190 | 321 / 548 / 244 |
+| Concurrent requests, total: 1 / 8 (tok/s; 1,024 tokens each, NVFP4 4,096) | 399 / 924 | 373 / 1,038 |
+| Time to first token, 18.2K / 141K tokens | 4.9 / 44.2 s | 1.56 / 17.6 s |
+| Synthetic images, 70 questions | 69 | 69 |
+
+Prefill is slower as with Qwen3.8-27B's GGUFs: the blocks are multiplied in 8-bit integers on the CUDA cores, the NVFP4
+weights on the tensor cores.
 
 ### Detailed runs
 

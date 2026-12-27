@@ -223,8 +223,7 @@ void Weights::plan_vision(Pool& big) {
   }
 }
 
-void Weights::load(cudaStream_t s) {
-  auto t0 = std::chrono::steady_clock::now();
+void Weights::point() {
   for (auto& [dst, off] : ptrs_) *dst = dev_->at<void>(off);
   for (auto& p : pool_ptrs_) *p.dst = p.pool->at<void>(p.off);
   for (size_t i = 0; i < spans_.size(); i++) {
@@ -232,6 +231,12 @@ void Weights::load(cudaStream_t s) {
     L.span = big_->at<char>(spans_[i].first);
     L.span_bytes = spans_[i].second - spans_[i].first;
   }
+}
+
+void Weights::load(cudaStream_t s) {
+  if (gguf) return load_gguf(s);
+  auto t0 = std::chrono::steady_clock::now();
+  point();
   constexpr int64_t kChunk = Prefetcher::kSlotBytes;
   std::vector<Prefetcher::Read> plan;
   // The scalars: the layers' weight_scale_2 / input_scale (F32, [] or [1]), the groups' global scales.

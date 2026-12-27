@@ -76,7 +76,8 @@ def test_the_models_digests_are_those_of_the_real_files():
             continue
         assert ggufmeta.vocabulary_digest(tok) == (models[fam]["vocabulary"], models[fam]["added_tokens"])
         checked += 1
-    for weights, fam in ((paths.GGUF_TESTED, "qwen3_5"), ("unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL", "qwen4_moe")):
+    for weights, fam in ((paths.GGUF_TESTED, "qwen3_5"), ("unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL", "qwen4_moe"),
+                         ("unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL", "muse_glimmer")):
         try:
             gg = paths.gguf_path(weights)
         except FileNotFoundError:

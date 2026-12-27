@@ -20,6 +20,7 @@ ea996e9c9830d740 = "the original"
 
 [files]
 dflash2 = 1.9
+mmproj = 3.9                           # GGUF weights only (an NVFP4 checkpoint has its vision tower)
 
 [[checkpoints]]
 weights = "glimmer"
@@ -31,3 +32,23 @@ decode = "339 / 591 / 231 tok/s (code / JSON / prose)"
 measured = true
 default = true
 profile = "muse-glimmer-30b"
+
+[[checkpoints]]
+weights = "unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL"
+label = "GGUF UD-Q4_K_XL (unsloth)"
+repo = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+format = "gguf"
+size_gb = 15.7
+decode = "318 / 498 / 190 tok/s (code / JSON / prose); long prompts 0.4x"
+measured = true
+profile = "muse-glimmer-30b-gguf"
+
+[[checkpoints]]
+weights = "unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-IQ2_XXS"
+label = "GGUF UD-IQ2_XXS (unsloth)"
+repo = "unsloth/Muse-Glimmer-1.5-30B-GGUF"
+format = "gguf"
+size_gb = 10.7
+quality = "the smallest: far from the larger files' answers (KL 0.22 to UD-Q4_K_XL)"
+measured = true
+profile = "muse-glimmer-30b-gguf"

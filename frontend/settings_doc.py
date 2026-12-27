@@ -84,12 +84,12 @@ DETAILS = {
         "per-row scales on the GPU, widened per layer (0.43 GiB; embedding error about 3x that of `bf16`, answers "
         "can change). `bf16`: BF16 weights on the GPU (fastest, 0.86 GiB). `off`: requests with images get HTTP 400 "
         "(the engine library's default). Activations and the weight staging (90 MiB) share the prefill's buffers. "
-        "Muse Glimmer 1.5 30B: `host` keeps its tower's MXFP8 / NVFP4 matrices (1.6 GB) in pinned host "
+        "Muse Glimmer 1.5 30B: `host` keeps its tower's MXFP8 / NVFP4 matrices (1.6 GB; of a GGUF 1.9 GB, MXFP8) in pinned host "
         "memory, copied a layer ahead and widened to BF16 on the GPU, `fp8` and `bf16` keep the same matrices in "
         "VRAM: the same output and speed (a 1036x1036 image, 1,369 tokens: 175 ms); its workspace (0.58 GiB) is its "
         "own. NemoChonk Nano (images, no videos): `disk` reads its tower (3.3 GB) from the checkpoint for each image (0.3-0.7 s from the page cache or a fast SSD, about 3 s from a slow one) and keeps nothing in memory; `host` keeps it in pinned host memory; `off`"),
     "model.mmproj": (
-        "A GGUF of either model: the mmproj GGUF of the vision tower (images and videos; `VISION`), BF16. Default: "
+        "A GGUF of any model: the mmproj GGUF of the vision tower (images and videos; `VISION`), BF16. Default: "
         "the first `mmproj*.gguf` by name next to the model GGUF or in its parent directory (unsloth's "
         "`mmproj-BF16.gguf` at the repository's root)"),
     "model.served_model_name": (

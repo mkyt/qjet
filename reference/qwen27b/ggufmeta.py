@@ -7,11 +7,11 @@ A GGUF in WEIGHTS is one of
     llama.cpp's `-hf ORG/NAME:QUANT` picks it (e.g. unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL). ORG/NAME alone, for a
     repository of GGUF files, takes Q4_K_M as llama.cpp does, or the repository's only model file;
   - a path to a .gguf file.
-The model is the one of the file's header (general.architecture): Qwen3.8-27B (qwen35), Qwen4-35B-A3B (qwen4exp) or
-NemoChonk Nano 95B A7B (nemochonk). None needs anything else: the tokenizer, the chat template and the end-of-turn tokens are made from the
-GGUF's (tokenizer_json, paths.gguf_model_dir), whose vocabulary must be the model's (vocabulary_problem), and the
-vision tower is the repository's mmproj GGUF (companions). Qwen4-35B-A3B comes as two files (the second holds the
-n-gram table).
+The model is the one of the file's header (general.architecture): Qwen3.8-27B (qwen35), Qwen4-35B-A3B (qwen4exp),
+Muse Glimmer 1.5 30B (muse-glimmer) or NemoChonk Nano 95B A7B (nemochonk). None needs anything else: the tokenizer,
+the chat template and the end-of-turn tokens are made from the GGUF's (tokenizer_json, paths.gguf_model_dir), whose
+vocabulary must be the model's (vocabulary_problem), and the vision tower is the repository's mmproj GGUF
+(companions). Qwen4-35B-A3B comes as two files (the second holds the n-gram table).
 """
 
 import hashlib
@@ -25,8 +25,10 @@ GGUF_REPO = re.compile(r"([\w.-]+/[\w.-]+)(?:@([\w.-]+))?:([\w.+-]+)")
 DEFAULT_QUANT = "Q4_K_M"  # (llama.cpp's tag when none is given)
 SPLIT = re.compile(r"-(\d{5})-of-(\d{5})$")
 # general.architecture -> the model_type it stands for (engine/python/q27lib.py GGUF_ARCHS picks the library by it)
-ARCHS = {"qwen35": "qwen3_5", "qwen4exp": "qwen4_moe", "nemochonk": "nemochonk"}
-MODEL_NAMES = {"qwen3_5": "Qwen3.8-27B", "qwen4_moe": "Qwen4-35B-A3B", "nemochonk": "NemoChonk Nano 95B A7B"}
+ARCHS = {"qwen35": "qwen3_5", "qwen4exp": "qwen4_moe", "muse-glimmer": "muse_glimmer",
+         "nemochonk": "nemochonk"}
+MODEL_NAMES = {"qwen3_5": "Qwen3.8-27B", "qwen4_moe": "Qwen4-35B-A3B",
+               "muse_glimmer": "Muse Glimmer 1.5 30B", "nemochonk": "NemoChonk Nano 95B A7B"}
 
 class NotThere(ValueError):
     """No file of the quantization among the files (pick): not downloaded, or not in the repository."""
@@ -53,12 +55,12 @@ def parse(weights):
 
 def model_files(names):
     """The model files of a repository's listing: .gguf files except the vision projectors (mmproj), importance
-    matrices (imatrix), llama.cpp's MTP drafts (mtp-*) and the later parts of split files."""
+    matrices (imatrix), llama.cpp's MTP and DFlash drafts (mtp-*, dflash-*) and the later parts of split files."""
     out = []
     for n in names:
         stem = pathlib.PurePosixPath(n).name
         low = stem.lower()
-        if not low.endswith(".gguf") or "mmproj" in low or "imatrix" in low or low.startswith("mtp-"):
+        if not low.endswith(".gguf") or "mmproj" in low or "imatrix" in low or low.startswith(("mtp-", "dflash-")):
             continue
         m = SPLIT.search(stem[:-5])
         if m and int(m[1]) != 1:
@@ -197,6 +199,8 @@ def read_header(read):
     for _ in range(n_tensors):
         name = r.string()
         dims = [r.scalar(10) for _ in range(r.scalar(4))]
+        while len(dims) > 1 and dims[-1] == 1:  # (some files write all four dimensions)
+            dims.pop()
         t = r.scalar(4)
         r.scalar(10)  # (offset)
         tensors[name] = (t, tuple(reversed(dims)))
@@ -239,8 +243,8 @@ def type_name(t):
 
 def check(kv, tensors):
     """None if a GGUF header is of a model the server runs (Qwen3.8-27B's text model, the first part of
-    Qwen4-35B-A3B, or NemoChonk Nano in one file or the first of several) with block types the engine runs, else why not (the engine checks the same, and every shape, when
-    it loads the file)."""
+    Qwen4-35B-A3B, Muse Glimmer, or NemoChonk Nano in one file or the first of several) with block types the engine
+    runs, else why not (the engine checks the same, and every shape, when it loads the file)."""
     arch = kv.get("general.architecture")
     dims = (kv.get(f"{arch}.embedding_length"), kv.get(f"{arch}.block_count"))
     split = kv.get("split.count") or 1
@@ -261,6 +265,13 @@ def check(kv, tensors):
             return f"split into {split} files, which the engine does not read for Qwen3.8-27B " \
                    "(llama-gguf-split --merge makes one file)"
         skip, floats = "blk.64.", None  # (the MTP layer is not read)
+    elif arch == "muse-glimmer":
+        if dims != (6656, 52):
+            return f"not Muse Glimmer 1.5 30B (muse-glimmer, {dims[0]} wide, {dims[1]} blocks; expected 6656, 52)"
+        if split != 1:
+            return f"split into {split} files, which the engine does not read for Muse Glimmer " \
+                   "(llama-gguf-split --merge makes one file)"
+        skip, floats = "blk.52.", None
     elif arch == "nemochonk":
         if dims != (3072, 40) or kv.get("nemochonk.expert_count") != 512:
             return f"not NemoChonk Nano 95B A7B (nemochonk, {dims[0]} wide, {dims[1]} blocks, " \
@@ -271,8 +282,8 @@ def check(kv, tensors):
         return f"block types the engine does not run: {', '.join(bad)}" if bad else None
     else:
         return f"not a model the server runs (architecture {arch}, {dims[0]} wide, {dims[1]} layers; expected " \
-               "Qwen3.8-27B's text model, qwen35 5120 wide with 64 layers, Qwen4-35B-A3B, qwen4exp, or NemoChonk Nano, " \
-               "nemochonk)"
+               "Qwen3.8-27B's text model, qwen35 5120 wide with 64 layers, Qwen4-35B-A3B, qwen4exp, Muse Glimmer " \
+               "1.5 30B, muse-glimmer, or NemoChonk Nano, nemochonk)"
     bad = sorted({GGML_NAMES.get(t, f"type {t}") for n, (t, _) in tensors.items()
                   if t not in ENGINE_TYPES and not n.startswith(skip) and not (floats and t in (1, 30) and floats.search(n))})
     if bad:
@@ -304,9 +315,17 @@ NEMOCHONK_TOKENS = {1: "<s>", 2: "</s>", 3: "[INST]", 4: "[/INST]", 9: "[TOOL_CA
                     35: "[/THINK]", 36: "[MODEL_SETTINGS]"}
 
 
+# The same for Muse Glimmer: the ends of a text and a turn, the marks of its messages, images and videos
+GLIMMER_TOKENS = {200000: "<|begin_of_text|>", 200001: "<|end_of_text|>", 200007: "<|eom|>", 200008: "<|eot|>",
+                  200018: "<|finetune_right_pad|>", 200022: "<|start|>", 200023: "<|message|>", 200080: "<|image_start|>",
+                  200081: "<|image_end|>", 200082: "<|vid_start|>", 200083: "<|vid_end|>",
+                  200087: "<|vid_frame_separator|>", 200091: "<|video|>", 200092: "<|patch|>"}
+
+
 def vocabulary_problem(kv):
-    """None if a GGUF's vocabulary is its model's (Qwen's, or NemoChonk's), as the engines read it (its tokenizer made by
-    tokenizer_json, the ids of QWEN_TOKENS, a chat template), else why not."""
+    """None if a GGUF's vocabulary is its model's (Qwen's, Muse Glimmer's or NemoChonk's), as the engines read it (its
+    tokenizer made by tokenizer_json, the ids of QWEN_TOKENS, GLIMMER_TOKENS or NEMOCHONK_TOKENS, a chat template), else
+    why not."""
     if model_type(kv) == "nemochonk":  # (the server's own chat template: paths.NEMOCHONK_TEMPLATE)
         tokens = kv.get("tokenizer.ggml.tokens") or []
         if kv.get("tokenizer.ggml.pre") not in TEKKEN_PATTERNS or len(tokens) != 262144:
@@ -318,6 +337,12 @@ def vocabulary_problem(kv):
     except (ValueError, KeyError) as e:
         return str(e)
     tokens = kv["tokenizer.ggml.tokens"]
+    if model_type(kv) == "muse_glimmer":
+        bad = [f"{i}: {t}" for i, t in GLIMMER_TOKENS.items() if i >= len(tokens) or tokens[i] != t]
+        if len(tokens) != 202048 or len(tok["model"]["vocab"]) != 200000 or bad:
+            return f"another vocabulary than Muse Glimmer's ({len(tokens)} tokens, {len(tok['model']['vocab'])} of them " \
+                   f"normal{'; expected ' + ', '.join(bad) if bad else ''})"
+        return None if kv.get("tokenizer.chat_template") else "no chat template (tokenizer.chat_template)"
     if len(tokens) > 248320 or len(tok["model"]["vocab"]) != 248044:
         return f"another vocabulary than Qwen's ({len(tokens)} tokens, {len(tok['model']['vocab'])} of them normal)"
     bad = [f"{i}: {t}" for i, t in QWEN_TOKENS.items() if i >= len(tokens) or tokens[i] != t]
@@ -343,7 +368,12 @@ def special_tokens(kv):
 # The pre-tokenizer of Qwen's byte-level BPE (Qwen3.5 / Qwen3.8 and Qwen4: llama.cpp's "qwen35" / "qwen4"), as
 # tokenizer.json writes it.
 QWEN_PRETOKENIZE = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}| ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
-PRETOKENIZERS = {"qwen35": QWEN_PRETOKENIZE, "qwen4": QWEN_PRETOKENIZE}
+# Muse Glimmer's (llama.cpp's "inkling2")
+GLIMMER_PRETOKENIZE = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+    r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+PRETOKENIZERS = {"qwen35": QWEN_PRETOKENIZE, "qwen4": QWEN_PRETOKENIZE, "inkling2": GLIMMER_PRETOKENIZE}
 # Mistral's tekken vocabularies by llama.cpp's name: the pattern of the release's tekken.json (v15)
 TEKKEN_PATTERNS = {"tekken-num3": (
     r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
@@ -366,7 +396,7 @@ def tokenizer_json(kv):
         tokens = kv["tokenizer.ggml.tokens"]
         return tekken.tokenizer_json(tokens[:n], tokens[n:], [m.split(" ", 1) for m in kv["tokenizer.ggml.merges"]], pattern)
     if kv.get("tokenizer.ggml.model") != "gpt2" or kv.get("tokenizer.ggml.pre") not in PRETOKENIZERS:
-        raise ValueError(f"not a Qwen vocabulary (tokenizer.ggml.model {kv.get('tokenizer.ggml.model')}, "
+        raise ValueError(f"not a vocabulary the server knows (tokenizer.ggml.model {kv.get('tokenizer.ggml.model')}, "
                          f"pre {kv.get('tokenizer.ggml.pre')})")
     tokens, types, merges = kv["tokenizer.ggml.tokens"], kv["tokenizer.ggml.token_type"], kv["tokenizer.ggml.merges"]
     vocab, added = {}, []
@@ -376,6 +406,9 @@ def tokenizer_json(kv):
         elif ty in (3, 4):  # (control, user-defined)
             added.append({"id": i, "content": t, "single_word": False, "lstrip": False, "rstrip": False,
                           "normalized": False, "special": not TEXT_TOKENS.fullmatch(t)})
+    if kv["tokenizer.ggml.pre"] == "inkling2":
+        bos = kv["tokenizer.ggml.bos_token_id"]
+        return _glimmer_tokenizer(tokens[bos], bos, vocab, added, merges)
     byte_level = {"add_prefix_space": False, "trim_offsets": False, "use_regex": False}
     return {"version": "1.0", "truncation": None, "padding": None, "added_tokens": added,
             "normalizer": {"type": "NFC"},
@@ -386,6 +419,23 @@ def tokenizer_json(kv):
             "post_processor": dict(type="ByteLevel", **byte_level), "decoder": dict(type="ByteLevel", **byte_level),
             "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": "",
                       "end_of_word_suffix": "", "fuse_unk": False, "byte_fallback": False, "ignore_merges": False,
+                      "vocab": vocab, "merges": [m.split(" ", 1) for m in merges]}}
+
+
+def _glimmer_tokenizer(bos, bos_id, vocab, added, merges):
+    """tokenizer_json() of Muse Glimmer: its checkpoint's file (no normalizer, the text after <|begin_of_text|>)."""
+    text = {"Sequence": {"id": "A", "type_id": 0}}
+    first = {"SpecialToken": {"id": bos, "type_id": 0}}
+    pair = [first, text, {"SpecialToken": {"id": bos, "type_id": 1}}, {"Sequence": {"id": "B", "type_id": 1}}]
+    return {"version": "1.0", "truncation": None, "padding": None, "added_tokens": added, "normalizer": None,
+            "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
+                {"type": "Split", "pattern": {"Regex": GLIMMER_PRETOKENIZE}, "behavior": "Isolated", "invert": False},
+                {"type": "ByteLevel", "add_prefix_space": False, "trim_offsets": True, "use_regex": False}]},
+            "post_processor": {"type": "TemplateProcessing", "single": [first, text], "pair": pair,
+                               "special_tokens": {bos: {"id": bos, "ids": [bos_id], "tokens": [bos]}}},
+            "decoder": {"type": "ByteLevel", "add_prefix_space": True, "trim_offsets": True, "use_regex": True},
+            "model": {"type": "BPE", "dropout": None, "unk_token": None, "continuing_subword_prefix": None,
+                      "end_of_word_suffix": None, "fuse_unk": False, "byte_fallback": False, "ignore_merges": True,
                       "vocab": vocab, "merges": [m.split(" ", 1) for m in merges]}}
 
 

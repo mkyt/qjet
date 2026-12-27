@@ -3,11 +3,14 @@
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <vector>
 
 #include "check.h"
 #include "common.h"
 #include "fs.h"
+#include "json.h"
 #include "safetensors.h"
 
 namespace q27 {
@@ -122,6 +125,14 @@ void check_file(const SafeTensors& f, const std::string& path, int out_hidden) {
 }
 
 }  // namespace
+
+std::string gguf_of(const std::string& model) {
+  if (model.size() > 5 && model.compare(model.size() - 5, 5, ".gguf") == 0) return model;
+  std::ifstream f(fs_path(model + "/config.json"));
+  if (!f) return {};
+  const Json c = Json::parse(std::string(std::istreambuf_iterator<char>(f), {}));
+  return c.kind == Json::Object && c.has("gguf") && c["gguf"].kind == Json::String ? c["gguf"].as_str() : std::string();
+}
 
 std::string mmproj_file(const std::string& model_gguf) {
   namespace fs = std::filesystem;

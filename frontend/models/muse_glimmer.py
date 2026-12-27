@@ -11,6 +11,7 @@ from models.base import Model, pair_key
 class MuseGlimmer(Model):
     family = "muse_glimmer"
     name_pattern = "glimmer"
+    gguf_profile = "muse-glimmer-30b-gguf"
     # KV: FP8 for its global layers (KL to SGLang as BF16's, NVFP4 +10%), with which 1M tokens fit with 8 requests.
     defaults = {"model.spec": None, "model.vision": "host", "model.served_model_name": "muse-glimmer-1.5-30b",
                 "engine.kv_dtype": "fp8", "engine.max_tokens": 1048576, "engine.max_seqs": 8, "request_defaults.top_k": 64}
@@ -23,6 +24,7 @@ class MuseGlimmer(Model):
         return "dflash2" if downloaded(self.drafter("dflash2")) else "none"
 
     def engine_files(self, weights, path, gguf, spec, env):
+        """The model directory for a GGUF too: its config.json names the file (paths.engine_target)."""
         from qwen27b.paths import snapshot
 
         return str(path), str(snapshot(*self.drafter(spec))) if spec != "none" else None

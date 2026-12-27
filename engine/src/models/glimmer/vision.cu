@@ -91,6 +91,23 @@ __global__ void mx8_dequant_kernel(const uint8_t* w, const uint8_t* sc, int64_t 
   }
 }
 
+// A block of 32 values: its scale 2^e, the smallest whose e4m3 range (448; values that round to it included) holds the
+// block's largest value.
+__global__ void mx8_quant_kernel(const bf16* x, int64_t blocks, uint8_t* w, uint8_t* sc) {
+  for (int64_t b = int64_t(blockIdx.x) * blockDim.x + threadIdx.x; b < blocks; b += int64_t(gridDim.x) * blockDim.x) {
+    float v[32], am = 0.f;
+#pragma unroll
+    for (int j = 0; j < 32; j++) v[j] = __bfloat162float(x[b * 32 + j]), am = fmaxf(am, fabsf(v[j]));
+    int e = am > 0.f ? ilogbf(am) - 8 : 0;
+    if (am >= ldexpf(464.f, e)) e++;
+    e = min(max(e, -126), 127);
+    const float inv = ldexpf(1.f, -e);
+#pragma unroll
+    for (int j = 0; j < 32; j++) w[b * 32 + j] = uint8_t(__nv_cvt_float_to_fp8(v[j] * inv, __NV_SATFINITE, __NV_E4M3));
+    sc[b] = uint8_t(127 + e);
+  }
+}
+
 void mx8_dequant(const Mx8& m, const char* span, const char* staged, bf16* out, cudaStream_t s) {
   auto at = [&](const uint8_t* p) {
     return staged ? reinterpret_cast<const uint8_t*>(staged + (reinterpret_cast<const char*>(p) - span)) : p;
@@ -342,11 +359,14 @@ class Stager {
     mx8_dequant(L.v, L.span, staged, w + 2 * m, s_);
     mx8_dequant(L.proj, L.span, staged, wproj(), s_);
     Fp4Rows f = L.fc1;
-    if (staged) {
+    if (staged && f.w) {
       f.w = reinterpret_cast<const uint8_t*>(staged + (reinterpret_cast<const char*>(L.fc1.w) - L.span));
       f.sf = reinterpret_cast<const uint8_t*>(staged + (reinterpret_cast<const char*>(L.fc1.sf) - L.span));
     }
-    dequant_fp4_rows(f, 0, kInter, wfc1(), s_);
+    if (L.fc1_m.w)
+      mx8_dequant(L.fc1_m, L.span, staged, wfc1(), s_);
+    else
+      dequant_fp4_rows(f, 0, kInter, wfc1(), s_);
     mx8_dequant(L.fc2, L.span, staged, wfc2(), s_);
     Q27_CUDA(cudaGetLastError());
     if (W_.host) {
@@ -392,6 +412,14 @@ __global__ void put_rows_kernel(float* x, const int32_t* rows, const bf16* table
 void put_image_rows(float* x, const int32_t* rows, int T, const bf16* table, cudaStream_t s) {
   if (T == 0) return;
   put_rows_kernel<<<T, 256, 0, s>>>(x, rows, table);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void mx8_quant(const bf16* x, int64_t out, int64_t in, uint8_t* w, uint8_t* sc, cudaStream_t s) {
+  Q27_CHECK(in % 32 == 0, "mx8_quant: rows of whole blocks of 32");
+  const int64_t blocks = out * in / 32;
+  if (blocks == 0) return;
+  mx8_quant_kernel<<<grid_for(blocks), 256, 0, s>>>(x, blocks, w, sc);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -469,7 +497,8 @@ void vision_encode(const VisionWeights& W, const VisionFrame* frames, int n, int
     layernorm_kernel<<<P, 256, 0, s>>>(w.x, L.ln2_w, L.ln2_b, w.ln, false);
     for (int r0 = 0; r0 < P; r0 += kRows) {
       const int rows = std::min(kRows, P - r0);
-      gemm_bf16(rows, kInter, kHidden, w.ln + int64_t(r0) * kHidden, st.wfc1(), L.fc1.global, nullptr, 0.f, w.tmp, s);
+      gemm_bf16(rows, kInter, kHidden, w.ln + int64_t(r0) * kHidden, st.wfc1(), L.fc1_m.w ? 1.f : L.fc1.global,
+                nullptr, 0.f, w.tmp, s);
       gelu_kernel<<<grid_for(int64_t(rows) * kInter), 256, 0, s>>>(w.tmp, L.fc1_b, rows, kInter, w.tmp2);
       gemm_bf16(rows, kHidden, kInter, w.tmp2, st.wfc2(), 1.f, nullptr, 0.f, w.tmp, s);
       add_out_kernel<<<grid_for(int64_t(rows) * kHidden), 256, 0, s>>>(w.x + int64_t(r0) * kHidden, w.tmp, L.fc2_b, rows);

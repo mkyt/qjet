@@ -18,10 +18,10 @@ llama.cpp runs. Both load as they are: nothing is converted on disk.
 | --- | --- | --- |
 | [Qwen3.8-27B](qwen3.8-27b.md#weights) | **Yes**: NVFP4 (`gdnfp4`, `nvidia`, `quasar`, and other NVFP4 checkpoints and fine-tunes, `ORG/NAME`) | **Yes**: llama.cpp's quantizations from IQ1 to Q8_0, fine-tunes too |
 | [Qwen4-35B-A3B](qwen4-35b-a3b.md#weights) | No | **Yes**: unsloth's quantizations from `UD-IQ1_S` to `Q8_0`, except `UD-Q8_K_XL` |
-| [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b.md#weights) | **Yes**: NVFP4 (`glimmer`, meta-models' checkpoint) | No |
+| [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b.md#weights) | **Yes**: NVFP4 (`glimmer`, meta-models' checkpoint) | **Yes**: llama.cpp's quantizations, for example unsloth's `UD-Q4_K_XL` |
 | [NemoChonk Nano 95B A7B](nemochonk-nano-95b-a7b.md#weights) | **Yes**: MXFP4 (`nemochonk`, Mistral's release) | **Yes**: for example `IQ3_XXS`, for a PC with less host RAM |
 
-No model runs from an unquantized (BF16) checkpoint, and of the Qwen models a GGUF with BF16 or F16
+No model runs from an unquantized (BF16) checkpoint, and of the Qwen models and Muse Glimmer a GGUF with BF16 or F16
 matrices is refused (unsloth's `UD-Q8_K_XL`). The download
 script reads a checkpoint's headers first and refuses weights the engine cannot run before it downloads them.
 
@@ -36,7 +36,7 @@ script reads a checkpoint's headers first and refuses weights the engine cannot 
 | Speculative decoding (`SPEC`) | DSpine, or DFlash2 | DFlash 2, or MTP | DFlash 2 | MTP |
 | KV cache types (default first) | `nvfp4`, `fp8k_nvfp4v`, `fp8`, `bf16` | `fp8`, `nvfp4`, `fp8k_nvfp4v`, `fp16` | `fp8`, `fp8k_nvfp4v`, `nvfp4`, `bf16` | `fp8`, `fp8k_nvfp4v`, `nvfp4` |
 | Host RAM of the PC, at least | 16 GB | 16 GB (32 GB for 1M tokens) | 16 GB | about 28 GB free for the release, 13 GB for the GGUF `IQ3_XXS` |
-| Shipped profiles | `qwen3.8-27b`, `qwen3.8-27b-gguf` | `qwen4-35b`, `qwen4-35b-1m` | `muse-glimmer-30b` | `nemochonk-nano`, `nemochonk-nano-gguf` |
+| Shipped profiles | `qwen3.8-27b`, `qwen3.8-27b-gguf` | `qwen4-35b`, `qwen4-35b-1m` | `muse-glimmer-30b`, `muse-glimmer-30b-gguf` | `nemochonk-nano`, `nemochonk-nano-gguf` |
 
 Tool calls, structured output, a prefix cache and the OpenAI and Anthropic APIs work with all of them
 ([api.md](../api.md)). Speeds side by side: [benchmarks.md](../benchmarks.md#all-models).
@@ -55,9 +55,10 @@ Tool calls, structured output, a prefix cache and the OpenAI and Anthropic APIs 
   Its 11.5 GB n-gram embedding table is read from the SSD as tokens need it (`QWEN4_PLE_IO=ram` pins it in host RAM
   instead, with 32 GB of RAM: decode 2–3% faster on Windows, 5–9% under WSL2); it is a little weaker
   than Qwen3.8-27B at parallel tool calls and Japanese ([Quality](qwen4-35b-a3b.md#quality)).
-- **Muse Glimmer 1.5 30B** (meta-models' NVFP4 checkpoint) keeps the KV cache of only 13 of its 52 layers for the
+- **Muse Glimmer 1.5 30B** keeps the KV cache of only 13 of its 52 layers for the
   whole context, so 1,048,576 tokens fit in VRAM; it is the best of the four at tool calls (BFCL 93.6%) and decodes
-  one request more slowly than Qwen3.8-27B, but reads long prompts faster.
+  one request more slowly than Qwen3.8-27B, but reads long prompts faster (figures for meta-models' NVFP4 checkpoint;
+  from a GGUF it reads long prompts 0.4 times as fast).
 - **NemoChonk Nano 95B A7B** (Mistral's release) is larger than the card: its experts are split between VRAM and host
   RAM, and the CPU computes the ones in RAM. It needs about 28 GB of free host RAM, and long prompts are slow.
 
@@ -73,6 +74,7 @@ Windows package: `profile` in `qjet.toml`, or **Settings** in the tray menu):
 | Qwen3.8-27B, GGUF | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` | the one GGUF file (17.7 GB), `mmproj-BF16.gguf` (the vision tower, 0.9 GB) and the DSpine draft | 22.7 GB |
 | Qwen4-35B-A3B, GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | the two GGUF files (24.7 GB and the 11.5 GB n-gram table), `mmproj-BF16.gguf` and RadixArk's DFlash 2 drafter (0.8 GB) | 37.9 GB |
 | Muse Glimmer 1.5 30B, NVFP4 | `glimmer` | meta-models' NVFP4 checkpoint (17.4 GB) and its DFlash 2 drafter (1.9 GB) | 19.3 GB |
+| Muse Glimmer 1.5 30B, GGUF | `unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL` | the GGUF file (15.7 GB), its mmproj GGUF (the vision tower, 3.9 GB) and the DFlash 2 drafter | 21.4 GB |
 | NemoChonk Nano 95B A7B, MXFP4 | `nemochonk` | Mistral's release (its MTP block and vision tower are in it) | 63 GB |
 | NemoChonk Nano 95B A7B, GGUF | `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS` | the GGUF, for a PC with less host RAM | 37 GB |
 
@@ -96,9 +98,11 @@ profile of `config/qjet.toml` (or `QJET_PROFILE`), with `WEIGHTS` and `SPEC` of 
   its profile (an engine restart).
 - **Other GGUF files.** A GGUF is named as llama.cpp's `-hf` names it: `ORG/NAME:QUANT`, `ORG/NAME@REVISION:QUANT`, or
   a path to a `.gguf` file. Every unsloth quantization of Qwen3.8-27B runs except `UD-Q8_K_XL`, and fine-tunes of it
-  as GGUF too; of Qwen4-35B-A3B, every one from `UD-IQ1_S` to `Q8_0` except `UD-Q8_K_XL` (BF16 experts), those past
+  as GGUF too; of Muse Glimmer 1.5 30B, every one that fits except `BF16` and `NVFP4` (`Q8_0`, 29.6 GB, leaves no room
+  for the KV cache); of Qwen4-35B-A3B, every one from `UD-IQ1_S` to `Q8_0` except `UD-Q8_K_XL` (BF16 experts), those past
   `UD-Q4_K_XL` with host RAM for the full context (only `UD-Q4_K_XL` is measured)
-  ([GGUF files](qwen3.8-27b.md#gguf-files), [Qwen4-35B-A3B](qwen4-35b-a3b.md)).
+  ([GGUF files](qwen3.8-27b.md#gguf-files), [Muse Glimmer](muse-glimmer-1.5-30b.md#gguf-files),
+  [Qwen4-35B-A3B](qwen4-35b-a3b.md)).
 - **Other NVFP4 checkpoints** of Qwen3.8-27B, such as fine-tunes: [Other checkpoints](qwen3.8-27b.md#nvfp4-checkpoints-safetensors).
 - **No draft.** `SPEC=none` downloads and loads no draft model (slower decode, a little more KV cache).
 - **Removing weights.** **Remove** in the configurator's Models view, or `scripts/download_weights.py --remove WEIGHTS`

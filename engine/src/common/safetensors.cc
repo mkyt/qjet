@@ -214,6 +214,7 @@ void SafeTensors::open_gguf(const std::string& path) {
     const uint32_t nd = c.get<uint32_t>();
     Q27_CHECK(nd >= 1 && nd <= 4, path + ": invalid tensor rank: " + r.name);
     for (uint32_t d = 0; d < nd; d++) r.shape.insert(r.shape.begin(), int64_t(c.get<uint64_t>()));
+    while (r.shape.size() > 1 && r.shape[0] == 1) r.shape.erase(r.shape.begin());  // (some files write all four)
     r.type = int(c.get<uint32_t>());
     r.offset = c.get<uint64_t>();
     raw.push_back(std::move(r));

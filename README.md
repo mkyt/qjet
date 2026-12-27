@@ -16,11 +16,11 @@ WSL2 and Windows.
 | --- | :---: | :---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](docs/models/qwen3.8-27b.md) | ✅ NVFP4 | ✅ | 262,144 | 487 / 691 / 255 (NVFP4)<br>341 / 559 / 224 (GGUF) | 22.2 s (NVFP4)<br>47.7 s (GGUF) |
 | [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | ❌ | ✅ | 262,144<br>1,048,576 with host RAM | 602 / 713 / 435 | 11.0 s |
-| [Muse Glimmer 1.5 30B](docs/models/muse-glimmer-1.5-30b.md) | ✅ NVFP4 | ❌ | 1,048,576 | 321 / 548 / 244 | 17.6 s |
+| [Muse Glimmer 1.5 30B](docs/models/muse-glimmer-1.5-30b.md) | ✅ NVFP4 | ✅ | 1,048,576 | 321 / 548 / 244 (NVFP4)<br>318 / 498 / 190 (GGUF) | 17.6 s (NVFP4)<br>44.2 s (GGUF) |
 | [NemoChonk Nano 95B A7B](docs/models/nemochonk-nano-95b-a7b.md) | ✅ MXFP4 | ✅ | 131,072<br>up to 1,048,576 | 281 / 296 / 264 (MXFP4) | 8.6 s for 69K tokens |
 
 Decode is for code / JSON / prose. Measured at a **400 W power limit** (the card's default is 575 W) through the server
-with each model's defaults, on 2026-12-23 (v0.14.0), NemoChonk Nano on 2026-12-27:
+with each model's defaults, on 2026-12-23 (v0.14.0), NemoChonk Nano on 2026-12-27, Muse Glimmer's GGUF on 2026-12-28:
 [benchmarks](docs/benchmarks.md#all-models).
 
 The formats are quantized checkpoints; unquantized (BF16) ones do not run. Which files and quantizations each model
@@ -76,6 +76,7 @@ scripts/serve.sh up --profile qwen4-35b
 | `qwen3.8-27b-gguf` | Qwen3.8-27B, GGUF `UD-Q4_K_XL` | 22.7 GB |
 | `qwen4-35b`, `qwen4-35b-1m` | Qwen4-35B-A3B, GGUF `UD-Q4_K_XL` | 37.9 GB |
 | `muse-glimmer-30b` | Muse Glimmer 1.5 30B, safetensors NVFP4 | 19.3 GB |
+| `muse-glimmer-30b-gguf` | Muse Glimmer 1.5 30B, GGUF `UD-Q4_K_XL` | 21.4 GB |
 | `nemochonk-nano` | NemoChonk Nano 95B A7B, safetensors MXFP4 | 63 GB |
 | `nemochonk-nano-gguf` | NemoChonk Nano 95B A7B, GGUF `IQ3_XXS` | 37 GB |
 

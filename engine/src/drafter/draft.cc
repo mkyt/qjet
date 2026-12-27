@@ -419,6 +419,29 @@ DLinear rows_of(const DLinear& l, DraftQuant q, int r0, int n) {
 }
 }  // namespace
 
+void Draft::use_gg_head(const LinearGg& head) {
+  Q27_CHECK(vocab_.empty() && !dspine() && head.out >= kHeadRows && head.in == kHidden,
+            "the drafter takes a GGUF head of the whole vocabulary only");
+  gg_head_ = head;
+  gg_head_.out = kHeadRows;  // (tiles of 16 rows: the first ones are a matrix of their own)
+}
+
+// logits [T][V] of the target's head (with a draft vocabulary its rows only) for the drafter's output rows h.
+void Draft::head(const float* h, int T, const uint8_t* lm_w, const uint8_t* lm_sf, float lm_in_scale, float lm_alpha,
+                 uint8_t* aq, uint8_t* asf, float* logits, void* ws, size_t ws_bytes, cudaStream_t s) const {
+  if (gg_head_.w) {
+    int8_t* q = reinterpret_cast<int8_t*>(aq);
+    float2* ds = reinterpret_cast<float2*>(asf);
+    quant_q8_1(h, kHidden, T, kHidden, q, ds, s);
+    skinny_gg(gg_head_.type, T, gg_head_.out, gg_head_.in, q, ds, gg_head_.w, nullptr, 0.f, logits, ws, ws_bytes, s);
+    return;
+  }
+  const bool voc = !vocab_.empty();
+  quant_fp4(h, T, kHidden, lm_in_scale, aq, asf, s);
+  skinny_fp4(T, voc ? int(vocab_.size()) : kHeadRows, kHidden, aq, asf, voc ? vocab_w_ : lm_w, voc ? vocab_sf_ : lm_sf,
+             AlphaSegments::one(lm_alpha), nullptr, 0.f, logits, ws, ws_bytes, s);
+}
+
 void Draft::propose(const int32_t* block_ids, const int32_t* pos, const bf16* embed, const uint8_t* lm_w,
                     const uint8_t* lm_sf, float lm_in_scale, float lm_alpha, const SpecSampling& smp,
                     const uint64_t* rng, int32_t* ids_out, uint8_t* aq, uint8_t* asf, float* logits, void* ws,
@@ -458,9 +481,7 @@ void Draft::propose(const int32_t* block_ids, const int32_t* pos, const bf16* em
   // Candidates from the target head on rows 1..7 (row 0 is the anchor).
   // With a draft vocabulary, only its rows (compact head; ids mapped back in the top-k).
   const int V = vocab_.empty() ? kHeadRows : int(vocab_.size());
-  quant_fp4(h_ + kHidden, kDraft, kHidden, lm_in_scale, aq, asf, s);
-  skinny_fp4(kDraft, V, kHidden, aq, asf, vocab_.empty() ? lm_w : vocab_w_, vocab_.empty() ? lm_sf : vocab_sf_,
-             AlphaSegments::one(lm_alpha), nullptr, 0.f, logits, ws, ws_bytes, s);
+  head(h_ + kHidden, kDraft, lm_w, lm_sf, lm_in_scale, lm_alpha, aq, asf, logits, ws, ws_bytes, s);
   topk_rows(logits, kDraft, V, kSelK, cand_v_, cand_i_, s, vocab_.empty() ? nullptr : vocab_ids_);
   skinny_bf16(kDraft, kSelRank, kHidden, hb_ + kHidden, static_cast<const bf16*>(hproj_.w), 1.f, nullptr, 0.f, hp_, ws,
               ws_bytes, s);
@@ -513,9 +534,7 @@ void Draft::propose_lanes(const DraftLanes& lanes, const int32_t* block_ids, con
   }
   // Candidates of every block row (the anchor rows' are not used; the rows do not depend on each other).
   const int V = vocab_.empty() ? kHeadRows : int(vocab_.size());
-  quant_fp4(h_, T, kHidden, lm_in_scale, aq, asf, s);
-  skinny_fp4(T, V, kHidden, aq, asf, vocab_.empty() ? lm_w : vocab_w_, vocab_.empty() ? lm_sf : vocab_sf_,
-             AlphaSegments::one(lm_alpha), nullptr, 0.f, logits, ws, ws_bytes, s);
+  head(h_, T, lm_w, lm_sf, lm_in_scale, lm_alpha, aq, asf, logits, ws, ws_bytes, s);
   topk_rows(logits, T, V, kSelK, cand_v_, cand_i_, s, vocab_.empty() ? nullptr : vocab_ids_);
   skinny_bf16(T, kSelRank, kHidden, hb_, static_cast<const bf16*>(hproj_.w), 1.f, nullptr, 0.f, hp_, ws, ws_bytes, s);
   DraftChoice ch = choice;
@@ -645,8 +664,7 @@ void Draft::propose_dspine(const LaneRows& lr, const DraftLanes& lanes, const in
   const uint8_t* hw = voc ? vocab_w_ : lm_w;
   const uint8_t* hsf = voc ? vocab_sf_ : lm_sf;
   const int nc = batched ? R : nd;
-  quant_fp4(batched ? h_ : h_ + kHidden, nc, kHidden, lm_in_scale, aq, asf, s);
-  skinny_fp4(nc, V, kHidden, aq, asf, hw, hsf, AlphaSegments::one(lm_alpha), nullptr, 0.f, logits, ws, ws_bytes, s);
+  head(batched ? h_ : h_ + kHidden, nc, lm_w, lm_sf, lm_in_scale, lm_alpha, aq, asf, logits, ws, ws_bytes, s);
   topk_rows(logits, nc, V, kSelK, cand_v_, cand_c_, s);
   // The refinement: the last write redone with each candidate of the predecessor as the sender (its codebook
   // row as the code), giving the 16 x 16 logits per position the selector walks.

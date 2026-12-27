@@ -9,6 +9,7 @@
 
 #include "common.h"
 #include "kernels.h"
+#include "mmproj.h"
 
 namespace q27 {
 
@@ -39,8 +40,13 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   opt_.max_tokens = int(round_up(opt_.max_tokens, kPageTokens));
   configure();
   vram_ = opt_.plan_only ? budget_for(opt_.plan_free, opt_.plan_total) : make_budget();
-  ckpt_ = std::make_unique<SafeTensors>(opt_.model_dir);
-  w_.plan(*ckpt_, dev_weights_);
+  const std::string gguf = gguf_of(opt_.model_dir);  // (empty: a safetensors checkpoint)
+  const bool gg = !gguf.empty();
+  ckpt_ = std::make_unique<SafeTensors>(gg ? gguf : opt_.model_dir);
+  if (gg)
+    w_.plan_gguf(*ckpt_, dev_weights_, ehost_);
+  else
+    w_.plan(*ckpt_, dev_weights_);
   if (const char* v = getenv("VISION"); v && *v && std::string(v) != "off") {  // (unset: off; the server sets it)
     const std::string vm = v;
     // (fp8 and bf16, the server's choices of Qwen3.8-27B's VRAM modes: here the checkpoint's matrices in VRAM)
@@ -49,7 +55,11 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
     if (const char* p = getenv("IMAGE_MAX_PIXELS"); p && *p) image_max_pixels_ = std::min(atoi(p), 4096 * 784);
     if (const char* p = getenv("IMAGE_TOKENS"); p && *p) image_tokens_ = atoi(p);
     Q27_CHECK(image_max_pixels_ >= 65536 && image_tokens_ >= 256, "IMAGE_MAX_PIXELS >= 65536, IMAGE_TOKENS >= 256");
-    w_.plan_vision(vm == "host" ? vhost_ : dev_weights_);
+    Pool& big = vm == "host" ? vhost_ : dev_weights_;
+    if (gg)
+      w_.plan_mmproj(mmproj_file(gguf), big);
+    else
+      w_.plan_vision(big);
     vision_ = true;
   }
   size_t o_lmsf = 0;
@@ -58,7 +68,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
     draft_ = std::make_unique<Draft>(opt_.draft_dir, dev_weights_, act_, host_, std::max(opt_.prefill_chunk, kSpecBlock),
                                      opt_.max_seqs);
     draft_lanes_ = std::max(1, batch_row_budget(opt_.max_seqs) / kSpecBlock);
-    o_lmsf = dev_weights_.add("lm_head block scales, swizzled (the drafter's candidates)",
+    if (!gg) o_lmsf = dev_weights_.add("lm_head block scales, swizzled (the drafter's candidates)",
                               size_t(sf_bytes(M::kVocab, M::kHidden / 16)));
   }
 
@@ -68,7 +78,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   const int A = 1 + int(areas_.size());
   max_pages_ = opt_.max_tokens / kPageTokens + 1;  // (+1: the speculative rows past the end, later)
   const int C = opt_.prefill_chunk, R = std::max(C, opt_.max_seqs > 1 ? kGemvLaneRows : 64);
-  const int R128 = int(round_up(R, 128));
+  const int R128 = int(round_up(R, 128)), S = std::min(R, int(kGgMlpRows));
   spage_bytes_ = size_t(kPageTokens) * M::kKvHeads * kv_row_bytes(KvType::BF16);
   gkpage_bytes_ = size_t(kPageTokens) * M::kKvHeads * kv_row_bytes(gk_type_);
   gvpage_bytes_ = size_t(kPageTokens) * M::kKvHeads * kv_row_bytes(gv_type_);
@@ -77,19 +87,23 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
                o_ids = add("ids", size_t(R) * 4), o_x = add("x", size_t(R) * M::kHidden * 4),
                o_y = add("y", size_t(R) * M::kHidden * 4), o_p = add("q|k|v|gate", size_t(R) * M::kQkvg * 4),
                o_q = add("q", size_t(R) * M::kHeads * M::kHeadDim * 4),
-               o_gu = add("gate|up (decode)", size_t(64) * 2 * M::kInter * 4),
+               o_gu = add(gg ? "gate|up" : "gate|up (decode)", size_t(gg ? S : 64) * 2 * M::kInter * 4),
                o_pfw = add("prefill attention partials", prefill_attention_ws_bytes(R)),
                o_logits = add("logits", size_t(kLogitRows) * M::kVocab * 4),
                o_head = add("lm_head slice", size_t(kLogitRows) * kHeadSlice * 4),
                o_xb = add("x bf16", size_t(R) * M::kHidden * 2),
                o_ob = add("attention out bf16", size_t(R) * M::kHeads * M::kHeadDim * 2),
-               o_w16 = add("W4A16 weights as bf16",
-                           size_t(std::max(M::kQkvg, kHeadSlice)) * std::max(M::kHidden, M::kHeads * M::kHeadDim) * 2),
-               o_aq = add("activations nvfp4", size_t(R) * M::kHidden / 2),
-               o_asf = add("activation scales", size_t(sf_bytes(R128, M::kHidden / 16))),
-               o_mq = add("mlp activations nvfp4 (and the projections' two terms)",
-                         std::max(size_t(R) * M::kInter / 2, size_t(R128) * M::kHidden)),
-               o_msf = add("mlp activation scales", size_t(sf_bytes(R128, M::kInter / 16))),
+               o_w16 = add(gg ? "drafter weights as bf16" : "W4A16 weights as bf16",
+                           gg && !draft_ ? 16
+                                         : size_t(std::max(M::kQkvg, kHeadSlice)) *
+                                               std::max(M::kHidden, M::kHeads * M::kHeadDim) * 2),
+               o_aq = add(gg ? "activations q8_1" : "activations nvfp4", size_t(R) * M::kHidden / (gg ? 1 : 2)),
+               o_asf = add("activation scales",
+                           gg ? size_t(R) * M::kHidden / 32 * 8 : size_t(sf_bytes(R128, M::kHidden / 16))),
+               o_mq = add(gg ? "mlp activations q8_1" : "mlp activations nvfp4 (and the projections' two terms)",
+                         gg ? size_t(S) * M::kInter : std::max(size_t(R) * M::kInter / 2, size_t(R128) * M::kHidden)),
+               o_msf = add("mlp activation scales",
+                           gg ? size_t(S) * M::kInter / 32 * 8 : size_t(sf_bytes(R128, M::kInter / 16))),
                o_rs = add("activation row scales (W4A4 projections)", size_t(R128) * 4),
                o_ws = add("skinny workspace", kSkinnyWsBytes), o_aws = add("decode attention partials", attention_dec_ws_bytes()), o_ti = add("top-k ids", size_t(kLogitRows) * 64 * 4),
                o_tl = add("top-k logp", size_t(kLogitRows) * 64 * 4),
@@ -171,6 +185,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   check_and_log(vram_, {&dev_weights_, &kv_, &act_});
   dev_weights_.commit();
   if (vhost_.size()) vhost_.commit();
+  if (ehost_.size()) ehost_.commit();
   Q27_CUDA(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
   w_.load(s_);
 
@@ -221,23 +236,29 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
     cap_ = act_.at<bf16>(o_cap), vids_ = act_.at<int32_t>(o_vids), bids_ = act_.at<int32_t>(o_bids);
     vkeys_ = act_.at<uint64_t>(o_vkeys), vtok_ = act_.at<int32_t>(o_vtok), rng_ = act_.at<uint64_t>(o_rng);
     tree_ = act_.at<SpecTree>(o_tree), src_ = act_.at<int32_t>(o_src);
-    lm_sfz_ = dev_weights_.at<uint8_t>(o_lmsf);
     if (host_.size()) host_.commit();
     draft_->bind();
     draft_->choice.tree = tree_, draft_->choice.src = src_;
     draft_->load(s_);
-    Q27_CUDA(cudaMemsetAsync(lm_sfz_, 0, size_t(sf_bytes(M::kVocab, M::kHidden / 16)), s_));
-    swizzle_sf(w_.lm_head.sf, M::kVocab, M::kHidden / 16, lm_sfz_, s_);
-    // (GLIMMER_DRAFT_VOCAB: the candidates' compact head, the vocabulary's rows of the head with swizzled scales)
-    draft_->build_vocab_head(w_.lm_head.w, lm_sfz_, s_);
+    if (gg) {
+      draft_->use_gg_head(w_.head_g.part[0]);
+    } else {
+      lm_sfz_ = dev_weights_.at<uint8_t>(o_lmsf);
+      Q27_CUDA(cudaMemsetAsync(lm_sfz_, 0, size_t(sf_bytes(M::kVocab, M::kHidden / 16)), s_));
+      swizzle_sf(w_.lm_head.sf, M::kVocab, M::kHidden / 16, lm_sfz_, s_);
+      // (GLIMMER_DRAFT_VOCAB: the candidates' compact head, the vocabulary's rows of the head with swizzled scales)
+      draft_->build_vocab_head(w_.lm_head.w, lm_sfz_, s_);
+    }
     Q27_CUDA(cudaMemsetAsync(rng_, 0, 16, s_));
     draft_->reset(s_);
     Q27_CUDA(cudaHostAlloc(&io_, kIoInts * 4, cudaHostAllocDefault));
     Q27_CUDA(cudaHostAlloc(&htree_, sizeof(SpecTree), cudaHostAllocDefault));
   }
   Q27_CUDA(cudaMemsetAsync(skinny_ws_, 0, kSkinnyWsBytes, s_));
-  Q27_CUDA(cudaMemsetAsync(asf_, 0, size_t(sf_bytes(R128, M::kHidden / 16)), s_));
-  Q27_CUDA(cudaMemsetAsync(msf_, 0, size_t(sf_bytes(R128, M::kInter / 16)), s_));
+  if (!gg) {
+    Q27_CUDA(cudaMemsetAsync(asf_, 0, size_t(sf_bytes(R128, M::kHidden / 16)), s_));
+    Q27_CUDA(cudaMemsetAsync(msf_, 0, size_t(sf_bytes(R128, M::kInter / 16)), s_));
+  }
   Q27_CUDA(cudaMemsetAsync(gpt_, 0, size_t(max_pages_) * 4 * 2, s_));
   Q27_CUDA(cudaMemsetAsync(pen_, 0, size_t(A) * M::kVocab * 4, s_));
   Q27_CUDA(cudaMemsetAsync(bias_, 0, A * sizeof(BiasList), s_));
@@ -359,10 +380,22 @@ void GlimmerModel::w4a16(const Fp4Rows& m, const bf16* x, int T, float* out) {
 // normed: xb_ already holds the input norm (fused into the previous layer's last kernel). Returns whether aq_ / asf_
 // hold the MLP's quantized input (the pre-feedforward norm fused into the post-attention add).
 bool GlimmerModel::attn(int i, int T, bool normed) {
+  if (w_.gguf) return attn_gg(i, T, normed);
   const auto& L = w_.layers[i];
-  const bool global = M::is_global(i);
   if (!normed) norm_bf16(x_, L.in_norm, T, M::kEps, true, xb_, s_);
   w4a16(L.qkvg, xb_, T, p_);
+  attend(i, T);
+  w4a16(L.o, ob_, T, y_);
+  if (fuse_norm_ && !lanes_fwd_) {  // (a batched step quantizes the MLP input in slices of 64 rows)
+    post_add_norm_quant(x_, y_, L.post_attn_norm, L.pre_ff_norm, T, L.gate.in_scale, aq_, asf_, s_);
+    return true;
+  }
+  post_norm_add(x_, y_, L.post_attn_norm, T, s_);
+  return false;
+}
+
+void GlimmerModel::attend(int i, int T) {
+  const bool global = M::is_global(i);
   const GKv kv = kv_of(i);
   const int32_t* pos = lanes_fwd_ ? lio_dev_->pos : pos_dev_;
   qk_prep(p_, M::kQkvg, T, pos, !global, kv, q_, s_);
@@ -374,13 +407,79 @@ bool GlimmerModel::attn(int i, int T, bool normed) {
     prefill_attention(q_, gate, M::kQkvg, T, seq_.pos, global ? 0 : M::kWindow, kv, ob_, pf_ws_, s_, prefill_f8_);
   else
     attention(q_, gate, M::kQkvg, T, pos, global ? 0 : M::kWindow, kv, ob_, s_);
-  w4a16(L.o, ob_, T, y_);
-  if (fuse_norm_ && !lanes_fwd_) {  // (a batched step quantizes the MLP input in slices of 64 rows)
-    post_add_norm_quant(x_, y_, L.post_attn_norm, L.pre_ff_norm, T, L.gate.in_scale, aq_, asf_, s_);
-    return true;
+}
+
+// Up to 64 rows (and every row of a batched step, 64 at a time) skinny_gg, whose outputs do not depend on the other
+// rows; prompt chunks gemm_gg. Parts of different block types go through y_ (T > 1), unused while they run.
+void GlimmerModel::gg_mul(const GgRows& m, const int8_t* a, const float2* ds, int T, float* out) {
+  const bool few = T <= 64 || lanes_fwd_ || wide_fwd_;
+  for (int p = 0; p < m.n; p++) {
+    const LinearGg& l = m.part[p];
+    const bool direct = m.n == 1 || T == 1;
+    float* d = direct ? out + m.row0[p] : y_;
+    for (int t0 = 0; t0 < T; t0 += few ? 64 : T) {
+      const int8_t* at = a + size_t(t0) * l.in;
+      const float2* dt = ds + size_t(t0) * (l.in / 32);
+      if (few)
+        skinny_gg(l.type, std::min(64, T - t0), l.out, l.in, at, dt, l.w, nullptr, 0.f, d + size_t(t0) * l.out, skinny_ws_,
+                  kSkinnyWsBytes, s_);
+      else
+        gemm_gg(l.type, T, l.out, l.in, at, dt, l.w, nullptr, 0.f, d, s_);
+    }
+    if (!direct)
+      Q27_CUDA(cudaMemcpy2DAsync(out + m.row0[p], size_t(m.rows) * 4, d, size_t(l.out) * 4, size_t(l.out) * 4, size_t(T),
+                                 cudaMemcpyDeviceToDevice, s_));
   }
-  post_norm_add(x_, y_, L.post_attn_norm, T, s_);
-  return false;
+}
+
+// normed: gg_a() / gg_ds() hold the quantized input norm. Leaves the MLP's quantized input there.
+bool GlimmerModel::attn_gg(int i, int T, bool normed) {
+  const auto& L = w_.layers[i];
+  if (!normed) norm_q8(x_, L.in_norm, T, M::kEps, true, gg_a(), gg_ds(), s_);
+  gg_mul(L.qkvg_g, gg_a(), gg_ds(), T, p_);
+  attend(i, T);
+  quant_q8_bf16(ob_, T, M::kHeads * M::kHeadDim, gg_a(), gg_ds(), s_);
+  gg_mul(L.o_g, gg_a(), gg_ds(), T, y_);
+  post_add_norm_q8(x_, y_, L.post_attn_norm, L.pre_ff_norm, T, M::kEps, gg_a(), gg_ds(), s_);
+  return true;
+}
+
+bool GlimmerModel::mlp_gg(int i, int T, const bf16* next_norm) {
+  const auto& L = w_.layers[i];
+  int8_t* q = reinterpret_cast<int8_t*>(mq_);
+  float2* ds = reinterpret_cast<float2*>(msf_);
+  const int step = lanes_fwd_ ? 64 : kGgMlpRows;
+  for (int r0 = 0; r0 < T; r0 += step) {
+    const int n = std::min(step, T - r0);
+    const int8_t* a = gg_a() + size_t(r0) * M::kHidden;
+    const float2* ad = gg_ds() + size_t(r0) * (M::kHidden / 32);
+    const float *gate = gu_, *up = gu_ + M::kInter;  // (rows of gate | up)
+    int64_t ld = 2 * M::kInter;
+    if (L.glu_g.n == 1) {
+      gg_mul(L.glu_g, a, ad, n, gu_);
+    } else {  // (two block types: a matrix each)
+      ld = M::kInter, up = gu_ + size_t(n) * M::kInter;
+      for (int p = 0; p < 2; p++) {
+        GgRows one;
+        one.part[0] = L.glu_g.part[p], one.n = 1, one.rows = M::kInter, one.K = M::kHidden;
+        gg_mul(one, a, ad, n, gu_ + size_t(p) * n * M::kInter);
+      }
+    }
+    silu_mul_quant_q8_1(gate, up, ld, n, M::kInter, q, ds, s_);
+    gg_mul(L.down_g, q, ds, n, y_ + size_t(r0) * M::kHidden);
+  }
+  if (!next_norm) {
+    post_norm_add(x_, y_, L.post_ff_norm, T, s_);
+    return false;
+  }
+  post_add_norm_q8(x_, y_, L.post_ff_norm, next_norm, T, M::kEps, gg_a(), gg_ds(), s_);
+  return true;
+}
+
+// x: the tokens' embedding rows (normed: as the first layer reads them). T: at most the rows of a chunk.
+void GlimmerModel::embed(const int32_t* ids, int T, float* x, bool normed) {
+  if (!w_.gguf) return embed_fp4(w_.embed, ids, T, x, s_, normed);
+  embed_gg(w_.embed_type, w_.embed_g, w_.embed_row_bytes, ids, T, reinterpret_cast<uint8_t*>(y_), xb_, x, s_, normed);
 }
 
 void GlimmerModel::mlp_rows(int i, int r0, int T) {
@@ -397,6 +496,7 @@ void GlimmerModel::mlp_rows(int i, int r0, int T) {
 // quantized: aq_ / asf_ already hold the input (attn's return). next_norm: the next layer's input norm, fused into the
 // post-feedforward add (xb_), or null. Returns whether xb_ holds it.
 bool GlimmerModel::mlp(int i, int T, bool quantized, const bf16* next_norm) {
+  if (w_.gguf) return mlp_gg(i, T, next_norm);
   const auto& L = w_.layers[i];
   if (lanes_fwd_) {  // (a batched step: slices of 64 rows on the decode kernels, each row as in a step alone)
     for (int r0 = 0; r0 < T; r0 += 64) mlp_rows(i, r0, std::min(64, T - r0));
@@ -430,7 +530,7 @@ bool GlimmerModel::post_ff(int i, int T, const bf16* next_norm) {
 }
 
 void GlimmerModel::chunk(int T, int last_layer) {
-  embed_fp4(w_.embed, ids_, T, x_, s_);
+  embed(ids_, T, x_);
   if (mm_chunk_) put_image_rows(x_, mm_rows_, T, mm_, s_);
   bool normed = false;
   for (int i = 0; i <= last_layer; i++) {
@@ -445,6 +545,12 @@ void GlimmerModel::chunk(int T, int last_layer) {
 }
 
 void GlimmerModel::logits(const float* x_rows, int rows) {
+  if (w_.gguf) {
+    norm_q8(x_rows, w_.final_norm, rows, M::kEps, false, gg_a(), gg_ds(), s_);
+    gg_mul(w_.head_g, gg_a(), gg_ds(), rows, logits_);
+    softcap(logits_, int64_t(rows) * M::kVocab, w_.out_mult, s_);
+    return;
+  }
   norm_bf16(x_rows, w_.final_norm, rows, M::kEps, false, xb_, s_);
   const Fp4Rows& h = w_.lm_head;
   if ((rows <= kGemvMaxRows || lanes_fwd_ || wide_fwd_) && gemv_on_) {
@@ -546,7 +652,8 @@ void GlimmerModel::forward_hidden(const int32_t* ids, int n, int layer, float* o
 
 std::string GlimmerModel::memory_report() const {
   std::ostringstream o;
-  for (const Pool* p : {&dev_weights_, &kv_, &act_}) {
+  for (const Pool* p : {&dev_weights_, &kv_, &act_, &vhost_, &ehost_}) {
+    if (p->host() && !p->size()) continue;
     o << "pool\t" << p->name() << "\t" << (p->host() ? 1 : 0) << "\t" << p->size() << "\n";
     for (auto& [what, bytes] : p->items()) o << "item\t" << p->name() << "\t" << what << "\t" << bytes << "\n";
   }

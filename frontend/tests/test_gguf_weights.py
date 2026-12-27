@@ -124,7 +124,7 @@ def test_vocabulary_problem():
     assert "248043 of them normal" in ggufmeta.vocabulary_problem(
         dict(kv, **{"tokenizer.ggml.token_type": [3] + kv["tokenizer.ggml.token_type"][1:]}))
     assert "no chat template" in ggufmeta.vocabulary_problem(dict(kv, **{"tokenizer.chat_template": ""}))
-    assert "not a Qwen vocabulary" in ggufmeta.vocabulary_problem(dict(kv, **{"tokenizer.ggml.pre": "llama-bpe"}))
+    assert "not a vocabulary the server knows" in ggufmeta.vocabulary_problem(dict(kv, **{"tokenizer.ggml.pre": "llama-bpe"}))
 
 
 def test_qwen35_gguf_model_dir(tmp_path, monkeypatch):
@@ -161,6 +161,70 @@ QWEN4_TENSORS = {"token_embd.weight": (20, (7, 2048)), "blk.0.ffn_down_exps.weig
                  "blk.0.indexer.q_proj.weight": (30, (512, 2048)), "blk.0.ple_conv1d.weight": (1, (4, 128))}
 
 
+GLIMMER_KV = {"general.architecture": "muse-glimmer", "muse-glimmer.embedding_length": 6656, "muse-glimmer.block_count": 52}
+
+
+def test_glimmer_header_checks():
+    tensors = {"blk.0.ffn_down.weight": (12, (6656, 19968)), "blk.0.attn_q.weight": (14, (6656, 6656))}
+    assert ggufmeta.check(GLIMMER_KV, tensors) is None and ggufmeta.model_type(GLIMMER_KV) == "muse_glimmer"
+    assert "BF16" in ggufmeta.check(GLIMMER_KV, dict(tensors, x=(30, (1, 6656))))  # (unsloth's BF16)
+    assert ggufmeta.check(GLIMMER_KV, dict(tensors, x=(40, (1, 6656))))  # (its NVFP4 in a GGUF)
+    assert "split into 2 files" in ggufmeta.check(dict(GLIMMER_KV, **{"split.count": 2}), tensors)
+    assert "not Muse Glimmer 1.5 30B" in ggufmeta.check(dict(GLIMMER_KV, **{"muse-glimmer.block_count": 40}), tensors)
+    assert ggufmeta.model_files(["m-UD-Q4_K_XL.gguf", "dflash-m-Q8_0.gguf", "mmproj-m-BF16.gguf"]) == ["m-UD-Q4_K_XL.gguf"]
+
+
+def glimmer_vocabulary():
+    """tokenizer.ggml.* of a vocabulary shaped as Muse Glimmer's: 200,000 normal tokens, 2,048 added ones."""
+    tokens = [f"t{i}" for i in range(200000)] + [f"<|x{i}|>" for i in range(200000, 202048)]
+    for i, t in ggufmeta.GLIMMER_TOKENS.items():
+        tokens[i] = t
+    return {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.pre": "inkling2", "tokenizer.ggml.tokens": tokens,
+            "tokenizer.ggml.token_type": [1] * 200000 + [3] * 2048, "tokenizer.ggml.merges": [],
+            "tokenizer.ggml.bos_token_id": 200000, "tokenizer.ggml.eos_token_id": 200001,
+            "tokenizer.chat_template": "{{ messages[0].content }}"}
+
+
+def test_glimmer_gguf_model_dir(tmp_path, monkeypatch):
+    import launch
+
+    vocab = glimmer_vocabulary()
+    assert ggufmeta.vocabulary_problem({**GLIMMER_KV, **vocab}) is None
+    tokens = list(vocab["tokenizer.ggml.tokens"])
+    tokens[200023] = "<|other|>"
+    assert "200023: <|message|>" in ggufmeta.vocabulary_problem({**GLIMMER_KV, **vocab, "tokenizer.ggml.tokens": tokens})
+    hub, commit = tmp_path / "hub", "e" * 40
+    snap = hub / "models--org--g-GGUF" / "snapshots" / commit
+    snap.mkdir(parents=True)
+    (hub / "models--org--g-GGUF" / "refs").mkdir()
+    (hub / "models--org--g-GGUF" / "refs" / "main").write_text(commit)
+    write_gguf(snap / "g-Q4.gguf", {**GLIMMER_KV, **vocab}, {"blk.0.ffn_down.weight": (12, (6656, 19968))})
+    monkeypatch.setattr(paths, "HF_HUB", hub)
+    monkeypatch.setattr(paths, "LOCAL_COPIES", tmp_path / "none")
+    w = "org/g-GGUF:Q4"
+    assert launch.family(w) == "muse_glimmer" and launch.gguf_check(w) is None
+    d = paths.engine_target(w)
+    assert json.loads((d / "config.json").read_text())["gguf"] == str(snap / "g-Q4.gguf")
+    assert sorted(json.loads((d / "generation_config.json").read_text())["eos_token_id"]) == [200001, 200008]
+    assert json.loads((d / "processor_config.json").read_text())["image_processor"]["max_image_tokens"] == 4096
+    assert not (d / "preprocessor_config.json").exists()  # (Qwen's)
+
+
+def test_glimmer_gguf_is_the_checkpoints_tokenizer():
+    """tokenizer.json, processor_config.json and the end tokens made for a GGUF: the checkpoint's own."""
+    try:
+        gg, own = paths.gguf_path("unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL"), paths.snapshot(*paths.GLIMMER)
+        want = json.loads((own / "tokenizer.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        pytest.skip("not downloaded")
+    kv, tensors = ggufmeta.header(gg)
+    assert ggufmeta.check(kv, tensors) is None and ggufmeta.vocabulary_problem(kv) is None
+    assert ggufmeta.tokenizer_json(kv) == want
+    processor = json.loads((own / "processor_config.json").read_text())
+    for part in ("image_processor", "video_processor"):
+        assert paths.GLIMMER_PROCESSOR[part].items() <= processor[part].items()
+
+
 def test_qwen4_header_checks():
     assert ggufmeta.check(QWEN4_KV, QWEN4_TENSORS) is None and ggufmeta.model_type(QWEN4_KV) == "qwen4_moe"
     assert "BF16" in ggufmeta.check(QWEN4_KV, dict(QWEN4_TENSORS, **{"blk.0.attn_q.weight": (30, (1, 2048))}))
@@ -186,7 +250,7 @@ def test_qwen4_tokenizer_json():
         (3, "<|endoftext|>", True), (4, "<|im_end|>", True), (5, "<think>", False)]  # (no [PAD6])
     tok = RustTokenizer.from_str(json.dumps(tj))
     assert tok.encode("ab<think>", add_special_tokens=False).ids == [2, 5]
-    with pytest.raises(ValueError, match="not a Qwen vocabulary"):
+    with pytest.raises(ValueError, match="not a vocabulary the server knows"):
         ggufmeta.tokenizer_json(dict(QWEN4_KV, **{"tokenizer.ggml.pre": "llama-bpe"}))
 
 

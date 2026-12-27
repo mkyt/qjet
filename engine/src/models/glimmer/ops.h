@@ -53,6 +53,17 @@ void post_add_norm_bf16(float* x, const float* y, const bf16* wp, const bf16* wn
 void post_add_norm_quant(float* x, const float* y, const bf16* wp, const bf16* wn, int T, float input_scale, uint8_t* q,
                          uint8_t* sf, cudaStream_t s);
 
+// For GGUF weights (q [T][D] int8, ds [T][D / 32]: q8_1, kernels.h QuantOut::kQ8_1): norm_bf16 and post_add_norm_bf16
+// with the normed values quantized instead of rounded to BF16, and BF16 rows quantized (D a multiple of 32).
+void norm_q8(const float* x, const bf16* w, int T, float eps, bool offset, int8_t* q, float2* ds, cudaStream_t s);
+void post_add_norm_q8(float* x, const float* y, const bf16* wp, const bf16* wn, int T, float eps, int8_t* q, float2* ds,
+                      cudaStream_t s);
+void quant_q8_bf16(const bf16* x, int T, int D, int8_t* q, float2* ds, cudaStream_t s);
+// embed_fp4 of a GGUF embedding: table (mapped host memory) holds rows of blocks row_bytes apart (a multiple of 4).
+// raw [T][row_bytes] and dec [T][hidden]: device scratch.
+void embed_gg(GgType type, const uint8_t* table, int64_t row_bytes, const int32_t* ids, int T, uint8_t* raw, bf16* dec,
+              float* x, cudaStream_t s, bool normed = true);
+
 // A layer's KV cache: pages of kPageTokens tokens x kKvHeads rows (bf16 / e4m3 values of kHeadDim, or NVFP4 rows
 // of kHeadDim / 2 code bytes + kHeadDim / 16 scales), K and V in separate planes, each of its own format (BF16, FP8 or
 // NVFP4; KV_DTYPE fp8k_nvfp4v: K FP8, V NVFP4); the page table maps a position's

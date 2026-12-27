@@ -19,20 +19,6 @@ namespace q27 {
 using namespace dims;
 using namespace std::string_literals;
 
-namespace {
-
-// The GGUF a model path stands for: itself (a .gguf file), or the "gguf" of a directory's config.json (the server's
-// directory of a GGUF, reference/qwen27b/paths.py gguf_model_dir); empty for a safetensors checkpoint.
-std::string gguf_of(const std::string& model) {
-  if (model.size() > 5 && model.compare(model.size() - 5, 5, ".gguf") == 0) return model;
-  std::ifstream f(fs_path(model + "/config.json"));
-  if (!f) return {};
-  const Json c = Json::parse(std::string(std::istreambuf_iterator<char>(f), {}));
-  return c.kind == Json::Object && c.has("gguf") && c["gguf"].kind == Json::String ? c["gguf"].as_str() : std::string();
-}
-
-}  // namespace
-
 Model::Model(const Options& opt) : opt_(opt) {
   Q27_CHECK(opt.prefill_chunk > 0 && opt.prefill_chunk % 128 == 0, "prefill_chunk must be a multiple of 128");
   Q27_CHECK(opt.logits_rows > 0 && opt.logits_rows % 128 == 0 && opt.logits_rows <= opt.prefill_chunk,

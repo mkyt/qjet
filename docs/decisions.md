@@ -705,6 +705,10 @@ gate without an explicit decision, recorded below with its numbers.
   significant bits, one more than E4M3, so FP8 MMAs in the prefill round the values: KL to SGLang 0.0434 against 0.0420
   with exact BF16 MMAs (FP8 KV 0.0425, NVFP4 0.0458), for 8,331 against 5,942 tokens/s at 120K. The rounding is the
   default, as the sliding layers' already is. FP8 stays the default KV type: it holds 1M tokens with 8 requests.
+- **PU-28: GGUF files.** The blocks run as they are, on the kernels Qwen3.8-27B's GGUFs use, instead of being requantized to NVFP4:
+  the answers are then those of the file (KL to llama.cpp 0.0043), for 0.4 times the prefill speed. The vision tower's
+  BF16 matrices are the exception, rounded to MXFP8: it takes 1.9 GB of host memory instead of 3.9, and the 70 image
+  questions score the same as with the checkpoint's.
 
 ## NemoChonk Nano 95B A7B
 

@@ -10,6 +10,10 @@
 
 namespace q27 {
 
+// The GGUF a model path stands for: itself (a .gguf file), or the "gguf" of a directory's config.json (the server's
+// directory of a GGUF, reference/qwen27b/paths.py gguf_model_dir); empty for a safetensors checkpoint.
+std::string gguf_of(const std::string& model);
+
 // The mmproj GGUF of a model GGUF: QJET_MMPROJ, else the first mmproj*.gguf by name (mmproj-BF16 before -F16 / -F32)
 // next to the model GGUF or in its parent directory. Fails when there is none.
 std::string mmproj_file(const std::string& model_gguf);

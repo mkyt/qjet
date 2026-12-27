@@ -41,6 +41,7 @@ def main():
     ap.add_argument("--suites", default=",".join(SUITES))
     ap.add_argument("--n", type=int, default=128, help="tokens per sequence (extend: 600)")
     ap.add_argument("--kv-dtype", default="fp8")
+    ap.add_argument("--weights", default="glimmer", help="the checkpoint, or a GGUF (ORG/NAME:QUANT)")
     args = ap.parse_args()
     suites = args.suites.split(",")
     for s in suites:
@@ -50,7 +51,7 @@ def main():
     from q27lib import Engine
     from qwen27b.paths import GLIMMER_DFLASH2, engine_target, snapshot
 
-    mdir = engine_target("glimmer")
+    mdir = engine_target(args.weights)
     eng = Engine(mdir, max_tokens=16384, prefill_chunk=4096, kv_dtype=args.kv_dtype, draft=snapshot(*GLIMMER_DFLASH2))
     prompts = json.loads((ROOT / "bench/golden/glimmer-spec-prompts.json").read_text())
     N = args.n

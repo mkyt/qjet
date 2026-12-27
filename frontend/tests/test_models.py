@@ -63,6 +63,7 @@ def test_chat_format(m):
 
 def test_weights_not_downloaded_go_by_their_name():
     for weights, family in (("unsloth/Qwen4-35B-A3B-GGUF:Q4", "qwen4_moe"), ("glimmer", "muse_glimmer"),
+                            ("unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL", "muse_glimmer"),
                             ("mistralai/NemoChonk-Nano-95B-A7B-Preview", "nemochonk"), ("gdnfp4", "qwen3_5"), (None, "qwen3_5")):
         assert models.named(weights).family == family
 

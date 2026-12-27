@@ -103,7 +103,7 @@ void GlimmerModel::lanes_prepare(const int32_t* lanes, int n, bool drafted_maske
     dlz.lr.set(nc, rows);
     SelectLanes sl;
     sl.lr = dlz.lr;
-    embed_fp4(w_.embed, lio_dev_->bids + kSpecBlock * c0, kSpecBlock * nc, draft_->x_rows(), s_, draft_embed_norm_);
+    embed(lio_dev_->bids + kSpecBlock * c0, kSpecBlock * nc, draft_->x_rows(), draft_embed_norm_);
     draft_->propose_lanes(dlz, lio_dev_->bids + kSpecBlock * c0, nullptr, w_.lm_head.w, lm_sfz_, lm_in_scale_,
                           lm_in_scale_ * w_.lm_head.global, sl, lrng_ + 2 * c0, ldraft_ + kSpecBlock * c0,
                           ltrees_ + c0, aq_, asf_, logits_, skinny_ws_, kSkinnyWsBytes, s_);

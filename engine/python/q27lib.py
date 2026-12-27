@@ -11,7 +11,7 @@ import sys
 MODEL_LIBS = {"qwen3_5": "q27", "qwen4_moe": "qwen4", "muse_glimmer": "glimmer",  # Qwen3.8-27B, Qwen4-35B-A3B, Muse Glimmer
               "nemochonk": "nemochonk"}  # NemoChonk Nano 95B A7B
 # A GGUF file's general.architecture -> the model_type it stands for (a GGUF has no config.json).
-GGUF_ARCHS = {"qwen35": "qwen3_5", "qwen4exp": "qwen4_moe", "nemochonk": "nemochonk"}
+GGUF_ARCHS = {"qwen35": "qwen3_5", "qwen4exp": "qwen4_moe", "muse-glimmer": "muse_glimmer", "nemochonk": "nemochonk"}
 DEFAULT_MODEL_TYPE = "qwen3_5"   # the kernel tests and a model directory without config.json
 # Windows: the CMake build in engine/build (cmake -S engine -B engine/build); Linux: the dev image's /build.
 _DEFAULT_DIR = (os.path.join(os.path.dirname(__file__), "../build") if os.name == "nt" else "/build/engine")

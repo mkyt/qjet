@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "kernels.h"
+#include "linear.h"
 #include "memory.h"
 #include "draft_dims.h"  // (the model's own)
 #include "safetensors.h"
@@ -96,6 +97,9 @@ class Draft {
   // With a draft vocabulary (Q27_DRAFT_VOCAB): the compact candidate head from the target's lm_head
   // (after the target weights are loaded).
   void build_vocab_head(const uint8_t* lm_w, const uint8_t* lm_sf, cudaStream_t s);
+  // The target's head as GGUF blocks (all the vocabulary's rows): the candidates from it with q8_1 activations; propose's
+  // lm_* are then unused, and its aq / asf hold the q8_1 rows (int8 [rows][hidden], float2 [rows][hidden / 32]).
+  void use_gg_head(const LinearGg& head);
   bool has_vocab() const { return !vocab_.empty(); }  // (then the target's lm_head is read only by build_vocab_head)
 
   // Draft block at positions *pos .. *pos + 7: block_ids [8] = anchor, mask x 7 (device). Writes the 7
@@ -203,6 +207,9 @@ class Draft {
   // Forward helpers.
   void gemm(int M, const DLinear& l, float* d, void* ws, size_t ws_bytes, cudaStream_t s) const;
   ActOut act() const;
+  LinearGg gg_head_;  // (use_gg_head)
+  void head(const float* h, int T, const uint8_t* lm_w, const uint8_t* lm_sf, float lm_in_scale, float lm_alpha,
+            uint8_t* aq, uint8_t* asf, float* logits, void* ws, size_t ws_bytes, cudaStream_t s) const;
 
   // Buffers (activation pool offsets until bind()).
   struct Off {

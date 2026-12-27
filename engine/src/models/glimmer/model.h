@@ -191,6 +191,15 @@ class GlimmerModel {
   bool mlp(int i, int T, bool quantized, const bf16* next_norm);
   bool post_ff(int i, int T, const bf16* next_norm);
   void w4a16(const glimmer::Fp4Rows& m, const bf16* x, int T, float* out);
+  // GGUF weights (w_.gguf): m . q8_1 rows (a [T][K], ds [T][K / 32]) -> out [T][m.rows]; the layers' two halves.
+  void gg_mul(const glimmer::GgRows& m, const int8_t* a, const float2* ds, int T, float* out);
+  bool attn_gg(int i, int T, bool normed);
+  bool mlp_gg(int i, int T, const bf16* next_norm);
+  void embed(const int32_t* ids, int T, float* x, bool normed = true);
+  void attend(int i, int T);  // the attention of q | k | v | gate in p_ -> ob_
+  int8_t* gg_a() const { return reinterpret_cast<int8_t*>(aq_); }        // the input of the next projection
+  float2* gg_ds() const { return reinterpret_cast<float2*>(asf_); }
+  static constexpr int kGgMlpRows = 512;  // (rows of a GGUF's MLP at a time: its gate | up are fp32)
   // A batched step's forward: lanes_kv_ set (the rows' lanes, groups, positions and tables), the decode kernels for
   // every row count (each row computed as in a step alone).
   glimmer::GKv lanes_kv_;
@@ -350,6 +359,7 @@ class GlimmerModel {
   // The drafter.
   std::unique_ptr<Draft> draft_;
   Pool host_{"host", true};      // (DSpine's codebook: unused)
+  Pool ehost_{"embedding (pinned)", true};  // a GGUF's embedding
   bf16* cap_ = nullptr;          // context features of a chunk [prefill_chunk][5 x hidden]
   uint8_t* lm_sfz_ = nullptr;    // the lm_head's block scales swizzled (the drafter's candidates, skinny_fp4)
   float lm_in_scale_ = 0.0625f;  // the candidates' activation scale (GLIMMER_DRAFT_HEAD_SCALE)

@@ -50,6 +50,7 @@ struct VisionLayer {
   const bf16 *q_b = nullptr, *k_b = nullptr, *v_b = nullptr, *proj_b = nullptr, *fc1_b = nullptr, *fc2_b = nullptr;
   Mx8 q, k, v, proj, fc2;
   Fp4Rows fc1;
+  Mx8 fc1_m;  // (an mmproj GGUF's fc1, quantized at load as the others: used when set)
   // The layer's quantized matrices as one span (q.w .. fc2.sc): VISION=host copies it to the device per layer.
   const char* span = nullptr;
   size_t span_bytes = 0;
@@ -63,6 +64,10 @@ struct VisionWeights {
   VisionLayer layers[gv::kLayers];
   size_t max_span = 0;
 };
+
+// BF16 rows x [out][in] (in a multiple of 32) -> MXFP8: per 32 values the largest power of two scale that does not
+// clip them (an mmproj GGUF's matrices at load).
+void mx8_quant(const bf16* x, int64_t out, int64_t in, uint8_t* w, uint8_t* sc, cudaStream_t s);
 
 // Device workspace for up to max_patches patches (host: with two staging areas of max_span bytes).
 size_t vision_ws_bytes(int max_patches, bool host, size_t max_span);

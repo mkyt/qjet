@@ -24,9 +24,10 @@ Q4_K_M, or its only model file). Before a download its header (a few MB) is chec
 NemoChonk Nano 95B A7B (--weights nemochonk or its repository, 63 GB; the MTP block and the vision
 tower are part of it; a GGUF of it is named like any): the release alone, or the GGUF with the repository's mmproj GGUF
 (not with VISION=off) and its MTP GGUF (not with --no-draft).
-Muse Glimmer 1.5 30B (--weights glimmer or its repository): the checkpoint and its DFlash 2 drafter
-(paths.GLIMMER_DFLASH2; not with --no-draft).
-Either way the tokenizer, the chat template and the end-of-turn tokens come from the GGUF (Qwen's vocabulary).
+Muse Glimmer 1.5 30B (--weights glimmer or its repository): the checkpoint, or a GGUF (muse-glimmer, one file) with the
+repository's mmproj GGUF (not with VISION=off), and the model's DFlash 2 drafter (paths.GLIMMER_DFLASH2; not with
+--no-draft).
+The tokenizer, the chat template and the end-of-turn tokens of a GGUF come from the file.
 
 huggingface_hub under WSL with a 9p mount of a Windows drive leaves links (LX symlinks) that Windows programs cannot
 read. --fix-links, on Windows, replaces the links of the model's repositories with hard links to the same
