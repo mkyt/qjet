@@ -49,6 +49,22 @@ export function parse(row, text) {
 export const repoOf = text => String(text ?? "").trim().replace(/^https?:\/\/(www\.)?(hf\.co|huggingface\.co)\//, "")
   .replace(/\/(tree|blob)\/.*$/, "").replace(/\/+$/, "");
 
-// The model's name in an API request (Claude Code's ANTHROPIC_MODEL and so on) when the preset sets none
-// (model.served_model_name's defaults).
-export const API_NAME = {qwen3_5: "qwen3.8-27b", qwen4_moe: "qwen4-35b-a3b", muse_glimmer: "muse-glimmer-1.5-30b"};
+// The model's name in an API request (Claude Code's ANTHROPIC_MODEL and so on): the preset's, else the model's default
+// (the settings' row of model.served_model_name).
+export const apiName = (changes, settings) => valueOf("model.served_model_name", changes, settings?.values)
+  || settings?.rows?.find(r => r.key === "model.served_model_name")?.default || "qjet";
+
+// The checkpoint the first run starts with: the default one, or where this PC has too little memory for it (fit: only
+// models whose experts are split have one) the first listed that runs here. A checkpoint in the folder goes first.
+export function startCheckpoint(model) {
+  const c = defaultCheckpoint(model), runs = k => k.fit?.ok !== false;
+  if (runs(c)) return c;
+  const others = model.checkpoints.filter(runs);
+  return others.find(k => k.present) || others[0] || c;
+}
+
+// The sizes of the models' default checkpoints, for the first run's text: [smallest, largest] GB.
+export function sizeRange(models) {
+  const gb = (models || []).map(m => defaultCheckpoint(m)?.size_gb).filter(Boolean);
+  return gb.length ? [Math.floor(Math.min(...gb)), Math.ceil(Math.max(...gb))] : null;
+}

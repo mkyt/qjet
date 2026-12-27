@@ -2,6 +2,7 @@
 
 export const gb = b => b == null ? "?" : (b / 1e9).toFixed(1) + " GB";
 export const gib = b => b == null ? "?" : (b / 2 ** 30).toFixed(0) + " GiB";
+export const gibUp = b => b == null ? "?" : Math.ceil(b / 2 ** 30) + " GiB";  // (what is needed)
 export const tokens = n => n == null ? "?" : n >= 1048576 ? n / 1048576 + "M" : n >= 1024 ? Math.round(n / 1024) + "K" : String(n);
 export const grouped = n => n == null ? "?" : Number(n).toLocaleString("en-US");
 export const duration = s => s == null ? "" : s < 90 ? Math.round(s) + " s" : s < 5400 ? Math.round(s / 60) + " min" : (s / 3600).toFixed(1) + " h";

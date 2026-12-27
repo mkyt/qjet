@@ -306,5 +306,5 @@ def test_without_idle_unload_too_little_vram_retries_as_after_a_crash(client):
     Client.refuse = "not enough VRAM"
     c.control("start")
     assert until(lambda: c.starts == 2, 5)  # (2 s later)
-    assert c.refused is None and c.on_demand is None
+    assert "not enough VRAM" in str(c.not_ready()) and c.on_demand is None  # (a request meanwhile gets the reason)
     c.control("stop")

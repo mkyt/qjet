@@ -909,13 +909,14 @@ def import_profile(path, file, name=None, allow_env=False, replace=False):
 
 def base_profile(weights):
     """The shipped profile of the model of these weights."""
+    is_gguf = ":" in str(weights) or str(weights).endswith(".gguf")
     if family_of(weights) == QWEN4:
         return "qwen4-35b"
     if family_of(weights) == GLIMMER:
         return "muse-glimmer-30b"
     if family_of(weights) == NEMOCHONK:
-        return "nemochonk-nano"
-    return "qwen3.8-27b-gguf" if ":" in str(weights) or str(weights).endswith(".gguf") else "qwen3.8-27b"
+        return "nemochonk-nano-gguf" if is_gguf else "nemochonk-nano"
+    return "qwen3.8-27b-gguf" if is_gguf else "qwen3.8-27b"
 
 
 # ------------------------------------------------------------ by variable (the tray app)

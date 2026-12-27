@@ -45,6 +45,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
@@ -304,9 +305,26 @@ def run_json(args, env, timeout=120):
     return lines, p.returncode, p.stderr.strip()[-2000:]
 
 
-def plan(cfg_path, profile, values, folder):
-    """plan.py's answer for these settings: the choices and the context each leaves."""
+def engine_loaded(port):
+    """Whether a QJet server on this port has its engine loaded (or loading)."""
+    try:
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1) as r:
+            return json.loads(r.read()).get("status") == "ok"
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code == 503 and json.loads(e.read()).get("status") != "stopped"
+        except (ValueError, AttributeError):
+            return False
+    except Exception:  # noqa: BLE001  (nothing there, or another program)
+        return False
+
+
+def plan(cfg_path, profile, values, folder, device=None):
+    """plan.py's answer for these settings: the choices and the context each leaves. device: (free, total) bytes to
+    plan for instead of the VRAM that is free now."""
     request = {"settings": {PLAN_KEYS[k]: v for k, v in (values or {}).items() if k in PLAN_KEYS and v is not None}}
+    if device:
+        request["device"] = device
     env = settings_env(cfg_path, profile, {k: v for k, v in (values or {}).items() if k not in PLAN_KEYS}, folder)
     env["QJET_PLAN_REQUEST"] = json.dumps(request)
     lines, code, err = run_json([str(ROOT / "frontend/plan.py")], env)
@@ -366,7 +384,8 @@ TRY_PROMPTS = (  # (name, prompt, thinking, max_tokens)
     ("prose", "Explain in four sentences why the sky is blue.", False, 200),
     ("reasoning", "What is 17 times 23? Answer with the number.", True, 600),
 )
-LEFTOVER_MARKS = ("<|im_end|>", "<|im_start|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>")
+LEFTOVER_MARKS = ("<|im_end|>", "<|im_start|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>",
+                  "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]")
 LOW_ACCEPTANCE = 1.5  # tokens a step below which the draft model costs more than it saves (spec = none)
 
 
@@ -385,7 +404,8 @@ def try_server(port, key=None, timeout=180):
             return json.loads(r.read())
 
     try:
-        model = call("/v1/models")["data"][0]["id"]
+        card = call("/v1/models")["data"][0]
+        model = card["id"]
     except Exception as e:  # noqa: BLE001  (not running, another program, a key)
         return {"error": f"no QJet server answers on port {port} ({e})"}
     results, predicted, accepted, seconds = [], 0, 0, 0.0
@@ -421,7 +441,7 @@ def try_server(port, key=None, timeout=180):
         out["advice"].append("The output is not split as expected: the chat template or the tokenizer may not be the "
                              "model's (Check the checkpoint).")
     if out["acceptance"] is not None and out["acceptance"] < LOW_ACCEPTANCE:
-        out["advice"].append(f"The draft model gets {out['acceptance']:.2f} tokens a step: it costs more than it saves "
+        out["advice"].append(f"Speculative decoding gets {out['acceptance']:.2f} tokens a step: it costs more than it saves "
                              "with these weights. Try Speculative decoding: none.")
     return out
 
@@ -596,6 +616,25 @@ class App:
             self.hw = hardware()
         return {**out, **planner.want_options(model, values, self.hw)}
 
+    def fit(self, cfg, model, weights):
+        """Whether a checkpoint of a model with split experts runs on this PC with the model's shipped preset:
+        {ok, why, hint, need, ram (GiB of experts in host RAM), tok_s}, or None (another model, or an unknown GPU)."""
+        if not model.get("split"):
+            return None
+        if self.hw is None:
+            self.hw = hardware()
+        try:
+            values = dict(cfg.resolve(model["default_profile"]).values, **{"model.weights": weights})
+        except config.ConfigError:
+            return None
+        p = planner.split_fit(model, values, self.hw["vram_total"], self.hw["ram_total"])
+        if p is None:
+            return None
+        if p.get("error"):
+            return {"ok": False, "why": p["error"], "hint": None}
+        return {"ok": p["fits"], "why": p["ram"]["why"], "hint": p["ram"]["hint"], "need": p["ram"]["need"],
+                "ram": p["experts"]["ram"], "tok_s": p["tok_s"]}
+
     def server_state(self):
         """The server's state file (reconcile.py), when the server wrote it lately; else None."""
         import reconcile
@@ -658,7 +697,7 @@ class App:
             out = []
             for fam, m in catalog.models().items():
                 m = dict(m)
-                m["checkpoints"] = [dict(c, present=c["weights"] in have) for c in m.get("checkpoints", [])]
+                m["checkpoints"] = [dict(c, present=c["weights"] in have, fit=self.fit(cfg, m, c["weights"])) for c in m.get("checkpoints", [])]
                 m["others"] = [x for x in have.values() if x["family"] == fam and not x["known"]]
                 out.append(m)
             profiles = cfg.profiles()
@@ -687,7 +726,13 @@ class App:
 
     def post(self, route, b):
         if route == "/api/plan":
-            return plan(self.path, b.get("profile"), b.get("values"), b.get("folder"))
+            if self.hw is None:
+                self.hw = hardware()
+            total, device = self.hw["vram_total"], None
+            # (a loaded server holds the VRAM that these settings would have: planned as on an idle GPU)
+            if total and engine_loaded(self.config().resolve().values["server.port"]):
+                device = [int(total - planner.CONTEXT_VRAM), total]
+            return plan(self.path, b.get("profile"), b.get("values"), b.get("folder"), device)
         if route == "/api/want":
             return self.want(b.get("profile"), b.get("values") or {}, b.get("change"))
         if route == "/api/files":
@@ -744,7 +789,7 @@ def search(base, text):
         low = name.lower()
         fmt = ("gguf" if "gguf" in tags or "gguf" in low else
                "nvfp4" if "nvfp4" in low or "fp4" in low or "modelopt" in tags else
-               "other" if any(x in low for x in ("awq", "gptq", "exl2", "mlx", "-int4", "-int8", "bnb")) else "safetensors")
+               "other" if any(x in low for x in ("awq", "gptq", "exl2", "exl3", "mlx", "basalt", "ninfer", "strata", "-int4", "-int8", "bnb")) else "safetensors")
         out.append({"id": name, "kind": kind, "format": fmt, "downloads": m.get("downloads"), "likes": m.get("likes")})
     return {"results": out}
 

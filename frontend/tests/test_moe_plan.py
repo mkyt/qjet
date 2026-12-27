@@ -1,0 +1,88 @@
+"""frontend/moe_plan.py: the plan of a model whose experts are split between VRAM and host RAM, against what the engine
+logged with the same settings (RTX 5090, 30.20 GiB free after the CUDA context), and where it is shown."""
+
+import pathlib
+import sys
+
+import pytest
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path[:0] = [str(ROOT / "frontend"), str(ROOT / "reference")]
+
+import catalog  # noqa: E402
+import moe_plan  # noqa: E402
+import plan  # noqa: E402
+import worker  # noqa: E402
+
+GiB = 1 << 30
+MODEL = catalog.models()["nemochonk"]
+RELEASE, GGUF = "nemochonk", "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS"
+
+
+def planned(weights=RELEASE, ctx=131072, seqs=8, total=39.2, available=None, free=30.2, **env):
+    s = {"weights": weights, "max_tokens": ctx, "max_seqs": seqs, "vision": "disk", "vram_budget_gib": None}
+    return moe_plan.plan(MODEL, s, free * GiB, (total and total * GiB, available and available * GiB),
+                         env={"STATE_HOST_CACHE": "2", **env})
+
+
+@pytest.mark.parametrize("weights, ctx, seqs, env, vram, ram, tok_s", [
+    (RELEASE, 131072, 8, {}, 21.57, 24.64, 314), (RELEASE, 262144, 8, {}, 20.85, 25.37, 310),
+    (RELEASE, 1048576, 8, {}, 16.61, 29.61, 269), (RELEASE, 32768, 1, {"PREFILL_CHUNK": "4096"}, 23.20, 23.02, 326),
+    (GGUF, 131072, 8, {}, 24.11, 8.63, 142), (GGUF, 1048576, 8, {}, 19.12, 13.62, 111)])
+def test_the_split_is_the_engines(weights, ctx, seqs, env, vram, ram, tok_s):
+    p = planned(weights, ctx, seqs, **env)
+    assert p["experts"]["vram"] / GiB == pytest.approx(vram, abs=0.2) and p["experts"]["ram"] / GiB == pytest.approx(ram, abs=0.2)
+    assert p["tok_s"] == pytest.approx(tok_s, abs=3) and p["fits"] and p["ram"]["short"] is None
+    assert p["device"] <= 30.2 * GiB
+
+
+def test_short_host_ram():
+    # A 32 GB WSL2: shorter prompt passes, and it runs; 1M tokens and 16 GB do not; the GGUF runs with 16 GB.
+    p = planned(total=31.3)
+    assert p["fits"] and p["pass"] == 4096
+    p = planned(ctx=1048576, total=31.3)
+    assert not p["fits"] and p["ram"]["short"] == "total" and "31 GiB in all" in p["ram"]["why"]
+    assert not planned(total=15.5)["fits"] and planned(GGUF, total=15.5)["fits"]
+    p = planned(available=20)  # (other programs hold it: a warning)
+    assert p["fits"] and p["ram"]["short"] == "now" and "20 GiB are free now" in p["ram"]["why"]
+    assert planned(total=None)["fits"]  # (unknown)
+
+
+def test_little_vram():
+    assert "not enough VRAM" in planned(free=4)["error"]
+    p = planned(free=14, total=64)
+    assert p["experts"]["vram"] < 8 * GiB and p["tok_s"] is None  # (no speed where nothing was measured)
+
+
+def test_sizes_of_weights_the_file_does_not_list(monkeypatch):
+    from qwen27b import ggufmeta
+    tensors = {"token_embd.weight": (39, (262144, 3072)), "blk.1.ffn_up_exps.weight": (39, (512, 3072, 1024)),
+               "blk.1.ffn_down_exps.weight": (18, (512, 1024, 3072)), "output.weight": (8, (262144, 3072))}
+    monkeypatch.setattr(ggufmeta, "header", lambda path: ({}, tensors))
+    c = moe_plan.sizes_of(MODEL, "someone/Other-GGUF:Q3", "x/model-Q3.gguf")
+    n = 512 * 3072 * 1024
+    assert c["experts_gib"] == pytest.approx((n * 17 / 32 + n * 104 / 256) / GiB + 1.51) and not c["cpu_experts"]
+    assert c["dense_gib"] == pytest.approx(262144 * 3072 * 34 / 32 / GiB)
+    assert moe_plan.sizes_of(MODEL, "someone/fine-tune")["experts_gib"] == 46.22
+
+
+def test_the_contexts_say_what_they_cost():
+    values = {"engine.max_tokens": 131072, "engine.max_seqs": 8, "engine.state_host_cache": 2.0, "model.weights": RELEASE}
+    ctx = lambda hw: {c["value"]: c for c in plan.want_options(MODEL, values, hw)["ctx"]}  # noqa: E731
+    big = ctx({"vram_total": 31.84 * GiB, "ram_total": 39.2 * GiB})
+    assert "25 GiB of its experts" in big[131072]["note"] and "310 tok/s" in big[131072]["note"]
+    assert "30 GiB of its experts" in big[1048576]["note"] and big[1048576]["reason"] is None
+    small = ctx({"vram_total": 31.84 * GiB, "ram_total": 31.3 * GiB})
+    assert small[131072]["reason"] is None and "31 GiB in all" in small[1048576]["reason"]
+    assert ctx({})[1048576]["reason"] is None  # (unknown hardware: no reason)
+    assert plan.want_options(MODEL, values)["video"] is False
+
+
+def test_a_load_that_found_too_little_memory_says_what_to_do(monkeypatch):
+    monkeypatch.setattr(moe_plan, "is_wsl", lambda: True)
+    text = worker.refusal("q27_create: check failed: the routed experts outside VRAM needs 25231 MiB of pinned host memory; "
+                          "20480 MiB are available and QJET_RAM_RESERVE_GIB keeps 2048 MiB free")
+    assert text.startswith("not enough host RAM: the routed experts outside VRAM takes 24.6 GiB and 2 GiB stay free, 20.0 GiB")
+    assert "GGUF" in text and ".wslconfig" in text
+    assert worker.refusal("not enough VRAM: 3 GiB") == "not enough VRAM: 3 GiB"
+    assert worker.refusal("CUDA error 700") is None

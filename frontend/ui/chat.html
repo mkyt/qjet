@@ -211,7 +211,7 @@ function load(key, dflt) {
 }
 const prefs = Object.assign({ sys: "", temp: "", topp: "", maxt: "", think: "xhigh" }, load(PREF, {}));
 // The template's reasoning efforts, or off. (Anything else stored, e.g. "" for plain on: the template's default.)
-if (!["off", "low", "medium", "xhigh"].includes(prefs.think)) prefs.think = "xhigh";
+if (!["off", "low", "medium", "high", "xhigh", "max"].includes(prefs.think)) prefs.think = "xhigh";
 
 function strip(conv, kinds) {  // drop media of these kinds ("video", "image") from a conversation's messages
   let n = 0;
@@ -577,6 +577,7 @@ thread.addEventListener("click", (e) => {
 // ------------------------------------------------------------ composer
 
 const input = $("input");
+let kinds = ["image", "video"];  // what the served model reads (abilities)
 let attach = [];  // [{kind, name, url}]
 
 function autosize() { input.style.height = "auto"; input.style.height = Math.min(input.scrollHeight, innerHeight * 0.4) + "px"; }
@@ -595,7 +596,7 @@ function renderAtt() {
 function addFiles(files) {
   for (const f of files) {
     const kind = f.type.startsWith("image/") ? "image" : f.type.startsWith("video/") ? "video" : null;
-    if (!kind) continue;
+    if (!kind || !kinds.includes(kind)) continue;
     const r = new FileReader();
     r.onload = () => { attach.push({ kind, name: f.name || kind, url: r.result }); renderAtt(); };
     r.readAsDataURL(f);
@@ -688,8 +689,8 @@ async function run(conv) {
   busy = { ctrl, conv, msg };
   render(); toBottom();
   const body = { model, messages: apiMessages(conv).slice(0, -1), stream: true, stream_options: { include_usage: true } };
-  body.chat_template_kwargs = prefs.think === "off" ? { enable_thinking: false }
-    : { enable_thinking: true, reasoning_effort: prefs.think };
+  body.chat_template_kwargs = $("think").value === "off" ? { enable_thinking: false }
+    : { enable_thinking: true, reasoning_effort: $("think").value };
   const num = (v) => (v === "" || v == null || isNaN(+v) ? null : +v);
   if (num(prefs.temp) != null) body.temperature = num(prefs.temp);
   if (num(prefs.topp) != null) body.top_p = num(prefs.topp);
@@ -768,10 +769,30 @@ async function poll() {
   } catch (e) { dot.style.background = "var(--critical)"; txt.textContent = "server unreachable"; }
 }
 let maxLen = null;
+// The controls the served model takes: its reasoning efforts, and what can be attached.
+function abilities(card) {
+  const efforts = card.reasoning_efforts, reads = card.input_modalities;
+  if (efforts && efforts.length) {
+    const select = $("think"), options = ["off", ...efforts];
+    if (options.join() !== [...select.options].map((o) => o.value).join()) {
+      select.replaceChildren(...options.map((e) => new Option(e, e)));
+    }
+    // (a choice of another model's: the nearest of this one, high of two; the stored choice stays until the user changes it)
+    const order = ["low", "medium", "high", "xhigh", "max"], far = (e) => Math.abs(order.indexOf(e) - order.indexOf(prefs.think)) - (e === "high" ? 0.5 : 0);
+    select.value = options.includes(prefs.think) ? prefs.think
+      : [...efforts].sort((a, b) => far(a) - far(b))[0];
+  }
+  if (reads) {
+    kinds = ["image", "video"].filter((k) => reads.includes(k));
+    $("file").accept = kinds.map((k) => k + "/*").join(",");
+    $("attach").hidden = !kinds.length;
+    $("attach").title = `Attach ${kinds.map((k) => k + "s").join(" or ")}`;
+  }
+}
 async function models() {
   try {
     const j = await (await fetch(BASE + "v1/models", { cache: "no-store" })).json();
-    if (j.data && j.data[0]) { model = j.data[0].id; maxLen = j.data[0].max_model_len; }
+    if (j.data && j.data[0]) { model = j.data[0].id; maxLen = j.data[0].max_model_len; abilities(j.data[0]); }
   } catch (e) { /* (keep the fallback) */ }
   ctxHint();
 }

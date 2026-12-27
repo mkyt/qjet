@@ -20,6 +20,7 @@ profile is shared as its file ([Sharing a profile](#sharing-a-profile)).
 | `qwen4-35b-1m` | Qwen4-35B-A3B as `qwen4-35b`, with the 1,048,576-token context: 12 GiB of the KV and 3 GiB of experts in pinned host RAM |
 | `muse-glimmer-30b` | Muse Glimmer 1.5 30B NVFP4 (`WEIGHTS=glimmer`, meta-models' checkpoint), FP8 KV (global layers), 1M context, 8 requests at once (batched steps), speculative decoding with its DFlash 2 drafter, images and video (vision tower in pinned host memory) |
 | `nemochonk-nano` | NemoChonk Nano 95B A7B (`WEIGHTS=nemochonk`, Mistral's release), its MTP block, FP8 KV, 128K context, 8 requests at once, the experts the VRAM does not hold in pinned host RAM; images ([NemoChonk Nano](#nemochonk-nano-95b-a7b)) |
+| `nemochonk-nano-gguf` | The same model from ISTA-DASLab's GGUF `IQ3_XXS`, for a PC with less RAM: about 9 GiB of experts in host RAM instead of 25, about half the decode speed |
 
 - **The file**: `QJET_CONFIG`, by default `config/qjet.toml` (Docker mounts `config/` at `/config`; the Windows
   package: `qjet.toml` next to the program), with the global settings and the profile to use. Start from
@@ -556,7 +557,9 @@ they are the numbers the startup log then prints. The free device memory they as
 its pools; a restart sees the same), or with the engine stopped the free memory NVML reports now less an engine's
 CUDA context (about 1.2 GiB on WSL2, measured at each start). Qwen3.8-27B and Muse Glimmer are planned this way;
 Qwen4-35B-A3B has no planner (its choices say "sized at load": `MAX_TOKENS_FIT` lowers the context when it loads, or
-the load is refused).
+the load is refused). NemoChonk Nano's choices show the free host RAM they need and the decode speed instead
+(`frontend/moe_plan.py`, [What fits](#what-fits)), since what a longer context takes there is host RAM. A row that
+means nothing for the model (the quality mode) and the weights of other models are left out.
 
 The page also shows when the settings file has an error, when settings wait for files, and when a restart waits for
 the running requests. Changes of `/admin/concurrency` last until the engine restarts (`target_seqs` only while
@@ -830,6 +833,26 @@ by up to 31 tokens (`NEMOCHONK_LOOKUP`). Up to 8 requests decode in one batched 
 drafts and other requests do not change what is sampled. Requests with penalties, logit bias or logprobs decode one
 token per step.
 
+### What fits
+
+The configurator and the stats page say before a load whether the model runs on this PC: how many of its experts stay
+in VRAM, how many go to host RAM, the free host RAM that takes and the decode speed (`frontend/moe_plan.py`, from the
+sizes in `frontend/models/nemochonk.toml`, or a GGUF's header; within 0.2 GiB of the engine's log in the six settings
+it was checked with). With 32 GB of VRAM, 8 requests at once and enough RAM for the longest prompt passes:
+
+| Weights | Context | Experts in host RAM | Free host RAM | Decode, one conversation (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| `nemochonk` | 128K | 24.6 GiB | 30 GiB | 314 |
+| `nemochonk` | 256K | 25.4 GiB | 30 GiB | 310 |
+| `nemochonk` | 1M | 29.6 GiB | 35 GiB | 269 |
+| GGUF `IQ3_XXS` | 128K | 8.6 GiB | 13 GiB | 142 |
+| GGUF `IQ3_XXS` | 1M | 13.6 GiB | 18 GiB | 111 |
+
+The release also runs with about 1 GiB less, in shorter prompt passes (a WSL2 of 32 GB). The speeds were measured on one
+PC (an RTX 5090 at 400 W, a Core Ultra 9 285K). On a PC with too little RAM for the release the first run of the
+configurator starts with a GGUF that fits. A load that finds too little memory says so in the log, on the stats page,
+at `/health` and in the answer to requests (503), with what to change.
+
 The server renders prompts with its own template of the release's format (`reference/qwen27b/templates/nemochonk.jinja`).
 `reasoning_effort` is `low`, `high` (the default) or `max`; thinking off (`enable_thinking: false`) is `low`, whose
 reasoning is not returned. The sampling defaults are the release's (temperature 1.0, top_p 1.0, min_p 0.005).
@@ -931,13 +954,14 @@ a token that every request must send, so other pages in the browser cannot use i
   its value comes from (a setting an environment variable fixes, of the configurator or of the running server, says
   so). The choices this PC or these weights cannot take are off, with the reason (Qwen3.8-27B's context is at most
   262,144 tokens; Qwen4-35B-A3B's 1M keeps the KV cache in host RAM, sized from the KV's bytes per token: 12 GiB in
-  FP8, and a PC with too little RAM cannot take it). **Apply** says first what it takes (at once, an engine restart, a server restart). A change
+  FP8, and a PC with too little RAM cannot take it; NemoChonk Nano's contexts say how many of its experts they move to
+  host RAM). While the server has a model loaded, the estimate is for the VRAM it frees. **Apply** says first what it takes (at once, an engine restart, a server restart). A change
   that needs files (another checkpoint, a draft model, the vision tower) downloads them first, and the server keeps
   its settings meanwhile. A value set in the file that none of the choices has shows as **Custom** and stays when
   another choice changes. Changes to the files while the page is open (the stats page, an editor) show at once; with
   changes of its own not applied yet, the page says so, and **Apply** does not overwrite the files. **Try it** sends
   three short requests to the running server and shows whether the answer comes out apart from the reasoning with no
-  control tokens left in it, the decode speed, and the draft model's tokens a step (from the responses' `timings`);
+  control tokens left in it, the decode speed, and the tokens a step of speculative decoding (from the responses' `timings`);
   below 1.5 it suggests **Speculative decoding: none**, and a broken split points at the checkpoint's template.
 - **Models**: every model's checkpoints, which are in the folder, and their downloads. **Use** opens Settings with the
   model's preset and that checkpoint (Apply saves it as a preset of yours). **Remove** says first what it deletes

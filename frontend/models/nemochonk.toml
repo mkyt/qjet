@@ -1,7 +1,7 @@
 # NemoChonk Nano 95B A7B (Mistral 5 Nano): what the configurator shows of the model (frontend/catalog.py).
 family = "nemochonk"
 name = "NemoChonk Nano 95B A7B"
-summary = ["95B MoE (7B active), experts partly in host RAM", "8 requests at once, images", "Needs 32 GB of RAM"]
+summary = ["95B MoE (7B active), experts partly in host RAM", "8 requests at once, images", "Up to 1M tokens of context"]
 base_repos = ["mistralai/NemoChonk-Nano-95B-A7B-Preview"]
 default_profile = "nemochonk-nano"
 max_tokens = 1048576
@@ -10,6 +10,7 @@ kv_dtypes = ["fp8"]
 specs = ["mtp", "none"]
 host_ram = false
 quality_mode = false
+video = false                          # images only
 # The tokenizer and chat templates a checkpoint is compared with (download_weights.py --check): digests of
 # qwen27b/ggufmeta.py's vocabulary_digest and template_digest (the server renders with its own template).
 vocabulary = "03dca7699e18e2dd"
@@ -21,12 +22,36 @@ efbd88e232fd71fa = "unsloth's GGUF"
 
 [files]
 
+[split]                                # what the engine takes besides the experts (moe_plan.py), measured with its logs
+layers = 29                            # layers with experts, the MTP block's included
+experts = 512                          # of a layer
+mtp_experts_gib = 1.51                 # the MTP block's (a GGUF repository has them in a file of their own)
+spare_experts = 48                     # free slots with the CPU computing experts
+kv_bytes_per_token = 5805              # FP8, all layers
+pool_more_tokens = 32768               # of the KV pool, with several requests or a prefix cache
+state_gib = 0.0313                     # a request's recurrent states
+other_gib = 0.42                       # decode steps' buffers and tables
+margin_gib = 0.6                       # left free
+pass_tokens = 16384                    # the longest prompt pass (MXFP4 experts); chunk_tokens: with other experts
+chunk_tokens = 2048
+pass_buffers_gib = {1024 = 0.48, 4096 = 0.78, 16384 = 1.61}
+chunk_buffers_gib = {1024 = 0.62, 2048 = 1.2}
+ram_gib = 2.4                          # host RAM besides the experts: the token embedding (1.5) and the engine
+server_ram_gib = 3                     # the engine shortens its passes to leave the server this
+vision_gib = 3.1                       # model.vision = host
+
 [[checkpoints]]
 weights = "nemochonk"
 label = "MXFP4 / FP8 (Mistral)"
 repo = "mistralai/NemoChonk-Nano-95B-A7B-Preview"
 format = "mxfp4"
 size_gb = 63.3
+dense_gib = 4.5
+experts_gib = 46.22
+cpu_experts = true
+speeds = [[23.0, 326], [24.6, 314], [25.4, 310], [29.6, 269]]  # [GiB of experts in host RAM, decode tok/s of one conversation]
+measured = true
+decode = "281 / 296 / 264 tok/s (code / JSON / prose, its reasoning included)"
 default = true
 profile = "nemochonk-nano"
 
@@ -36,3 +61,54 @@ label = "GGUF GSQ-RCO IQ3_XXS (ISTA-DASLab)"
 repo = "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF"
 format = "gguf"
 size_gb = 37.0
+dense_gib = 2.47
+experts_gib = 32.74
+speeds = [[8.6, 142], [13.6, 111]]
+measured = true
+profile = "nemochonk-nano-gguf"
+
+[[checkpoints]]
+weights = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ2_XXS"
+label = "GGUF UD-IQ2_XXS (unsloth)"
+repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+format = "gguf"
+size_gb = 26.8
+dense_gib = 2.78
+experts_gib = 23.67
+
+[[checkpoints]]
+weights = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q2_K_XL"
+label = "GGUF UD-Q2_K_XL (unsloth)"
+repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+format = "gguf"
+size_gb = 38.3
+dense_gib = 3.21
+experts_gib = 34.40
+
+[[checkpoints]]
+weights = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ3_XXS"
+label = "GGUF UD-IQ3_XXS (unsloth)"
+repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+format = "gguf"
+size_gb = 41.4
+dense_gib = 3.34
+experts_gib = 37.04
+
+[[checkpoints]]
+weights = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q3_K_XL"
+label = "GGUF UD-Q3_K_XL (unsloth)"
+repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+format = "gguf"
+size_gb = 49.9
+dense_gib = 3.48
+experts_gib = 44.01
+
+[[checkpoints]]
+weights = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q4_K_XL"
+label = "GGUF UD-Q4_K_XL (unsloth)"
+repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
+format = "gguf"
+size_gb = 53.4
+dense_gib = 4.28
+experts_gib = 46.13
+cpu_experts = true

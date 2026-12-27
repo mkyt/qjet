@@ -24,6 +24,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "reference"), str(ROOT / "engine/python"), str(ROOT / "frontend")]
 
 import config  # noqa: E402
+import moe_plan  # noqa: E402
 
 if __name__ == "__main__":  # (the chosen profile's settings under the window's: HF_HOME and the variables win)
     try:
@@ -110,6 +111,36 @@ def want_change(model, values, name, value):
     return {k: v for k, v in after.items() if before.get(k) != v}
 
 
+CONTEXT_VRAM = int(1.64 * GIB)  # VRAM of the CUDA context and the driver: what an engine on an idle GPU does not see
+
+
+def split_fit(model, values, vram_total, ram_total, ctx=None):
+    """moe_plan.plan of a preset's values on an idle PC with this VRAM and host RAM (None: unknown), with another
+    context if given; None without the VRAM's size or for a GGUF whose sizes nobody listed."""
+    weights = values.get("model.weights") or checkpoint_of(model, None)["weights"]
+    if not vram_total or (is_gguf(weights) and not checkpoint_sizes(model, weights)):
+        return None
+    s = {"weights": weights, "max_tokens": ctx or values.get("engine.max_tokens") or model["max_tokens"],
+         "max_seqs": values.get("engine.max_seqs") or model["max_seqs"][1], "vision": values.get("model.vision") or "disk", "spec": values.get("model.spec"),
+         "vram_budget_gib": values.get("engine.vram_budget_gib")}
+    names = {"STATE_HOST_CACHE": "engine.state_host_cache", "PREFILL_CHUNK": "engine.prefill_chunk",
+             "KV_POOL_TOKENS": "engine.kv_pool_tokens", "QJET_RAM_RESERVE_GIB": "server.ram_reserve_gib"}
+    return moe_plan.plan(model, s, vram_total - CONTEXT_VRAM, (ram_total, None),
+                         env={k: str(values[key]) for k, key in names.items() if values.get(key) is not None})
+
+
+def checkpoint_sizes(model, weights):
+    return next((c for c in model.get("checkpoints") or [] if c["weights"] == weights and c.get("experts_gib")), None)
+
+
+def split_note(p):
+    """What a plan of split experts means, in a line."""
+    ram = p["experts"]["ram"] / GIB
+    where = f"keeps {ram:.0f} GiB of its experts in host RAM (about {math.ceil(p['ram']['need'] / GIB)} GiB must be free)" \
+        if ram else "all its experts fit in VRAM"
+    return where + (f"; decodes about {round(p['tok_s'], -1):.0f} tok/s on the PC it was measured on" if p["tok_s"] else "")
+
+
 def want_options(model, values, hardware=None):
     """The choices of what you want with the reason each cannot be taken (None: it can): {want, ctx: [{value,
     reason, note}], seqs: [{value, reason}], quality: reason or None, images: reason or None}. hardware: {ram_total}
@@ -118,10 +149,18 @@ def want_options(model, values, hardware=None):
     name, kv = model["name"], values.get("engine.kv_dtype")
     ram = (hardware or {}).get("ram_total")
     ctx = []
+    vram = (hardware or {}).get("vram_total")
     for n in sorted({*CONTEXTS, w["ctx"]}):
         reason = note = None
         if n > model["max_tokens"]:
             reason = f"{name} reads at most {model['max_tokens']:,} tokens"
+        elif model.get("split"):
+            p = split_fit(model, values, vram, ram, n)
+            if p and p.get("error"):
+                reason = p["error"]
+            elif p:
+                reason = p["ram"]["why"] if p["ram"]["short"] else None
+                note = None if reason else split_note(p)
         else:
             kv_gib, experts = host_ram(model, n, kv, values.get("model.weights"))
             if kv_gib:
@@ -139,7 +178,7 @@ def want_options(model, values, hardware=None):
         quality = f"{name} has no quality mode"
     elif is_gguf(values.get("model.weights")):
         quality = "the quality mode is for NVFP4 weights, not a GGUF"
-    return {"want": w, "ctx": ctx, "seqs": seqs, "quality": quality, "images": None}
+    return {"want": w, "video": model.get("video", True), "ctx": ctx, "seqs": seqs, "quality": quality, "images": None}
 
 
 # ------------------------------------------------------------ the plan of the settings (the script)
@@ -174,7 +213,8 @@ def start_settings(requested):
 
 
 def main():
-    from launch import Launch, set_engine_env
+    import catalog
+    from launch import Launch, set_engine_env, split_plan
     from q27lib import env
     from qwen27b import paths
     from stats import HUB, Nvml
@@ -196,10 +236,13 @@ def main():
     launch = Launch({"prefill_chunk": int(os.environ.get("PREFILL_CHUNK", 2048)), "engine_python": str(ROOT / "engine/python")},
                     start_settings(request.get("settings") or {}))
     changes = dict(request.get("settings") or {})
+    known = catalog.known_checkpoints().get(changes.get("weights"), (None, {}))[1]
     missing = changes.pop("weights") if changes.get("weights") not in (None, *launch.weights_list()) else None
     try:
         answer = {**state, **launch.plan_answer(changes, device, source)}
-        if missing:  # (the other choices still have their estimates)
+        if missing and known.get("experts_gib"):  # (its sizes are in the model's file)
+            answer["plan"] = split_plan({**answer["settings"], "weights": missing}, device[0], moe_plan.host_memory())
+        elif missing:  # (the other choices still have their estimates)
             answer["plan"] = {"error": f"{missing} is not in this folder"}
         return answer
     except ValueError as e:

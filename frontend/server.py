@@ -46,6 +46,7 @@ sys.path.insert(0, str(ROOT / "frontend"))
 sys.path.insert(0, str(ROOT / "engine/python"))
 sys.path.insert(0, str(ROOT / "reference"))
 
+import catalog  # noqa: E402
 import config  # noqa: E402
 import reconcile  # noqa: E402
 import structured  # noqa: E402
@@ -311,7 +312,7 @@ class EngineClient:
         self.idle_unload = self.idle_unload_at_start = idle_unload
         self.on_demand = None              # after an idle unload: "unloaded", then "loading" until ready (else None)
         self.last_active = time.monotonic()
-        self.refused = None                # (time, why) of the last load that found too little VRAM (idle_unload)
+        self.refused = None                # (time, why) of the last load that found too little memory
         self.lock = threading.Lock()       # handles
         self.send_lock = threading.Lock()  # (a Connection is not thread-safe)
         self.handles = {}
@@ -431,7 +432,7 @@ class EngineClient:
         HUB.engine_state_set("stopped", "engine stopped: its VRAM is free")
 
     def reader(self, gen):
-        conn = self.conn
+        conn, refused = self.conn, None
         try:
             while True:
                 msg = conn.recv()
@@ -462,8 +463,10 @@ class EngineClient:
                     log(f"engine failed: {msg[1]}")
                 elif kind == "refused":
                     log(f"engine did not start: {msg[1]}")
+                    refused = msg[1]
+                    self.refused = (time.monotonic(), refused)
                     if self.idle_unload > 0 or self.on_demand:  # (no retries: the next request tries again; else as for a crash)
-                        self.wanted, self.refused = False, (time.monotonic(), msg[1])
+                        self.wanted = False
                         self.on_demand = "unloaded"
                         HUB.engine_state_set("stopped", msg[1])
                 else:
@@ -495,8 +498,11 @@ class EngineClient:
         code = self.proc.exitcode
         self.restarts += 1
         delay = min(60, 2 ** min(self.restarts, 6))
-        log(f"engine exited with code {code}; starting a new one in {delay} s")
-        HUB.engine_stopped(f"engine exited with code {code}; starting a new one in {delay} s")
+        if not refused:
+            self.refused = None
+        what = f"not loaded: {refused.rstrip('.')}. Trying again" if refused else f"engine exited with code {code}; starting a new one"
+        log(f"{what} in {delay} s")
+        HUB.engine_stopped(f"{what} in {delay} s")
         time.sleep(delay)
         with self.life:
             if self.wanted and gen == self.gen and not self.stopping:
@@ -505,7 +511,7 @@ class EngineClient:
     def not_ready(self):
         if not self.wanted:
             return ApiError(503, "the engine is stopped (start it at /ui or with POST /admin/engine)", "overloaded_error")
-        return ApiError(503, "the engine is loading", "overloaded_error")
+        return ApiError(503, self.refused[1] if self.refused else "the engine is loading", "overloaded_error")
 
     def submit(self, req, model_gen=None):
         """Queues a request; model_gen: the server's model its prompt was made for (a profile switch since then: 503)."""
@@ -934,6 +940,15 @@ class Server:
         return {"qwen4_moe": QWEN4_EFFORT, "muse_glimmer": GLIMMER_EFFORT, "nemochonk": NEMOCHONK_EFFORT}.get(t, REASONING_EFFORT)
 
     @property
+    def abilities(self):
+        """For /v1/models (the chat page's controls): what the model reads, and its reasoning efforts, lowest first."""
+        cfg = self.engine.cfg
+        video = [] if cfg.get("model_type") == "nemochonk" else ["video"]
+        seen = (cfg.get("env") or {}).get("VISION", "off") != "off"
+        return {"input_modalities": ["text", *(["image", *video] if seen else [])],
+                "reasoning_efforts": [e for e in ("low", "medium", "high", "xhigh", "max") if self.efforts.get(e) == e]}
+
+    @property
     def glimmer(self):
         """Muse Glimmer's chat format (glimmer_chat.py) instead of `<think>` and qwen3_coder tool calls."""
         return (getattr(getattr(self, "engine", None), "cfg", None) or {}).get("model_type") == "muse_glimmer"
@@ -1328,7 +1343,8 @@ class Handler(BaseHTTPRequestHandler):
             elif self.srv.engine.ready.is_set():
                 self._json(200, {"status": "ok"})
             else:
-                self._json(503, {"status": self.srv.engine.state()})
+                refused = self.srv.engine.refused  # (the last load; it tries again)
+                self._json(503, {"status": self.srv.engine.state(), **({"refused": refused[1]} if refused else {})})
         elif path == "/metrics":
             body = "".join(f"{k} {v}\n" for k, v in sorted(self.srv.engine.metrics.items())).encode()
             self.send_response(200)
@@ -1339,7 +1355,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path in ("/v1/models", f"/v1/models/{MODEL_NAME}"):
             card = {"id": MODEL_NAME, "object": "model", "type": "model", "display_name": MODEL_NAME,
                     "created": int(START_TIME), "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(START_TIME)),
-                    "owned_by": "local", "max_model_len": self.srv.max_tokens}
+                    "owned_by": "local", "max_model_len": self.srv.max_tokens, **self.srv.abilities}
             if path == "/v1/models":
                 self._json(200, {"object": "list", "data": [card], "has_more": False, "first_id": MODEL_NAME,
                                  "last_id": MODEL_NAME})
@@ -1810,6 +1826,7 @@ class Handler(BaseHTTPRequestHandler):
                 "at_start": launch.at_start, "config_keys": CONFIG_KEYS,
                 "refused": eng.refused[1] if eng.refused else None,
                 "running": running, "settings": launch.settings,
+                "quality_mode": bool(catalog.models().get(launch.model, {}).get("quality_mode")),
                 "weights": launch.weights_choices(), "device": {"free": device[0], "total": device[1], "source": source}
                 if device else None}
 
@@ -1845,7 +1862,7 @@ class Handler(BaseHTTPRequestHandler):
         except config.ConfigError:
             listed = []
         watch = self.srv.settings_watch
-        return {"profiles": listed, "file": str(config.user_path()),
+        return {"profiles": listed, "families": config.FAMILY_NAMES, "file": str(config.user_path()),
                 "settings_state": watch.state()["settings"] if watch else None}
 
     def config_settings(self):

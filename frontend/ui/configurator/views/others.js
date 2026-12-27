@@ -6,7 +6,7 @@ import {html, nothing} from "../vendor/lit-html/lit-html.js";
 import {live} from "../vendor/lit-html/directives/live.js";
 import {S, ui, update} from "../store.js";
 import * as api from "../api.js";
-import {pill, banner, loading, details} from "../components.js";
+import {pill, banner, loading, details, fitPill, fitWhy} from "../components.js";
 import {gb, grouped, oneLine} from "../format.js";
 import {defaultCheckpoint, repoOf} from "../logic.js";
 import {setValue, weights} from "../actions.js";
@@ -68,11 +68,12 @@ function compat(w, c) {
   const runs = c.ok ? pill("ok", `${who}runs`) : c.error ? pill("bad", `${who}not supported`) : pill("info", "not checked by the engine");
   const measured = new Set((S.models?.models || []).flatMap(m => m.checkpoints.filter(k => k.measured).map(k => k.weights)));
   const lines = [
+    c.choose ? `The smallest quantization was checked (${c.quant}); choose one below.` : null,
     c.error ? oneLine(c.error) : c.note ? oneLine(c.note) : null,
     c.tokenizer ? `Tokenizer: ${c.tokenizer.text}` : null,
     c.template ? `Chat template: ${c.template.text}` : null,
   ].filter(Boolean);
-  const open = S.ui.quantsOpen?.[w] ?? !c.ok;  // (the quantization checked does not run: the others, at once)
+  const open = S.ui.quantsOpen?.[w] ?? (!c.ok || !!c.choose);  // (the quantization checked does not run: the others, at once)
   const quants = c.quants?.length ? html`<details class="quants" @toggle=${e => { S.ui.quantsOpen = {...S.ui.quantsOpen, [w]: e.target.open}; }}
       ?open=${open}><summary>${c.quants.length} quantizations in ${c.repo || "this folder"}</summary>
     <table><tr><th>Quantization</th><th>Size</th><th>Runs</th><th></th></tr>${c.quants.map(q => {
@@ -118,8 +119,8 @@ export function others(m) {
     ${inFolder.length ? html`<h4 class="first">In this folder</h4><div class="grp">${inFolder.map(local)}</div>` : nothing}
     <h4 class=${inFolder.length ? "" : "first"}>Known to the engine</h4><div class="grp">${m.checkpoints.map(c =>
       row(html`${c.label}${c === def ? html` <span class="muted">(default)</span>` : nothing}`,
-          html`${c.measured ? pill("ok", "measured") : pill("info", "not measured")}${c.size_gb ? html`<span>${c.size_gb} GB</span>` : nothing}${c.vram_gib ? html`<span>${c.vram_gib} GiB of VRAM for the weights</span>` : nothing}${c.quality ? html`<span>${c.quality}</span>` : nothing}${c.present ? pill("ok", "in this folder") : nothing}`,
-          choose(c.weights), c.weights === weights()))}</div>
+          html`${c.measured ? pill("ok", "measured") : pill("info", "not measured")}${c.size_gb ? html`<span>${c.size_gb} GB</span>` : nothing}${c.vram_gib ? html`<span>${c.vram_gib} GiB of VRAM for the weights</span>` : nothing}${c.quality ? html`<span>${c.quality}</span>` : nothing}${c.present ? pill("ok", "in this folder") : nothing}${fitPill(c.fit)}`,
+          choose(c.weights), c.weights === weights(), fitWhy(c.fit)))}</div>
     <h4>Hugging Face</h4>
     <div class="row nowrap"><input type="text" class="grow" .value=${live(S.ui.query || "")} @input=${e => { S.ui.query = e.target.value; }}
         @keydown=${e => { if (e.key === "Enter") search(m); }} placeholder="Search derivatives of ${m.base_repos[0]}, or paste a repository">

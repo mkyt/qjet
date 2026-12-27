@@ -154,7 +154,7 @@ label.chk { display: inline-flex; align-items: center; gap: 4px; color: var(--in
   <section class="card" id="launch" hidden>
     <div class="row" style="justify-content:space-between;margin-bottom:10px">
       <div><h2 style="margin:0">Start settings</h2>
-        <div class="muted" style="font-size:12px">Under each choice: the longest context of one request · the KV pool all requests share, if only that setting changes. <span style="display:inline-flex;align-items:center;gap:4px"><i class="dot" style="background:var(--good);width:6px;height:6px"></i>running engine</span></div></div>
+        <div class="muted" style="font-size:12px"><span id="launch-what">Under each choice: the longest context of one request · the KV pool all requests share, if only that setting changes.</span> <span style="display:inline-flex;align-items:center;gap:4px"><i class="dot" style="background:var(--good);width:6px;height:6px"></i>running engine</span></div></div>
       <div class="row"><button class="plain" id="l-reset">Reset</button><button class="primary" id="l-go">Start</button><button class="plain" id="l-close" aria-label="Close the start settings">Close</button></div>
     </div>
     <div class="opts" id="opts"></div>
@@ -458,7 +458,7 @@ function drawVram() {
   const tokPerByte = v.kv_page_bytes ? v.kv_page_tokens / v.kv_page_bytes : 0;
   const kvParts = kv.parts.map((p) => ({ ...p, extra: [`${fmtTok(p.bytes * tokPerByte)} tokens`] }));
   stackBar($("kv-bar"), $("kv-legend"), kvParts, kv.bytes, (p) => KV_COLORS[p.name] || "--track", "KV");
-  $("kv-sum").textContent = `${fmtGiB(kv.bytes)} · ${fmtTok(kv.bytes * tokPerByte)} tokens · ${v.checkpoints} of ${v.slots} state checkpoints`
+  $("kv-sum").textContent = `${fmtGiB(kv.bytes)} · ${fmtTok(kv.bytes * tokPerByte)} tokens · ${v.checkpoints}${v.slots ? ` of ${v.slots}` : ""} state checkpoints`
     + (v.experts_lent ? ` · ${fmtGiB(v.experts_lent)} lent by the experts` : "")
     + (v.kv_grow_pages ? ` · may grow by ${fmtTok(v.kv_grow_pages * v.kv_page_tokens)} tokens` : "");
   const w = v.parts.find((p) => p.name === "weights");
@@ -603,8 +603,8 @@ function drawHeader() {
   const idle = state.tick?.idle, unloaded = eng === "stopped" && idle?.unloaded;
   const color = unloaded ? "--s1" : { ready: "--good", loading: "--warning", stopping: "--warning", stopped: "--muted" }[eng] || "--critical";
   $("engine").replaceChildren(el("span", { class: "dot", style: `background:var(${color})` }), el("span", {}, unloaded ? "engine unloaded" : `engine ${eng}`));
-  const note = $("engine-note"), refused = unloaded && idle.refused;
-  note.textContent = refused ? `Not loaded: ${refused}` : unloaded ? "The first request loads it."
+  const note = $("engine-note"), refused = ["stopped", "restarting", "loading"].includes(eng) && idle?.refused;
+  note.textContent = refused ? `Not loaded: ${refused}${eng !== "stopped" ? " It tries again by itself." : ""}` : unloaded ? "The first request loads it."
     : eng === "stopped" ? "Requests get 503 until Start."
     : eng === "ready" && idle?.idle_unload_s > 0 ? (idle.unload_in != null ? `Unloads in ${fmtDur(idle.unload_in)} without a request.` : `In use; unloads ${fmtDur(idle.idle_unload_s)} after the last request.`) : "";
   note.style.color = refused ? "var(--critical)" : "";
@@ -640,13 +640,13 @@ async function engineAction(a) {
 document.querySelectorAll("#ctl button").forEach((b) => b.addEventListener("click", () => engineAction(b.dataset.a)));
 
 // ---------------------------------------------------------------- start settings (launch.py)
-const L = { saved: null, running: null, form: null, weights: {}, plan: null, err: null, seq: 0, timer: null, eng: null };
-const SPEC_NAMES = { dspine: "DSpine", dflash2: "DFlash2" };
+const L = { families: {}, saved: null, running: null, form: null, weights: {}, plan: null, err: null, seq: 0, timer: null, eng: null };
+const SPEC_NAMES = { dspine: "DSpine", dflash2: "DFlash2", mtp: "MTP" };
 const OPTS = [
   { key: "weights", label: "Weights", note: "model kind", names: { gdnfp4: ["gdnfp4", "GDN NVFP4, attn FP8"], nvidia: ["nvidia", "GDN / attn FP8"], quasar: ["quasar", "all NVFP4 (QAT)"] } },
   { key: "kv_dtype", label: "KV cache", note: "quantization", names: { nvfp4: ["NVFP4"], fp8k_nvfp4v: ["FP8 K + NVFP4 V"], fp8: ["FP8"], bf16: ["BF16"] } },
-  { key: "spec", label: "Speculative decoding", note: "draft model", names: { dspine: ["DSpine", "default"], dflash2: ["DFlash2"], none: ["off"] } },
-  { key: "vision", label: "Vision tower", note: "image input", names: { host: ["host", "pinned RAM, streamed"], fp8: ["GPU FP8"], bf16: ["GPU BF16"], off: ["off", "no images"] } },
+  { key: "spec", label: "Speculative decoding", note: "draft model", names: { dspine: ["DSpine", "default"], dflash2: ["DFlash2"], mtp: ["MTP", "the checkpoint's own block"], none: ["off"] } },
+  { key: "vision", label: "Vision tower", note: "image input", names: { disk: ["disk", "read when an image comes"], host: ["host", "pinned RAM, streamed"], fp8: ["GPU FP8"], bf16: ["GPU BF16"], off: ["off", "no images"] } },
   { key: "max_seqs", label: "Requests at once", note: "MAX_SEQS" },
   { key: "max_tokens", label: "Context limit", note: "per request, MAX_TOKENS" },
   { key: "vram_budget_gib", label: "VRAM budget", note: "allocated by the engine", custom: true },
@@ -656,7 +656,7 @@ const OPTS = [
 ];
 const fmtVal = (k, v) => k === "vram_budget_gib" ? (v == null ? "auto" : `${v} GiB`) :
   k === "max_tokens" ? (v % 1024 ? v.toLocaleString() : `${v / 1024}K`) + (v === 262144 ? " (262,144)" : "") : String(v);
-const planNote = (p) => !p ? "…" : p.unplanned ? "sized at load" : p.error ? "does not fit" : `${fmtTok(p.max_tokens)} · pool ${fmtTok(p.kv_tokens)}`;
+const planNote = (p) => !p ? "…" : p.unplanned ? "sized at load" : p.error || p.fits === false ? "does not fit" : p.experts ? `${Math.ceil(p.ram.need / 2 ** 30)} GiB RAM${p.tok_s ? ` · ≈${Math.round(p.tok_s / 10) * 10} tok/s` : ""}` : `${fmtTok(p.max_tokens)} · pool ${fmtTok(p.kv_tokens)}`;
 function launchChanges() {  // (from the settings the next load uses: the file's)
   const from = L.saved;
   if (!L.form || !from) return [];
@@ -668,7 +668,7 @@ async function loadLaunch(resetForm) {
     const r = await fetch("/admin/engine");
     const d = await r.json();
     L.saved = d.settings; L.running = d.running; L.weights = d.weights || {}; L.eng = d.state; L.idle = d.idle_unload_s;
-    L.profile = d.profile; L.profiles = d.profiles || []; L.file = d.file; L.watch = d.settings_state || null; L.keys = d.config_keys || {};
+    L.profile = d.profile; L.profiles = d.profiles || []; L.families = d.families || {}; L.quality = d.quality_mode !== false; L.file = d.file; L.watch = d.settings_state || null; L.keys = d.config_keys || {};
     if (resetForm || !L.form) L.form = { ...d.settings };
   } catch (e) { L.err = String(e); }
   replan();
@@ -711,7 +711,7 @@ async function switchProfile(name) {
 }
 function profileRow() {
   const row = el("div", { class: "choices" });
-  const kind = (p) => p.source === "user" ? "yours" : p.family === "qwen4_moe" ? "Qwen4-35B-A3B" : "Qwen3.8-27B";
+  const kind = (p) => p.source === "user" ? "yours" : L.families[p.family] || p.family || "";
   for (const p of L.profiles) {
     const b = el("button", { class: "opt", "aria-pressed": String(L.profile === p.name), type: "button", title: p.error || p.description || "" },
       el("b", {}, p.name), el("span", { class: "n" + (p.error ? " bad" : "") }, p.error ? "cannot be read" : kind(p)));
@@ -741,6 +741,8 @@ function optButton(o, v, p) {
   if (L.running && L.running[o.key] === v) b.append(el("i", { class: "run", title: "the running engine" }));
   if (unavailable) { b.disabled = true; b.title = L.weights[v]; }
   else if (p?.error) b.title = p.error;
+  else if (p?.experts) b.title = `experts in VRAM ${fmtGiB(p.experts.vram)}, in host RAM ${fmtGiB(p.experts.ram)}\nfree host RAM it needs ${fmtGiB(p.ram.need)}` +
+    (p.tok_s ? `\ndecodes about ${Math.round(p.tok_s / 10) * 10} tok/s (measured on an RTX 5090 with a Core Ultra 9 285K)` : "");
   else if (p) b.title = `context per request ${p.max_tokens.toLocaleString()} tokens\nKV pool ${p.kv_tokens.toLocaleString()} tokens (all requests)\ndevice pools ${fmtGiB(p.device)} of a ${fmtGiB(p.budget)} budget`;
   b.addEventListener("click", () => setForm(o.key, v));
   return b;
@@ -772,11 +774,15 @@ function drawLaunch() {
   const variants = L.plan?.variants || {};
   box.replaceChildren();
   if (L.profiles?.length) box.append(el("div", { class: "k" }, "Profile", el("small", {}, "the model and its settings")), profileRow());
+  if (L.plan?.plan?.experts) $("launch-what").textContent = "Under each choice: the free host RAM it needs · the decode speed of one conversation (on the PC it was measured on), if only that setting changes.";
   for (const o of OPTS) {
+    if (o.key === "act_a4x2" && !L.quality) continue;
     const row = el("div", { class: "choices" });
-    const vs = (variants[o.key] || []).slice();
+    let vs = (variants[o.key] || []).slice();
     if (!vs.some((x) => x.value === L.form[o.key])) vs.push({ value: L.form[o.key], plan: L.plan?.plan });
     if (o.key === "weights") for (const w of Object.keys(L.weights)) if (!vs.some((x) => x.value === w)) vs.push({ value: w, plan: null });
+    // (another model's weights: that model's profiles)
+    if (o.key === "weights") vs = vs.filter((x) => x.value === L.form.weights || !/another model/.test(L.weights[x.value] || ""));
     for (const { value, plan } of vs) row.append(optButton(o, value, plan));
     if (o.custom) {
       const inp = el("input", { type: "number", min: "4", step: "0.25", placeholder: "GiB", "aria-label": "VRAM budget in GiB" });
@@ -797,6 +803,12 @@ function drawLaunch() {
   else if (p.unplanned) sum.append(el("div", { class: "muted" }, `${p.error}: the context is lowered to what fits when it loads (MAX_TOKENS_FIT), or the load is refused.`));
   else if (p.error) sum.append(el("div", { class: "bad" }, `These settings do not fit: ${p.error}`));
   else {
+    // (experts split between VRAM and host RAM: what is short is host RAM)
+    if (p.ram?.short === "total" || (p.ram?.short === "now" && dev.source !== "engine"))
+      sum.append(el("div", { class: "bad" }, `${p.fits ? "" : "These settings do not fit: "}it ${p.ram.why}.${p.ram.hint ? ` ${p.ram.hint}.` : ""}`));
+    if (p.experts) sum.append(el("div", {}, "Experts: ", el("b", {}, fmtGiB(p.experts.vram)), " in VRAM, ", el("b", {}, fmtGiB(p.experts.ram)), " in host RAM",
+      p.tok_s ? ` · decodes about ${Math.round(p.tok_s / 10) * 10} tok/s (one conversation, on the PC it was measured on)` : "",
+      el("span", { class: "muted" }, " · more context or requests move experts to host RAM")));
     sum.append(el("div", { class: "big" }, "Context per request ", el("b", {}, p.max_tokens.toLocaleString()), " tokens",
       p.max_tokens < L.form.max_tokens ? el("span", { class: "muted" }, ` (lowered from ${L.form.max_tokens.toLocaleString()} to what the budget holds)`) : null,
       " · KV pool ", el("b", {}, p.kv_tokens.toLocaleString()), ` tokens shared by up to ${L.form.max_seqs} request${L.form.max_seqs > 1 ? "s" : ""}`));

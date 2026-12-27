@@ -29,7 +29,7 @@ export function wantBlock(m) {
     ${field("Context per request", html`${seg(ctx, w.ctx, v => setWant("ctx", v))}
       ${ctxNote ? html`<span class="why">${ctxNote}</span>` : nothing}${envNote("engine.max_tokens")}`)}
     ${field("Requests at once", html`${seg(seqs, w.seqs, v => setWant("seqs", v))}${envNote("engine.max_seqs")}`)}
-    ${field("Images and video", html`${seg(onOff, w.images, v => setWant("images", v))}
+    ${field(a.video === false ? "Images" : "Images and video", html`${seg(onOff, w.images, v => setWant("images", v))}
       ${!w.images && m.files?.mmproj && isGguf(weights()) ? html`<span class="why">${m.files.mmproj} GB less to download</span>` : nothing}${envNote("model.vision")}`)}
     ${m.quality_mode && !a.quality ? field("Quality", html`${seg(quality, w.quality, v => setWant("quality", v))}${envNote("engine.act_a4x2")}`) : nothing}
   </div>

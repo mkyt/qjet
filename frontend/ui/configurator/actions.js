@@ -2,7 +2,7 @@
 
 import * as api from "./api.js";
 import {S, update} from "./store.js";
-import {defaultCheckpoint, changed} from "./logic.js";
+import {defaultCheckpoint, startCheckpoint, changed} from "./logic.js";
 
 export const model = (family = S.family) => (S.models?.models || []).find(m => m.family === family);
 export const weights = () => S.values["model.weights"] ?? S.settings?.values?.["model.weights"] ?? defaultCheckpoint(model()).weights;
@@ -22,6 +22,8 @@ export async function chooseFamily(family) {
   } catch (e) {
     S.settings = {error: e.message, rows: [], values: {}};
   }
+  const start = startCheckpoint(model(family));
+  if (S.st?.first_run && start !== defaultCheckpoint(model(family))) S.values = {"model.weights": start.weights};
   changed_();
 }
 

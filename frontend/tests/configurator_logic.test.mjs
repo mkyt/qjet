@@ -44,3 +44,17 @@ test("repositories and GGUF names", () => {
   assert.ok(L.isGguf("unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL"));
   assert.ok(!L.isGguf("gdnfp4"));
 });
+
+test("the API name and the checkpoint a first run starts with", () => {
+  const rows = [{key: "model.served_model_name", default: "nemochonk-nano-95b-a7b"}];
+  assert.equal(L.apiName({}, {values: {}, rows}), "nemochonk-nano-95b-a7b");
+  assert.equal(L.apiName({}, {values: {"model.served_model_name": "mine"}, rows}), "mine");
+  assert.equal(L.apiName({}, null), "qjet");
+  const c = (weights, ok, more) => ({weights, fit: ok == null ? null : {ok}, ...more});
+  const start = checkpoints => L.startCheckpoint({checkpoints}).weights;
+  assert.equal(start([c("a", null, {default: true}), c("b")]), "a");
+  assert.equal(start([c("a", false, {default: true}), c("b", true), c("d", true, {present: true})]), "d");
+  assert.equal(start([c("a", false, {default: true}), c("b", false)]), "a");
+  assert.deepEqual(L.sizeRange([{checkpoints: [c("a", null, {size_gb: 17.4})]}, {checkpoints: [c("b", null, {size_gb: 63.3})]}]), [17, 64]);
+  assert.equal(L.sizeRange(null), null);
+});

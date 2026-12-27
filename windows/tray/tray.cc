@@ -59,7 +59,7 @@ struct Shared {  // written by the worker threads, read by the window's thread (
     Phase phase = Phase::stopped;
     std::wstring failure;   // why it is Phase::failed
     std::string health;     // "status" of /health ("": no answer yet)
-    std::wstring refused;   // why the last load was refused (too little VRAM)
+    std::wstring refused;   // why the last load was refused (too little VRAM or host RAM)
     std::wstring settings;  // the settings files' state (state\qjet.state.json): not applied, waiting, pending
     bool settings_bad = false;  // not applied or waiting (else only pending)
 };
@@ -542,7 +542,7 @@ View view_of(const Shared& s) {
         case Phase::failed: return {red, s.failure};
         case Phase::running: break;
     }
-    if (!s.refused.empty()) return {orange, L"Not enough VRAM to load the model"};
+    if (!s.refused.empty()) return {orange, L"Not enough memory to load the model"};
     if (s.settings_bad) return {orange, s.settings};
     if (s.health == "ok") return {green, L"Ready"};
     if (s.health == "unloaded") return {blue, L"Waiting: the first request loads the model"};

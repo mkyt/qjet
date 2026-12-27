@@ -13,6 +13,7 @@ import multiprocessing as mp
 import os
 import threading
 
+import moe_plan
 from qwen27b.paths import (DFLASH2, DRAFTS, DSPINE, GLIMMER_DFLASH2, WEIGHT_VARIANTS, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem,
                            model_type, nemochonk_source, qwen4_spec_drafts, snapshot, unreadable_repos)
 CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16"), "spec": ("dspine", "dflash2", "mtp", "none"), "vision": ("host", "fp8", "bf16", "disk", "off"),
@@ -243,6 +244,21 @@ def gguf_check(weights):
     return gguf_problem(gg) if gg else None
 
 
+def split_plan(s, free, ram):
+    """moe_plan.plan of settings s: NemoChonk's, whether its weights are downloaded or only in the model's file."""
+    import catalog
+
+    model = catalog.models()["nemochonk"]
+    try:
+        path = gguf_path(s["weights"])
+    except (FileNotFoundError, ValueError):
+        path = None
+    try:
+        return moe_plan.plan(model, s, free, ram, path)
+    except (OSError, KeyError, ValueError) as e:
+        return {"error": f"the size of {s['weights']} is unknown ({e})", "unplanned": True}
+
+
 class Launch:
     """The settings the next engine start uses (changed with a start, restart or save from the admin API; they last
     until the server restarts, which starts from the variables again) and their plans."""
@@ -258,6 +274,8 @@ class Launch:
         self.plans_cache = {}
         self.planners = {}  # family: (process, pipe), a helper process per engine library (one per process)
         self.extra_weights = () if settings["weights"] in WEIGHT_VARIANTS else (settings["weights"],)
+        if self.model == "nemochonk" and "nemochonk" not in self.extra_weights:  # (the release beside a GGUF)
+            self.extra_weights += ("nemochonk",)
         self.settings = self.at_start = self.validate(settings, check_budget=False)
 
     # ------------------------------------------------------------ settings
@@ -375,9 +393,15 @@ class Launch:
         the device pools), fits and pools, or {"error"}."""
         free, total = device
         out, jobs = [None] * len(settings_list), {}
+        ram = None
         with self.lock:
             for i, s in enumerate(settings_list):
-                if family(s["weights"]) in ("qwen4_moe", "nemochonk"):  # (libraries without a memory planner)
+                fam = family(s["weights"])
+                if fam == "nemochonk":  # (its library has no planner: moe_plan.py)
+                    ram = ram or moe_plan.host_memory()
+                    out[i] = split_plan(s, free, ram)
+                    continue
+                if fam == "qwen4_moe":  # (a library without a memory planner)
                     out[i] = {"error": "the model is sized when the engine loads (no planner)", "unplanned": True}
                     continue
                 try:

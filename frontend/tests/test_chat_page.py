@@ -40,3 +40,17 @@ def test_thinking_options_are_the_templates_efforts():
     options = re.findall(r'<option value="([^"]*)"', select)
     assert options[0] == "off"
     assert set(options[1:]) == set(chat.REASONING_EFFORT.values())
+
+
+def test_controls_follow_the_served_model():
+    import types
+    html = server.CHAT_PAGE.read_text(encoding="utf-8")
+    assert "card.reasoning_efforts" in html and "card.input_modalities" in html
+
+    def abilities(family, vision="host"):
+        srv = object.__new__(server.Server)
+        srv.engine = types.SimpleNamespace(cfg={"model_type": family, "env": {"VISION": vision}})
+        return srv.abilities
+    assert abilities("nemochonk", "disk") == {"input_modalities": ["text", "image"], "reasoning_efforts": ["low", "high", "max"]}
+    assert abilities("qwen3_5") == {"input_modalities": ["text", "image", "video"], "reasoning_efforts": ["low", "medium", "xhigh"]}
+    assert abilities("qwen4_moe", "off")["input_modalities"] == ["text"]

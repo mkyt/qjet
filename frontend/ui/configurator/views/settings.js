@@ -133,11 +133,11 @@ function tryBlock() {
       <tr><td>${r.name}</td><td>${r.tokens ?? ""}</td><td>${r.tok_s ? r.tok_s.toFixed(0) : ""}</td>
         <td>${r.acceptance ? r.acceptance.toFixed(2) : "—"}</td>
         <td>${r.error ? r.error : r.problems?.length ? html`<span class="bad">${r.problems.join("; ")}</span>` : `ok${r.reasoning ? ", reasoning apart" : ""}`}</td></tr>`)}</table>
-    <p class="small">${t.model}: ${t.tok_s ? `${t.tok_s.toFixed(0)} tok/s` : ""}${t.acceptance ? `, ${t.acceptance.toFixed(2)} tokens a step with the draft model` : ", no draft model"}</p>
+    <p class="small">${t.model}: ${t.tok_s ? `${t.tok_s.toFixed(0)} tok/s` : ""}${t.acceptance ? `, ${t.acceptance.toFixed(2)} tokens a step with speculative decoding` : ", no speculative decoding"}</p>
     ${t.advice.map(a => banner("warn", a))}`;
   return details(S.ui.tryOpen, o => { S.ui.tryOpen = o; }, "Try it", "three short requests to the running server", html`
     <p class="small muted">What the server runs now (apply a change first). It shows whether the answer comes out apart from the
-      reasoning, the speed, and how many tokens the draft model gets a step (below 1.5 it is better off: Speculative decoding none).</p>
+      reasoning, the speed, and how many tokens speculative decoding gets a step (below 1.5 it is better off: Speculative decoding none).</p>
     <button class="btn" ?disabled=${!running || t?.loading} @click=${tryIt}>${running ? "Try it" : "The server is not running"}</button>${body}`);
 }
 

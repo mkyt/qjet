@@ -6,7 +6,7 @@ import {live} from "../vendor/lit-html/directives/live.js";
 import {S, ui, update} from "../store.js";
 import * as api from "../api.js";
 import {seg, field, pill, banner} from "../components.js";
-import {API_NAME} from "../logic.js";
+import {apiName} from "../logic.js";
 import {duration} from "../format.js";
 
 export async function enterReady() {
@@ -30,7 +30,7 @@ function checkPort() {
 }
 
 function snippets(base, key, ctx) {
-  const name = S.values["model.served_model_name"] || S.settings?.values?.["model.served_model_name"] || API_NAME[S.family] || "qjet";
+  const name = apiName(S.values, S.settings);
   return {
     "Claude Code": [`ANTHROPIC_BASE_URL=${base}`, key && `ANTHROPIC_API_KEY=${key}`, `ANTHROPIC_MODEL=${name}`,
                     `CLAUDE_CODE_MAX_CONTEXT_TOKENS=${ctx}`].filter(Boolean).join("\n"),

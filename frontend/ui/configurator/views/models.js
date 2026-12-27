@@ -3,7 +3,7 @@
 import {html, nothing} from "../vendor/lit-html/lit-html.js";
 import {S, ui} from "../store.js";
 import * as api from "../api.js";
-import {pill, loading, progress, banner} from "../components.js";
+import {pill, loading, progress, banner, fitPill, fitWhy} from "../components.js";
 import {startDownload, pollDownloads, askRemove, confirmRemove, useCheckpoint, inUse} from "../actions.js";
 import {gb} from "../format.js";
 
@@ -40,7 +40,8 @@ const use = (m, weights) => weights === inUse() ? nothing
 function checkpointRow(m, c) {
   return html`<div class="ck ${c.present ? "have" : ""}"><div><div class="nm">${c.label}</div><div class="meta">
       ${c.measured ? pill("ok", "measured") : pill("info", "not measured")}${c.size_gb ? html`<span>${c.size_gb} GB</span>` : nothing}${c.quality ? html`<span>${c.quality}</span>` : nothing}
-      ${c.decode ? html`<span>${c.decode}</span>` : nothing}<span class="mono">${c.weights}</span></div>
+      ${c.decode ? html`<span>${c.decode}</span>` : nothing}${fitPill(c.fit && c.decode ? {...c.fit, tok_s: null} : c.fit)}<span class="mono">${c.weights}</span></div>
+    ${fitWhy(c.fit)}
     ${removePanel(c.weights)}</div>
     <div class="act">${c.present ? html`${pill("ok", "in this folder")} ${use(m, c.weights)} ${removeControls(c.weights)}`
       : html`<button class="btn" @click=${() => startDownload(c.label, m.default_profile, {"model.weights": c.weights})}>Download</button>`}</div></div>`;

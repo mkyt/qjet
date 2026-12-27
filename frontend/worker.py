@@ -36,6 +36,7 @@ import collections
 import ctypes
 import os
 import random
+import re
 import sys
 import time
 import traceback
@@ -1093,6 +1094,22 @@ def lcp_bytes(a, b):
     return lo
 
 
+def refusal(error):
+    """What to tell about a load that found too little memory (a new try helps only once some is free), or None for
+    any other failure. Host RAM: what is short and what to do."""
+    if "not enough VRAM" in error:
+        return error
+    m = re.search(r"([^:]*) needs (\d+) MiB of pinned host memory; (\d+) MiB are available and QJET_RAM_RESERVE_GIB keeps (\d+)", error)
+    if not m:
+        return None
+    from moe_plan import WSL_HINT, is_wsl
+
+    need, available, reserve = (int(m[k]) / 1024 for k in (2, 3, 4))
+    todo = ["close other programs", "choose a smaller quantization (GGUF)", "lower the context"]
+    return (f"not enough host RAM: {m[1].strip()} takes {need:.1f} GiB and {reserve:g} GiB stay free, {available:.1f} GiB are "
+            f"available. To fix it, {', '.join(todo[:-1])} or {todo[-1]}." + (f" {WSL_HINT}." if is_wsl() else ""))
+
+
 def run(conn, cfg):
     """Process entry point (multiprocessing, spawn)."""
     sys.path.insert(0, cfg["engine_python"])
@@ -1101,11 +1118,11 @@ def run(conn, cfg):
     except SystemExit:
         raise
     except BaseException as e:  # noqa: BLE001 - report and exit; the server starts a new engine
-        refused = "not enough VRAM" in str(e)
-        if not refused:
+        why = refusal(str(e))
+        if not why:
             traceback.print_exc()
         try:
-            conn.send(("refused", str(e)) if refused else ("fatal", traceback.format_exc(limit=3)))
+            conn.send(("refused", why) if why else ("fatal", traceback.format_exc(limit=3)))
         except OSError:
             pass
         os._exit(1)

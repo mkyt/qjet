@@ -5,10 +5,10 @@ import {html, nothing} from "../vendor/lit-html/lit-html.js";
 import {live} from "../vendor/lit-html/directives/live.js";
 import {S, ui, update} from "../store.js";
 import * as api from "../api.js";
-import {pill, banner, loading, option, details, hardware, needs, estimate, progress, settingGroups} from "../components.js";
+import {pill, banner, loading, option, details, hardware, needs, estimate, fitPill, fitWhy, progress, settingGroups} from "../components.js";
 import {gb} from "../format.js";
-import {defaultCheckpoint, requiresMet} from "../logic.js";
-import {model, pending, chooseFamily, loadModels, setValue, startDownload, job} from "../actions.js";
+import {defaultCheckpoint, startCheckpoint, sizeRange, requiresMet} from "../logic.js";
+import {model, pending, chooseFamily, loadModels, setValue, weights, startDownload, job} from "../actions.js";
 import {wantBlock} from "./want.js";
 import {others, current} from "./others.js";
 import {ready, enterReady} from "./ready.js";
@@ -17,6 +17,7 @@ const STEPS = ["Where to keep models", "Model", "Download", "Ready"];
 
 export async function startSetup() {
   ui({step: 1, host: "127.0.0.1", port: 8000, key: null});
+  api.models("").then(models => { S.models = S.models || models; update(); }).catch(() => {});  // (the sizes)
   const r = await api.folders();
   S.folders = r.folders.sort((a, b) => b.models.length - a.models.length);
   update({folder: S.folders[0]?.path});
@@ -42,11 +43,13 @@ async function addFolder() {
   update({folders: [f, ...S.folders.filter(x => x.path !== f.path)], folder: f.path});
 }
 
+const sizes = () => sizeRange(S.models?.models)?.join("–");
+
 function stepFolder() {
   if (!S.folders) return html`${hardware(S.st?.hardware, S.rate)}<p>${loading("Looking for folders with models")}</p>`;
   return html`${hardware(S.st?.hardware, S.rate)}
     <h3>Where do you want to keep the models?</h3>
-    <p class="muted small">Models are large (17–38 GB each). Folders that already have some come first.</p>
+    <p class="muted small">Models are large (${sizes() || "tens of"} GB each). Folders that already have some come first.</p>
     ${S.folders.map(folderOption)}
     <div class="row"><input type="text" class="grow" placeholder="Another folder (it is made if missing)"
       .value=${live(S.ui.otherFolder || "")} @input=${e => { S.ui.otherFolder = e.target.value; }}>
@@ -56,12 +59,21 @@ function stepFolder() {
 // ------------------------------------------------------------ 2. the model
 
 function card(m) {
-  const c = defaultCheckpoint(m);
+  const c = startCheckpoint(m);
   return html`<div class="card ${m.family === S.family ? "sel" : ""} ${c.present ? "have" : ""}" @click=${() => chooseFamily(m.family)}>
     ${m.recommended ? html`<span class="tag">${pill("pri", "Recommended")}</span>` : nothing}
     <b class="t">${m.name}</b><span class="muted">${c.label}</span>
     <ul>${(m.summary || []).map(s => html`<li>${s}</li>`)}</ul>
-    <div class="size">${c.present ? html`${pill("ok", "weights in this folder")}` : c.size_gb ? `weights ${c.size_gb} GB` : ""}</div></div>`;
+    <div class="size">${c.present ? html`${pill("ok", "weights in this folder")}` : c.size_gb ? `weights ${c.size_gb} GB` : ""}</div>
+    ${c.fit ? html`<div class="meta fit">${fitPill(c.fit)}</div>` : nothing}</div>`;
+}
+
+// Why another checkpoint than the model's default was chosen here, or that none runs.
+function smaller(m) {
+  const c = defaultCheckpoint(m), now = m.checkpoints.find(k => k.weights === weights());
+  if (now?.fit?.ok === false) return banner("bad", html`<b>${now.label} does not fit this PC.</b>${fitWhy(now.fit, true)}`);
+  if (now === c || c.fit?.ok !== false) return nothing;
+  return banner("", html`<b>${c.label}</b> is the default, but not for this PC; ${now?.label || "the chosen checkpoint"} is smaller.${fitWhy(c.fit, true)}`);
 }
 
 function modelSettings() {
@@ -78,7 +90,7 @@ function stepModel() {
     <p class="muted small">You can add others later from <b>Models</b>, without stopping this one.</p>
     <div class="cards">${S.models.models.map(card)}</div>
     ${m ? html`
-      <div class="row chosen"><b>${m.name}</b> ${needs(S.files, S.rate)}</div>${current(m)}
+      <div class="row chosen"><b>${m.name}</b> ${needs(S.files, S.rate)}</div>${current(m)}${smaller(m)}
       ${details(S.ui.customOpen, open => { S.ui.customOpen = open; }, "Customize", "context, requests, images, and this model's settings", html`
         ${wantBlock(m)}${estimate(S.plan)}
         ${details(S.ui.modelSettingsOpen, open => { S.ui.modelSettingsOpen = open; }, `${m.name} settings`, null, modelSettings())}

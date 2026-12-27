@@ -284,7 +284,9 @@ Measured on 2026-12-27 ([benchmarks](docs/benchmarks.md#nemochonk-nano-95b-a7b))
 - **It always reasons.** `reasoning_effort` is low, high or max; with thinking off it reasons briefly and the server
   leaves the reasoning out.
 - **Host RAM decides the speed.** With about 28 GB free the engine reads prompts 4,096 tokens at a time, with a few GB more
-  up to 16,384 (5,100 and 8,300 tok/s on a 14.9K-token prompt), and with too little it stops with a message; under WSL2 raise `memory` in `.wslconfig`. The GGUF `IQ3_XXS` (37 GB) needs far less.
+  up to 16,384 (5,100 and 8,300 tok/s on a 14.9K-token prompt), and with too little it stops with a message; under WSL2 raise `memory` in `.wslconfig`. The GGUF `IQ3_XXS` (37 GB, profile `nemochonk-nano-gguf`)
+  needs about 13 GB and decodes about half as fast. The configurator and the stats page show
+  [what fits](docs/configuration.md#what-fits) before a load.
 
 ## Requirements
 

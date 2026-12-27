@@ -120,9 +120,10 @@ def commit_of(repo, rev):
 
 
 def files_of(repo, rev):
-    """The files of a revision: [(path, size, sha256 or None)]."""
+    """The files of a revision (but git's own): [(path, size, sha256 or None)]."""
     tree = json.loads(get(f"{HF}/api/models/{repo}/tree/{rev}?recursive=true"))
-    return [(t["path"], t["size"], t.get("lfs", {}).get("oid")) for t in tree if t["type"] == "file"]
+    return [(t["path"], t["size"], t.get("lfs", {}).get("oid")) for t in tree
+            if t["type"] == "file" and t["path"] != ".gitattributes"]
 
 
 def check_remote(repo, rev, files):
@@ -484,7 +485,11 @@ def gguf_compat(repo, commit, snap, names, sizes, quant, all_quants):
     try:
         chosen = ggufmeta.pick(names, quant)
     except ValueError as e:
-        return {**out, "why": str(e)}
+        if not files or quant:
+            return {**out, "why": str(e)}
+        # (nothing named and no quantization the server would take by itself: the smallest is checked for the repository)
+        chosen = min(quants, key=lambda q: q["bytes"])["file"]
+        out["choose"] = True
     kv_chosen = None
     for q in quants:
         if q["file"] != chosen and not all_quants:
@@ -525,6 +530,9 @@ def safetensors_compat(repo, commit, snap, names, sizes, listing):
         return {"format": "mxfp4", "family": "nemochonk", "ok": True, "why": None, "bytes": sum(sizes.get(p, 0) for p in names),
                 "download": missing_bytes(snap, names, sizes)}
     if "config.json" not in names:
+        if "params.json" in names:
+            return {"format": None, "why": "a checkpoint in Mistral's format other than the release: the server reads "
+                                           f"{paths.NEMOCHONK[0]} (nemochonk) and GGUF files"}
         return {"format": None, "why": "no config.json and no GGUF model file: not a checkpoint the server reads"}
     cfg = json.loads(small_file(repo, commit, "config.json", snap))
     mt = cfg.get("model_type")

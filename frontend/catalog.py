@@ -7,12 +7,13 @@ A model's file:
   family, name, summary (lines for its card), base_repos (Hugging Face repositories its derivatives name as their base
   model), default_profile (the shipped profile a choice of the model starts from), recommended, max_tokens,
   vram_max_tokens (the longest context without host RAM, when lower), max_seqs = [low, high], kv_dtypes, specs,
-  drafters (model.drafter values), host_ram (whether host RAM can take KV or weights), quality_mode (engine.act_a4x2),
+  drafters (model.drafter values), video (false: images only), [split] (experts split between VRAM and host RAM: moe_plan.py), host_ram (whether host RAM can take KV or weights), quality_mode (engine.act_a4x2),
   [kv_bytes_per_token] (by engine.kv_dtype: plan.py sizes the KV in host RAM from it), vocabulary and added_tokens
   (digests of the tokenizer: qwen27b/ggufmeta.py's vocabulary_digest), [templates] ({digest: name} of the chat
   templates known), [files] (GB another choice downloads: dspine, dflash2, mtp, mmproj) and [[checkpoints]]: weights
   (the WEIGHTS value), label, repo, format (nvfp4, gguf), size_gb, vram_gib (GiB of VRAM the weights take: plan.py
-  sizes the context the VRAM holds from it, against the default checkpoint's), quality, decode, measured (QJet measured
+  sizes the context the VRAM holds from it, against the default checkpoint's), dense_gib, experts_gib, cpu_experts
+  (MXFP4 experts, which the CPU computes) and speeds ([[GiB of experts in host RAM, tok/s]]) with [split], quality, decode, measured (QJet measured
   it; the configurator's Models page lists the measured ones and those in the folder), default, profile.
 """
 
@@ -126,12 +127,21 @@ def schema_json(family=None):
     for s in config.SCHEMA:
         if family and not applies(s.key, family):
             continue
+        images_only = family and models().get(family, {}).get("video") is False
+        if images_only and s.key.startswith("engine.video_"):
+            continue
         choices = list(s.choices) if s.choices else None
         if family and s.key == "model.spec":  # (DSpine: Qwen3.8-27B's only)
             choices = [c for c in choices if c in models().get(family, {}).get("specs", choices)]
+        if family and s.key == "engine.kv_dtype":
+            choices = [c for c in choices if c in models().get(family, {}).get("kv_dtypes", choices)]
+        if family and s.key == "model.vision":
+            from launch import choices_of
+            choices = list(choices_of(family)["vision"])
         if family and s.key == "model.drafter" and models().get(family, {}).get("drafters"):
             choices = list(models()[family]["drafters"])  # (Qwen4-35B-A3B: DFlash 2 or MTP; another depth shows as itself)
         rows.append({"key": s.key, "env": s.env, "kind": s.kind, "choices": choices,
                      "lo": s.lo, "hi": s.hi, "apply": s.apply, "family": s.family, "global": config.is_global(s),
-                     "default": s.default_for(family) if family else s.default, "doc": s.doc, **setting_ui(s.key)})
+                     "default": s.default_for(family) if family else s.default, "doc": s.doc, **setting_ui(s.key),
+                     **({"label": "Images"} if images_only and s.key == "model.vision" else {})})
     return rows

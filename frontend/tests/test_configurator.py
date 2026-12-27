@@ -180,3 +180,27 @@ def test_try_server_reads_the_timings(monkeypatch):
 
 def test_try_server_without_a_server():
     assert "no QJet server" in configurator.try_server(1, timeout=1)["error"]
+
+
+def test_a_loaded_server_does_not_count_against_the_estimate(monkeypatch, tmp_path):
+    asked = {}
+    monkeypatch.setattr(configurator, "plan", lambda *a: asked.update(device=a[4]) or {})
+    monkeypatch.setattr(configurator, "hardware", lambda: {"vram_total": 32 << 30, "ram_total": 64 << 30})
+    app = configurator.App(tmp_path / "qjet.toml")
+    for loaded in (True, False):
+        monkeypatch.setattr(configurator, "engine_loaded", lambda port, loaded=loaded: loaded)
+        app.post("/api/plan", {"profile": "nemochonk-nano", "values": {}})
+        assert (asked["device"] is not None and asked["device"][0] > 30 << 30) == loaded
+
+
+def test_a_checkpoint_says_whether_this_pc_runs_it(monkeypatch, tmp_path):
+    def fits(ram):
+        monkeypatch.setattr(configurator, "hardware", lambda: {"vram_total": int(31.84 * 2**30), "ram_total": int(ram * 2**30)})
+        out = configurator.App(tmp_path / "qjet.toml").get("/api/models", {})["models"]
+        by = {m["family"]: {c["weights"]: c["fit"] for c in m["checkpoints"]} for m in out}
+        assert by["qwen3_5"]["gdnfp4"] is None  # (sized by the engine's planner)
+        return by["nemochonk"]
+    assert all(f["ok"] for f in fits(39.2).values())
+    small = fits(15.5)
+    assert not small["nemochonk"]["ok"] and "16 GiB in all" in small["nemochonk"]["why"]
+    assert small["ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS"]["ok"]

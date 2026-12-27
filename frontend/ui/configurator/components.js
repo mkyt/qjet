@@ -2,7 +2,7 @@
 
 import {html, nothing} from "./vendor/lit-html/lit-html.js";
 import {live} from "./vendor/lit-html/directives/live.js";
-import {gb, gib, grouped, duration, rate as mbps, oneLine} from "./format.js";
+import {gb, gib, gibUp, grouped, duration, rate as mbps, oneLine} from "./format.js";
 import {parse} from "./logic.js";
 import {S} from "./store.js";
 
@@ -77,6 +77,31 @@ export function needs(files, lineRate) {
     <span class="small">about ${duration(files.bytes / (lineRate || 15e6))}${files.free != null ? `, ${gb(files.free)} free` : ""}${short ? " — not enough space" : ""}</span>`;
 }
 
+// Whether a checkpoint with split experts runs here (/api/models' fit): nothing for the other models.
+export function fitPill(fit) {
+  if (!fit) return nothing;
+  if (!fit.ok) return pill("bad", "too large for this PC");
+  return html`${pill("ok", "runs on this PC")}<span>${gibUp(fit.need)} of free RAM</span>${fit.tok_s ? html`<span>about ${Math.round(fit.tok_s / 10) * 10} tok/s</span>` : nothing}`;
+}
+
+export const fitWhy = (fit, hint = false) => (!fit || fit.ok ? nothing : html`<div class="small">It ${fit.why}.${hint && fit.hint ? html` ${fit.hint}.` : nothing}</div>`);
+
+// The estimate of a model whose experts are split between VRAM and host RAM (moe_plan.py).
+function splitEstimate(p) {
+  const running = S.st?.server?.state === "qjet";  // (its engine holds the RAM that is not free now)
+  const r = p.ram, warn = r.short === "total" || (r.short === "now" && !running);
+  return html`<div class="est"><b>Estimate</b> <span class="muted">(nothing is loaded)</span>
+    <div class="kv">
+      <div>Context<b>${grouped(p.max_tokens)}</b></div>
+      <div>Experts in VRAM<b>${gib(p.experts.vram)} of ${gib(p.experts.all)}</b></div>
+      <div>Experts in host RAM<b>${gib(p.experts.ram)}</b></div>
+      <div>Free RAM it needs<b>${gibUp(r.need)}${r.total ? ` of ${gib(r.total)}` : ""}</b></div>
+      ${p.tok_s ? html`<div title="One conversation, on an RTX 5090 at 400 W with a Core Ultra 9 285K">Decode<b>≈ ${Math.round(p.tok_s / 10) * 10} tok/s</b></div>` : nothing}
+      <div>Fits<b>${p.fits ? "yes" : "no"}</b></div>
+    </div>
+    ${warn ? banner(p.fits ? "warn" : "bad", html`It ${r.why}. ${p.fits ? "Close other programs before it loads" : "Choose a smaller checkpoint, or a shorter context"}.${r.hint ? html` ${r.hint}.` : nothing}`) : nothing}</div>`;
+}
+
 // The estimate of plan.py (nothing loaded): /api/plan, or {loading}.
 export function estimate(answer) {
   if (!answer) return nothing;
@@ -86,6 +111,7 @@ export function estimate(answer) {
   if (error) {
     return html`<div class="est"><b>Estimate</b> <span class="muted">${p.unplanned ? "this model is sized when it loads" : oneLine(error)}</span></div>`;
   }
+  if (p.experts) return splitEstimate(p);
   const dev = answer.device || {};
   return html`<div class="est"><b>Estimate</b> <span class="muted">(nothing is loaded)</span>
     <div class="kv">
