@@ -188,6 +188,34 @@ __device__ __forceinline__ void mx_gemm_body(const GemmArgs& p, int bx, int by, 
   if (p.counters) mx_finish(p, bx, by, first, count);
 }
 
+// Shared memory by its address, held in a register (shared_at). Where registers are few the compiler computes an array's
+// address anew at each access, from special registers that take tens of cycles to read.
+__device__ __forceinline__ uint32_t held(uint32_t x) {
+  uint32_t y;
+  asm volatile("mov.b32 %0, %1;" : "=r"(y) : "r"(x));
+  return y;
+}
+__device__ __forceinline__ uint32_t shared_at(const void* p) { return held(uint32_t(__cvta_generic_to_shared(p))); }
+template <class T>
+__device__ __forceinline__ T shared_get(uint32_t at) {
+  uint32_t v;
+  if constexpr (sizeof(T) == 1) asm volatile("ld.shared.u8 %0, [%1];" : "=r"(v) : "r"(at));
+  else if constexpr (sizeof(T) == 2) asm volatile("ld.shared.u16 %0, [%1];" : "=r"(v) : "r"(at));
+  else asm volatile("ld.shared.u32 %0, [%1];" : "=r"(v) : "r"(at));
+  return T(v);
+}
+template <>
+__device__ __forceinline__ uint4 shared_get<uint4>(uint32_t at) {
+  uint4 v;
+  asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "r"(at));
+  return v;
+}
+template <class T>
+__device__ __forceinline__ void shared_set(uint32_t at, uint32_t v) {
+  if constexpr (sizeof(T) == 1) asm volatile("st.shared.b8 [%0], %1;" ::"r"(at), "r"(v) : "memory");
+  else if constexpr (sizeof(T) == 2) asm volatile("st.shared.b16 [%0], %1;" ::"r"(at), "r"(v) : "memory");
+  else asm volatile("st.shared.b32 [%0], %1;" ::"r"(at), "r"(v) : "memory");
+}
 // The CTA of a product (the bits of mx_gemm_body) next to a step's other work. The weights of its 128 rows go to a ring
 // of kSlots slots in shared memory by asynchronous copies, the first ones before ready() waits for the activations. A
 // slot fills again when it has been used: with what follows in the item's segments (it has p.segs), then with the item
@@ -209,10 +237,8 @@ __device__ __forceinline__ void mx_gemm_staged(const GemmArgs& p, int nx, int ny
   constexpr int kStep = int(mx_step_bytes(F)), kSteps = kSlotBytes / kStep, S = mx_seg(F) / 32, Q = S / kSteps, X = F == Mx::B16 ? 4 : 2, V = F == Mx::B16 ? 2 : 1;
   static_assert(Q >= kSlots);
   __shared__ int s_next[2];
-  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, r0 = lane / 4, t4 = lane % 4, steps = p.K / 32;
-  const uint8_t* mem = ring + warp * (kSlots * kSlotBytes) + lane * 16;
-  const uint32_t* scale = reinterpret_cast<const uint32_t*>(ring + kWarps * kSlots * kSlotBytes) + warp * kSlots * 32 + lane;
-  const uint32_t mem_at = uint32_t(__cvta_generic_to_shared(mem)), scale_at = uint32_t(__cvta_generic_to_shared(scale));
+  const int tid = int(held(threadIdx.x)), warp = tid / 32, lane = tid % 32, r0 = lane / 4, t4 = lane % 4, steps = p.K / 32;
+  const uint32_t mem_at = shared_at(ring + warp * (kSlots * kSlotBytes) + lane * 16), scale_at = held(mem_at + kWarps * kSlots * kSlotBytes - warp * (kSlots * kSlotBytes) - lane * 16 + (warp * kSlots * 32 + lane) * 4);
   // The weights of the steps from st on into slot k
   auto fetch = [&](int bx, int st, int k) {
     const int tile = bx * kWarps + warp;
@@ -275,18 +301,18 @@ __device__ __forceinline__ void mx_gemm_staged(const GemmArgs& p, int nx, int ny
       else acts(soon, to.by, st2);
       cp_wait<kSlots - 1>();
       if (mine && at < steps) {
-        const uint32_t sw = F == Mx::W8 ? scale[slot * 32] : 0u;
+        const uint32_t sw = F == Mx::W8 ? shared_get<uint32_t>(scale_at + slot * 128) : 0u;
 #pragma unroll
         for (int j = 0; j < kSteps; j++) {
-          const uint4* m = reinterpret_cast<const uint4*>(mem + slot * kSlotBytes + j * kStep);
-          const uint4 v = m[0];
+          const uint32_t m = mem_at + slot * kSlotBytes + j * kStep;
+          const uint4 v = shared_get<uint4>(m);
           const uint32_t a[4] = {v.x, v.y, v.z, v.w};
           if constexpr (F == Mx::W8) {
             const int sh = 8 * (at % 4 + j);
 #pragma unroll
             for (int g = 0; g < G; g++) mma_mx8(acc[g], a, now.b[j][g], (sw >> sh) & 255u, (now.e[g] >> sh) & 255u);
           } else {
-            const uint4 u = m[32];
+            const uint4 u = shared_get<uint4>(m + 512);
             const uint32_t a1[4] = {u.x, u.y, u.z, u.w};
 #pragma unroll
             for (int g = 0; g < G; g++) mma_bf16_16816(acc[g], a, now.b[j][g]), mma_bf16_16816(acc[g], a1, now.b[j][g] + 2);
@@ -360,7 +386,7 @@ __device__ __forceinline__ void mx_finish(const GemmArgs& p, int bx, int by, int
   sync_first(warps * 32);
   if (seen != p.splits - 1) return;
   __threadfence();
-  const int nb = min(4, (p.N + 31) / 32 - bx * 4), warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const int nb = min(4, (p.N + 31) / 32 - bx * 4), tid = int(held(threadIdx.x)), warp = tid / 32, lane = tid % 32;
   const int64_t stride = int64_t(p.rows) * p.N;
   for (int i = warp; i < count * nb; i += warps) {
     const int64_t t = first + i / nb, b = bx * 4 + i % nb;

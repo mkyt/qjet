@@ -278,7 +278,8 @@ int nct_mx_columns(int N, int K, const uint8_t* src, uint8_t* dst) {
 int nct_expert(const uint8_t* up, const uint8_t* down, int T, int8_t* q, uint8_t* e, int8_t* mid_q, uint8_t* mid_e, float* y, float* y2,
                const int8_t* rows_q, const uint8_t* rows_e) {
   return kernel([&] {
-    std::vector<uint8_t> h(4096, 0);
+    std::vector<uint8_t> h(4096 + 512 * 16, 0);  // (then the experts' addresses: this one's everywhere)
+    for (int i = 0; i < 1024; i++) memcpy(h.data() + 4096 + i * 8, i < 512 ? &up : &down, 8);
     auto* work = reinterpret_cast<nc::ExpertWork*>(h.data());
     const int32_t n = (T + 7) / 8;
     for (int i = 0; i < n; i++) work[i].up = up, work[i].down = down, std::fill(work[i].a, work[i].a + 8, int16_t(-1));
@@ -296,6 +297,7 @@ int nct_expert(const uint8_t* up, const uint8_t* down, int T, int8_t* q, uint8_t
     nc::Experts a, b;
     a.work = b.work = reinterpret_cast<nc::ExpertWork*>(m), a.nwork = b.nwork = reinterpret_cast<int32_t*>(m + 1024), a.T = b.T = T;
     a.in.i = q, a.in.ie = e, a.out.a.i = mid_q, a.out.a.ie = mid_e;
+    b.ids = reinterpret_cast<int32_t*>(m + 1056), b.tab = reinterpret_cast<const uint8_t* const*>(m + 4096);  // (experts 0)
     b.down = true, b.in = a.out.a, b.out.x = y;
     nc::Flow f;
     f.add(b, {f.add(a, {})});

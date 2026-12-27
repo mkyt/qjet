@@ -49,6 +49,10 @@ struct Experts {
   const int32_t* nwork = nullptr;
   bool down = false;
   int T = 0;
+  const int32_t* ids = nullptr;          // down, few rows: Route's ids, tab and skip
+  const uint8_t* const* tab = nullptr;
+  const uint8_t* skip = nullptr;
+  size_t skip_bytes = 0;
   MxAct in;   // [T][kLatent], down: [T x kExpertsUsed][kExpertInter]
   Out out;    // [T x kExpertsUsed][kExpertInter], down: fp32 [T x kExpertsUsed][kLatent]
 };
@@ -109,7 +113,7 @@ class Flow {
  public:
   struct Args;
   static constexpr int kTasks = 104, kDeps = 3;
-  static constexpr int kCtl = 32 + 8 * kTasks;  // int32 of a launch's control block, 0 when it starts
+  static constexpr int kCtl = 32 + 3 * kTasks;  // int32 of a launch's control block, 0 when it starts
   using Deps = std::initializer_list<int>;       // (-1: none)
   Flow();
   ~Flow();

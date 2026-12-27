@@ -149,11 +149,20 @@ struct ExpertsOp {
   static int blocks(const Experts& x) {
     return x.T * M::kExpertsUsed * (x.down ? kDown : kUp);
   }
-  // Returns false when neither this item nor any after it has work.
-  template <class W>
+  // Returns false when neither this item nor any after it has work. G: the launch's (group_of). With few rows an item of a
+  // second matrix is one assignment's: entries rarely have two, and the code for eight at once takes so many registers
+  // that the compiler spills those of the other bodies too (the whole step took 4% longer).
+  template <int G, class W>
   __device__ __forceinline__ bool run(int b, const W& ready) const {
     ready();
     const int per = e.down ? kDown : kUp, u = b / per, x = b % per;
+    if constexpr (G == 1)
+      if (e.down) {
+        const uint8_t* w = e.tab[M::kExperts + __ldcg(e.ids + u)];
+        const int16_t of[8] = {int16_t(u), -1, -1, -1, -1, -1, -1, -1};
+        if (!(size_t(w - e.skip) < e.skip_bytes)) columns<1>(w, of, x, 1);
+        return true;
+      }
     if (u >= __ldcg(e.nwork)) return false;
     const uint4* rec = reinterpret_cast<const uint4*>(e.work + u);
     const uint4 p = __ldcg(rec);
@@ -162,8 +171,15 @@ struct ExpertsOp {
       int16_t a[8];
     } of;
     of.v = __ldcg(rec + 1);
-    if (e.down) columns(reinterpret_cast<const uint8_t*>(uint64_t(p.w) << 32 | p.z), of.a, x);
-    else sums(reinterpret_cast<const uint8_t*>(uint64_t(p.y) << 32 | p.x), of.a, x);
+    if constexpr (G > 1)
+      if (e.down) {
+        int m = 0;  // (the first ones)
+#pragma unroll
+        for (int k = 0; k < 8; k++) m += of.a[k] >= 0;
+        columns<8>(reinterpret_cast<const uint8_t*>(uint64_t(p.w) << 32 | p.z), of.a, x, m);
+        return true;
+      }
+    sums(reinterpret_cast<const uint8_t*>(uint64_t(p.y) << 32 | p.x), of.a, x);
     return true;
   }
   // Four steps' MMAs, added up in acc: q [4] the weights' words, sw their rows' scales, b the activations, sa their scales.
@@ -247,28 +263,45 @@ struct ExpertsOp {
     asm("dp4a.s32.s32 %0, %1, %2, %0;" : "+r"(c) : "r"(a), "r"(b));
     return c;
   }
-  static constexpr int kPart = 8, kBatch = 16, kPad = 0x8000;
+  static constexpr int kPart = 8, kBatch = 16, kBatches = 4, kPad = 0x8000;
   struct Columns {
     uint8_t q[8][kPart * 32];  // by assignment: the listed columns' activations
     uint16_t at[kPart * 32];   // their places: step 32 + byte. A step's are a multiple of 4: kPad and more, activations 0
     uint8_t scale[8][kPart];
-    uint8_t ring[2][kBatch][32];
+    uint8_t ring[kBatches][kBatch][32];
   };
-  __device__ __forceinline__ void columns(const uint8_t* w, const int16_t* of, int x) const {
+  // A: the most assignments, m: the entry's.
+  template <int A>
+  __device__ __forceinline__ void columns(const uint8_t* w, const int16_t* of, int x, int m) const {
     constexpr int K = M::kExpertInter, kSeg = mx_seg(Mx::W4) / 32;
     static_assert(K == 8 * mx_seg(Mx::W4) && kSeg % kPart == 0);
-    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, half = x % 2;
+    const int warp = int(held(threadIdx.x / 32)), lane = int(held(threadIdx.x % 32)), half = x % 2;
     w += x / 2 * int64_t(K / 32 * kColRecord);
-    auto& s = block_memory<Columns[8]>()[warp];
-    const uint32_t ring = uint32_t(__cvta_generic_to_shared(s.ring));
-    int m = 0;
+    const uint32_t s = shared_at(&block_memory<Columns[8]>()[warp]), ring = s + offsetof(Columns, ring), listed = s + offsetof(Columns, at),
+                   scales = s + offsetof(Columns, scale);
+    float acc[A][2];
 #pragma unroll
-    for (int k = 0; k < 8; k++) m += of[k] >= 0;  // (the first ones)
-    float acc[8][2];
+    for (int k = 0; k < A; k++) acc[k][0] = acc[k][1] = 0.f;
+    // Steps' activations, 8 of the columns a lane in the order of their bytes, and their scales. The next steps' are read
+    // while these are at work (kAhead: not with many assignments, for the registers).
+    constexpr bool kAhead = A == 1;
+    struct Acts {
+      uint32_t a[A][2];
+      uint2 scale;
+    } now, soon;
+    auto acts = [&](Acts& t, int st0) {
 #pragma unroll
-    for (int k = 0; k < 8; k++) acc[k][0] = acc[k][1] = 0.f;
+      for (int k = 0; k < A; k++) {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(e.in.i + int64_t(max(int(of[k]), 0)) * K + (st0 + lane / 4) * 32) + lane % 4;
+        t.a[k][0] = k < m ? p[0] : 0u, t.a[k][1] = k < m ? p[4] : 0u;
+      }
+      if (lane < m) t.scale = *reinterpret_cast<const uint2*>(e.in.ie + int64_t(of[lane]) * (K / 32) + st0);
+    };
+    if (kAhead) acts(now, warp * kSeg);
 #pragma unroll 1
     for (int st0 = warp * kSeg; st0 < (warp + 1) * kSeg; st0 += kPart) {
+      if (!kAhead) acts(now, st0);
+      else if (st0 + kPart < (warp + 1) * kSeg) acts(soon, st0 + kPart);
       const uint8_t* rec = w + st0 * kColRecord;
       uint32_t rows[kPart / 2];  // the scales of the lane's two rows
 #pragma unroll
@@ -276,14 +309,10 @@ struct ExpertsOp {
         const uint8_t* p = rec + j * kColRecord + half * 64 + lane / 8 * 16 + lane % 8;
         rows[j / 2] = __ldg(p) | uint32_t(__ldg(p + 8)) << 8 | uint32_t(__ldg(p + kColRecord)) << 16 | uint32_t(__ldg(p + kColRecord + 8)) << 24;
       }
-      uint32_t a[8][2], any[2] = {0u, 0u};  // 8 of the columns, in the order of their bytes
+      uint32_t any[2] = {0u, 0u};
 #pragma unroll
-      for (int k = 0; k < 8; k++) {
-        const uint32_t* p = reinterpret_cast<const uint32_t*>(e.in.i + int64_t(max(int(of[k]), 0)) * K + (st0 + lane / 4) * 32) + lane % 4;
-        a[k][0] = k < m ? p[0] : 0u, a[k][1] = k < m ? p[4] : 0u;
-        any[0] |= a[k][0], any[1] |= a[k][1];
-      }
-      if (lane < m) *reinterpret_cast<uint2*>(s.scale[lane]) = *reinterpret_cast<const uint2*>(e.in.ie + int64_t(of[lane]) * (K / 32) + st0);
+      for (int k = 0; k < A; k++) any[0] |= now.a[k][0], any[1] |= now.a[k][1];
+      if (lane < m) shared_set<uint32_t>(scales + lane * kPart, now.scale.x), shared_set<uint32_t>(scales + lane * kPart + 4, now.scale.y);
       uint32_t mask = 0;
 #pragma unroll
       for (int j = 0; j < 8; j++) mask |= uint32_t((any[j / 4] >> (8 * (j % 4)) & 255u) != 0) << j;
@@ -304,69 +333,86 @@ struct ExpertsOp {
       const int begin = n - whole4;
       at += begin;
       n = __shfl_sync(0xffffffffu, n, 31);
-#pragma unroll 1
-      for (int j = 0; j < 8; j++) {
-        if (!(mask >> j & 1)) continue;
+      for (; mask; mask &= mask - 1u) {
+        const int j = __ffs(mask) - 1;
 #pragma unroll
-        for (int k = 0; k < 8; k++) s.q[k][at] = uint8_t(a[k][j / 4] >> (8 * (j % 4)));
-        s.at[at++] = uint16_t(lane * 8 + j);
+        for (int k = 0; k < A; k++) shared_set<uint8_t>(s + k * kPart * 32 + at, now.a[k][j / 4] >> (8 * (j % 4)));
+        shared_set<uint16_t>(listed + 2 * at++, uint32_t(lane * 8 + j));
       }
       if (lane % 4 < whole4 - count) {
         const int pad = begin + count + lane % 4;
 #pragma unroll
-        for (int k = 0; k < 8; k++) s.q[k][pad] = 0;
-        s.at[pad] = uint16_t(kPad | lane / 4 * 32);
+        for (int k = 0; k < A; k++) shared_set<uint8_t>(s + k * kPart * 32 + pad, 0u);
+        shared_set<uint16_t>(listed + 2 * pad, uint32_t(kPad | lane / 4 * 32));
       }
       __syncwarp();
       auto fetch = [&](int b) {
-        const int i = b * kBatch + lane / 2, c = i < n ? int(s.at[i]) : kPad;
+        const int i = b * kBatch + lane / 2, c = i < n ? int(shared_get<uint16_t>(listed + 2 * i)) : kPad;
         if (c < kPad)
-          cp_async16z(ring + (b % 2 * kBatch * 2 + lane) * 16, rec + c / 32 * kColRecord + 128 + c % 32 * 64 + half * 32 + lane % 2 * 16, true);
+          cp_async16z(ring + (b % kBatches * kBatch * 2 + lane) * 16, rec + c / 32 * kColRecord + 128 + c % 32 * 64 + half * 32 + lane % 2 * 16, true);
         cp_commit();
       };
-      fetch(0), fetch(1);
-      int d[8][2];
 #pragma unroll
-      for (int k = 0; k < 8; k++) d[k][0] = d[k][1] = 0;
+      for (int b = 0; b < kBatches; b++) fetch(b);
+      int d[A][2];
+#pragma unroll
+      for (int k = 0; k < A; k++) d[k][0] = d[k][1] = 0;
+      // (U fours of columns at once: the loads from the shared memory are waited for together)
+      constexpr int U = A <= 2 ? kBatch / 4 : 1;
 #pragma unroll 1
-      for (int i = 0; i < n; i += 4) {
+      for (int i = 0; i < n; i += 4 * U) {
         if (i % kBatch == 0) {
-          cp_wait<1>();
+          cp_wait<kBatches - 1>();
           __syncwarp();
         }
-        const uint8_t* p = &s.ring[i / kBatch % 2][i % kBatch][lane];
-        const uint32_t c = uint32_t(p[0]) | uint32_t(p[32]) << 8 | uint32_t(p[64]) << 16 | uint32_t(p[96]) << 24;
-        const int v0 = int(e2m1_to_i8(c)), v1 = int(e2m1_to_i8(c >> 4));
+        int y[U][A][2], st[U + 1];
 #pragma unroll
-        for (int k = 0; k < 8; k++) {
-          if (k % 2 == 0 && k >= m) break;
-          const int q = *reinterpret_cast<const int*>(&s.q[k][i]);
-          d[k][0] = dot4(v0, q, d[k][0]), d[k][1] = dot4(v1, q, d[k][1]);
+        for (int u = 0; u <= U; u++) {
+          const int x = i + 4 * u, a = shared_get<uint16_t>(listed + 2 * x);  // (past the list: what follows it)
+          st[u] = x < n ? (a & 255) / 32 : -1;
         }
-        const int st = (s.at[i] & 255) / 32;
-        if (i + 4 >= n || (s.at[i + 4] & 255) / 32 != st) {
-          const uint32_t r = rows[st / 2] >> (16 * (st % 2));
-          const float r0 = e8m0_value(r & 255u), r1 = e8m0_value(r >> 8 & 255u);
 #pragma unroll
-          for (int k = 0; k < 8; k++) {
-            if (k % 2 == 0 && k >= m) break;
-            const float f = k < m ? e8m0_value(s.scale[k][st]) : 0.f;
+        for (int u = 0; u < U; u++) {
+          const uint32_t p = ring + (i % (kBatches * kBatch) + 4 * u) * 32 + lane;
+          const uint32_t c = shared_get<uint8_t>(p) | uint32_t(shared_get<uint8_t>(p + 32)) << 8 | uint32_t(shared_get<uint8_t>(p + 64)) << 16 | uint32_t(shared_get<uint8_t>(p + 96)) << 24;
+          const int v0 = int(e2m1_to_i8(c)), v1 = int(e2m1_to_i8(c >> 4));
+#pragma unroll
+          for (int k = 0; k < A; k++) {
+            if (A > 2 && k % 2 == 0 && k >= m) break;
+            const int q = int(shared_get<uint32_t>(s + k * kPart * 32 + i + 4 * u));
+            if (U > 1) y[u][k][0] = dot4(v0, q, 0), y[u][k][1] = dot4(v1, q, 0);
+            else d[k][0] = dot4(v0, q, d[k][0]), d[k][1] = dot4(v1, q, d[k][1]);  // (fewer registers)
+          }
+        }
+#pragma unroll
+        for (int u = 0; u < U; u++) {
+          if (st[u] < 0) break;
+          const uint32_t r = rows[st[u] / 2] >> (16 * (st[u] % 2));
+          const bool end = st[u + 1] != st[u];
+          const float r0 = end ? e8m0_value(r & 255u) : 0.f, r1 = end ? e8m0_value(r >> 8 & 255u) : 0.f;
+#pragma unroll
+          for (int k = 0; k < A; k++) {
+            if (A > 2 && k % 2 == 0 && k >= m) break;
+            if (U > 1) d[k][0] += y[u][k][0], d[k][1] += y[u][k][1];
+            if (!end) continue;
+            const float f = k < m ? e8m0_value(shared_get<uint8_t>(scales + k * kPart + st[u])) : 0.f;
             acc[k][0] = fmaf(float(d[k][0]), r0 * f, acc[k][0]), acc[k][1] = fmaf(float(d[k][1]), r1 * f, acc[k][1]);
             d[k][0] = d[k][1] = 0;
           }
         }
-        if (i % kBatch == kBatch - 4) {
+        if ((i + 4 * U) % kBatch == 0) {
           __syncwarp();
-          fetch(i / kBatch + 2);
+          fetch(i / kBatch + kBatches);
         }
       }
       cp_wait<0>();
       __syncwarp();
+      if (kAhead) now = soon;
     }
     __syncthreads();
     auto& s_p = block_memory<float[8][8][2][32]>();
 #pragma unroll
-    for (int k = 0; k < 8; k++) s_p[k][warp][0][lane] = acc[k][0], s_p[k][warp][1][lane] = acc[k][1];
+    for (int k = 0; k < A; k++) s_p[k][warp][0][lane] = acc[k][0], s_p[k][warp][1][lane] = acc[k][1];
     __syncthreads();
     // (a warp an assignment)
     const int to = of[warp];
@@ -467,9 +513,10 @@ struct Flow::Args {
 
 namespace {
 // ctl: [1] blocks that have started, [2] scratch, [3] blocks that wait with an item's weights, [4] blocks that read weights into the L2 cache, [8 ..] blocks on each of the owners'
-// multiprocessors; [kHead + 8 i ..] of task i: the items done, taken, prefetched.
-constexpr int kHead = 32;
-static_assert(Flow::kCtl >= kHead + 8 * Flow::kTasks);
+// multiprocessors; [kDone + i], [kTaken + i], [kRead + i]: task i's items done, taken, prefetched (each
+// next to those of the other tasks: every free block looks at them all the time).
+constexpr int kDone = 32, kTaken = kDone + Flow::kTasks, kRead = kTaken + Flow::kTasks;
+static_assert(Flow::kCtl >= kRead + Flow::kTasks);
 __device__ __forceinline__ int peek(int32_t* p) { return __nv_atomic_load_n(p, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE); }
 __device__ __forceinline__ int count(int32_t* p, int n = 1) { return __nv_atomic_fetch_add(p, n, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE); }
 
@@ -574,12 +621,12 @@ __device__ __forceinline__ Next next_item(const A& w, int& from, bool wait) {
     for (;;) {
       const int j = from + lane;
       const bool mine = j < w.n && !w.own[j];
-      const bool open = mine && peek(w.ctl + kHead + 8 * j + 1) < w.items[j];
+      const bool open = mine && peek(w.ctl + kTaken + j) < w.items[j];
       bool can = open;
 #pragma unroll
       for (int d = 0; d < Flow::kDeps; d++) {
         const int k = open ? w.dep[j][d] : -1;
-        if (k >= 0) can &= peek(w.ctl + kHead + 8 * k) >= w.items[k];
+        if (k >= 0) can &= peek(w.ctl + kDone + k) >= w.items[k];
       }
       const uint32_t left = __ballot_sync(0xffffffffu, open), now = __ballot_sync(0xffffffffu, can);
       if (!left) {
@@ -591,19 +638,19 @@ __device__ __forceinline__ Next next_item(const A& w, int& from, bool wait) {
       from += __ffs(left) - 1;
       if (now) {
         const int l = __ffs(now) - 1;
-        if (lane == l) x.i = j, x.b = count(w.ctl + kHead + 8 * j + 1), x.what = x.b < w.items[j] ? Next::kRun : Next::kIdle;
+        if (lane == l) x.i = j, x.b = count(w.ctl + kTaken + j), x.what = x.b < w.items[j] ? Next::kRun : Next::kIdle;
         x.i = __shfl_sync(0xffffffffu, x.i, l), x.b = __shfl_sync(0xffffffffu, x.b, l), x.what = __shfl_sync(0xffffffffu, x.what, l);
         if (x.what == Next::kIdle) continue;
         break;
       }
       // Nothing can run: the first product that will
       const uint32_t later = __ballot_sync(0xffffffffu, open && w.kind[j] == kProduct);
-      const uint32_t cold = __ballot_sync(0xffffffffu, (later >> lane & 1u) && peek(w.ctl + kHead + 8 * j + 2) < w.items[j]);
+      const uint32_t cold = __ballot_sync(0xffffffffu, (later >> lane & 1u) && peek(w.ctl + kRead + j) < w.items[j]);
       if (later) {
         const int l = __ffs(later) - 1;
         if (lane == l) {
           if (peek(w.ctl + 3) < kStaged) {
-            if (count(w.ctl + 3) < kStaged) x.i = j, x.b = count(w.ctl + kHead + 8 * j + 1), x.what = x.b < w.items[j] ? Next::kStage : Next::kIdle;
+            if (count(w.ctl + 3) < kStaged) x.i = j, x.b = count(w.ctl + kTaken + j), x.what = x.b < w.items[j] ? Next::kStage : Next::kIdle;
             if (x.what != Next::kStage) count(w.ctl + 3, -1);
           }
         }
@@ -613,7 +660,7 @@ __device__ __forceinline__ Next next_item(const A& w, int& from, bool wait) {
       if (cold) {
         const int l = __ffs(cold) - 1;
         if (lane == l && peek(w.ctl + 4) < kFetchers) {
-          if (count(w.ctl + 4) < kFetchers) x.i = j, x.b = count(w.ctl + kHead + 8 * j + 2), x.what = x.b < w.items[j] ? Next::kPrefetch : Next::kIdle;
+          if (count(w.ctl + 4) < kFetchers) x.i = j, x.b = count(w.ctl + kRead + j), x.what = x.b < w.items[j] ? Next::kPrefetch : Next::kIdle;
           if (x.what != Next::kPrefetch) count(w.ctl + 4, -1);
         }
         x.i = __shfl_sync(0xffffffffu, x.i, l), x.b = __shfl_sync(0xffffffffu, x.b, l), x.what = __shfl_sync(0xffffffffu, x.what, l);
@@ -634,14 +681,14 @@ __device__ __forceinline__ Next next_item(const A& w, int& from, bool wait) {
 // A block's further items of a product (mx_gemm_staged), while there are more than the blocks could take at once: the
 // others have none to wait for.
 struct Chain {
-  int32_t* c;  // the task's counters
+  int32_t *finished, *taken;  // the task's counters
   int items, blocks;
   __device__ __forceinline__ int claim(int b) const {
     if (b + blocks >= items) return -1;
-    const int n = count(c + 1);
+    const int n = count(taken);
     return n < items ? n : -1;
   }
-  __device__ __forceinline__ void done() const { __nv_atomic_fetch_add(c, 1, __NV_ATOMIC_RELEASE, __NV_THREAD_SCOPE_DEVICE); }
+  __device__ __forceinline__ void done() const { __nv_atomic_fetch_add(finished, 1, __NV_ATOMIC_RELEASE, __NV_THREAD_SCOPE_DEVICE); }
 };
 
 template <int G, class A>
@@ -664,7 +711,7 @@ __global__ void __launch_bounds__(kStepThreads, kResident) flow_kernel(const __g
       const int last = w.n - 1;
       if (mover && move_chunk(w.moves)) {  // (more of them until the launch's tasks are done)
         __shared__ bool s_more;
-        if (threadIdx.x == 0) s_more = peek(w.ctl + kHead + 8 * last) < w.items[last];
+        if (threadIdx.x == 0) s_more = peek(w.ctl + kDone + last) < w.items[last];
         __syncthreads();
         const bool more = s_more;
         __syncthreads();
@@ -695,7 +742,7 @@ __global__ void __launch_bounds__(kStepThreads, kResident) flow_kernel(const __g
           for (int d = 0; d < Flow::kDeps; d++) {
             const int j = w.dep[i][d];
             // (relaxed loads: an acquiring one empties the L1 cache, that of the block next to it too)
-            while (j >= 0 && peek(w.ctl + kHead + 8 * j) < w.items[j]) {
+            while (j >= 0 && peek(w.ctl + kDone + j) < w.items[j]) {
               if (clock64() - t0 > 40000000000ll) break;  // (about 16 s: never)
               __nanosleep(kPollNs);
             }
@@ -711,8 +758,8 @@ __global__ void __launch_bounds__(kStepThreads, kResident) flow_kernel(const __g
     if (kind == kPrep || kind == kSteps) settle();  // (they read the sequences' states first: the launch before may write them)
     bool more = true;
     switch (kind) {
-      case kExperts: more = reinterpret_cast<const ExpertsOp*>(p)->run(b, ready); break;
-      case kProduct: reinterpret_cast<const ProductOp*>(p)->template run<G>(b, ready, Chain{w.ctl + kHead + 8 * i, w.items[i], int(gridDim.x) - kOwners}); break;
+      case kExperts: more = reinterpret_cast<const ExpertsOp*>(p)->template run<G>(b, ready); break;
+      case kProduct: reinterpret_cast<const ProductOp*>(p)->template run<G>(b, ready, Chain{w.ctl + kDone + i, w.ctl + kTaken + i, w.items[i], int(gridDim.x) - kOwners}); break;
       case kPort: reinterpret_cast<const PortOp*>(p)->run(b, ready); break;
       case kRoute: reinterpret_cast<const RouteOp*>(p)->run(b, ready); break;
       case kPublish: reinterpret_cast<const PublishOp*>(p)->run(b, ready); break;
@@ -725,8 +772,8 @@ __global__ void __launch_bounds__(kStepThreads, kResident) flow_kernel(const __g
     __syncthreads();
     if (threadIdx.x == 0) {
       int did = 1;
-      if (!more) did += max(0, w.items[i] - __nv_atomic_exchange_n(w.ctl + kHead + 8 * i + 1, w.items[i], __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE));
-      __nv_atomic_fetch_add(w.ctl + kHead + 8 * i, did, __NV_ATOMIC_RELEASE, __NV_THREAD_SCOPE_DEVICE);
+      if (!more) did += max(0, w.items[i] - __nv_atomic_exchange_n(w.ctl + kTaken + i, w.items[i], __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE));
+      __nv_atomic_fetch_add(w.ctl + kDone + i, did, __NV_ATOMIC_RELEASE, __NV_THREAD_SCOPE_DEVICE);
     }
   }
   // No block leaves before all have started: the next one would take its place, and another multiprocessor have fewer.
@@ -781,7 +828,10 @@ int Flow::add(const Product& q, Deps after) {
 }
 int Flow::add(const PortWork& w, Deps after) { return put(kPort, PortOp(w), PortOp::blocks(w), after); }
 int Flow::add(const Route& w, Deps after) { return put(kRoute, RouteOp(w), RouteOp::blocks(w), after); }
-int Flow::add(const Experts& w, Deps after) { return put(kExperts, ExpertsOp(w), ExpertsOp::blocks(w), after); }
+int Flow::add(const Experts& w, Deps after) {
+  group_ = std::max(group_, group_of(w.T));
+  return put(kExperts, ExpertsOp(w), ExpertsOp::blocks(w), after);
+}
 int Flow::add(const Publish& w, Deps after) { return put(kPublish, PublishOp(w), PublishOp::blocks(w), after); }
 int Flow::add(const Combine& w, Deps after) { return put(kCombine, CombineOp(w), CombineOp::blocks(w), after); }
 int Flow::add(const GdpPrep& w, Deps after) { return put(kPrep, PrepOp(w), PrepOp::blocks(w), after); }

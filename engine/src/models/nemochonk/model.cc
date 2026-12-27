@@ -801,7 +801,7 @@ void NemoChonkModel::forward_step(const View& v) {
     int32_t* nwork = nullptr;
     auto expert = [&](bool down, const In& x, const nc::Out& out, nc::Flow::Deps after) {
       nc::Experts e;
-      e.work = work, e.nwork = nwork, e.down = down, e.T = T, e.in = x.o.a, e.out = out;
+      e.work = work, e.nwork = nwork, e.down = down, e.T = T, e.ids = ids, e.tab = L.tab[0], e.skip = skip, e.skip_bytes = skip_bytes, e.in = x.o.a, e.out = out;
       return f.add(e, after);
     };
     In mid, lat;
