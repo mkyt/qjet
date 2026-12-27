@@ -16,6 +16,7 @@ using namespace q27::capi;
 namespace q27::capi {
 
 thread_local std::string g_error;
+thread_local int g_code = kOk;
 float g_last_us = 0.f;
 
 // Whether the process's CUDA context is lost: after a fault, or a reset of a GPU engine by the driver (a job that
@@ -33,9 +34,33 @@ bool cuda_lost() {
 
 }  // namespace q27::capi
 
+namespace {
+
+// guard() for a video call, which can fail (NVDEC's errors too) without harm to the engine: lost only if `gpu` and the
+// CUDA context is.
+template <class F>
+int video_guard(bool gpu, F&& f) {
+  const int rc = guard(f);
+  if (rc == kOk || rc == kErrVideo) return rc;
+  return g_code = gpu && cuda_lost() ? kErrLost : rc == kErrLost ? kErrFailed : rc;
+}
+
+}  // namespace
+
 extern "C" {
 
+// Every required function of engine_api.h: a model's library that misses one does not link.
+extern const void* const q27_required[];
+#define QJET_REQUIRED(ret, name, args) reinterpret_cast<const void*>(&name),
+#define QJET_OPTIONAL(ret, name, args)
+const void* const q27_required[] = {
+#include "engine_api.h"
+};
+#undef QJET_REQUIRED
+#undef QJET_OPTIONAL
+
 const char* q27_last_error() { return g_error.c_str(); }
+int q27_last_code() { return g_code; }
 float q27t_last_us() { return g_last_us; }
 
 // ---------------------------------------------------------------- videos
@@ -44,7 +69,7 @@ float q27t_last_us() { return g_last_us; }
 // video's turned), frames, frames
 // per second, frames an edit list leaves out at the start. -3: the file cannot be used (q27_last_error).
 int q27_video_probe(const uint8_t* data, int64_t n, double* out) {
-  return guard([&] {
+  return video_guard(false, [&] {
     const VideoTrack t = video_demux(data, size_t(n));
     const double v[6] = {double(t.codec), double(t.display_width()), double(t.display_height()), double(t.frames()),
                          t.fps, double(t.skip_front)};
@@ -55,7 +80,7 @@ int q27_video_probe(const uint8_t* data, int64_t n, double* out) {
 // Device memory decoding a video's frames from `first` on to out_w x out_h takes (video_memory; the parser on the
 // CPU, no decoder): out [4] = bytes, sessions, bytes per session, decode surfaces. -3: the file cannot be used.
 int q27_video_memory(const uint8_t* data, int64_t n, int out_w, int out_h, int sessions, int first, double* out) {
-  return guard([&] {
+  return video_guard(true, [&] {
     const VideoMemory v = video_memory(data, size_t(n), out_w, out_h, sessions, first);
     const double r[4] = {double(v.bytes), double(v.sessions), double(v.per_session), double(v.surfaces)};
     std::memcpy(out, r, sizeof r);
@@ -66,8 +91,6 @@ int q27_video_memory(const uint8_t* data, int64_t n, int out_w, int out_h, int s
 // size; PIL's bicubic), as RGB [h][w][3] uint8 into out (host), one after another. sessions: parallel decoders
 // (0: one per NVDEC engine). stats [5] = frames presented, pictures decoded, sessions, setup ms, total ms.
 // -4: the decode failed and took the CUDA context with it; only a new process can use the GPU again.
-int q27_video_frames_resample(const uint8_t* data, int64_t n, const int32_t* want, int n_want, int out_w, int out_h,
-                              int sessions, int resample, uint8_t* out, double* stats);
 int q27_video_frames(const uint8_t* data, int64_t n, const int32_t* want, int n_want, int out_w, int out_h, int sessions,
                      uint8_t* out, double* stats) {
   return q27_video_frames_resample(data, n, want, n_want, out_w, out_h, sessions, 0, out, stats);
@@ -76,13 +99,12 @@ int q27_video_frames(const uint8_t* data, int64_t n, const int32_t* want, int n_
 // q27_video_frames with resample 0 (PIL's bicubic, Qwen's processors) or 1 (Lanczos, Muse Glimmer's).
 int q27_video_frames_resample(const uint8_t* data, int64_t n, const int32_t* want, int n_want, int out_w, int out_h,
                               int sessions, int resample, uint8_t* out, double* stats) {
-  const int rc = guard([&] {
+  return video_guard(true, [&] {
     const VideoDecodeStats st = video_frames(data, size_t(n), std::vector<int>(want, want + n_want), out_w, out_h, out,
                                              sessions, resample);
     const double v[5] = {double(st.presented), double(st.decoded), double(st.sessions), st.setup_ms, st.total_ms};
     std::memcpy(stats, v, sizeof v);
   });
-  return rc == -1 && cuda_lost() ? -4 : rc;
 }
 
 // ---------------------------------------------------------------- kernels (tests)

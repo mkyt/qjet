@@ -111,6 +111,15 @@ counts toward Windows' "shared GPU memory" without slowing anything down.
   checkpoint's `config.json` `model_type`, or of a GGUF file's `general.architecture` (`engine/python/q27lib.py`);
   one server process runs one model.
 
+**The boundary between the engine and Python** is the C API of `engine/src/common/engine_api.h`: every engine library, one
+per model, exports the same functions, and the header says which are required, which depend on the model, and what each
+returns. It is checked in three places: a definition whose arguments differ from the header's does not compile, a
+library that misses a required function does not link, and `engine/tests_cpu/test_engine_api.py` holds the ctypes signatures
+of `engine/python/q27lib.py` against it. A return code tells what a failure means: the request is at fault (that request
+fails), the KV pool is full (another sequence gives way), the client's video cannot be used (HTTP 400), host memory is
+short (that request fails), or the engine is unusable, as after any CUDA error (the engine process ends and the server
+starts a new one).
+
 ## 4. Weights
 
 | Part | Format in `gdnfp4` (default) | GiB on the GPU | Read every decode step |

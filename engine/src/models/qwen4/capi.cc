@@ -238,7 +238,7 @@ int q27_spec_draft_lanes(void* m, const int32_t* lanes, int n, int32_t* chain) {
 }
 // Rows of lane z's block in the last q27_spec_step_lanes (0: no such lane), its drafts.
 int q27_last_lane_block(void* m, int z) { return static_cast<Qwen4Model*>(m)->last_lane_block(z); }
-int q27_last_lane_draft(void* m, int z) { return std::max(0, static_cast<Qwen4Model*>(m)->last_lane_block(z) - 1); }
+int q27_last_lane_draft(void* m, int z) { return static_cast<Qwen4Model*>(m)->last_lane_block(z); }
 int q27_prefix_begin(void* m, const int32_t* ids, int n, const int32_t* at, int nat, int spec, int* cached) {
   (void)spec;  // (every checkpoint has the drafters' context)
   return guard([&] { *cached = static_cast<Qwen4Model*>(m)->prefix_begin(ids, n, at, nat); });
@@ -254,7 +254,7 @@ int q27_cache_stats(void* m, int64_t* out) {
 }
 int q27_memory_report(void* m, char* buf, int cap) {
   std::string r;
-  if (guard([&] { r = static_cast<Qwen4Model*>(m)->memory_report(); }) != 0) return -1;
+  if (const int rc = guard([&] { r = static_cast<Qwen4Model*>(m)->memory_report(); }); rc != 0) return rc;
   if (cap > 0) {
     const size_t n = std::min(r.size(), size_t(cap - 1));
     memcpy(buf, r.data(), n);

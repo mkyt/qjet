@@ -569,7 +569,9 @@ std::string Qwen4Model::memory_report() const {
 void Qwen4Model::device_memory(int64_t* out) const {
   size_t fr = 0, tot = 0;
   Q27_CUDA(cudaMemGetInfo(&fr, &tot));
-  out[0] = int64_t(fr), out[1] = int64_t(tot), out[2] = int64_t(free_at_start_), out[3] = int64_t(dev_bytes_ + vmm_bytes());
+  const char* m = getenv("WDDM_MARGIN_GIB");
+  const double budget = double(free_at_start_) - (m && *m ? atof(m) : 0.6) * 1073741824.0;
+  out[0] = int64_t(fr), out[1] = int64_t(tot), out[2] = int64_t(free_at_start_), out[3] = int64_t(std::max(0.0, budget));
 }
 
 size_t Qwen4Model::vmm_bytes() const {

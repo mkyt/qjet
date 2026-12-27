@@ -98,14 +98,14 @@ jobs:
           set "CUDACXX=%CUDA_DIR%\bin\nvcc.exe"
           set "PATH=%CUDA_DIR%\bin;%PATH%"
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\package.ps1 -Python python -Version %VERSION% || exit /b 1
-      # The package loads: q27.dll, qwen4.dll, glimmer.dll and nemochonk.dll through ctypes in its own Python, with the C API all there (no GPU
-      # needed).
+      # The package loads: q27.dll, qwen4.dll, glimmer.dll and nemochonk.dll through ctypes in its own Python, and each exports what
+      # engine_api.h requires (no GPU needed).
       - name: Smoke test
         shell: pwsh
         run: |
           $py = "dist\qjet-windows-x64\python\python.exe"
           $app = "dist\qjet-windows-x64\app"
-          & $py -c "import sys; sys.path.insert(0, r'$app\engine\python'); import q27lib, ctypes, os; l = q27lib.lib(); assert l.q27t_sf_bytes(2048, 320) == 655360; q = ctypes.CDLL(os.path.join(r'$app\engine\build', 'qwen4.dll')); assert q.q27_create and q.q27t_qwen4_hidden and q.q27t_sf_bytes(2048, 320) == 655360; g = ctypes.CDLL(os.path.join(r'$app\engine\build', 'glimmer.dll')); assert g.q27_create and g.q27_mm_encode_frames and g.q27_video_frames_resample; n = ctypes.CDLL(os.path.join(r'$app\engine\build', 'nemochonk.dll')); assert n.q27_create and n.q27_mm_encode_image; import PIL, tokenizers, jinja2; print('ok', sys.version)"
+          & $py -c "import sys, os; sys.path.insert(0, r'$app\engine\python'); import q27lib; l = q27lib.lib(); assert l.q27t_sf_bytes(2048, 320) == 655360; bad = {n: q27lib.missing(os.path.join(r'$app\engine\build', n + '.dll')) for n in q27lib.MODEL_LIBS.values()}; assert len(bad) == 4 and not any(bad.values()), bad; import PIL, tokenizers, jinja2; print('ok', sys.version)"
           if ($LASTEXITCODE) { throw "smoke test failed" }
           & $py -c "import sys; sys.path.insert(0, r'$app\reference'); from qwen27b import paths, tekken; assert paths.NEMOCHONK_TEMPLATE.is_file()"
           if ($LASTEXITCODE) { throw "the package misses files of reference/qwen27b" }

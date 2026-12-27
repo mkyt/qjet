@@ -233,7 +233,7 @@ int q27_cache_stats(void* m, int64_t* out) {
 }
 int q27_memory_report(void* m, char* buf, int cap) {
   std::string r;
-  if (guard([&] { r = G(m)->memory_report(); }) != 0) return -1;
+  if (const int rc = guard([&] { r = G(m)->memory_report(); }); rc != 0) return rc;
   if (cap > 0) {
     const size_t n = std::min(r.size(), size_t(cap - 1));
     memcpy(buf, r.data(), n);

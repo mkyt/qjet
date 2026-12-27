@@ -150,6 +150,7 @@ SIGNATURES = {
     "q27_debug_kv": ([P, I, I, I, P], I),
     "q27_debug_ssm": ([P, I, P], I),
     "q27_debug_draft_tables": ([P, P, P], I),
+    "q27_forward_hidden": ([P, P, I, I, P], I),
     "q27t_skinny_bf16": ([I, I, I, P, P, P, P, SZ], I),
     "q27t_gemm_bf16": ([I, I, I, P, P, P], I),
     "q27t_vision_pixels": ([P, P, P, I, I, P], I),
@@ -173,6 +174,7 @@ SIGNATURES = {
     "q27_profile_dump": ([P], I),
     "q27_configure": ([P], I),
     "q27_last_error": ([], ctypes.c_char_p),
+    "q27_last_code": ([], I),
     "q27t_last_us": ([], F),
     "q27t_rmsnorm": ([P, P, I, I, F, I, P], I),
     "q27t_embed_gather": ([P, P, I, I, P], I),
@@ -230,6 +232,20 @@ SIGNATURES = {
     "q27t_sample": ([P, I, I, F, I, F, P, P, F, P, F, F], I),
 }
 
+# engine_api.h's QJET_OPTIONAL functions: a library has the ones its model needs (engine/tests_cpu/test_engine_api.py).
+OPTIONAL = frozenset("""
+    q27_plan q27_forward_last_topk q27_mm_encode q27_mm_encode_rgb q27_mm_encode_frames q27_mm_encode_image
+    q27_spec_set_block q27_spec_set_draft_rows q27_spec_stats q27_debug_kv q27_debug_ssm q27_profile_dump
+    q27_verify q27_commit q27_mtp_draft q27_dflash_draft q27_spec_set_drafter
+    q27_debug_draft_tables q27_forward_hidden""".split())
+
+
+def missing(path):
+    """The functions every engine library has to export (engine_api.h) that the one at `path` lacks."""
+    dll = ctypes.CDLL(str(path))
+    return [n for n in SIGNATURES if n.startswith("q27_") and n not in OPTIONAL and not hasattr(dll, n)]
+
+
 _lib = None
 
 
@@ -246,7 +262,7 @@ def lib(model_dir=None):
     for name, (args, res) in SIGNATURES.items():
         try:
             fn = getattr(_lib, name)
-        except AttributeError:  # an older build (QJET_LIB) without this entry point
+        except AttributeError:  # (optional, another model's kernel wrapper, or an older build: QJET_LIB)
             continue
         fn.argtypes, fn.restype = args, res
     return _lib
@@ -263,6 +279,15 @@ def call(name, *args):
     rc = getattr(lib(), name)(*map(_arg, args))
     if rc != 0:
         raise RuntimeError(f"{name}: {lib().q27_last_error().decode()}")
+
+
+class EngineError(RuntimeError):
+    """An engine call failed for this request (kErrFailed): its arguments or state. The engine goes on (reset it). An
+    engine error of another type, a plain RuntimeError, is one it cannot go on after (kErrLost): start a new process."""
+
+
+class HostRamError(EngineError):
+    """Host memory is short (kErrHostRam)."""
 
 
 class KvFull(RuntimeError):
@@ -305,7 +330,7 @@ class Engine:
         self.h = getattr(lib(model_dir), fn)(str(model_dir).encode(), max_tokens, prefill_chunk, kv,
                                     str(draft).encode() if draft else None, *extra)
         if not self.h:
-            raise RuntimeError(f"{fn}: {lib().q27_last_error().decode()}")
+            self._check(lib().q27_last_code(), fn)
         self.max_tokens = lib().q27_max_tokens(self.h)  # (MAX_TOKENS_FIT=1 lowers it to what the VRAM fits)
 
     def close(self):
@@ -314,10 +339,10 @@ class Engine:
             self.h = None
 
     def _check(self, rc, what):
-        if rc == -2:
-            raise KvFull(f"{what}: {lib().q27_last_error().decode()}")
+        """Raises what the return code stands for (engine_api.h)."""
         if rc != 0:
-            raise RuntimeError(f"{what}: {lib().q27_last_error().decode()}")
+            raise {-1: EngineError, -2: KvFull, -5: HostRamError}.get(rc, RuntimeError)(
+                f"{what}: {lib().q27_last_error().decode()}")
 
     def reset(self):
         self._check(lib().q27_reset(self.h), "q27_reset")
@@ -445,11 +470,6 @@ class Engine:
                                        vals.buffer_info()[0] if vals else None, len(ids), eos_before), "q27_bias_set")
 
     @property
-    def has_masks(self):
-        """Whether the library has grammar masks (structured output)."""
-        return hasattr(lib(), "q27_mask_rows")
-
-    @property
     def has_draft(self):
         return bool(lib().q27_has_draft(self.h))
 
@@ -529,8 +549,8 @@ class Engine:
         return [list(out[16 * z:16 * z + counts[z]]) for z in range(n)]
 
     def last_lane_block(self, z):
-        """Rows of lane z's block in the last spec_step_lanes (0 for builds without the entry)."""
-        return lib().q27_last_lane_block(self.h, z) if hasattr(lib(), "q27_last_lane_block") else 0
+        """Rows of lane z's block in the last spec_step_lanes."""
+        return lib().q27_last_lane_block(self.h, z)
 
     def last_lane_draft(self, z):
         """Draft rows of lane z in the last spec_step_lanes (more than last_lane_block in a cut step, Q27_SPEC_CUT)."""
@@ -633,7 +653,7 @@ class Engine:
             buf = ctypes.create_string_buffer(cap)
             n = lib().q27_memory_report(self.h, buf, cap)
             if n < 0:
-                raise RuntimeError(f"q27_memory_report: {lib().q27_last_error().decode()}")
+                self._check(n, "q27_memory_report")
             if n < cap:
                 break
             cap = n + 1
@@ -652,7 +672,8 @@ class Engine:
         return out
 
     def device_memory(self):
-        """{"free", "total"} device bytes now (cudaMemGetInfo), "free_at_start" (before the pools), "budget"."""
+        """{"free", "total"} device bytes now (cudaMemGetInfo), "free_at_start" (before the pools), "budget" (the most the
+        engine lets itself take)."""
         out = (ctypes.c_int64 * 4)()
         self._check(lib().q27_device_memory(self.h, out), "q27_device_memory")
         return dict(zip(("free", "total", "free_at_start", "budget"), out))
@@ -664,7 +685,7 @@ class Engine:
     @property
     def mm_dim(self):
         """Width of an image embedding row (the language model's hidden size)."""
-        return lib().q27_mm_dim(self.h) if hasattr(lib(), "q27_mm_dim") else 5120
+        return lib().q27_mm_dim(self.h)
 
     def mm_set(self, spans):
         """Images of this request (after reset / prefix_begin): spans [(start, gh, gw)] with the merged grid."""

@@ -7,29 +7,36 @@
 #include <string>
 
 #include "common.h"
+#include "engine_api.h"
 #include "video.h"
 
 namespace q27::capi {
 
 extern thread_local std::string g_error;  // q27_last_error
+extern thread_local int g_code;           // q27_last_code
 extern float g_last_us;                   // q27t_last_us
 
-// Runs f; the return code of the C ABI: 0, -2 the KV pool is full (KvFull), -3 the video cannot be used
-// (VideoError), -1 any other error (g_error has the message).
+// Runs f; the return code of the C ABI (engine_api.h), by the type of what it threw. Any type without a code of its own,
+// a CUDA error above all, is kErrLost.
 template <class F>
 inline int guard(F&& f) {
+  auto failed = [](int code, const std::exception& e) {
+    g_error = e.what();
+    return g_code = code;
+  };
   try {
     f();
-    return 0;
-  } catch (const KvFull& e) {  // (recoverable: the caller frees pages and retries)
-    g_error = e.what();
-    return -2;
-  } catch (const VideoError& e) {  // (the client's video cannot be used: HTTP 400)
-    g_error = e.what();
-    return -3;
+    return kOk;
+  } catch (const KvFull& e) {
+    return failed(kErrKvFull, e);
+  } catch (const VideoError& e) {
+    return failed(kErrVideo, e);
+  } catch (const HostRamError& e) {
+    return failed(kErrHostRam, e);
+  } catch (const CheckError& e) {
+    return failed(kErrFailed, e);
   } catch (const std::exception& e) {
-    g_error = e.what();
-    return -1;
+    return failed(kErrLost, e);
   }
 }
 

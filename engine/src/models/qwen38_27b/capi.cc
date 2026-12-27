@@ -287,7 +287,7 @@ int q27_cache_grow(void* m, int n, int* added) {
 // returns its length (call again with a larger buffer when it is >= cap), or -1 on an error.
 int q27_memory_report(void* m, char* buf, int cap) {
   std::string r;
-  if (guard([&] { r = static_cast<Model*>(m)->memory_report(); }) != 0) return -1;
+  if (const int rc = guard([&] { r = static_cast<Model*>(m)->memory_report(); }); rc != 0) return rc;
   if (cap > 0) {
     const size_t n = std::min(r.size(), size_t(cap - 1));
     memcpy(buf, r.data(), n);
@@ -305,6 +305,7 @@ int q27_device_memory(void* m, int64_t* out) {
 // vision tower on image i (pixels [4 * gh * gw][1536] fp32, or the resized image [32 * gh][32 * gw][3] uint8
 // with norm = mean[3], std[3]: VisionPixels), its embeddings [gh * gw][5120] BF16 (tests).
 int q27_has_vision(void* m) { return static_cast<Model*>(m)->has_vision() ? 1 : 0; }
+int q27_mm_dim(void*) { return dims::kHidden; }
 int q27_mm_set(void* m, const int32_t* spans, int n) {
   return guard([&] { static_cast<Model*>(m)->mm_set(spans, n); });
 }

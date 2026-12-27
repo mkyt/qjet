@@ -11,6 +11,15 @@ namespace q27 {
 
 void fail(const std::string& msg) { throw std::runtime_error(msg); }
 
+void cuda_failed(cudaError_t err, const char* call, const char* file, int line) {
+  const std::string msg =
+      std::string(call) + " failed: " + cudaGetErrorString(err) + " at " + file + ":" + std::to_string(line);
+  // (pinning more than the system allows: nothing was allocated and the context is as it was)
+  if (strncmp(call, "cudaHostAlloc", 13) == 0 && (err == cudaErrorMemoryAllocation || err == cudaErrorOperatingSystem))
+    throw HostRamError(msg);
+  fail(msg);
+}
+
 void log(const char* fmt, ...) {
   va_list ap;
   va_start(ap, fmt);

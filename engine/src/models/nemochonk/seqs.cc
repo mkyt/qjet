@@ -300,7 +300,11 @@ std::string NemoChonkModel::memory_report() const {
 void NemoChonkModel::device_memory(int64_t* out) const {
   size_t fr = 0, tot = 0;
   Q27_CUDA(cudaMemGetInfo(&fr, &tot));
-  out[0] = int64_t(fr), out[1] = int64_t(tot), out[2] = out[3] = int64_t(free_at_start_);
+  // (the budget as split_experts has it: what it leaves is NEMOCHONK_VRAM_MARGIN_GIB)
+  const char *mg = getenv("NEMOCHONK_VRAM_MARGIN_GIB"), *vb = getenv("VRAM_BUDGET_GIB");
+  double budget = double(free_at_start_) - (mg && *mg ? atof(mg) : 0.6) * 1073741824.0;
+  if (vb && *vb) budget = std::min(budget, atof(vb) * 1073741824.0);
+  out[0] = int64_t(fr), out[1] = int64_t(tot), out[2] = int64_t(free_at_start_), out[3] = int64_t(std::max(0.0, budget));
 }
 
 void NemoChonkModel::penalty_init(const int32_t* ids, int n) {

@@ -322,10 +322,10 @@ bool host_ram_fits(size_t bytes) {
 }
 
 void host_ram_check(size_t bytes, const std::string& what) {
-  Q27_CHECK(host_ram_fits(bytes),
-            what + " needs " + std::to_string(bytes >> 20) + " MiB of pinned host memory; " +
-                std::to_string(host_ram_available() >> 20) + " MiB are available and QJET_RAM_RESERVE_GIB keeps " +
-                std::to_string(ram_reserve() >> 20) + " MiB free");
+  if (host_ram_fits(bytes)) return;
+  throw HostRamError(what + " needs " + std::to_string(bytes >> 20) + " MiB of pinned host memory; " +
+                     std::to_string(host_ram_available() >> 20) + " MiB are available and QJET_RAM_RESERVE_GIB keeps " +
+                     std::to_string(ram_reserve() >> 20) + " MiB free");
 }
 
 void* host_alloc_optional(size_t bytes, unsigned flags, const char* what, size_t room) {
@@ -335,11 +335,11 @@ void* host_alloc_optional(size_t bytes, unsigned flags, const char* what, size_t
     return nullptr;
   }
   void* m = nullptr;
-  if (const cudaError_t e = cudaHostAlloc(&m, bytes, flags); e == cudaErrorMemoryAllocation) {
-    log("no host memory for %s: %zu MiB could not be pinned", what, bytes >> 20);
+  try {
+    Q27_CUDA(cudaHostAlloc(&m, bytes, flags));
+  } catch (const HostRamError& e) {
+    log("no host memory for %s: %zu MiB: %s", what, bytes >> 20, e.what());
     return nullptr;
-  } else {
-    Q27_CUDA(e);
   }
   return m;
 }

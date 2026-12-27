@@ -56,6 +56,7 @@ def run_turn(error, lost, prefetched, loan):
     e.lost = lost
     s = object.__new__(worker.Scheduler)
     s.engine, s.conn, s.spec, s.cur, s.KvFull = e, Conn(), False, None, type("KvFull", (Exception,), {})
+    s.EngineError = type("EngineError", (RuntimeError,), {})
     s.chunk, s.passes, s.image_tokens = 2048, False, 16384
     s.returns, s.alive, s.waiting = collections.deque(), [], collections.deque()
     s.by_id, s.m = {}, collections.Counter()

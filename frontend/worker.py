@@ -149,9 +149,9 @@ class Scheduler:
     vocab = VOCAB
 
     def __init__(self, conn, cfg):
-        from q27lib import Engine, KvFull
+        from q27lib import Engine, EngineError, KvFull
 
-        self.conn, self.cfg, self.KvFull = conn, cfg, KvFull
+        self.conn, self.cfg, self.KvFull, self.EngineError = conn, cfg, KvFull, EngineError
         for k, v in cfg.get("env", {}).items():  # (the start settings, launch.py; None: unset)
             if v is None:
                 os.environ.pop(k, None)
@@ -236,9 +236,6 @@ class Scheduler:
                 raise ValueError(f"a prompt token id is out of the vocabulary (0..{self.vocab - 1})")
         except (TypeError, ValueError, KeyError, OverflowError) as e:
             self.send("error", rid, f"bad request: {e}", 400)
-            return
-        if s.grammar is not None and not self.engine.has_masks:
-            self.send("error", rid, "structured output (response_format, a grammar) is not supported with this model", 400)
             return
         if s.grammar is not None:
             try:
@@ -592,10 +589,8 @@ class Scheduler:
                 self.engine.reset()
                 self.cur = None
                 return None
-            except RuntimeError as e:
+            except self.EngineError as e:  # (any other error, a CUDA one: the engine is unusable, the process ends)
                 msg = str(e)
-                if "check failed" not in msg:  # a CUDA error: the context is unusable, restart the process
-                    raise
                 for o in s if kind == "batch" else [s]:
                     log(f"{o.rid}: {msg}")
                     self.send("event", o.rid, "error", msg)

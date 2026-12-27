@@ -29,12 +29,13 @@ void log(const char* fmt, ...);
 // when given) with a one-time deprecation warning on stderr, else nullptr. Thread-safe; the lookup is a getenv or two.
 const char* qjet_env(const char* name, const char* legacy = nullptr);
 
-#define Q27_CUDA(call)                                                                        \
-  do {                                                                                        \
-    cudaError_t err_ = (call);                                                                \
-    if (err_ != cudaSuccess)                                                                  \
-      ::q27::fail(std::string(#call " failed: ") + cudaGetErrorString(err_) + " at " __FILE__ \
-                  ":" + std::to_string(__LINE__));                                            \
+// Throws for a failed CUDA call: fail(), or HostRamError when it was cudaHostAlloc out of memory.
+[[noreturn]] void cuda_failed(cudaError_t err, const char* call, const char* file, int line);
+
+#define Q27_CUDA(call)                                                          \
+  do {                                                                          \
+    cudaError_t err_ = (call);                                                  \
+    if (err_ != cudaSuccess) ::q27::cuda_failed(err_, #call, __FILE__, __LINE__); \
   } while (0)
 
 // Model types (Phase M): the shared kernels take the model's dimensions as a template argument, a struct of static

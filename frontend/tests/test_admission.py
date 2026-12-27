@@ -4,6 +4,8 @@ import collections
 import pathlib
 import sys
 
+import pytest
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
 import worker  # noqa: E402
@@ -149,10 +151,14 @@ class KvFull(RuntimeError):
     pass
 
 
+class EngineError(RuntimeError):
+    pass
+
+
 def kvfull_scheduler(n):
     """n started requests in prefill (arrival order); the turn of any request runs out of KV pages."""
     sch = scheduler(FakeEngine(free=0))
-    sch.KvFull, sch.cur, sch.engine.pos = KvFull, None, 0
+    sch.KvFull, sch.EngineError, sch.cur, sch.engine.pos = KvFull, EngineError, None, 0
     sch.engine.seq_suspend = lambda area: None
     sch.alive = [seq(i, 4096, started=True, fed=2048, area=i) for i in range(n)]
     for i, o in enumerate(sch.alive):
@@ -193,6 +199,27 @@ def test_kvfull_alone_ends_with_length():
     only = sch.alive[0]
     sch._guarded("prefill", only)
     assert only.dead == "length"
+
+
+@pytest.mark.parametrize("error, goes_on", [(EngineError, True), (RuntimeError, False)])
+def test_engine_errors_fail_the_request_or_end_the_process(error, goes_on):
+    # An EngineError is the request's (whatever its text says); any other one leaves the engine unusable.
+    sch = kvfull_scheduler(2)
+    first, last = sch.alive
+    sch.finish = lambda s, reason, **kw: setattr(s, "dead", reason)
+    sch.engine.reset = lambda: None
+
+    def turn(s):
+        raise error("cudaMemcpy failed")
+    sch.prefill_turn = turn
+    if goes_on:
+        sch._guarded("prefill", first)
+        assert first.dead == "error" and not last.dead
+        assert ("error", first.rid, "cudaMemcpy failed") in sch.conn.sent
+    else:
+        with pytest.raises(RuntimeError, match="cudaMemcpy"):
+            sch._guarded("prefill", first)
+        assert not sch.conn.sent
 
 
 def test_suspended_request_waits_for_room_without_admit_kv():

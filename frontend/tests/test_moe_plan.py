@@ -120,7 +120,7 @@ def test_the_contexts_say_what_they_cost(monkeypatch):
 def test_a_load_that_found_too_little_memory_says_what_to_do(monkeypatch):
     monkeypatch.setattr(moe_plan, "platform", lambda: "wsl")
     short = "MiB of pinned host memory; 20480 MiB are available and QJET_RAM_RESERVE_GIB keeps 2048 MiB free"
-    experts = f"q27_create: check failed: the routed experts outside VRAM needs 25231 {short}"
+    experts = f"q27_create: the routed experts outside VRAM needs 25231 {short}"
     text = worker.refusal(experts)
     assert text.startswith("not enough host RAM: the routed experts outside VRAM takes 24.6 GiB and 2 GiB stay free, 20.0 GiB")
     assert "GGUF" in text and ".wslconfig" in text and "in WSL2" in text
@@ -130,7 +130,7 @@ def test_a_load_that_found_too_little_memory_says_what_to_do(monkeypatch):
     assert "Windows allows the GPU about half" in worker.refusal(pinned) and "WSL" not in worker.refusal(experts)
     monkeypatch.setattr(moe_plan, "platform", lambda: "linux")
     assert not any(w in worker.refusal(e) for e in (experts, pinned) for w in ("WSL", "Windows"))
-    assert "lower or unset QWEN4_EXPERTS_RAM_GIB." in worker.refusal(f"check failed: QWEN4_EXPERTS_RAM_GIB needs 9000 {short}")
+    assert "lower or unset QWEN4_EXPERTS_RAM_GIB." in worker.refusal(f"q27_create: QWEN4_EXPERTS_RAM_GIB needs 9000 {short}")
     assert worker.refusal("cudaMalloc(&p, n) failed: out of memory at x.cc:1") is None
     assert worker.refusal("not enough VRAM: 3 GiB") == "not enough VRAM: 3 GiB"
     assert worker.refusal("CUDA error 700") is None

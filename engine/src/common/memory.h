@@ -113,7 +113,7 @@ Budget budget_for(size_t free, size_t total);
 
 // Host RAM the OS reports as available (Linux MemAvailable, Windows the available physical memory); 0 if unknown.
 size_t host_ram_available();
-// Fails unless `bytes` more of pinned host memory (for `what`) leave QJET_RAM_RESERVE_GIB (default 2) of host RAM
+// Throws HostRamError unless `bytes` more of pinned host memory (for `what`) leave QJET_RAM_RESERVE_GIB (default 2) of host RAM
 // available: pinned memory cannot be swapped out, and a host that swaps stalls everything.
 void host_ram_check(size_t bytes, const std::string& what);
 // The same as a question.
