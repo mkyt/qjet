@@ -54,6 +54,7 @@ struct GemmArgs {
   int div;
   const uint8_t* skip;
   size_t skip_bytes;
+  bool columns;                 // (the experts' matrices: mx.h)
   float* part;
   // With counters (one per block of rows and activation group, 0): the last split of a block adds the partials up, in
   // order, and leaves the sums (relu2: their activation function) in out's formats [rows][N].
@@ -79,6 +80,7 @@ __device__ __forceinline__ void mx_gemm_body(const GemmArgs& p, int bx, int by, 
     w = p.tab[p.eids[first]];
     if (size_t(w - p.skip) < p.skip_bytes) return;
   }
+  const uint8_t* piece = w + bx * kWarps * tb;  // (by columns)
   w += tile * tb;
   const uint8_t* ws = w + p.K / 32 * mx_step_bytes(F) + (t4 == 1 ? r0 + 8 : r0) * 4;
   constexpr int kActBytes = F == Mx::B16 ? 2 : 1;
@@ -109,7 +111,8 @@ __device__ __forceinline__ void mx_gemm_body(const GemmArgs& p, int bx, int by, 
   for (int st = st0; st < st1; st += 4) {  // (a segment is a multiple of 4 steps, K of 128)
     if constexpr (F == Mx::W4) {
       const uint32_t* q = reinterpret_cast<const uint32_t*>(w + steps * mx_step_bytes(F) + st / 4 * 64) + r0;
-      sr[0] = __ldg(q), sr[1] = __ldg(q + 8);
+      if (p.columns) column_scales(piece + st * kColRecord, warp, sr);
+      else sr[0] = __ldg(q), sr[1] = __ldg(q + 8);
 #pragma unroll
       for (int g = 0; g < G; g++)
 #pragma unroll
@@ -129,7 +132,7 @@ __device__ __forceinline__ void mx_gemm_body(const GemmArgs& p, int bx, int by, 
         const uint4 v = __ldg(reinterpret_cast<const uint4*>(src));
         a[j][0] = v.x, a[j][1] = v.y, a[j][2] = v.z, a[j][3] = v.w;
       } else if constexpr (F == Mx::W4) {
-        const uint2 v = __ldg(reinterpret_cast<const uint2*>(src));
+        const uint2 v = p.columns ? column_codes(piece + (st + j) * kColRecord, warp) : __ldg(reinterpret_cast<const uint2*>(src));
         a[j][0] = e2m1_to_i8(v.x), a[j][1] = e2m1_to_i8(v.x >> 4);
         a[j][2] = e2m1_to_i8(v.y), a[j][3] = e2m1_to_i8(v.y >> 4);
       } else {

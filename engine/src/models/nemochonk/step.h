@@ -43,7 +43,7 @@ struct Route {
   const uint8_t* skip = nullptr;  // (the CPU's experts)
   size_t skip_bytes = 0;
 };
-// The routed experts' first matrices and activation function (down: the second ones) for all tokens that chose them.
+// The routed experts' first matrices and activation function (down: the second ones, by columns) for all tokens that chose them.
 struct Experts {
   const ExpertWork* work = nullptr;
   const int32_t* nwork = nullptr;

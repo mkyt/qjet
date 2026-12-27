@@ -140,11 +140,11 @@ struct RouteOp {
       }
   }
 };
-// The routed experts (Experts). An item is 128 rows of a first matrix or 16 of a second one, all of K: its sums stay in
+// The routed experts (Experts). An item is 128 rows of a first matrix or 64 of a second one, all of K: its sums stay in
 // the block. The columns of the products are the entry's assignments. Segments and their order: mx_gemm_body's.
 struct ExpertsOp {
   Experts e;
-  static constexpr int kUp = M::kExpertInter / 128, kDown = M::kLatent / 16;
+  static constexpr int kUp = M::kExpertInter / 128, kDownRows = 64, kDown = M::kLatent / kDownRows;
   explicit ExpertsOp(const Experts& x) : e(x) {}
   static int blocks(const Experts& x) {
     return x.T * M::kExpertsUsed * (x.down ? kDown : kUp);
@@ -162,7 +162,8 @@ struct ExpertsOp {
       int16_t a[8];
     } of;
     of.v = __ldcg(rec + 1);
-    sums(reinterpret_cast<const uint8_t*>(e.down ? uint64_t(p.w) << 32 | p.z : uint64_t(p.y) << 32 | p.x), of.a, x);
+    if (e.down) columns(reinterpret_cast<const uint8_t*>(uint64_t(p.w) << 32 | p.z), of.a, x);
+    else sums(reinterpret_cast<const uint8_t*>(uint64_t(p.y) << 32 | p.x), of.a, x);
     return true;
   }
   // Four steps' MMAs, added up in acc: q [4] the weights' words, sw their rows' scales, b the activations, sa their scales.
@@ -194,27 +195,26 @@ struct ExpertsOp {
     sa[0] = c0 >= 0 ? *reinterpret_cast<const uint32_t*>(in.ie + int64_t(c0) * (K / 32) + st) : 0u;
     sa[1] = c1 >= 0 ? *reinterpret_cast<const uint32_t*>(in.ie + int64_t(c1) * (K / 32) + st) : 0u;
   }
-  // w: the expert's matrix, of: the assignments of its 8 columns, x: the item. One loop, its body once
+  // w: the expert's first matrix, of: the assignments of its 8 columns, x: the item. One loop, its body once
   // in the code: a block that comes from another task reads its instructions from the memory, one line after the other,
   // and unrolled that takes longer than the weights.
   __device__ __forceinline__ void sums(const uint8_t* w, const int16_t* of, int x) const {
     constexpr int kSeg = mx_seg(Mx::W4) / 128;
-    static_assert(M::kExpertInter == 8 * mx_seg(Mx::W4));  // (a second matrix: a warp a segment)
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, r0 = lane / 4, t4 = lane % 4;
-    const int K = e.down ? M::kExpertInter : M::kLatent, n = e.down ? kSeg : K / 128, st0 = e.down ? warp * kSeg * 4 : 0;
-    w += (e.down ? x : x * 8 + warp) * mx_tile_bytes(Mx::W4, K);
-    auto row = [&](int c) { return e.down || of[c] < 0 ? int(of[c]) : of[c] / M::kExpertsUsed; };
+    constexpr int K = M::kLatent, n = K / 128;
+    w += (x * 8 + warp) * mx_tile_bytes(Mx::W4, K);
+    auto row = [&](int c) { return of[c] < 0 ? -1 : of[c] / M::kExpertsUsed; };
     const int r = row(r0), c0 = row(2 * t4), c1 = row(2 * t4 + 1);
     constexpr int kAhead = 3;
     uint2 q[kAhead][4];
     uint32_t sw[kAhead][2], b[2][4][2], sa[2][2];
 #pragma unroll
-    for (int i = 0; i < kAhead; i++) load(w, K, st0 + 4 * i, q[i], sw[i]);
-    acts(e.in, K, st0, r, c0, c1, b[0], sa[0]);
+    for (int i = 0; i < kAhead; i++) load(w, K, 4 * i, q[i], sw[i]);
+    acts(e.in, K, 0, r, c0, c1, b[0], sa[0]);
     float tot[4] = {0.f, 0.f, 0.f, 0.f}, acc[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll 1
     for (int i = 0; i < n; i++) {
-      if (i + 1 < n) acts(e.in, K, st0 + 4 * i + 4, r, c0, c1, b[1], sa[1]);
+      if (i + 1 < n) acts(e.in, K, 4 * i + 4, r, c0, c1, b[1], sa[1]);
       four(acc, q[0], sw[0], b[0], sa[0]);
       if ((i + 1) % kSeg == 0 || i + 1 == n)
 #pragma unroll
@@ -227,30 +227,158 @@ struct ExpertsOp {
           if (j < 2 && k + 1 < kAhead) sw[k][j] = sw[k + 1][j];
           if (k == 0) b[0][j][0] = b[1][j][0], b[0][j][1] = b[1][j][1], sa[0][j / 2] = sa[1][j / 2];
         }
-      if (i + kAhead < n) load(w, K, st0 + 4 * (i + kAhead), q[kAhead - 1], sw[kAhead - 1]);
+      if (i + kAhead < n) load(w, K, 4 * (i + kAhead), q[kAhead - 1], sw[kAhead - 1]);
     }
-    auto& s_p = block_memory<float[8][4][32]>();
     auto& s_v = block_memory<float[8][128]>();
-    if (!e.down) {
-      s_v[2 * t4][warp * 16 + r0] = tot[0], s_v[2 * t4 + 1][warp * 16 + r0] = tot[1];
-      s_v[2 * t4][warp * 16 + r0 + 8] = tot[2], s_v[2 * t4 + 1][warp * 16 + r0 + 8] = tot[3];
-      __syncthreads();
-      // (a warp a column)
-      const int a = of[warp];
-      if (a < 0) return;
-      const float4 v = *reinterpret_cast<const float4*>(&s_v[warp][lane * 4]);
-      emit4(e.out, (int64_t(a) * M::kExpertInter + x * 128) / 4 + lane, make_float4(relu2f(v.x), relu2f(v.y), relu2f(v.z), relu2f(v.w)));
-      return;
-    }
-#pragma unroll
-    for (int k = 0; k < 4; k++) s_p[warp][k][lane] = tot[k];
+    s_v[2 * t4][warp * 16 + r0] = tot[0], s_v[2 * t4 + 1][warp * 16 + r0] = tot[1];
+    s_v[2 * t4][warp * 16 + r0 + 8] = tot[2], s_v[2 * t4 + 1][warp * 16 + r0 + 8] = tot[3];
     __syncthreads();
-    if (warp >= 4) return;
-    float v = 0.f;
+    // (a warp a column)
+    const int a = of[warp];
+    if (a < 0) return;
+    const float4 v = *reinterpret_cast<const float4*>(&s_v[warp][lane * 4]);
+    emit4(e.out, (int64_t(a) * M::kExpertInter + x * 128) / 4 + lane, make_float4(relu2f(v.x), relu2f(v.y), relu2f(v.z), relu2f(v.w)));
+  }
+  // w: the expert's second matrix, by columns (mx.h): only those are read whose activation is not 0 in one of the
+  // entry's assignments. A warp a segment, kPart steps at a time: it lists the columns, whose sectors (its lanes' bytes:
+  // rows r and r + 8 of a tile) come through a ring in shared memory, and takes them four at a time. The blocks' sums
+  // are integers, so their order is free; those of no column add 0.
+  static __device__ __forceinline__ int dot4(int a, int b, int c) {
+    asm("dp4a.s32.s32 %0, %1, %2, %0;" : "+r"(c) : "r"(a), "r"(b));
+    return c;
+  }
+  static constexpr int kPart = 8, kBatch = 16, kPad = 0x8000;
+  struct Columns {
+    uint8_t q[8][kPart * 32];  // by assignment: the listed columns' activations
+    uint16_t at[kPart * 32];   // their places: step 32 + byte. A step's are a multiple of 4: kPad and more, activations 0
+    uint8_t scale[8][kPart];
+    uint8_t ring[2][kBatch][32];
+  };
+  __device__ __forceinline__ void columns(const uint8_t* w, const int16_t* of, int x) const {
+    constexpr int K = M::kExpertInter, kSeg = mx_seg(Mx::W4) / 32;
+    static_assert(K == 8 * mx_seg(Mx::W4) && kSeg % kPart == 0);
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, half = x % 2;
+    w += x / 2 * int64_t(K / 32 * kColRecord);
+    auto& s = block_memory<Columns[8]>()[warp];
+    const uint32_t ring = uint32_t(__cvta_generic_to_shared(s.ring));
+    int m = 0;
 #pragma unroll
-    for (int k = 0; k < 8; k++) v += s_p[k][warp][lane];
-    const int a = of[2 * t4 + warp % 2];
-    if (a >= 0) e.out.x[int64_t(a) * M::kLatent + x * 16 + r0 + 8 * (warp / 2)] = v;
+    for (int k = 0; k < 8; k++) m += of[k] >= 0;  // (the first ones)
+    float acc[8][2];
+#pragma unroll
+    for (int k = 0; k < 8; k++) acc[k][0] = acc[k][1] = 0.f;
+#pragma unroll 1
+    for (int st0 = warp * kSeg; st0 < (warp + 1) * kSeg; st0 += kPart) {
+      const uint8_t* rec = w + st0 * kColRecord;
+      uint32_t rows[kPart / 2];  // the scales of the lane's two rows
+#pragma unroll
+      for (int j = 0; j < kPart; j += 2) {
+        const uint8_t* p = rec + j * kColRecord + half * 64 + lane / 8 * 16 + lane % 8;
+        rows[j / 2] = __ldg(p) | uint32_t(__ldg(p + 8)) << 8 | uint32_t(__ldg(p + kColRecord)) << 16 | uint32_t(__ldg(p + kColRecord + 8)) << 24;
+      }
+      uint32_t a[8][2], any[2] = {0u, 0u};  // 8 of the columns, in the order of their bytes
+#pragma unroll
+      for (int k = 0; k < 8; k++) {
+        const uint32_t* p = reinterpret_cast<const uint32_t*>(e.in.i + int64_t(max(int(of[k]), 0)) * K + (st0 + lane / 4) * 32) + lane % 4;
+        a[k][0] = k < m ? p[0] : 0u, a[k][1] = k < m ? p[4] : 0u;
+        any[0] |= a[k][0], any[1] |= a[k][1];
+      }
+      if (lane < m) *reinterpret_cast<uint2*>(s.scale[lane]) = *reinterpret_cast<const uint2*>(e.in.ie + int64_t(of[lane]) * (K / 32) + st0);
+      uint32_t mask = 0;
+#pragma unroll
+      for (int j = 0; j < 8; j++) mask |= uint32_t((any[j / 4] >> (8 * (j % 4)) & 255u) != 0) << j;
+      // The step's columns (four lanes), then the steps before it
+      int count = 0, at = 0;
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        const int c = __shfl_sync(0xffffffffu, __popc(mask), (lane & ~3) + j);
+        count += c, at += j < lane % 4 ? c : 0;
+      }
+      const int whole4 = (count + 3) & ~3;
+      int n = whole4;
+#pragma unroll
+      for (int o = 4; o < 32; o *= 2) {
+        const int y = __shfl_up_sync(0xffffffffu, n, o);
+        if (lane >= o) n += y;
+      }
+      const int begin = n - whole4;
+      at += begin;
+      n = __shfl_sync(0xffffffffu, n, 31);
+#pragma unroll 1
+      for (int j = 0; j < 8; j++) {
+        if (!(mask >> j & 1)) continue;
+#pragma unroll
+        for (int k = 0; k < 8; k++) s.q[k][at] = uint8_t(a[k][j / 4] >> (8 * (j % 4)));
+        s.at[at++] = uint16_t(lane * 8 + j);
+      }
+      if (lane % 4 < whole4 - count) {
+        const int pad = begin + count + lane % 4;
+#pragma unroll
+        for (int k = 0; k < 8; k++) s.q[k][pad] = 0;
+        s.at[pad] = uint16_t(kPad | lane / 4 * 32);
+      }
+      __syncwarp();
+      auto fetch = [&](int b) {
+        const int i = b * kBatch + lane / 2, c = i < n ? int(s.at[i]) : kPad;
+        if (c < kPad)
+          cp_async16z(ring + (b % 2 * kBatch * 2 + lane) * 16, rec + c / 32 * kColRecord + 128 + c % 32 * 64 + half * 32 + lane % 2 * 16, true);
+        cp_commit();
+      };
+      fetch(0), fetch(1);
+      int d[8][2];
+#pragma unroll
+      for (int k = 0; k < 8; k++) d[k][0] = d[k][1] = 0;
+#pragma unroll 1
+      for (int i = 0; i < n; i += 4) {
+        if (i % kBatch == 0) {
+          cp_wait<1>();
+          __syncwarp();
+        }
+        const uint8_t* p = &s.ring[i / kBatch % 2][i % kBatch][lane];
+        const uint32_t c = uint32_t(p[0]) | uint32_t(p[32]) << 8 | uint32_t(p[64]) << 16 | uint32_t(p[96]) << 24;
+        const int v0 = int(e2m1_to_i8(c)), v1 = int(e2m1_to_i8(c >> 4));
+#pragma unroll
+        for (int k = 0; k < 8; k++) {
+          if (k % 2 == 0 && k >= m) break;
+          const int q = *reinterpret_cast<const int*>(&s.q[k][i]);
+          d[k][0] = dot4(v0, q, d[k][0]), d[k][1] = dot4(v1, q, d[k][1]);
+        }
+        const int st = (s.at[i] & 255) / 32;
+        if (i + 4 >= n || (s.at[i + 4] & 255) / 32 != st) {
+          const uint32_t r = rows[st / 2] >> (16 * (st % 2));
+          const float r0 = e8m0_value(r & 255u), r1 = e8m0_value(r >> 8 & 255u);
+#pragma unroll
+          for (int k = 0; k < 8; k++) {
+            if (k % 2 == 0 && k >= m) break;
+            const float f = k < m ? e8m0_value(s.scale[k][st]) : 0.f;
+            acc[k][0] = fmaf(float(d[k][0]), r0 * f, acc[k][0]), acc[k][1] = fmaf(float(d[k][1]), r1 * f, acc[k][1]);
+            d[k][0] = d[k][1] = 0;
+          }
+        }
+        if (i % kBatch == kBatch - 4) {
+          __syncwarp();
+          fetch(i / kBatch + 2);
+        }
+      }
+      cp_wait<0>();
+      __syncwarp();
+    }
+    __syncthreads();
+    auto& s_p = block_memory<float[8][8][2][32]>();
+#pragma unroll
+    for (int k = 0; k < 8; k++) s_p[k][warp][0][lane] = acc[k][0], s_p[k][warp][1][lane] = acc[k][1];
+    __syncthreads();
+    // (a warp an assignment)
+    const int to = of[warp];
+    if (to < 0) return;
+    float* y = e.out.x + int64_t(to) * M::kLatent + x * kDownRows + lane / 8 * 16 + lane % 8;
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+      float v = 0.f;
+#pragma unroll
+      for (int k = 0; k < 8; k++) v += s_p[warp][k][h][lane];
+      y[8 * h] = v;
+    }
   }
 };
 struct PublishOp {
@@ -402,43 +530,23 @@ __device__ __forceinline__ bool move_chunk(const MovesLink& m) {
   const uint32_t goal = s_goal;
   __syncthreads();
   if (c < 0) return false;
-  const int64_t up = m.list->up_bytes;
-  const int each = ExpertMoves::chunks_of(up), k = c / each, down = c % each - (each - ExpertMoves::kDown);
+  const int64_t bytes = m.list->bytes;
+  const int each = ExpertMoves::chunks_of(bytes), k = c / each;
   const uint8_t *hot = m.list->hot[k], *cold = m.list->cold[k];
   uint8_t *vram = m.list->vram[k], *host = m.list->host[k];
-  if (down >= 0) {
-    static_assert(kStepThreads == kColThreads && kColChunk <= kBlockBytes);
-    constexpr int K = M::kExpertInter;
-    const ColumnChunk q[2] = {{2 * down, K}, {2 * down + 1, K}};
-    uint4 a[2][kColEach], b[2][kColEach];
+  const int64_t at = int64_t(c % each) * ExpertMoves::kChunk + int64_t(threadIdx.x) * 16, left = bytes - at;  // (a multiple of 16)
+  constexpr int R = int(ExpertMoves::kChunk / (kStepThreads * 16)), kStride = kStepThreads * 16;
+  uint4 a[R], b[R];
 #pragma unroll
-    for (int j = 0; j < 2; j++) {
-      column_load(false, q[j], K, hot + up, a[j]);
-      column_load(true, q[j], K, cold + up, b[j]);
-    }
+  for (int r = 0; r < R; r++) {
+    a[r] = b[r] = make_uint4(0, 0, 0, 0);
+    if (r * kStride < left) a[r] = __ldcg(reinterpret_cast<const uint4*>(hot + at + r * kStride));
+    if (r * kStride < left) b[r] = __ldcg(reinterpret_cast<const uint4*>(cold + at + r * kStride));
+  }
 #pragma unroll
-    for (int j = 0; j < 2; j++) {
-      column_store(false, q[j], K, a[j], vram + up, block_bytes());
-      __syncthreads();
-      column_store(true, q[j], K, b[j], host + up, block_bytes());
-      __syncthreads();
-    }
-  } else {
-    const int64_t at = int64_t(c % each) * ExpertMoves::kChunk + int64_t(threadIdx.x) * 16;
-    constexpr int R = int(ExpertMoves::kChunk / (kStepThreads * 16)), kStride = kStepThreads * 16;
-    const int64_t left = up - at;  // (a multiple of 16)
-    uint4 a[R], b[R];
-#pragma unroll
-    for (int r = 0; r < R; r++) {
-      a[r] = b[r] = make_uint4(0, 0, 0, 0);
-      if (r * kStride < left) a[r] = __ldcg(reinterpret_cast<const uint4*>(hot + at + r * kStride));
-      if (r * kStride < left) b[r] = __ldcg(reinterpret_cast<const uint4*>(cold + at + r * kStride));
-    }
-#pragma unroll
-    for (int r = 0; r < R; r++) {
-      if (r * kStride < left) *reinterpret_cast<uint4*>(vram + at + r * kStride) = a[r];
-      if (r * kStride < left) *reinterpret_cast<uint4*>(host + at + r * kStride) = b[r];
-    }
+  for (int r = 0; r < R; r++) {
+    if (r * kStride < left) *reinterpret_cast<uint4*>(vram + at + r * kStride) = a[r];
+    if (r * kStride < left) *reinterpret_cast<uint4*>(host + at + r * kStride) = b[r];
   }
   __threadfence_system();
   __syncthreads();

@@ -129,11 +129,11 @@ void NemoChonkModel::place_experts() {
         Q27_CUDA(cudaMemcpyAsync(raw, host + (at & 1) * sb, size_t(w_->stored_expert_bytes(i, d == 1)) * kB,
                                  cudaMemcpyHostToDevice, s_));
         w_->tile_experts(i, d == 1, kB, raw, tiled, s_);
-        const bool cols = tier && d == 1 && n < kE;  // (the CPU's layout of those in host memory; what raw held is tiled)
-        if (cols) nc::mx_columns(true, kB, L.ex[1].N, L.ex[1].K, tiled, int64_t(b), raw, int64_t(b), s_);
+        const bool cols = d == 1 && L.ex[1].mx && L.ex[1].f == nc::Mx::W4;  // (what raw held is tiled)
+        if (cols) nc::mx_columns(kB, L.ex[1].N, L.ex[1].K, tiled, raw, int64_t(b), s_);
         for (int e = e0; e < e0 + kB; e++) {
           const int k = slot[size_t(e)];
-          const uint8_t* src = (cols && k >= n ? raw : tiled) + size_t(e - e0) * b;
+          const uint8_t* src = (cols ? raw : tiled) + size_t(e - e0) * b;
           uint8_t* dst = k < n ? dev + size_t(k) * eb[size_t(i)] + off : ex_host_ + used + size_t(k - n) * eb[size_t(i)] + off;
           Q27_CUDA(cudaMemcpyAsync(dst, src, b, k < n ? cudaMemcpyDeviceToDevice : cudaMemcpyDeviceToHost, s_));
           void* dp = dst;
@@ -153,7 +153,7 @@ void NemoChonkModel::place_experts() {
   Q27_CUDA(cudaFree(tiled));
   Q27_CUDA(cudaMemcpy(tab, tab_h.data(), 2 * entries * sizeof(tab_h[0]), cudaMemcpyHostToDevice));
   if (!tier) return;
-  at_.up_bytes = layers_[size_t(moe_[0])].ex[0].bytes();
+  at_.up_bytes = layers_[size_t(moe_[0])].ex[0].bytes(), at_.bytes = int64_t(eb[size_t(moe_[0])]);
   for (size_t k = 0; k < entries; k++) at_.uses.push_back(uses_a_token(k));
   auto* sv = static_cast<uint8_t*>(dalloc(spare, "routed experts"));
   for (int k = 0; k < kSpare; k++)

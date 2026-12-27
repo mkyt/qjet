@@ -31,7 +31,8 @@ def lib():
     lib.nct_mx_quant.argtypes = [P, I, I, P, P, P]
     lib.nct_mi8_quant.argtypes = [P, I, I, P, P]
     lib.nct_relu2_i8.argtypes = [P, I, I, P, P]
-    lib.nct_mx_columns.argtypes = [I, I, I, P, P]
+    lib.nct_mx_columns.argtypes = [I, I, P, P]
+    lib.nct_expert.argtypes = [P, P, I, P, P, P, P, P, P, P, P]
     lib.nct_cpu_expert.argtypes = [P, P, I, P, P, P, I, I]
     lib.nct_mx_gemm.argtypes = [I, I, I, I, P, P, P, P, P, P]
     lib.nct_sift_bytes.argtypes, lib.nct_sift_bytes.restype = [I], I64
@@ -191,16 +192,16 @@ def test_sift_keeps_what_a_sampler_can_pick(lib):
         assert abs(float(part[seen].double().mean()) - want) < 4.5 * (want * (1 - want) / (32 * n)) ** 0.5 + 1e-3
 
 
-def test_cpu_expert_has_the_gpus_bits(lib):
-    """An expert (up, the activation function, down) on the CPU and on the GPU."""
+def test_expert_has_the_same_bits_everywhere(lib):
+    """An expert (up, the activation function, down): the dense products, the CPU, a step's joined launch and, for the
+    second matrix by columns, the other launches."""
     up, _ = make_weights(lib, W4, 4096, 768)
     down, _ = make_weights(lib, W4, 768, 4096)
-    cols, back = torch.empty_like(down), torch.empty_like(down)
-    ok(lib, lib.nct_mx_columns(1, 768, 4096, down.data_ptr(), cols.data_ptr()))
-    ok(lib, lib.nct_mx_columns(0, 768, 4096, cols.data_ptr(), back.data_ptr()))
-    assert torch.equal(back, down) and not torch.equal(cols, down)
+    cols = torch.empty_like(down)
+    ok(lib, lib.nct_mx_columns(768, 4096, down.data_ptr(), cols.data_ptr()))
+    assert not torch.equal(cols, down)
     g = torch.Generator().manual_seed(5)
-    for T, threads in ((1, 1), (3, 4), (32, 8)):
+    for T, threads in ((1, 1), (3, 4), (8, 4), (32, 8)):
         x = (torch.randn(T, 768, generator=g) * 60 * torch.exp(torch.randn(T, 768, generator=g))).to(dev)
         q, e, _ = quant(lib, W4, x)
         mid = gemm(lib, W4, (q, e, q), up, 4096)
@@ -215,6 +216,15 @@ def test_cpu_expert_has_the_gpus_bits(lib):
         hu, hd, hq, he, y = up.cpu(), cols.cpu(), q.cpu(), e.cpu(), torch.empty(T, 768)
         ok(lib, lib.nct_cpu_expert(hu.data_ptr(), hd.data_ptr(), T, hq.data_ptr(), he.data_ptr(), y.data_ptr(), threads, 1))
         assert torch.equal(y, want)
+        jq = torch.empty(10 * T, 4096, dtype=torch.uint8, device=dev)
+        je = torch.empty(10 * T, 128, dtype=torch.uint8, device=dev)
+        jy, y2 = torch.empty(10 * T, 768, device=dev), torch.empty(2, T, 768, device=dev)
+        ok(lib, lib.nct_expert(up.data_ptr(), cols.data_ptr(), T, q.data_ptr(), e.data_ptr(), jq.data_ptr(), je.data_ptr(), jy.data_ptr(), y2.data_ptr(),
+                               mq.data_ptr(), me.data_ptr()))
+        at = torch.tensor([10 * t + t % 10 for t in range(T)], device=dev)
+        assert torch.equal(jq[at], mq) and torch.equal(je[at], me)
+        assert torch.equal(y2[0].cpu(), want) and torch.equal(y2[1].cpu(), want)
+        assert torch.equal(jy[at].cpu(), want)
 
 
 def test_read_norm(lib):

@@ -746,8 +746,9 @@ RAM to a small stage, 32 at a time, and runs each over all its rows, so an exper
 layer's state after the chunk that ends there is saved. In a decode step the CPU computes them (`cpu_experts.cc`, AVX2) while the GPU computes its own: a
 layer's kernel leaves the choices and the activations in host memory, a thread answers with the results and a sequence
 number the GPU waits for. A step's rows are grouped by expert over the whole step, so an expert's weights are read once
-however many rows use it; the CPU's copies of the second matrix are stored by columns, since only 14% of the activations it
-multiplies are nonzero. Both sides compute the same integer products and round alike (`expert_math.h`), so the output
+however many rows use it. Only 14% of the activations between an expert's two matrices are nonzero, so the second matrix is
+stored by columns in both memories, and the CPU and a step's kernel read the columns of those alone (64 rows of a column
+are one 32-byte sector of the GPU's memory); a prompt's pass turns them back into the tensor cores' order as it loads them. Both sides compute the same integer products and round alike (`expert_math.h`), so the output
 does not depend on where an expert is. The experts found in RAM most often in the last steps trade places with the
 least used ones in VRAM, copied by the steps' own kernels: WSL2 does not run a copy of another stream beside kernels.
 Which experts start in VRAM comes from a table of how often each is used over a few dozen prompts

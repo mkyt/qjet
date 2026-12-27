@@ -666,11 +666,11 @@ experts are in VRAM, 24.6 GiB in host memory, and prompts run in passes of 16,38
 
 | Through the server | NemoChonk Nano, MXFP4 |
 | --- | ---: |
-| Decode, one request: code / JSON / prose (tok/s, median of 3) | 238 / 248 / 222 |
-| ... range | 237–249 / 245–253 / 207–224 |
-| Concurrent, sum at C=1 / 4 / 8 (tok/s; reasoning prompt, 4,096 tokens each, 1 run) | 254 / 470 / 721 |
-| Prefill of 18.3K / 68.8K tokens (tok/s, cold) | 7,657 / 8,180 |
-| Time to first token, cold / the same prompt again | 2.40 / 0.16 s, 8.41 / 0.13 s |
+| Decode, one request: code / JSON / prose (tok/s, median of 3) | 252 / 270 / 241 |
+| ... range | 245–258 / 257–276 / 222–245 |
+| Concurrent, sum at C=1 / 4 / 8 (tok/s; reasoning prompt, 4,096 tokens each, 1 run) | 270 / 548 / 723 |
+| Prefill of 18.3K / 68.8K tokens (tok/s, cold) | 7,565 / 8,038 |
+| Time to first token, cold / the same prompt again | 2.43 / 0.16 s, 8.55 / 0.21 s |
 | GSM8K, 100 questions, 8 at once | 93 / 100 |
 
 While another request decodes, a prompt runs 4,096 tokens at a time: beside a 16K-token prompt the longest pause of the
@@ -689,13 +689,13 @@ run, two of Basalt and three of QJet):
 
 | tok/s, WSL2 with 40 GB | Basalt, `--ram-reserve-mib 1024` | QJet |
 | --- | ---: | ---: |
-| Conversation (1,200 tokens) | 223, 202 | 268, 251, 264 |
-| Structured output (about 7,500 tokens) | 1,012, 1,027 | 1,136, 1,114, 1,124 |
-| Prose (1,200 tokens) | 242, 224 | 253, 252, 253 |
-| Prefill, 14.9K tokens | 3,591 | 8,328 |
+| Conversation (1,200 tokens) | 223, 202 | 284, 279, 283 |
+| Structured output (about 7,500 tokens) | 1,012, 1,027 | 1,155, 1,147, 1,151 |
+| Prose (1,200 tokens) | 242, 224 | 271, 275, 272 |
+| Prefill, 14.9K tokens | 3,591 | 8,235, 8,103 |
 
 Both hold all experts in VRAM and RAM here (Basalt 216 of 512 a layer in VRAM). QJet's slowest run is
-4 to 12% faster than Basalt's fastest, and QJet reads the prompt 2.3 times as fast. With 32 GB for WSL2 (the same day,
+12 to 25% faster than Basalt's fastest, and QJet reads the prompt 2.3 times as fast. With 32 GB for WSL2 (the same day,
 QJet before its last decode work):
 
 | tok/s, WSL2 with 32 GB | Basalt, defaults | Basalt, `--ram-reserve-mib 256` | QJet | QJet without speculation |

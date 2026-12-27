@@ -10,6 +10,7 @@
 
 #include "common.h"
 #include "model.h"
+#include "step.h"
 
 using namespace q27;
 using namespace q27::capi;
@@ -267,9 +268,51 @@ int64_t nct_mx_bytes(int f, int64_t N, int64_t K) { return nc::mx_bytes(nc::Mx(f
 int nct_mx_tile(int f, int from, const uint8_t* src, const uint8_t* scales, int64_t rows, int K, uint8_t* dst) {
   return kernel([&] { nc::mx_tile(nc::Mx(f), nc::MxSrc(from), src, scales, rows, K, dst, ts()); });
 }
-// An MXFP4 matrix between the device's layout and the CPU's (to: into it).
-int nct_mx_columns(int to, int N, int K, const uint8_t* src, uint8_t* dst) {
-  return kernel([&] { nc::mx_columns(to != 0, 1, N, K, src, 0, dst, 0, ts()); });
+// An MXFP4 matrix from tiles into the layout by columns.
+int nct_mx_columns(int N, int K, const uint8_t* src, uint8_t* dst) {
+  return kernel([&] { nc::mx_columns(1, N, K, src, dst, 0, ts()); });
+}
+// One expert (up in tiles, down by columns) for T <= 32 rows of int8 blocks as a step's joined launch computes it
+// (assignment 10 t + t % 10 of row t; mid_q, mid_e, y: [10 T][..]), and its second matrix as the other launches do:
+// y2 [2][T][768], one CTA an activation row and all rows in one tile.
+int nct_expert(const uint8_t* up, const uint8_t* down, int T, int8_t* q, uint8_t* e, int8_t* mid_q, uint8_t* mid_e, float* y, float* y2,
+               const int8_t* rows_q, const uint8_t* rows_e) {
+  return kernel([&] {
+    std::vector<uint8_t> h(4096, 0);
+    auto* work = reinterpret_cast<nc::ExpertWork*>(h.data());
+    const int32_t n = (T + 7) / 8;
+    for (int i = 0; i < n; i++) work[i].up = up, work[i].down = down, std::fill(work[i].a, work[i].a + 8, int16_t(-1));
+    for (int t = 0; t < T; t++) work[t / 8].a[t % 8] = int16_t(10 * t + t % 10);
+    memcpy(h.data() + 1024, &n, 4);
+    const uint8_t* tab = down;
+    memcpy(h.data() + 1032, &tab, 8);
+    const int32_t tile[4] = {0, 0, T, 0};
+    memcpy(h.data() + 1040, tile, 16);  // (then the rows' experts: 0)
+    const size_t ctl = size_t(nc::Flow::kCtl) * 4, part = size_t(T) * 768 * 8 * 4;
+    uint8_t* m = nullptr;
+    Q27_CUDA(cudaMalloc(&m, h.size() + ctl + part));
+    Q27_CUDA(cudaMemcpy(m, h.data(), h.size(), cudaMemcpyHostToDevice));
+    Q27_CUDA(cudaMemset(m + h.size(), 0, ctl));
+    nc::Experts a, b;
+    a.work = b.work = reinterpret_cast<nc::ExpertWork*>(m), a.nwork = b.nwork = reinterpret_cast<int32_t*>(m + 1024), a.T = b.T = T;
+    a.in.i = q, a.in.ie = e, a.out.a.i = mid_q, a.out.a.ie = mid_e;
+    b.down = true, b.in = a.out.a, b.out.x = y;
+    nc::Flow f;
+    f.add(b, {f.add(a, {})});
+    f.launch(reinterpret_cast<int32_t*>(m + h.size()), ts());
+    nc::MxAct r;
+    r.i = const_cast<int8_t*>(rows_q), r.ie = const_cast<uint8_t*>(rows_e);
+    const auto* tabs = reinterpret_cast<const uint8_t* const*>(m + 1032);
+    nc::Part p;
+    p.p = reinterpret_cast<float*>(m + h.size() + ctl), p.rows = T, p.N = 768;
+    p.splits = nc::mx_experts_each(nc::Mx::W4, T, 768, 4096, r, 1, reinterpret_cast<int32_t*>(m + 1056), tabs, const_cast<float*>(p.p), ts(), true);
+    nc::Out o;
+    o.x = y2;
+    nc::reduce(p, false, o, ts());
+    nc::mx_experts_grouped(nc::Mx::W4, 1, 768, 4096, r, nullptr, reinterpret_cast<int4*>(m + 1040), tabs, y2 + size_t(T) * 768, ts(), true);
+    Q27_CUDA(cudaStreamSynchronize(ts()));
+    Q27_CUDA(cudaFree(m));
+  });
 }
 int nct_mx_quant(const float* x, int rows, int K, uint8_t* q, uint8_t* e, bf16* b) {
   return kernel([&] { nc::mx_quant(x, K, rows, K, {q, e, b}, ts()); });

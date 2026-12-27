@@ -425,7 +425,7 @@ NemoChonkModel::Routed NemoChonkModel::routed_begin(const Layer& L, const In& x,
   nc::route(mul(L.gate, x, T), L.bias, T, eids, ew, s_);
   const Linear &up = L.ex[0], &dn = L.ex[1];
   const bool cpu = tier_ && T <= kFewT;
-  Q27_CHECK(cpu || !tier_, "routed_begin: more rows than a step's");  // (the GPU does not read the CPU's layout)
+  Q27_CHECK(cpu || !tier_, "routed_begin: more rows than a step's");  // (those are a pass's)
   if (exchange_ && adapt_)
     nc::exchange_experts(eids, T, L.tab[0], up.bytes(), up.bytes() + dn.bytes(), ex_host_, expert_ram_,
                          prio_ + size_t(L.at) * size_t(kE), exchange_ + L.at, s_);
@@ -440,12 +440,12 @@ NemoChonkModel::Routed NemoChonkModel::routed_begin(const Layer& L, const In& x,
     Part u;
     u.rows = A, u.N = M::kExpertInter;
     float* up_p = static_cast<float*>(scratch(size_t(nc::mx_splits(up.f, 1, up.K)) * size_t(A) * size_t(up.N) * 4));
-    u.splits = nc::mx_experts_each(up.f, A, up.N, up.K, lat.o.a, kA, eids, L.tab[0], up_p, s_,
+    u.splits = nc::mx_experts_each(up.f, A, up.N, up.K, lat.o.a, kA, eids, L.tab[0], up_p, s_, false,
                                    cpu ? ex_host_ : nullptr, cpu ? ex_host_bytes_ : 0), u.p = up_p;
     In mid = in(A, M::kExpertInter, needs(dn));
     nc::reduce(u, true, mid.o, s_);
     float* dn_p = static_cast<float*>(scratch(size_t(nc::mx_splits(dn.f, 1, dn.K)) * size_t(A) * size_t(dn.N) * 4));
-    y.splits = nc::mx_experts_each(dn.f, A, dn.N, dn.K, mid.o.a, 1, eids, L.tab[1], dn_p, s_,
+    y.splits = nc::mx_experts_each(dn.f, A, dn.N, dn.K, mid.o.a, 1, eids, L.tab[1], dn_p, s_, dn.f == nc::Mx::W4,
                                    cpu ? ex_host_ : nullptr, cpu ? ex_host_bytes_ : 0), y.p = dn_p;
   } else {
     slot = static_cast<int32_t*>(scratch(size_t(A) * 4));
@@ -478,7 +478,7 @@ NemoChonkModel::Routed NemoChonkModel::routed_begin(const Layer& L, const In& x,
     nc::reduce(up_out, true, mid.o, s_);
     ready(mid, A);
     float* d = static_cast<float*>(scratch(size_t(A) * M::kLatent * 4));
-    if (dn.mx) nc::mx_experts_grouped(dn.f, nt, dn.N, dn.K, mid.o.a, nullptr, tiles, L.tab[1], d, s_);
+    if (dn.mx) nc::mx_experts_grouped(dn.f, nt, dn.N, dn.K, mid.o.a, nullptr, tiles, L.tab[1], d, s_, dn.f == nc::Mx::W4);
     else gg_moe_grouped(dn.gt, A, kE, dn.N, dn.K, mid.q8, mid.ds, tiles, nullptr, d, s_, L.tab[1]);
     y.p = d;
   }
@@ -668,7 +668,6 @@ void NemoChonkModel::routed_pass(const Layer& L, int T) {
   used_ = mark;
   const size_t ub = size_t(up.bytes()), eb = ub + size_t(dn.bytes());
   uint8_t* stage = static_cast<uint8_t*>(scratch(kStaged * eb));
-  uint8_t* tiled = tier_ ? static_cast<uint8_t*>(scratch(kStaged * (eb - ub))) : nullptr;  // (their second matrices, by columns in host memory)
   float* u = static_cast<float*>(scratch(size_t(std::min(A, kExpertRows)) * M::kExpertInter * 4));
   const In mid = in(std::min(A, kExpertRows), M::kExpertInter, needs(dn));
   struct Batch {
@@ -692,7 +691,7 @@ void NemoChonkModel::routed_pass(const Layer& L, int T) {
       if (i > b.t0 && (last(j - 1) - row0 > kExpertRows || (far && int(b.from.size()) == kStaged))) break;
       if (far) {
         uint8_t* q = stage + b.from.size() * eb;
-        pass_->staged[t[i].x] = q, pass_->staged[kE + t[i].x] = tier_ ? tiled + b.from.size() * (eb - ub) : q + ub;
+        pass_->staged[t[i].x] = q, pass_->staged[kE + t[i].x] = q + ub;
         b.from.push_back(p);
       }
       i = j;
@@ -708,8 +707,6 @@ void NemoChonkModel::routed_pass(const Layer& L, int T) {
       Q27_CUDA(cudaMemcpyAsync(stage + k * eb, b.from[k], (m - k) * eb, cudaMemcpyHostToDevice, s_));
       k = m;
     }
-    if (tier_ && !b.from.empty())
-      nc::mx_columns(false, int(b.from.size()), dn.N, dn.K, stage + ub, int64_t(eb), tiled, int64_t(eb - ub), s_);
     // (an expert with more rows than a batch holds: a few tiles at a time)
     for (int i = b.t0; i < b.t1;) {
       int j = i;
@@ -721,7 +718,7 @@ void NemoChonkModel::routed_pass(const Layer& L, int T) {
       nc::reduce(p, true, mid.o, s_);
       nc::MxAct a;
       a.i = mid.o.a.i - int64_t(row0) * dn.K, a.ie = mid.o.a.ie - int64_t(row0) * (dn.K / 32);
-      nc::mx_experts_grouped(dn.f, j - i, dn.N, dn.K, a, nullptr, tiles + i, tab + kE, y, s_);
+      nc::mx_experts_grouped(dn.f, j - i, dn.N, dn.K, a, nullptr, tiles + i, tab + kE, y, s_, true);
       i = j;
     }
   }

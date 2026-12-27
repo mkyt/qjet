@@ -25,7 +25,7 @@ class ExpertTier {
  public:
   struct Places {
     int layers = 0;                   // layers with experts
-    int64_t up_bytes = 0;             // an expert's first matrix
+    int64_t up_bytes = 0, bytes = 0;  // an expert's first matrix, both
     std::vector<uint8_t*> vram, host; // [layers][kExperts] its address there (null: in the other one)
     std::vector<uint8_t*> spare_vram, spare_host;
     std::vector<float> uses;          // [layers][kExperts] a token, what to expect at the start

@@ -95,66 +95,37 @@ __device__ __forceinline__ float4 e4m3x4_to_float4(uint32_t x) {
   return make_float4(f.x, f.y, g.x, g.y);
 }
 
-// Chunk c of an MXFP4 matrix between tiles and columns (mx.h), by a block of kColThreads through kColChunk bytes of
-// shared memory: load it into registers, then stage and store it.
-constexpr int kColThreads = 256, kColWords = kColChunk / 16, kColEach = (kColWords + kColThreads - 1) / kColThreads;
-struct ColumnChunk {
-  int64_t col, tile;  // its first byte as columns; its tiles', of the first one
-  int s0;             // its first step
-  int64_t tb;
-  __device__ __forceinline__ ColumnChunk(int c, int K) {
-    const int per = K / 32 / kColSteps, piece = c / per;
-    s0 = c % per * kColSteps, tb = mx_tile_bytes(Mx::W4, K);
-    col = int64_t(c) * kColChunk, tile = piece * (kColRows / 16) * tb;
-  }
-  // Word i of the tiles' bytes: 128 of codes a tile, then 8 of scales a tile.
-  __device__ __forceinline__ int64_t tile_word(int i, int K) const {
-    if (i < 1024) return tile + i / 128 * tb + s0 * 256 + i % 128 * 16;
-    i -= 1024;
-    return tile + i / 8 * tb + K / 32 * 256 + s0 / 4 * 64 + i % 8 * 16;
-  }
-};
-__device__ __forceinline__ void column_load(bool to, const ColumnChunk& c, int K, const uint8_t* src, uint4* v) {
+// The tiles' words (mx.h) from a matrix by columns: for the lane's place in tile t (0 .. 7) of a piece, all lanes at
+// once. v: of lane 4 j + t4 the 8 registers of its tile at byte 8 t4 + j of a step (column_byte); the lanes of a t4 turn
+// their 8 x 8 bytes over.
+__device__ __forceinline__ int column_byte() { return threadIdx.x % 4 * 8 + threadIdx.x % 32 / 4; }
+__device__ __forceinline__ uint2 column_turn(uint2 v) {
+  const int j = threadIdx.x % 32 / 4;
+  uint32_t x = v.x, y = v.y;
 #pragma unroll
-  for (int k = 0; k < kColEach; k++) {
-    const int i = k * kColThreads + threadIdx.x;
-    if (i < kColWords) v[k] = __ldcg(reinterpret_cast<const uint4*>(src + (to ? c.tile_word(i, K) : c.col + i * 16)));
+  for (int k = 0; k < 2; k++) {
+    const uint32_t m = k ? 0x0000ffffu : 0x00ff00ffu;
+    const int sh = 8 << k;
+    const bool odd = j >> k & 1;
+    const uint32_t a = __shfl_xor_sync(0xffffffffu, odd ? x : x >> sh, 4 << k) & m, b = __shfl_xor_sync(0xffffffffu, odd ? y : y >> sh, 4 << k) & m;
+    x = odd ? (x & ~m) | a : (x & m) | a << sh, y = odd ? (y & ~m) | b : (y & m) | b << sh;
   }
+  const uint32_t a = __shfl_xor_sync(0xffffffffu, j & 4 ? x : y, 16);
+  return j & 4 ? make_uint2(a, y) : make_uint2(x, a);
 }
-__device__ __forceinline__ void column_store(bool to, const ColumnChunk& c, int K, const uint4* v, uint8_t* dst, uint8_t* m) {
+__device__ __forceinline__ uint2 column_codes(const uint8_t* rec, int t) {  // (rec: the step's record)
+  return column_turn(__ldg(reinterpret_cast<const uint2*>(rec + 128 + column_byte() * 64 + t * 8)));
+}
+// Four steps' scales of the lane's rows r0 and r0 + 8, a byte a step (the tiles' words).
+__device__ __forceinline__ void column_scales(const uint8_t* rec, int t, uint32_t (&s)[2]) {
+  const int lane = threadIdx.x % 32;
+  const uint8_t* p = rec + lane % 4 * kColRecord + t * 16 + lane / 4;
+  const uint32_t v = __ldg(p) | uint32_t(__ldg(p + 8)) << 8;
+  s[0] = s[1] = 0u;
 #pragma unroll
-  for (int k = 0; k < kColEach; k++)
-    if (k * kColThreads + int(threadIdx.x) < kColWords) reinterpret_cast<uint4*>(m)[k * kColThreads + threadIdx.x] = v[k];
-  __syncthreads();
-#pragma unroll
-  for (int k = 0; k < kColEach; k++) {
-    const int i = k * kColThreads + threadIdx.x;
-    if (i >= kColWords) break;
-    int at, step;  // the word's 16 bytes: m[at + j step], but for the scales
-    uint32_t w[4] = {};
-    if (to) {
-      const int st = i / 136, x = i % 136;
-      if (x < 8) {  // tile x's 16 rows
-        at = 16384 + x * 128 + st / 4 * 64 + st % 4, step = 4;
-        for (int j = 0; j < 16; j++) w[j / 4] |= uint32_t(m[at + j * step]) << (8 * (j % 4));
-      } else {      // byte p of two tiles' registers
-        const int p = (x - 8) / 4, t = (x - 8) % 4 * 2;
-        at = t * 2048 + st * 256 + p, step = 32;
-        for (int j = 0; j < 16; j++) w[j / 4] |= uint32_t(m[at + j / 8 * 2048 + j % 8 * step]) << (8 * (j % 4));
-      }
-      *reinterpret_cast<uint4*>(dst + c.col + i * 16) = make_uint4(w[0], w[1], w[2], w[3]);
-    } else {
-      if (i < 1024) {
-        const int t = i / 128, st = i % 128 / 16, r = i % 16 / 2, h = i % 2;
-        at = st * kColRecord + 128 + h * 16 * 64 + t * 8 + r, step = 64;
-        for (int j = 0; j < 16; j++) w[j / 4] |= uint32_t(m[at + j * step]) << (8 * (j % 4));
-      } else {
-        const int t = (i - 1024) / 8, x = (i - 1024) % 8, st = x / 4 * 4, r = x % 4 * 4;  // four rows' scales of four steps
-        at = st * kColRecord + t * 16 + r;
-        for (int j = 0; j < 16; j++) w[j / 4] |= uint32_t(m[at + j % 4 * kColRecord + j / 4]) << (8 * (j % 4));
-      }
-      *reinterpret_cast<uint4*>(dst + c.tile_word(i, K)) = make_uint4(w[0], w[1], w[2], w[3]);
-    }
+  for (int j = 0; j < 4; j++) {
+    const uint32_t g = __shfl_sync(0xffffffffu, v, (lane & ~3) + j);
+    s[0] |= (g & 255u) << (8 * j), s[1] |= (g >> 8) << (8 * j);
   }
 }
 

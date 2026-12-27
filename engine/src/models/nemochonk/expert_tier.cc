@@ -33,7 +33,7 @@ ExpertTier::ExpertTier(Places p, int threads) : p_(std::move(p)) {
   // (as if a long text had gone before)
   for (size_t i = 0; i < p_.uses.size(); i++) prio_[i] = p_.uses[i] * kUseHalfLife / 0.693f;
   mapped(list_, list_d_, 1);
-  list_->up_bytes = p_.up_bytes;
+  list_->bytes = p_.bytes;
   Q27_CUDA(cudaMalloc(&copied_d_, 8));
   Q27_CUDA(cudaMemset(copied_d_, 0, 8));
   cpu_ = std::make_unique<CpuExperts>(threads);
@@ -247,7 +247,7 @@ void ExpertTier::start_moves() {
   for (int i : wanted_) is_wanted_[size_t(i)] = 0;
   wanted_.clear();
   if (moving_.empty()) return;
-  list_->chunks = uint32_t(moving_.size()) * uint32_t(ExpertMoves::chunks_of(p_.up_bytes));
+  list_->chunks = uint32_t(moving_.size()) * uint32_t(ExpertMoves::chunks_of(p_.bytes));
   state_.store(kCopying, std::memory_order_relaxed);
   auto* goal = reinterpret_cast<std::atomic<uint32_t>*>(&list_->goal);
   goal->store(goal->load(std::memory_order_relaxed) + list_->chunks, std::memory_order_release);

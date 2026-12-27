@@ -721,8 +721,11 @@ gate without an explicit decision, recorded below with its numbers.
   start where a table of their use over 36 prompts puts them: 8.2 -> 7.6 ms a step on conversation.
 - **PN-9: an expert's weights read once a step.** Grouping a step's rows by expert only within 8 rows read 183 experts a
   layer in 32-row steps; over the whole step it is 101: 18.0 -> 14.6 ms.
-- **PN-9: the CPU's second product by columns.** 14% of the activations between an expert's two matrices are nonzero. With
-  that matrix stored by columns the CPU skips the rest: 51 -> 34 microseconds for that product.
+- **PN-9: an expert's second product by columns.** 14% of the activations between an expert's two matrices are nonzero. With
+  that matrix stored by columns the CPU skips the rest: 51 -> 34 microseconds for that product. The GPU does the same in
+  decode steps, with integer dot products instead of the tensor cores: 7% more tokens/s on conversation and prose, 2%
+  on structured output, whose 32 rows share experts and so leave fewer columns out. One layout for both memories also
+  means that an expert moves without being converted; prompts lose about 1 to 2%.
 - **PN-9: top_k 0 draws from the whole vocabulary.** It was cut at the 64 best tokens. A draw by Gumbel noise needs only
   the logits that can win it, which the 2-bit copy of the output matrix finds; finding everything that may be in the
   top 64 would have kept 21,000 rows of 262,144.

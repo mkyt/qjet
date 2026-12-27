@@ -26,10 +26,14 @@ __device__ __forceinline__ void cp_async4(uint32_t smem, const void* g) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(smem), "l"(g));
 }
 
-template <Mx F>
+// C: the matrix by columns. Its codes come through the ring too, [step][two tiles][byte] 16 bytes: read in place, each
+// lane's would be on a cache line of its own.
+constexpr int kCodes = 4 * 2048;
+template <Mx F, bool C>
 __global__ void __launch_bounds__(kWarps * 32) mx_gemm_rows_kernel(const __grid_constant__ GemmArgs p) {
   __shared__ __align__(128) uint8_t ring[kRing][kRows * kRowBytes];
   __shared__ uint32_t scale[kRing][kRows];
+  __shared__ __align__(16) uint8_t codes[C ? kRing * kCodes : 16];
   pdl_trigger();
   pdl_wait();
   constexpr bool kB16 = F == Mx::B16;
@@ -45,6 +49,7 @@ __global__ void __launch_bounds__(kWarps * 32) mx_gemm_rows_kernel(const __grid_
   const int count = min(kRows, end - first), groups = (count + 7) / 8;
   const int tile = blockIdx.x * kWarps + warp;
   const bool mine = tile * 16 < p.N;
+  const uint8_t* piece = w + blockIdx.x * kWarps * mx_tile_bytes(F, p.K);  // (by columns)
   w += tile * mx_tile_bytes(F, p.K);
   const int steps = p.K / 32, stages = steps / kSteps, seg_stages = mx_seg(F) / 32 / kSteps;
 
@@ -53,13 +58,19 @@ __global__ void __launch_bounds__(kWarps * 32) mx_gemm_rows_kernel(const __grid_
   const int64_t ar = row < count ? (p.map ? p.map[first + row] : first + row) : -1;
   const uint8_t* q = p.q + ar * (int64_t(p.K) * (kB16 ? 2 : 1)) + half * 64;
   const uint8_t* e = p.e + ar * steps;
-  const uint32_t ring0 = uint32_t(__cvta_generic_to_shared(ring)), scale0 = uint32_t(__cvta_generic_to_shared(scale));
+  const uint32_t ring0 = uint32_t(__cvta_generic_to_shared(ring)), scale0 = uint32_t(__cvta_generic_to_shared(scale)), codes0 = uint32_t(__cvta_generic_to_shared(codes));
   auto fetch = [&](int i) {
     if (i < stages && ar >= 0) {
       const uint32_t d = ring0 + (i % kRing * kRows + row) * kRowBytes;
 #pragma unroll
       for (int c = 0; c < 4; c++) cp_async16z(d + ((half * 4 + c) ^ (row % 8)) * 16, q + int64_t(i) * kRowBytes + c * 16, true);
       if (!kB16 && half == 0) cp_async4(scale0 + (i % kRing * kRows + row) * 4, e + i * 4);
+    }
+    if constexpr (C) {
+      for (int x = threadIdx.x; i < stages && x < kCodes / 16; x += kWarps * 32) {
+        const int j = x / 128, b = x % 128 / 4, u = x % 4;
+        cp_async16z(codes0 + (i % kRing * kCodes / 16 + j * 128 + u * 32 + b) * 16, piece + (i * kSteps + j) * kColRecord + 128 + (b * 4 + u) * 16, true);
+      }
     }
     cp_commit();
   };
@@ -70,6 +81,7 @@ __global__ void __launch_bounds__(kWarps * 32) mx_gemm_rows_kernel(const __grid_
     for (int j = 0; j < kSteps; j++) {
       const uint8_t* src = w + (i * kSteps + j) * mx_step_bytes(F) + lane * L;
       if constexpr (R == 2) {
+        if (C) break;  // (from the ring)
         const uint2 v = __ldg(reinterpret_cast<const uint2*>(src));
         next[j][0] = v.x, next[j][1] = v.y;
       } else {
@@ -82,7 +94,8 @@ __global__ void __launch_bounds__(kWarps * 32) mx_gemm_rows_kernel(const __grid_
     }
     if constexpr (!kB16) {
       const uint32_t* sw = reinterpret_cast<const uint32_t*>(w + steps * mx_step_bytes(F) + i * 64);
-      if constexpr (F == Mx::W4) nscale[0] = __ldg(sw + r0), nscale[1] = __ldg(sw + r0 + 8);
+      if constexpr (C) column_scales(piece + i * kSteps * kColRecord, warp, nscale);
+      else if constexpr (F == Mx::W4) nscale[0] = __ldg(sw + r0), nscale[1] = __ldg(sw + r0 + 8);
       else nscale[0] = __ldg(sw + r0 + (t4 == 1 ? 8 : 0));
     }
   };
@@ -102,6 +115,10 @@ __global__ void __launch_bounds__(kWarps * 32) mx_gemm_rows_kernel(const __grid_
     uint32_t a[kSteps][F == Mx::W4 ? 4 : R], sw[2] = {nscale[0], nscale[1]};
 #pragma unroll
     for (int j = 0; j < kSteps; j++) {
+      if constexpr (C) {
+        const uint2 v = column_turn(*reinterpret_cast<const uint2*>(codes + i % kRing * kCodes + (j * 128 + warp / 2 * 32 + column_byte()) * 16 + warp % 2 * 8));
+        next[j][0] = v.x, next[j][1] = v.y;
+      }
       if constexpr (F == Mx::W4) {
         a[j][0] = e2m1_to_i8(next[j][0]), a[j][1] = e2m1_to_i8(next[j][0] >> 4);
         a[j][2] = e2m1_to_i8(next[j][1]), a[j][3] = e2m1_to_i8(next[j][1] >> 4);
@@ -162,9 +179,10 @@ __global__ void __launch_bounds__(kWarps * 32) mx_gemm_rows_kernel(const __grid_
 }
 void launch_rows(Mx f, dim3 grid, const GemmArgs& p, cudaStream_t s) {
   const dim3 block(kWarps * 32);
-  if (f == Mx::W8) launch_pdl(mx_gemm_rows_kernel<Mx::W8>, grid, block, 0, s, p);
-  else if (f == Mx::W4) launch_pdl(mx_gemm_rows_kernel<Mx::W4>, grid, block, 0, s, p);
-  else launch_pdl(mx_gemm_rows_kernel<Mx::B16>, grid, block, 0, s, p);
+  if (f == Mx::W8) launch_pdl(mx_gemm_rows_kernel<Mx::W8, false>, grid, block, 0, s, p);
+  else if (f == Mx::W4 && p.columns) launch_pdl(mx_gemm_rows_kernel<Mx::W4, true>, grid, block, 0, s, p);
+  else if (f == Mx::W4) launch_pdl(mx_gemm_rows_kernel<Mx::W4, false>, grid, block, 0, s, p);
+  else launch_pdl(mx_gemm_rows_kernel<Mx::B16, false>, grid, block, 0, s, p);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -249,15 +267,23 @@ __global__ void mx_tile_kernel(Mx f, MxSrc from, const uint8_t* src, const uint8
     for (int j = 0; j < 2; j++) base[steps * mx_step_bytes(f) + st / 4 * 64 + (r0 + 8 * j) * 4 + st % 4] = sc[j];
 }
 
-// Block per chunk of a matrix (x) and matrix (y).
-__global__ void mx_columns_kernel(bool to, int K, const uint8_t* src, int64_t stride, uint8_t* dst, int64_t dst_stride) {
-  __shared__ alignas(16) uint8_t m[kColChunk];
-  pdl_trigger();
-  pdl_wait();
-  const ColumnChunk c(blockIdx.x, K);
-  uint4 v[kColEach];
-  column_load(to, c, K, src + blockIdx.y * stride, v);
-  column_store(to, c, K, v, dst + blockIdx.y * dst_stride, m);
+// Thread per 16 bytes of a matrix by columns: matrix, then the record and its word.
+__global__ void mx_columns_kernel(int n, int N, int K, const uint8_t* src, uint8_t* dst, int64_t stride) {
+  constexpr int kWords = kColRecord / 16;
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x, bytes = mx_bytes(Mx::W4, N, K), tb = mx_tile_bytes(Mx::W4, K);
+  const int64_t m = i / (bytes / 16), at = i % (bytes / 16) * 16;
+  if (m >= n) return;
+  const int steps = K / 32, st = int(at / kColRecord % steps), x = int(at % kColRecord / 16);
+  const uint8_t* tile = src + m * stride + at / kColRecord / steps * (kColRows / 16) * tb;
+  static_assert(kWords == 8 + 128);
+  uint32_t w[4] = {0, 0, 0, 0};
+  for (int j = 0; j < 16; j++) {
+    // (x < 8: tile x's 16 rows; else byte p of two tiles' registers)
+    const int p = (x - 8) / 4, t = (x - 8) % 4 * 2 + j / 8;
+    const uint32_t b = x < 8 ? tile[x * tb + steps * 256 + st / 4 * 64 + j * 4 + st % 4] : tile[t * tb + st * 256 + j % 8 * 32 + p];
+    w[j / 4] |= b << (8 * (j % 4));
+  }
+  *reinterpret_cast<uint4*>(dst + m * stride + at) = make_uint4(w[0], w[1], w[2], w[3]);
 }
 
 // Thread per 32 values.
@@ -281,9 +307,9 @@ __global__ void mx_quant_kernel(const float* x, int64_t ld, int rows, int K, MxA
 
 }  // namespace
 
-void mx_columns(bool to, int n, int N, int K, const uint8_t* src, int64_t stride, uint8_t* dst, int64_t dst_stride, cudaStream_t s) {
-  Q27_CHECK(N % kColRows == 0 && K % (32 * kColSteps) == 0, "mx_columns: rows a multiple of 128, K of 256");
-  launch_pdl(mx_columns_kernel, dim3(unsigned(mx_column_chunks(N, K)), unsigned(n)), dim3(kColThreads), 0, s, to, K, src, stride, dst, dst_stride);
+void mx_columns(int n, int N, int K, const uint8_t* src, uint8_t* dst, int64_t stride, cudaStream_t s) {
+  Q27_CHECK(N % kColRows == 0 && K % 128 == 0, "mx_columns: rows and K multiples of 128");
+  mx_columns_kernel<<<dim3(unsigned((n * mx_bytes(Mx::W4, N, K) / 16 + 255) / 256)), dim3(256), 0, s>>>(n, N, K, src, dst, stride);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -322,24 +348,24 @@ int mx_gemm(Mx f, int rows, int N, int K, const MxAct& a, const uint8_t* w, floa
 }
 
 int mx_experts_each(Mx f, int n, int N, int K, const MxAct& a, int div, const int32_t* eids, const uint8_t* const* tab,
-                    float* part, cudaStream_t s, const uint8_t* skip, size_t skip_bytes) {
+                    float* part, cudaStream_t s, bool columns, const uint8_t* skip, size_t skip_bytes) {
   check(f, N, K, a);
   const int splits = (K + mx_seg(f) - 1) / mx_seg(f);
   GemmArgs p = {};
   p.rows = n, p.N = N, p.K = K, p.segs = 1, p.div = div;
   set_act(p, f, a), p.tab = tab, p.eids = eids, p.part = part;
-  p.skip = skip, p.skip_bytes = skip_bytes;
+  p.skip = skip, p.skip_bytes = skip_bytes, p.columns = columns;
   launch(f, 1, dim3(row_blocks(N), n, splits), p, s);
   return splits;
 }
 
 void mx_experts_grouped(Mx f, int ntiles, int N, int K, const MxAct& a, const int32_t* map, const int4* tiles,
-                        const uint8_t* const* tab, float* d, cudaStream_t s) {
+                        const uint8_t* const* tab, float* d, cudaStream_t s, bool columns) {
   check(f, N, K, a);
   GemmArgs p = {};
   p.rows = 0, p.N = N, p.K = K, p.segs = (K + mx_seg(f) - 1) / mx_seg(f), p.div = 1;
   set_act(p, f, a), p.tab = tab, p.tiles = tiles, p.map = map;
-  p.part = d;
+  p.part = d, p.columns = columns;
   launch_rows(f, dim3(row_blocks(N), ntiles), p, s);
 }
 
