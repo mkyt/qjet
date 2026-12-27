@@ -226,7 +226,8 @@ SCHEMA = [
       family="qwen3_5"),
     S("engine.kv_pool_tokens", "KV_POOL_TOKENS", "int", 0, "engine", "KV pool size in tokens (0: what the budget leaves)", lo=0,
       family="qwen3_5"),
-    S("engine.prefill_chunk", "PREFILL_CHUNK", "int", 2048, "engine", "Prefill chunk in tokens", lo=64, hi=8192),
+    S("engine.prefill_chunk", "PREFILL_CHUNK", "int", {"qwen3_5": 2048, NEMOCHONK: 16384}, "engine",
+      "Prefill chunk in tokens", lo=64, hi=16384),
     S("engine.state_host_cache", "STATE_HOST_CACHE", "float", 4.0, "engine", "GiB of pinned host memory for "
       "prefix-cache checkpoints (0: no prefix cache)", lo=0),
     S("engine.checkpoint_interval", "CHECKPOINT_INTERVAL", "int", 8192, "engine", "Distance between checkpoints inside a "

@@ -135,7 +135,10 @@ DETAILS = {
         "KV pool size in tokens (0 = all the VRAM budget leaves). When set, it is the KV cache with every parking "
         "area in use; the pool is that plus the parking areas (P7-13)"),
     "engine.prefill_chunk": (
-        "Prefill chunk in tokens (8,192 is only 2.5% faster at 32K and needs 4x the activations, P5-4)"),
+        "Prefill chunk in tokens (Qwen3.8-27B: 8,192 is only 2.5% faster at 32K and needs 4x the activations, P5-4). "
+        "NemoChonk Nano: the most tokens of a pass, in which every expert in host memory is copied to the GPU once at "
+        "most; the engine halves it while host memory is short (the log says so), and a prompt with images, or beside "
+        "other requests, runs 4,096 at a time"),
     "engine.state_host_cache": (
         "GiB of pinned host memory for prefix-cache checkpoints (4 = 21 checkpoints of Qwen3.8-27B, 46 of "
         "Qwen4-35B-A3B; 0 disables the cache; the server sets 4 when unset, the engine library defaults to 0). The "

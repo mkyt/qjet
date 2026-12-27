@@ -60,6 +60,7 @@ class ImageError(Exception):
 
 
 VOCAB = 248320  # rows of the engine's embedding table (kVocab; Glimmer's ids are all below it)
+PASS_TURN = 4096  # tokens a NemoChonk prompt runs at a time with images, or while other requests wait for their steps
 VOCABS = {"nemochonk": 262144}  # (those of other model types)
 
 
@@ -174,7 +175,7 @@ class Scheduler:
         self.blocked = None      # why the first waiting request waits ("kv", "speed") or None
         self.held_until = (None, 0.0)  # (request, time): skip checking it again until then
         self.batch = cfg.get("batch_decode", True) and self.engine.max_lanes > 1
-        self.chunk = cfg["prefill_chunk"]
+        self.chunk, self.passes = cfg["prefill_chunk"], cfg.get("model_type") == "nemochonk"
         self.image_tokens = int(os.environ.get("IMAGE_TOKENS") or 16384)  # (the engine's image table: rows)
         self.share = cfg["decode_share"]
         self.quantum = cfg["quantum_ms"] / 1000.0
@@ -754,10 +755,13 @@ class Scheduler:
         rest = s.eng_ids[s.fed:]
         # (the turn's time includes the vision tower: the engine runs the chunks asynchronously, and the encode waits
         # for the previous chunk, so the two cannot be told apart without another synchronization)
+        chunk = self.chunk
+        if self.passes and (s.images or any(o is not s for o in self.alive)):
+            chunk = min(chunk, PASS_TURN)  # (a long pass holds the others up for two seconds; the image table)
         if s.images:  # (Engine.prefill runs whole chunks up to the budget: under two chunks)
-            self.mm_ready(s, s.fed, s.fed + (len(rest) if len(rest) <= self.chunk else min(len(rest), 2 * self.chunk)))
-        if len(rest) > self.chunk:
-            s.fed += self.engine.prefill(rest, self.chunk, spec=self.spec)
+            self.mm_ready(s, s.fed, s.fed + (len(rest) if len(rest) <= chunk else min(len(rest), 2 * chunk)))
+        if len(rest) > chunk:
+            s.fed += self.engine.prefill(rest, chunk, spec=self.spec)
         else:
             left = s.max_new - len(s.out)
             if s.presence or s.frequency:

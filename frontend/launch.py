@@ -47,6 +47,7 @@ ENV_NAMES = {"weights": "WEIGHTS", "kv_dtype": "KV_DTYPE", "spec": "SPEC", "visi
              "max_tokens": "MAX_TOKENS", "vram_budget_gib": "VRAM_BUDGET_GIB", "act_a4x2": "Q27_ACT_A4X2"}
 
 
+PASS_TURN = 4096  # (worker.py)
 IMAGE_TOKENS = 16384  # (the engine's image table without IMAGE_TOKENS, unless the images need more: set_engine_env)
 
 
@@ -58,7 +59,13 @@ def image_rows(env):
         return int(v) if v.isdigit() and int(v) > 0 else default
 
     largest = max(num("IMAGE_MAX_PIXELS", 4194304) // 1024, 768)  # (1,024 pixels per token)
-    return 2 * num("PREFILL_CHUNK", 2048) + 2 * largest
+    return 2 * max(num("PREFILL_CHUNK", 2048), PASS_TURN) + 2 * largest
+
+
+def default_prefill_chunk(fam):
+    """PREFILL_CHUNK when unset: NemoChonk's passes read the experts in host memory once each, so the longest one (the
+    engine takes a shorter one when host memory is short)."""
+    return 16384 if fam == "nemochonk" else 2048
 
 
 def set_engine_env(root):
@@ -354,6 +361,7 @@ class Launch:
             draft = "mtp" if s["spec"] != "none" else None
             env["NEMOCHONK_DRAFTS"] = os.environ.get("NEMOCHONK_DRAFTS") if draft else "0"
         return dict(self.base, model=model, model_dir=str(path), model_type=fam,
+                    prefill_chunk=self.base.get("prefill_chunk") or default_prefill_chunk(fam),
                     weights=s["weights"], draft=str(draft) if draft else None,
                     max_tokens=s["max_tokens"], kv_dtype=kv_dtype,
                     max_seqs=s["max_seqs"],

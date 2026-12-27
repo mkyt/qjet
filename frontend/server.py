@@ -2066,7 +2066,7 @@ def model_setup(cli=None):
     derived = []
     try:
         derived = set_engine_env(ROOT)
-        base = {"prefill_chunk": opt("prefill_chunk", "PREFILL_CHUNK", int, 2048),
+        base = {"prefill_chunk": opt("prefill_chunk", "PREFILL_CHUNK", int, None),
                 "min_seq_tps": opt("min_seq_tps", "MIN_SEQ_TPS", float, 0.0),
                 "admit_kv": bool(opt("admit_kv", "ADMIT_KV", int, 1)), "kv_reserve": opt("kv_reserve", "KV_RESERVE_TOKENS", int, 4096),
                 "decode_share": opt("decode_share", "DECODE_SHARE", float, 0.5),

@@ -258,7 +258,7 @@ def test_image_tokens_default(monkeypatch, tmp_path):
     env = {}
     monkeypatch.setattr(os, "environ", env)  # (set_engine_env also sets the engine's defaults)
     for extra, want in (({}, "16384"), ({"VIDEO_MAX_TOKENS": "131072", "IMAGE_TOKENS": ""}, "16384"),
-                        ({"IMAGE_TOKENS": "20000"}, "20000"), ({"IMAGE_MAX_PIXELS": "16777216"}, str(4096 + 32768)),
+                        ({"IMAGE_TOKENS": "20000"}, "20000"), ({"IMAGE_MAX_PIXELS": "16777216"}, str(8192 + 32768)),
                         ({"PREFILL_CHUNK": "8192"}, str(16384 + 8192)), ({"IMAGE_MAX_PIXELS": "x"}, "16384")):
         env.clear()
         env.update(extra)
