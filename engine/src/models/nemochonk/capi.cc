@@ -9,6 +9,7 @@
 #include <string>
 
 #include "common.h"
+#include "lora.h"
 #include "model.h"
 #include "step.h"
 
@@ -44,6 +45,7 @@ void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int k
   (void)draft_dir;
   NemoChonkModel* m = nullptr;
   guard([&] {
+    Q27_CHECK(lora_env().empty(), "NemoChonk Nano: LoRA adapters are not supported");
     NemoChonkModel::Options o;
     o.path = model_dir;
     if (max_tokens > 0) o.max_tokens = max_tokens;

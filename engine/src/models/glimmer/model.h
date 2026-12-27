@@ -39,6 +39,7 @@ class GlimmerModel {
     int checkpoint_interval = 8192;
     int kv_pool_tokens = 0;     // the global pool (KV_POOL_TOKENS; 0: what the VRAM budget leaves)
     bool fit_max_tokens = false;  // lower max_tokens to what the global pool holds instead of failing (MAX_TOKENS_FIT)
+    std::string lora;           // LoRA adapters (LoraSet's spec, QJET_LORA)
     std::string draft_dir;      // the DFlash2 drafter's checkpoint (empty: no speculative decoding)
     // The memory plan only (q27_plan): every pool sized for a device with plan_free of plan_total bytes free, nothing
     // allocated or loaded, no CUDA call.
@@ -190,7 +191,12 @@ class GlimmerModel {
   bool attn(int i, int T, bool normed);
   bool mlp(int i, int T, bool quantized, const bf16* next_norm);
   bool post_ff(int i, int T, const bf16* next_norm);
+  std::unique_ptr<LoraSet> lora_;  // (null: no adapters)
+  void* lora_ws_ = nullptr;
+  void lora(const LoraMat& m, const LoraAct& x, int T, float* out, int64_t ld);  // out += the adapters' part
+  void mlp_lora(const LinearFp4& l, const uint8_t* q, const uint8_t* sf, int T, float* out);
   void w4a16(const glimmer::Fp4Rows& m, const bf16* x, int T, float* out);
+  void w4a16_base(const glimmer::Fp4Rows& m, const bf16* x, int T, float* out);  // (without the adapters')
   // GGUF weights (w_.gguf): m . q8_1 rows (a [T][K], ds [T][K / 32]) -> out [T][m.rows]; the layers' two halves.
   void gg_mul(const glimmer::GgRows& m, const int8_t* a, const float2* ds, int T, float* out);
   bool attn_gg(int i, int T, bool normed);

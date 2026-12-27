@@ -8,6 +8,14 @@
 
 namespace q27 {
 
+// The adapters' part of one matrix [out][in]: a [rb][in], b [out][rb] (the scale alpha / r in b). r of the ranks, from
+// `first`, reach these rows (a fused matrix's parts have ranks of their own). Loaded and applied by lora.h.
+struct LoraMat {
+  const bf16 *a = nullptr, *b = nullptr;
+  int in = 0, out = 0, rb = 0, first = 0, r = 0;
+  explicit operator bool() const { return a != nullptr; }
+};
+
 struct LinearFp8 {
   const uint8_t* w = nullptr;  // e4m3 [out][in]
   float w_scale = 0.f, in_scale = 0.f;
@@ -17,6 +25,7 @@ struct LinearFp8 {
   // checkpoints): the activations are then quantized per token at run time (QuantOut::kFp8Row) and w_scale,
   // in_scale are unused (alpha 1).
   const float* w_scales = nullptr;
+  LoraMat lora;
 };
 
 struct LinearFp4 {
@@ -25,6 +34,7 @@ struct LinearFp4 {
   float w_scale2 = 0.f, in_scale = 0.f;
   int out = 0, in = 0;
   AlphaSegments alpha;  // in_scale * w_scale2 per output range
+  LoraMat lora;
 };
 
 // GGUF block weights (Phase G) in the tiled layout (kernels.h gg_tile); the input is q8_1 (QuantOut::kQ8_1).
@@ -33,6 +43,7 @@ struct LinearGg {
   GgType type = GgType::kQ8_0;
   int out = 0, in = 0;
   bool vtiled = false;  // GDN ssm_out: the input columns are in llama.cpp's tiled value-head order
+  LoraMat lora;
 };
 
 // A projection of the GDN / attention layers: FP8 (the nvidia checkpoint), NVFP4 (allfp4 checkpoints) or GGUF blocks.

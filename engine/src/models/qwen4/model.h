@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "linear.h"
+#include "lora.h"
 #include "mtp_width.h"
 #include "ple_io.h"
 #include "ops.h"
@@ -813,6 +814,10 @@ class Qwen4Model {
   int embed_type_ = 0;
   const float* out_norm_ = nullptr;
   LinearGg out_down_, out_up_, lm_head_;
+  std::unique_ptr<LoraSet> lora_;  // (QJET_LORA; null: no adapters)
+  Pool lora_pool_{"lora"};
+  void* lora_ws_ = nullptr;
+  void load_lora(const std::string& spec);
   void* table_host_ = nullptr;      // the n-gram table, mapped pinned host memory
   const uint8_t* table_ = nullptr;  // its device pointer (QWEN4_PLE_IO=ssd: the rows of one forward, stage_host_)
   int64_t table_row_bytes_ = 0;

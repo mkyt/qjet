@@ -114,6 +114,7 @@ Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chun
   const std::string mf = model_file(gguf);
   model_file_ = mf;
   load(mf, table_file(mf));
+  if (const std::string l = lora_env(); !l.empty()) load_lora(l);
   std::vector<std::string> draft_paths;
   for (size_t at = 0; at < drafts.size();) {  // a directory with a config.json: DFlash 2; else the MTP GGUF
     size_t end = drafts.find(',', at);
@@ -479,6 +480,56 @@ void Qwen4Model::load(const std::string& model_path, const std::string& table_pa
   log("qwen4: weights loaded in %.1f s", s);
   f.drop_cache_all();  // (the device copies are the ones kept: no 25 GB of page cache beside the pinned table)
   load_table(ft, table_path);
+}
+
+// The adapters (lora.h). The engine's matrices are the GGUF's: value heads tiled, qkv | z | b | a in one.
+void Qwen4Model::load_lora(const std::string& spec) {
+  using Map = LoraSet::RowMap;
+  dtag(kPoolWeights, "LoRA adapters");
+  lora_ = std::make_unique<LoraSet>(spec, "qwen4exp");
+  auto grouped = [](int rows, int v0) -> Map {
+    return [=](int64_t r) { return grouped_row(r, rows, v0, M::kVHeads, M::kKHeads); };
+  };
+  auto at = [](int row0) -> Map { return [=](int64_t r) { return row0 + r; }; };
+  constexpr int V = M::kVHeads * M::kVDim, H = M::kVHeads;
+  for (int i = 0; i < M::kLayers; i++) {
+    Layer& L = layers_[size_t(i)];
+    const std::string h = "layers." + std::to_string(i) + ".", g = "blk." + std::to_string(i) + ".";
+    if (M::is_attn(i)) {
+      const std::string a = h + "self_attn.";
+      constexpr int Q = kQg, K = kKv;
+      lora_->add(h + "qkv", kQkv, kD,
+                 {{a + "q_proj", g + "attn_q", Q}, {a + "k_proj", g + "attn_k", K, at(Q)}, {a + "v_proj", g + "attn_v", K, at(Q + K)}},
+                 {{&L.qkv.lora, 0, kQkv, -1}});
+      lora_->add(h + "o", kD, L.o.in, {{a + "o_proj", g + "attn_output", kD}}, {{&L.o.lora, 0, kD, -1}});
+    } else {
+      const std::string a = h + "linear_attn.";
+      constexpr int C = M::kConvDim;
+      lora_->add(h + "qkvzba", kGdnIn, kD,
+                 {{a + "in_proj_qkv", "", C, {}, grouped(C, C - V)},
+                  {a + "in_proj_z", "", V, at(C), grouped(V, 0)},
+                  {a + "in_proj_b", "", H, at(kQkvz), grouped(H, 0)},
+                  {a + "in_proj_a", "", H, at(kQkvz + H), grouped(H, 0)},
+                  {"", g + "attn_qkv_gate", kQkvz},
+                  {"", g + "ssm_beta_alpha", 2 * H, at(kQkvz)}},
+                 {{&L.qkvzba.lora, 0, kGdnIn, -1}});
+      lora_->add(h + "gdn out", kD, V, {{a + "out_proj", g + "ssm_out", kD, {}, {}, {}, grouped(V, 0)}},
+                 {{&L.ssm_out.lora, 0, kD, -1}});
+    }
+    const std::string e = h + "mlp.shared_expert.";
+    constexpr int I = M::kSharedInter;
+    lora_->add(h + "shared gate | up", 2 * I, kD,
+               {{e + "gate_proj", g + "ffn_gate_shexp", I}, {e + "up_proj", g + "ffn_up_shexp", I, at(I)}},
+               {{&L.sh_gu.lora, 0, 2 * I, -1}});
+    lora_->add(h + "shared down", kD, I, {{e + "down_proj", g + "ffn_down_shexp", kD}}, {{&L.sh_down.lora, 0, kD, -1}});
+  }
+  lora_->add("lm_head", M::kVocab, kD, {{"lm_head", "output", M::kVocab}}, {{&lm_head_.lora, 0, M::kVocab, -1}});
+  lora_->plan(lora_pool_);
+  lora_pool_.commit();
+  dev_bytes_ += lora_pool_.size(), dmem_[dpool_][ditem_] += lora_pool_.size();
+  lora_->load(s_);
+  dtag(kPoolAct, "LoRA work area");
+  lora_ws_ = dalloc(lora_ws_bytes(std::max(chunk_, 128), lora_->max_rank()));
 }
 
 // rows x cols of a GGUF block type from host memory (rb bytes a row) into a new tiled matrix l.
@@ -2101,6 +2152,12 @@ void Qwen4Model::mm(const LinearGg& l, const int8_t* a, const float2* ds, int T,
   } else
     gemm_gg_split(l.type, T, l.out, l.in, a, ds, l.w, nullptr, 0.f, d, static_cast<float*>(skinny_ws_),
                   skinny_ws_bytes_, stream);
+  if (l.lora) {
+    LoraAct x{LoraAct::kQ8_1, a};
+    x.ds = ds;
+    Q27_CHECK(stream == s_, "lora: a product off the main stream");  // (one scratch)
+    lora_apply(l.lora, x, T, d, l.out, lora_ws_, s_, lanes_on_);
+  }
 }
 
 // The gated residual's read: x_ = mean_s(xn * sigmoid(up(silu(down(xn) / 4)))), lo_ the down | inject logits.
@@ -2326,7 +2383,8 @@ void Qwen4Model::qsa(const Layer& L, State& S, const int* pos, int T, const qw4:
 void Qwen4Model::moe(const Layer& L, int T, int layer) {
   constexpr int E = M::kExpertsUsed, I = M::kExpertInter;
   const bool vec = T <= moe_vec_max_ && L.gate_e.type == L.up_e.type;
-  if (vec) {  // the shared expert on the side stream, as one expert of gg_moe_* (id 0 for every token)
+  const bool sh_lora = L.sh_gu.lora || L.sh_down.lora;  // (then gate | up, silu and down apart, on s_)
+  if (vec && !sh_lora) {  // the shared expert on the side stream, as one expert of gg_moe_* (id 0 for every token)
     fork();
     const uint8_t* up = L.sh_gu.w + gg_tiled_bytes(L.sh_gu.type, M::kSharedInter, kD);
     // Many rows (batched steps): tiles of rows decode each weight chunk once for the tile (the same per-row
@@ -2363,7 +2421,7 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
     qw4::moe_count(eids_, T * E, rstat_ + (size_t(pre) * M::kLayers + layer) * M::kExperts,
                    runi_ + (size_t(layer) * (batch_rows_ + 1) + (pre ? 0 : std::min(T, batch_rows_))) * 2, s_);
   }
-  if (!vec) {
+  if (!vec || sh_lora) {
     mm(L.sh_gu, T, shg_);
     silu_mul_quant_q8_1(shg_, shg_ + M::kSharedInter, 2 * M::kSharedInter, T, M::kSharedInter, ehq_, ehds_, s_);
     mm(L.sh_down, ehq_, ehds_, T, sh_);
@@ -2384,7 +2442,7 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
       gg_moe_grouped_vec_gate_up(L.gate_e.type, A, M::kExperts, I, kD, xq_, xds_, emap_, etiles_, L.gate_e.w, L.up_e.w,
                                  ehq_, ehds_, s_, tg, tu);
       gg_moe_grouped_vec_down(L.down_e.type, A, M::kExperts, kD, I, ehq_, ehds_, etiles_, L.down_e.w, ey_, s_, td);
-      join();
+      if (!sh_lora) join();
       moe_out(eslot_, T);
       return;
     }
@@ -2395,7 +2453,7 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
     // attention hc down when it can be (hc_down_fused with the shared expert), else combine_moe_rms_quant of the sum.
     if (T == 1 && next_norm_) {
       gg_moe_down_sum(L.down_e.type, A, kD, I, ehq_, ehds_, eids_, L.down_e.w, ew_, ym_, s_, td, early);
-      join();
+      if (!sh_lora) join();
       const int nx = layer + 1;
       if (layer >= 0 && layer != stop_ && nx < M::kLayers && nx != M::kPleLayer &&
           next_norm_ == layers_[nx].hc_attn_norm && hc_fusable(layers_[nx], true, T)) {
@@ -2408,7 +2466,7 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
       return;
     }
     gg_moe_down(L.down_e.type, A, kD, I, ehq_, ehds_, eids_, L.down_e.w, ey_, s_, td, early);
-    join();
+    if (!sh_lora) join();
     moe_out(nullptr, T);
     return;
   }

@@ -44,6 +44,8 @@ add_library(qjet_common OBJECT
   src/common/skinny.cu
   src/common/skinny_a4x2.cu
   src/common/gguf.cu
+  src/common/lora.cc
+  src/common/lora.cu
   src/common/sampling.cu
   src/common/video_mp4.cc
   src/common/video_mkv.cc

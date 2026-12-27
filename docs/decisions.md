@@ -581,6 +581,23 @@ gate without an explicit decision, recorded below with its numbers.
   split the model: tables on their own, models without one, both in one file, or two files. The rows are decoded in the
   type they have, so swapping rewrites nothing. The indexer's and the n-gram layer's small matrices are widened from any
   block type to BF16 when loading; they take 0.1 GB, not worth kernels of their own.
+- **PM-78: LoRA adapters beside the weights, not merged into them.** A published adapter of Qwen3.8-27B (rank 16) changes
+  the weights by 0.04 to 0.08% of their size, and NVFP4's rounding is 8.5 to 10%. Merged into the quantized weights,
+  0 to 2% of the change survives; merged into the BF16 original and quantized again, it arrives with the right size but
+  an error of 0.75 to 11 times the change itself, because other values round differently; with stochastic rounding the
+  error is still about as large as the change. Kept apart, the change is exact and works for every weight format; the
+  price is VRAM and time for each adapted projection.
+  - The check is a PyTorch reference with the full product added to its weights (`reference/golden.py ref --lora DIR`). With
+    a random adapter on every projection, which moves the next-token distributions by KL 0.24 to 0.39, the engines stay as
+    close to their reference as without one: KL 0.041 (0.038 without) for Qwen3.8-27B NVFP4, 0.025 (0.022) for
+    Qwen4-35B-A3B, 0.075 (0.099) for Muse Glimmer NVFP4.
+  - One set of adapters for the whole engine, chosen at the start. An adapter per request would need prefix-cache
+    entries, batches and graphs of its own.
+  - A has few rows (the rank), so the BF16 GEMM splits A x into too few blocks and leaves most of the GPU idle: prefill
+    fell from 12.6K to 4.1K tok/s. A kernel that splits the columns over a block's threads, four rows of x at a time,
+    brought it to 8.2K; most of the rest is the MLP's gate and up, written and read back in fp32.
+  - Qwen4-35B-A3B's routed experts are refused: the kernels read them by expert and row, and an adapter for 256 experts
+    of every layer would need a product per row and expert. NemoChonk has no published adapters.
 
 ## Serving and concurrency
 

@@ -20,6 +20,7 @@ class NemoChonk(Model):
     visions = ("disk", "host", "off")
     extra_weights = ("nemochonk",)  # (the release beside a GGUF)
     planner = "split"
+    lora = False
     marks = nemochonk_chat.NEMOCHONK_MARKS
     efforts = nemochonk_chat.NEMOCHONK_EFFORT
     own_reasoning = (nemochonk_chat.THINK, nemochonk_chat.THINK_END)

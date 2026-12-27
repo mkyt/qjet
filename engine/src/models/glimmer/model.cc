@@ -47,6 +47,10 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
     w_.plan_gguf(*ckpt_, dev_weights_, ehost_);
   else
     w_.plan(*ckpt_, dev_weights_);
+  if (!opt_.lora.empty()) {
+    lora_ = std::make_unique<LoraSet>(opt_.lora, "muse-glimmer");
+    w_.plan_lora(*lora_, dev_weights_);
+  }
   if (const char* v = getenv("VISION"); v && *v && std::string(v) != "off") {  // (unset: off; the server sets it)
     const std::string vm = v;
     // (fp8 and bf16, the server's choices of Qwen3.8-27B's VRAM modes: here the checkpoint's matrices in VRAM)
@@ -87,7 +91,8 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
                o_ids = add("ids", size_t(R) * 4), o_x = add("x", size_t(R) * M::kHidden * 4),
                o_y = add("y", size_t(R) * M::kHidden * 4), o_p = add("q|k|v|gate", size_t(R) * M::kQkvg * 4),
                o_q = add("q", size_t(R) * M::kHeads * M::kHeadDim * 4),
-               o_gu = add(gg ? "gate|up" : "gate|up (decode)", size_t(gg ? S : 64) * 2 * M::kInter * 4),
+               o_gu = add(gg ? "gate|up" : "gate|up (decode)", size_t(gg || lora_ ? S : 64) * 2 * M::kInter * 4),
+               o_lws = lora_ ? add("lora workspace", lora_ws_bytes(R, lora_->max_rank())) : 0,
                o_pfw = add("prefill attention partials", prefill_attention_ws_bytes(R)),
                o_logits = add("logits", size_t(kLogitRows) * M::kVocab * 4),
                o_head = add("lm_head slice", size_t(kLogitRows) * kHeadSlice * 4),
@@ -188,12 +193,14 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   if (ehost_.size()) ehost_.commit();
   Q27_CUDA(cudaStreamCreateWithFlags(&s_, cudaStreamNonBlocking));
   w_.load(s_);
+  if (lora_) lora_->load(s_);
 
   act_.commit();
   gpt_ = act_.at<int32_t>(o_gpt), spt_ = gpt_ + max_pages_;
   pos_dev_ = act_.at<int32_t>(o_pos), ids_ = act_.at<int32_t>(o_ids);
   x_ = act_.at<float>(o_x), y_ = act_.at<float>(o_y), p_ = act_.at<float>(o_p), q_ = act_.at<float>(o_q);
   gu_ = act_.at<float>(o_gu), logits_ = act_.at<float>(o_logits), head_tmp_ = act_.at<float>(o_head);
+  if (lora_) lora_ws_ = act_.at<void>(o_lws);
   pf_ws_ = act_.at<float>(o_pfw);
   xb_ = act_.at<bf16>(o_xb), ob_ = act_.at<bf16>(o_ob), w16_ = act_.at<bf16>(o_w16);
   aq_ = act_.at<uint8_t>(o_aq), asf_ = act_.at<uint8_t>(o_asf), mq_ = act_.at<uint8_t>(o_mq);
@@ -350,7 +357,16 @@ GKv GlimmerModel::kv_of(int i) const {
   return kv;
 }
 
+void GlimmerModel::lora(const LoraMat& m, const LoraAct& x, int T, float* out, int64_t ld) {
+  lora_apply(m, x, T, out, ld, lora_ws_, s_, lanes_fwd_ || wide_fwd_);
+}
+
 void GlimmerModel::w4a16(const Fp4Rows& m, const bf16* x, int T, float* out) {
+  w4a16_base(m, x, T, out);
+  if (m.lora) lora(m.lora, {LoraAct::kBf16, x}, T, out, m.rows);
+}
+
+void GlimmerModel::w4a16_base(const Fp4Rows& m, const bf16* x, int T, float* out) {
   if ((T <= kGemvMaxRows || lanes_fwd_ || wide_fwd_) && gemv_on_) {
     (gemv_tc_ ? gemv_fp4_tc : gemv_fp4_bf16)(m, x, T, out, m.rows, s_);
     return;
@@ -430,6 +446,7 @@ void GlimmerModel::gg_mul(const GgRows& m, const int8_t* a, const float2* ds, in
       Q27_CUDA(cudaMemcpy2DAsync(out + m.row0[p], size_t(m.rows) * 4, d, size_t(l.out) * 4, size_t(l.out) * 4, size_t(T),
                                  cudaMemcpyDeviceToDevice, s_));
   }
+  if (m.lora) lora(m.lora, {LoraAct::kQ8_1, a, nullptr, ds}, T, out, m.rows);
 }
 
 // normed: gg_a() / gg_ds() hold the quantized input norm. Leaves the MLP's quantized input there.
@@ -461,7 +478,7 @@ bool GlimmerModel::mlp_gg(int i, int T, const bf16* next_norm) {
       ld = M::kInter, up = gu_ + size_t(n) * M::kInter;
       for (int p = 0; p < 2; p++) {
         GgRows one;
-        one.part[0] = L.glu_g.part[p], one.n = 1, one.rows = M::kInter, one.K = M::kHidden;
+        one.part[0] = L.glu_g.part[p], one.n = 1, one.rows = M::kInter, one.K = M::kHidden, one.lora = L.lora_glu[p];
         gg_mul(one, a, ad, n, gu_ + size_t(p) * n * M::kInter);
       }
     }
@@ -488,9 +505,15 @@ void GlimmerModel::mlp_rows(int i, int r0, int T) {
   const float ag = L.gate.alpha.alpha[0], au = L.up.alpha.alpha[0];
   skinny_fp4(T, 2 * M::kInter, M::kHidden, aq_, asf_, L.gate_up.w, L.gate_up.sf, L.gate_up.alpha, nullptr, 0.f, gu_,
              skinny_ws_, kSkinnyWsBytes, s_);
+  mlp_lora(L.gate_up, aq_, asf_, T, gu_);
   silu_quant_fp4(gu_, T, ag, au, L.down.in_scale, mq_, msf_, s_);
   skinny_fp4(T, M::kHidden, M::kInter, mq_, msf_, L.down.w, L.down.sf, L.down.alpha, nullptr, 0.f,
              y_ + size_t(r0) * M::kHidden, skinny_ws_, kSkinnyWsBytes, s_);
+  mlp_lora(L.down, mq_, msf_, T, y_ + size_t(r0) * M::kHidden);
+}
+
+void GlimmerModel::mlp_lora(const LinearFp4& l, const uint8_t* q, const uint8_t* sf, int T, float* out) {
+  if (l.lora) lora(l.lora, {LoraAct::kFp4, q, sf, nullptr, nullptr, l.in_scale}, T, out, l.out);
 }
 
 // quantized: aq_ / asf_ already hold the input (attn's return). next_norm: the next layer's input norm, fused into the
@@ -505,16 +528,29 @@ bool GlimmerModel::mlp(int i, int T, bool quantized, const bf16* next_norm) {
   // (the NVFP4 activations are quantized from BF16-rounded values, as the BF16 activations of the vendor's engines)
   if (!quantized) norm_quant_fp4(x_, L.pre_ff_norm, T, L.gate.in_scale, aq_, asf_, s_);
   const float ag = L.gate.alpha.alpha[0], au = L.up.alpha.alpha[0];
-  if (T > 64) {  // (silu(gate) * up NVFP4-quantized in the gate | up GEMM's epilogue, with silu_quant_fp4's roundings)
+  if (T > 64 && (L.gate_up.lora || L.down.lora)) {  // (a slice at a time: gate | up in fp32)
+    for (int r0 = 0; r0 < T; r0 += kGgMlpRows) {
+      const int n = std::min(int(kGgMlpRows), T - r0);
+      const uint8_t *q = aq_ + size_t(r0) * M::kHidden / 2, *sf = asf_ + sf_bytes(r0, M::kHidden / 16);
+      float* y = y_ + size_t(r0) * M::kHidden;
+      gemm_fp4(n, 2 * M::kInter, M::kHidden, q, sf, L.gate_up.w, L.gate_up.sf, 1.f, nullptr, 0.f, gu_, s_);
+      mlp_lora(L.gate_up, q, sf, n, gu_);
+      silu_quant_fp4(gu_, n, ag, au, L.down.in_scale, mq_, msf_, s_);
+      gemm_fp4(n, M::kHidden, M::kInter, mq_, msf_, L.down.w, L.down.sf, L.down.alpha.alpha[0], nullptr, 0.f, y, s_);
+      mlp_lora(L.down, mq_, msf_, n, y);
+    }
+  } else if (T > 64) {  // (silu(gate) * up NVFP4-quantized in the gate | up GEMM's epilogue, with silu_quant_fp4's roundings)
     gemm_fp4_glu(T, M::kInter, M::kHidden, aq_, asf_, L.gate_up.w, L.gate_up.sf, ag, au, L.down.in_scale, mq_, msf_, s_,
                  true);
     gemm_fp4(T, M::kHidden, M::kInter, mq_, msf_, L.down.w, L.down.sf, L.down.alpha.alpha[0], nullptr, 0.f, y_, s_);
   } else {
     skinny_fp4(T, 2 * M::kInter, M::kHidden, aq_, asf_, L.gate_up.w, L.gate_up.sf, L.gate_up.alpha, nullptr, 0.f, gu_,
                skinny_ws_, kSkinnyWsBytes, s_);
+    mlp_lora(L.gate_up, aq_, asf_, T, gu_);
     silu_quant_fp4(gu_, T, ag, au, L.down.in_scale, mq_, msf_, s_);
     skinny_fp4(T, M::kHidden, M::kInter, mq_, msf_, L.down.w, L.down.sf, L.down.alpha, nullptr, 0.f, y_, skinny_ws_,
                kSkinnyWsBytes, s_);
+    mlp_lora(L.down, mq_, msf_, T, y_);
   }
   return post_ff(i, T, next_norm);
 }
@@ -555,6 +591,7 @@ void GlimmerModel::logits(const float* x_rows, int rows) {
   const Fp4Rows& h = w_.lm_head;
   if ((rows <= kGemvMaxRows || lanes_fwd_ || wide_fwd_) && gemv_on_) {
     (gemv_tc_ ? gemv_fp4_tc : gemv_fp4_bf16)(h, xb_, rows, logits_, M::kVocab, s_);
+    if (h.lora) lora(h.lora, {LoraAct::kBf16, xb_}, rows, logits_, M::kVocab);
     softcap(logits_, int64_t(rows) * M::kVocab, w_.out_mult, s_);
     return;
   }
@@ -565,6 +602,7 @@ void GlimmerModel::logits(const float* x_rows, int rows) {
     Q27_CUDA(cudaMemcpy2DAsync(logits_ + r0, size_t(M::kVocab) * 4, head_tmp_, size_t(n) * 4, size_t(n) * 4, rows,
                                cudaMemcpyDeviceToDevice, s_));
   }
+  if (h.lora) lora(h.lora, {LoraAct::kBf16, xb_}, rows, logits_, M::kVocab);
   softcap(logits_, int64_t(rows) * M::kVocab, w_.out_mult, s_);
 }
 

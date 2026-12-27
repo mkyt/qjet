@@ -261,19 +261,26 @@ SafeTensors::SafeTensors(const std::string& dir) : dir_(dir) {
       open_gguf(dir);
       return;
     }
-    // (Mistral's own layout: params.json and consolidated*.safetensors)
-    const bool mistral = !std::ifstream(fs_path(dir + "/config.json")) && std::ifstream(fs_path(dir + "/params.json"));
-    config_ = Json::parse(slurp(dir + (mistral ? "/params.json" : "/config.json")));
-    const std::string stem = mistral ? "consolidated.safetensors" : "model.safetensors";
     std::vector<std::string> shards;
-    std::ifstream idx(fs_path(dir + "/" + stem + ".index.json"));
-    if (idx) {
-      std::set<std::string> uniq;
-      Json index = Json::parse(slurp(dir + "/" + stem + ".index.json"));
-      for (auto& [name, file] : index["weight_map"].obj) uniq.insert(file.as_str());
-      shards.assign(uniq.begin(), uniq.end());
+    std::string base = dir;
+    if (dir.size() > 12 && dir.compare(dir.size() - 12, 12, ".safetensors") == 0) {  // (one file, no config.json)
+      const size_t cut = dir.find_last_of("/\\");
+      base = cut == std::string::npos ? "." : dir.substr(0, cut);
+      shards.push_back(cut == std::string::npos ? dir : dir.substr(cut + 1));
     } else {
-      shards.push_back(stem);
+      // (Mistral's own layout: params.json and consolidated*.safetensors)
+      const bool mistral = !std::ifstream(fs_path(dir + "/config.json")) && std::ifstream(fs_path(dir + "/params.json"));
+      config_ = Json::parse(slurp(dir + (mistral ? "/params.json" : "/config.json")));
+      const std::string stem = mistral ? "consolidated.safetensors" : "model.safetensors";
+      std::ifstream idx(fs_path(dir + "/" + stem + ".index.json"));
+      if (idx) {
+        std::set<std::string> uniq;
+        Json index = Json::parse(slurp(dir + "/" + stem + ".index.json"));
+        for (auto& [name, file] : index["weight_map"].obj) uniq.insert(file.as_str());
+        shards.assign(uniq.begin(), uniq.end());
+      } else {
+        shards.push_back(stem);
+      }
     }
     for (auto& shard : shards) {
       const auto relative = fs_path(shard);
@@ -281,7 +288,7 @@ SafeTensors::SafeTensors(const std::string& dir) : dir_(dir) {
                 "invalid shard path");
       for (const auto& component : relative)
         Q27_CHECK(component != ".." && component != ".", "invalid shard path");
-      std::string path = dir + "/" + shard;
+      std::string path = base + "/" + shard;
       int fd = open_ro(path);
       if (fd < 0) fail("cannot open " + path);
       fds_.push_back(fd);

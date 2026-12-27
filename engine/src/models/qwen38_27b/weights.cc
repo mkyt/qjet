@@ -392,16 +392,80 @@ void Weights::plan(const SafeTensors& ckpt, const SafeTensors* lm_ckpt, Pool& de
 }
 
 namespace {
-// The source row of row r of a tensor whose rows from v0 on are 48 value heads in llama.cpp's tiled order (head
-// j * 16 + g of the file is grouped head g * 3 + j; v0 < 0: none).
+// The source row of row r of a tensor whose rows from v0 on are 48 value heads in llama.cpp's tiled order (v0 < 0: none).
 int64_t gg_src_row(int64_t r, int64_t rows, int v0) {
-  using namespace dims;
-  if (v0 < 0 || r < v0) return r;
-  const int64_t hd = (rows - v0) / kVHeads, rr = r - v0, h = rr / hd;
-  const int64_t per = kVHeads / kKHeads;
-  return v0 + ((h % per) * kKHeads + h / per) * hd + rr % hd;
+  return v0 < 0 ? r : tiled_row(r, rows, v0, dims::kVHeads, dims::kKHeads);
 }
 }  // namespace
+
+void Weights::plan_lora(LoraSet& set, Pool& dev) {
+  using namespace dims;
+  using Map = LoraSet::RowMap;
+  // Value heads: the engine's rows are grouped (HF's order), a GGUF adapter's tiled as its model's.
+  auto vrows = [](int rows, int v0) -> Map { return [=](int64_t r) { return gg_src_row(r, rows, v0); }; };
+  auto lora_of = [](LinearQ& l) { return l.gg ? &l.g.lora : l.fp4 ? &l.f4.lora : &l.f8.lora; };
+  for (int i = 0; i < kLayers; i++) {
+    LayerWeights& L = layers[size_t(i)];
+    const std::string h = "layers." + std::to_string(i) + ".", g = "blk." + std::to_string(i) + ".";
+    if (is_attn(i)) {
+      const std::string a = h + "self_attn.";
+      const int nq = L.attn.q.out(), nk = L.attn.k.out(), nv = L.attn.v.out();
+      set.add(h + "qkv", nq + nk + nv, kHidden,
+              {{a + "q_proj", g + "attn_q", nq},
+               {a + "k_proj", g + "attn_k", nk, [=](int64_t r) { return nq + r; }},
+               {a + "v_proj", g + "attn_v", nv, [=](int64_t r) { return nq + nk + r; }}},
+              {{lora_of(L.attn.qkv = LinearQ{.fp4 = L.attn.q.fp4, .dyn = L.attn.q.dyn}), 0, nq + nk + nv, -1},
+               {lora_of(L.attn.q), 0, nq, 0},
+               {lora_of(L.attn.k), nq, nk, 1},
+               {lora_of(L.attn.v), nq + nk, nv, 2}});
+      set.add(h + "o", kHidden, kHeads * kHeadDim, {{a + "o_proj", g + "attn_output", kHidden}},
+              {{lora_of(L.attn.o), 0, kHidden, -1}});
+    } else {
+      const std::string a = h + "linear_attn.";
+      const int nq = L.gdn.qkv.out(), nz = L.gdn.z.out(), nv = kVHeads * kVDim;
+      set.add(h + "qkvz", nq + nz, kHidden,
+              {{a + "in_proj_qkv", g + "attn_qkv", nq, {}, {}, vrows(nq, nq - nv)},
+               {a + "in_proj_z", g + "attn_gate", nz, [=](int64_t r) { return nq + r; }, {}, vrows(nz, 0)}},
+              {{lora_of(L.gdn.qkvz = LinearQ{.fp4 = L.gdn.qkv.fp4, .dyn = L.gdn.qkv.dyn}), 0, nq + nz, -1},
+               {lora_of(L.gdn.qkv), 0, nq, 0},
+               {lora_of(L.gdn.z), nq, nz, 1}});
+      // (a GGUF model's activation is tiled, LinearGg::vtiled)
+      const bool tiled = L.gdn.out.gg && L.gdn.out.g.vtiled;
+      Map hf_col, gg_col;
+      if (tiled) hf_col = [=](int64_t c) { return grouped_row(c, nv, 0, kVHeads, kKHeads); };
+      else gg_col = vrows(nv, 0);
+      set.add(h + "gdn out", kHidden, nv, {{a + "out_proj", g + "ssm_out", kHidden, {}, {}, {}, hf_col, gg_col}},
+              {{lora_of(L.gdn.out), 0, kHidden, -1}});
+      set.add(h + "a | b", 2 * kVHeads, kHidden,
+              {{a + "in_proj_a", g + "ssm_alpha", kVHeads, {}, {}, vrows(kVHeads, 0)},
+               {a + "in_proj_b", g + "ssm_beta", kVHeads, [](int64_t r) { return kVHeads + r; }, {}, vrows(kVHeads, 0)}},
+              {{&L.gdn.lora_ab, 0, 2 * kVHeads, -1},
+               {&L.gdn.lora_a, 0, kVHeads, 0},
+               {&L.gdn.lora_b, kVHeads, kVHeads, 1}});
+    }
+    LoraSet::Module gate{h + "mlp.gate_proj", g + "ffn_gate", kInter}, up{h + "mlp.up_proj", g + "ffn_up", kInter};
+    up.dst = [](int64_t r) { return kInter + r; };
+    std::vector<LoraSet::View> views;
+    LoraMat* down = &L.down.lora;
+    if (gguf) {
+      views = {{&L.gate_g.lora, 0, kInter, 0}, {&L.up_g.lora, kInter, kInter, 1}};
+      down = &L.down_g.lora;
+    } else if (L.mlp8) {
+      views = {{&L.gate_up8.lora, 0, 2 * kInter, -1}, {&L.gate8.lora, 0, kInter, 0}, {&L.up8.lora, kInter, kInter, 1}};
+      down = &L.down8.lora;
+    } else {  // (interleaved, the alphas applied after the GEMM: fp4_glu)
+      gate.dst = [](int64_t r) { return glu_row(r, 0); };
+      up.dst = [](int64_t r) { return glu_row(r, 1); };
+      gate.div = &L.gate.alpha.alpha[0], up.div = &L.up.alpha.alpha[0];
+      views = {{&L.gate_up.lora, 0, 2 * kInter, -1}};
+    }
+    set.add(h + "gate | up", 2 * kInter, kHidden, {gate, up}, views);
+    set.add(h + "down", kHidden, kInter, {{h + "mlp.down_proj", g + "ffn_down", kHidden}}, {{down, 0, kHidden, -1}});
+  }
+  set.add("lm_head", kVocab, kHidden, {{"lm_head", "output", kVocab}},
+          {{gguf ? &lm_head_g.lora : lm_head8.out ? &lm_head8.lora : &lm_head.lora, 0, kVocab, -1}});
+  set.plan(dev);
+}
 
 void Weights::gg_job(const SafeTensors& gg, const std::string& name, Pool& pool, const void** dst, int kind, int v0,
                      int fx) {

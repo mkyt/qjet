@@ -45,6 +45,7 @@ struct Options {
   bool fit_max_tokens = false;
   // Fail instead of starting with a KV pool of fewer tokens (MIN_KV_TOKENS; 0: any size).
   int min_kv_tokens = 0;
+  std::string lora;  // LoRA adapters (LoraSet's spec, QJET_LORA)
   // Plan only (q27_plan): size the pools for a device with plan_free of plan_total bytes free and stop there, with
   // no CUDA call (nothing allocated or loaded; memory_report, max_tokens, cache_stats and device_memory answer).
   bool plan_only = false;
@@ -272,9 +273,20 @@ class Model {
   void attn(int layer, int T);
   void mlp(int layer, int T);
   // GEMM on the activation already quantized into aq_ / asf_ (out += when residual).
-  void gemm_q(const char* what, const LinearFp8& l, int T, float* out, bool residual);
-  void gemm_q(const char* what, const LinearFp4& l, int T, float* out, bool residual);
-  void gemm_q(const char* what, const LinearGg& l, int T, float* out, bool residual);
+  void gemm_w(const char* what, const LinearFp8& l, int T, float* out, bool residual);
+  void gemm_w(const char* what, const LinearFp4& l, int T, float* out, bool residual);
+  void gemm_w(const char* what, const LinearGg& l, int T, float* out, bool residual);
+  LoraAct lora_act(const LinearFp8& l) const {
+    return {LoraAct::kFp8, aq_, nullptr, nullptr, l.w_scales ? ascale_ : nullptr, l.w_scales ? 1.f : l.in_scale};
+  }
+  LoraAct lora_act(const LinearFp4& l) const { return {LoraAct::kFp4, aq_, asf_, nullptr, nullptr, l.in_scale, a2_row_}; }
+  LoraAct lora_act(const LinearGg&) const { return {LoraAct::kQ8_1, aq_, nullptr, ads_}; }
+  template <class L>
+  void gemm_q(const char* what, const L& l, int T, float* out, bool residual) {
+    gemm_w(what, l, T, out, residual);
+    if (l.lora) lora(l.lora, lora_act(l), T, out, l.out);
+  }
+  void lora(const LoraMat& m, const LoraAct& x, int T, float* out, int64_t ld);
   void gemm_q(const char* what, const LinearQ& l, int T, float* out, bool residual) {
     l.gg ? gemm_q(what, l.g, T, out, residual)
          : l.fp4 ? gemm_q(what, l.f4, T, out, residual) : gemm_q(what, l.f8, T, out, residual);
@@ -321,6 +333,8 @@ class Model {
   // the draft model only gathers its vocabulary head from.
   Pool load_tmp_{"load-time scratch"};
   Weights w_;
+  std::unique_ptr<LoraSet> lora_;  // (null: no adapters)
+  void* lora_ws_ = nullptr;
   cudaStream_t s_ = nullptr;
   int pos_ = 0;
   int max_pages_ = 0;

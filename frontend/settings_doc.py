@@ -88,6 +88,12 @@ DETAILS = {
         "memory, copied a layer ahead and widened to BF16 on the GPU, `fp8` and `bf16` keep the same matrices in "
         "VRAM: the same output and speed (a 1036x1036 image, 1,369 tokens: 175 ms); its workspace (0.58 GiB) is its "
         "own. NemoChonk Nano (images, no videos): `disk` reads its tower (3.3 GB) from the checkpoint for each image (0.3-0.7 s from the page cache or a fast SSD, about 3 s from a slow one) and keeps nothing in memory; `host` keeps it in pinned host memory; `off`"),
+    "model.lora": (
+        "LoRA adapters ([LoRA adapters](models/README.md#lora-adapters)), computed beside the quantized weights: "
+        "`ORG/NAME[@REVISION]` of a Hugging Face repository, with `:FOLDER` or `:FILE` when it has several, the folder "
+        "of a PEFT adapter (`adapter_config.json`, `adapter_model.safetensors`) or a `.gguf` adapter. `*SCALE` after "
+        "one multiplies its effect (`org/adapter*0.5`); several are separated by commas and add up. They apply to "
+        "every request, and take VRAM from the KV pool. The download script and the Windows package fetch them with the model"),
     "model.ple_table": (
         "the file Qwen4-35B-A3B's n-gram table (per-layer token embedding, PLE: 160 million rows of 128) is taken from "
         "instead of the model's own, to run a small quantization of the model with a finer table, or a model published "

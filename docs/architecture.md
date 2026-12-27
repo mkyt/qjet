@@ -182,6 +182,11 @@ model is an engine library with the C API above, these two files, and a line in 
   Golden KL to the BF16 original is 0.0071 (0.043 for `gdnfp4`); prefill is about 0.35 times and decode about 0.85
   times `gdnfp4`'s, because int8 tensor cores run at half the FP4 rate and every 32 values need a scale
   multiply-add ([decisions.md](decisions.md#weights)).
+- **LoRA adapters (`QJET_LORA`)** stay beside the quantized weights (`engine/src/common/lora.h`): a projection's output gets
+  B (A x) added, where x is the activations it read, already quantized, and A and B are BF16 with the scale in B. The
+  adapters' modules are laid out as the engine's fused matrices, so a fused GEMM gets one correction; several adapters are
+  one with their ranks added. Up to 64 rows run on CUDA cores and do not depend on the number of rows, which keeps
+  speculative and batched steps equal to plain decoding; prefill computes B's product with the BF16 GEMM. Without an adapter nothing changes.
 
 ## 5. Memory plan
 

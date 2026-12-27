@@ -88,6 +88,8 @@ class Model:
 
     # ------------------------------------------------------------ weights
 
+    lora = True  # LoRA adapters (model.lora)
+
     def engine_files(self, weights, path, gguf, spec, env):
         """(model, draft) as q27_create takes them, for weights whose model directory is `path` (gguf: their GGUF file,
         or None); draft None: no speculative decoding. May add to `env`, the variables the engine starts with.

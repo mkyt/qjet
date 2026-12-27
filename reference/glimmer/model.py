@@ -104,6 +104,8 @@ class GlimmerReference:
         """Dequantized [out, in] weight (NVFP4) in self.dtype, and its input_scale (None for W4A16)."""
         w = dequant_nvfp4(self._get(f"{prefix}.weight"), self._get(f"{prefix}.weight_scale"),
                           self._get(f"{prefix}.weight_scale_2")).to(self.dtype)
+        if hasattr(self.ckpt, "delta") and (d := self.ckpt.delta(prefix, self.device)) is not None:  # (LoraCheckpoint)
+            w = w + d.to(self.dtype)
         s = self._get(f"{prefix}.input_scale") if f"{prefix}.input_scale" in self.ckpt else None
         return w, s
 
@@ -193,6 +195,9 @@ class GlimmerReference:
         out = torch.empty(h.shape[0], c.vocab, device=self.device)
         for r in range(0, c.vocab, rows):
             out[:, r:r + rows] = x @ dequant_nvfp4(w[r:r + rows], s[r:r + rows], s2).T
+        if hasattr(self.ckpt, "delta") and (d := self.ckpt.delta("lm_head", "cpu")) is not None:  # (LoraCheckpoint)
+            for r in range(0, c.vocab, rows):
+                out[:, r:r + rows] += x @ d[r:r + rows].to(self.device).T
         return torch.tanh(out * c.out_mult / c.softcap) * c.softcap
 
     def forward(self, ids, st: SeqState, all_logits=False, taps=(), return_hidden=False):

@@ -64,6 +64,10 @@ Model::Model(const Options& opt) : opt_(opt) {
     w_.plan(*ckpt_, lm_ckpt_.get(), dev_weights_, host_weights_, !opt.draft_dir.empty(),
             draft_vocab ? &load_tmp_ : nullptr);
   }
+  if (!opt.lora.empty()) {
+    lora_ = std::make_unique<LoraSet>(opt.lora, "qwen35");
+    w_.plan_lora(*lora_, dev_weights_);
+  }
   if (w_.fp4_proj) log("GDN / attention projections: NVFP4");
   if (w_.dyn8) {
     int n = 0;
@@ -170,6 +174,7 @@ Model::Model(const Options& opt) : opt_(opt) {
   size_t o_lpv = f32("logprobs top values", lp_rows * kMaxTopLogprobs);
   size_t o_lpi = act_.add("logprobs top ids", size_t(lp_rows) * kMaxTopLogprobs * 4);
   size_t o_sws = act_.add("skinny workspace", kSkinnyWsBytes);
+  size_t o_lws = lora_ ? act_.add("lora workspace", lora_ws_bytes(int(Tc), lora_->max_rank())) : 0;
   size_t o_aws = act_.add("attention workspace", kAttnDecodeWsBytes);
   // NVFP4 KV (P7-8): the prefill attention reads the context rounded to E4M3 from here: V only (1 KiB / token)
   // for mode 3 (the default), K and V for QJET_ATTN_FP8=2 at start.
@@ -335,6 +340,7 @@ Model::Model(const Options& opt) : opt_(opt) {
   skey_ = act_.at<uint64_t>(o_u), sampled_ = act_.at<int32_t>(o_sm);
   lpv_ = act_.at<float>(o_lpv), lpi_ = act_.at<int32_t>(o_lpi);
   skinny_ws_ = act_.at<void>(o_sws);
+  if (lora_) lora_ws_ = act_.at<void>(o_lws);
   attn_ws_ = act_.at<void>(o_aws);
   if (fa_stage_bytes_) fa_stage_ = act_.at<void>(o_fst);
   // The chunked GDN prefill keeps its workspace in big2_ behind z ([Tc][48 x 128], see Model::gdn).
@@ -394,6 +400,7 @@ Model::Model(const Options& opt) : opt_(opt) {
   if (ascale_) Q27_CUDA(cudaMemset(ascale_, 0, size_t(Tp) * 4));
 
   w_.load(s_);
+  if (lora_) lora_->load(s_);
   if (draft_) {
     draft_->load(s_);
     draft_->build_vocab_head(w_.lm_head.w, w_.lm_head.sf, s_);
@@ -859,7 +866,7 @@ void Model::quant_in(const LinearQ& l, const float* x, int T, int K) {
 
 // GEMMs on the activation already quantized into aq_ (and asf_). Fused projections (several alpha
 // segments) only run on the skinny path.
-void Model::gemm_q(const char* what, const LinearFp8& l, int T, float* out, bool residual) {
+void Model::gemm_w(const char* what, const LinearFp8& l, int T, float* out, bool residual) {
   mark(what);
   if (skip("gemm") || skip("gemm8")) return;
   const float* c = residual ? out : nullptr;
@@ -894,7 +901,7 @@ void Model::gemm_q(const char* what, const LinearFp8& l, int T, float* out, bool
   gemm_fp8(T, l.out, l.in, aq_, l.w, l.alpha.alpha[0], c, beta, out, s_);
 }
 
-void Model::gemm_q(const char* what, const LinearFp4& l, int T, float* out, bool residual) {
+void Model::gemm_w(const char* what, const LinearFp4& l, int T, float* out, bool residual) {
   mark(what);
   if (skip("gemm") || skip("gemm4")) return;
   const float* c = residual ? out : nullptr;
@@ -931,7 +938,7 @@ void Model::gemm_q(const char* what, const LinearFp4& l, int T, float* out, bool
 }
 
 // GGUF blocks on q8_1 activations (aq_ / ads_): skinny_gg up to 64 rows, gemm_gg beyond.
-void Model::gemm_q(const char* what, const LinearGg& l, int T, float* out, bool residual) {
+void Model::gemm_w(const char* what, const LinearGg& l, int T, float* out, bool residual) {
   mark(what);
   if (skip("gemm")) return;
   const float* c = residual ? out : nullptr;
@@ -941,6 +948,12 @@ void Model::gemm_q(const char* what, const LinearGg& l, int T, float* out, bool 
     skinny_gg(l.type, T, l.out, l.in, a, ads_, l.w, c, beta, out, skinny_ws_, kSkinnyWsBytes, s_);
   else
     gemm_gg(l.type, T, l.out, l.in, a, ads_, l.w, c, beta, out, s_);
+}
+
+// The adapters' part of a projection's output (after its GEMM; lora.h).
+void Model::lora(const LoraMat& m, const LoraAct& x, int T, float* out, int64_t ld) {
+  mark("lora");
+  if (!skip("lora")) lora_apply(m, x, T, out, ld, lora_ws_, s_);
 }
 
 // Up to 8 tokens (decode, speculative verify) run the fused projections (qkv|z, q|k|v, gate|up) on the
@@ -989,7 +1002,7 @@ void Model::gdn(int i, int T) {
   mark("norm+quant");
   // h_: input of in_proj_a / b, or (norm_ab, P5-17, the prefill only: the verify and decode preps read h_) just
   // the rstd per token, in_proj_a / b normalizing x_ itself.
-  const bool norm_ab = !verify_ && T > 1 && linear_bf16_pair_norm_ok(T);
+  const bool norm_ab = !verify_ && T > 1 && !G.lora_ab && linear_bf16_pair_norm_ok(T);
   if (!skip("norm"))
     rmsnorm_quant<M27>(x_, L.in_norm, T, kEps, norm_ab ? nullptr : h_, qin(G.qkv, T), s_, cap_for(i), ddims::kCtxFeatures * kHidden,
                   norm_ab ? h_ : nullptr);
@@ -1009,6 +1022,7 @@ void Model::gdn(int i, int T) {
     const int Tv = batch_n_ ? blr_.max_rows() : T;
     mark("gdn prep");
     if (!skip("gdn")) gdn_verify_prep<M27>(qkv, ld, Tv, conv, G.conv, h_, G.a, G.b, q_, sp, s_);
+    if (G.lora_ab) mark("lora"), lora_apply_ab(G.lora_ab, h_, T, sp, lora_ws_, s_);
     mark("gdn recurrent+norm");
     if (!skip("gdn"))
       gdn_verify<M27>(q_, Tv, G.A_log, G.dt_bias, ssm, z, ldz, G.norm, kEps, n_, G.out.static8() ? aq_ : nullptr,
@@ -1020,6 +1034,7 @@ void Model::gdn(int i, int T) {
   if (T == 1) {
     mark("gdn prep");
     if (!skip("gdn")) gdn_decode_prep<M27>(qkv, conv, G.conv, h_, G.a, G.b, q_, k_, v_, a_, b_, s_);
+    if (G.lora_ab) lora(G.lora_ab, {LoraAct::kFloat, h_}, 1, a_, 2 * kVHeads);  // (a_: a then b)
     mark("gdn recurrent+norm");
     if (!skip("gdn"))
       gdn_decode<M27>(q_, k_, v_, a_, b_, G.A_log, G.dt_bias, ssm, z, G.norm, kEps, n_, G.out.static8() ? aq_ : nullptr,
@@ -1033,6 +1048,8 @@ void Model::gdn(int i, int T) {
     linear_bf16_pair(x_, G.a, G.b, T, kVHeads, kHidden, a_, b_, s_, h_, L.in_norm);
   else
     linear_bf16_pair(h_, G.a, G.b, T, kVHeads, kHidden, a_, b_, s_);
+  if (G.lora_a) lora(G.lora_a, {LoraAct::kFloat, h_}, T, a_, kVHeads);
+  if (G.lora_b) lora(G.lora_b, {LoraAct::kFloat, h_}, T, b_, kVHeads);
   mark("gdn prep");
   gdn_prep<M27>(qkv, ld, conv, G.conv, a_, b_, G.A_log, G.dt_bias, T, q_, k_, v_, g_, beta_, s_);
   mark("gdn recurrent");
@@ -1124,7 +1141,7 @@ void Model::mlp(int i, int T) {
   // applies the gate's and the up's alphas.
   const float ag = L.gate.alpha.alpha[0], au = L.up.alpha.alpha[0];
   // (Q27_ACT_A4X2: the fp32 path below, whose silu step writes both terms)
-  if (mlp_fused_ && !(act_a4x2_ && !act_a4x2_small_) && T > kSkinnyMaxM && !fused(T)) {
+  if (mlp_fused_ && !L.gate_up.lora && !L.down.lora && !(act_a4x2_ && !act_a4x2_small_) && T > kSkinnyMaxM && !fused(T)) {
     // Prefill: one GEMM for gate | up whose epilogue writes silu(gate) * up as the down GEMM's NVFP4
     // activations (big1_ / big2_: aq_ is this GEMM's input), instead of BF16 gate / up written and read
     // back.
@@ -1138,7 +1155,7 @@ void Model::mlp(int i, int T) {
       gemm_fp4(T, kHidden, kInter, q, qsf, L.down.w, L.down.sf, L.down.alpha.alpha[0], x_, 1.f, x_, s_);
     return;
   }
-  if (mlp_bf16_ && !(act_a4x2_ && !act_a4x2_small_) && T > kSkinnyMaxM && !fused(T)) {
+  if (mlp_bf16_ && !L.gate_up.lora && !(act_a4x2_ && !act_a4x2_small_) && T > kSkinnyMaxM && !fused(T)) {
     // Prefill: gate | up in BF16 (it only feeds silu * up and its FP4 quantization; [T][2 I] in big1_).
     bf16* gu = reinterpret_cast<bf16*>(big1_);
     mark("mlp gate_up");
@@ -1344,7 +1361,9 @@ void Model::logits(const float* x_rows, int rows) {
       quant_fp4x2(x_rows + size_t(r0) * kHidden, w_.final_norm, M, kHidden, kEps, lm.in_scale, aq_, sf, s_);
       mark("lm_head");
       if (skip("gemm") || skip("gemm4")) continue;
-      skinny_fp4_a4x2(M, kVocab, kHidden, aq_, sf, lm.w, lm.sf, lm.alpha.alpha[0], logits_ + size_t(r0) * kVocab, s_);
+      float* out = logits_ + size_t(r0) * kVocab;
+      skinny_fp4_a4x2(M, kVocab, kHidden, aq_, sf, lm.w, lm.sf, lm.alpha.alpha[0], out, s_);
+      if (lm.lora) lora(lm.lora, {LoraAct::kFp4x2, aq_, sf, nullptr, nullptr, lm.in_scale}, M, out, kVocab);
     }
     return;
   }

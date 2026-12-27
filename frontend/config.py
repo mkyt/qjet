@@ -203,6 +203,9 @@ SCHEMA = [
       "memory (host), in VRAM (fp8, bf16; Muse Glimmer: either keeps the checkpoint's MXFP8 / NVFP4 matrices), or none "
       "(off). NemoChonk (images only): disk, read from the checkpoint for each image, host or off",
       choices=("host", "fp8", "bf16", "disk", "off")),
+    S("model.lora", "QJET_LORA", "str", None, "engine", "LoRA adapters applied beside the weights: ORG/NAME[@REVISION]"
+      "[:FOLDER or FILE][*SCALE], a PEFT adapter's folder or a .gguf file; several separated by commas (not NemoChonk)",
+      auto="none"),
     S("model.ple_table", "QWEN4_PLE_TABLE", "str", None, "engine", "Qwen4-35B-A3B: another n-gram table (per-layer token "
       "embedding, PLE) than the model's own: ORG/NAME[@REVISION][:QUANT] of a repository with one, or a .gguf file",
       family=QWEN4, auto="the model's own"),
@@ -982,7 +985,7 @@ def schema_markdown():
     from settings_doc import DETAILS
 
     # (which model a setting is for, where the family alone does not say all)
-    only_for = {"model.mmproj": "both (GGUF weights)", "engine.act_a4x2": "Qwen3.8-27B: NVFP4 weights"}
+    only_for = {"model.mmproj": "both (GGUF weights)", "model.lora": "all but NemoChonk", "engine.act_a4x2": "Qwen3.8-27B: NVFP4 weights"}
     titles = {"model": "`[model]`: the model", "engine": "`[engine]`: memory and the engine",
               "scheduler": "`[scheduler]`: requests at once", "request_defaults": "`[request_defaults]`: a request's options"}
     out = ["## Global settings", "",

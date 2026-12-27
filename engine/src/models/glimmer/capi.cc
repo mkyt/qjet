@@ -9,7 +9,9 @@
 #include <string>
 
 #include "capi.h"
+#include "fs.h"
 #include "common.h"
+#include "lora.h"
 #include "model.h"
 
 using namespace q27;
@@ -30,6 +32,7 @@ GlimmerModel::Options options(const char* model_dir, int max_tokens, int prefill
   GlimmerModel::Options o;
   o.model_dir = model_dir;
   if (draft_dir) o.draft_dir = draft_dir;
+  o.lora = lora_env();
   o.max_tokens = max_tokens > 0 ? max_tokens : 32768;
   o.prefill_chunk = prefill_chunk > 0 ? prefill_chunk : 2048;
   o.kv = KvType(kv_type);

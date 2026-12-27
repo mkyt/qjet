@@ -7,6 +7,7 @@
 
 #include "capi.h"
 #include "kernels.h"
+#include "lora.h"
 #include "spec.h"
 #include "video.h"
 
@@ -331,6 +332,14 @@ int q27t_gemm_bf16(int M, int N, int K, const bf16* a, const bf16* w, float* d) 
 int q27t_gemm_bf16_ex(int M, int N, int K, const bf16* a, const bf16* w, float alpha, const float* c, float beta,
                       float* d) {
   return kernel([&] { gemm_bf16(M, N, K, a, w, alpha, c, beta, d, ts()); });
+}
+// out += B (A x) (lora.h): x of LoraAct's kind, the ranks first .. first + r of rb.
+int q27t_lora(int kind, int T, int K, int N, int rb, int first, int r, const bf16* a, const bf16* b, const void* x,
+              const uint8_t* sf, const float2* ds, const float* row_scale, float scale, int row2, int64_t ldout, void* ws, int64_t ws_bytes, float* out) {
+  return kernel([&] {
+    Q27_CHECK(size_t(ws_bytes) >= lora_ws_bytes(T, rb), "q27t_lora: scratch");
+    lora_apply({a, b, K, N, rb, first, r}, {LoraAct::Kind(kind), x, sf, ds, row_scale, scale, row2}, T, out, ldout, ws, ts());
+  });
 }
 int q27t_topk_rows(const float* logits, int T, int V, int k, float* vals, int32_t* ids) {
   return kernel([&] { topk_rows(logits, T, V, k, vals, ids, ts()); });

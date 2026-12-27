@@ -275,6 +275,8 @@ def check(kv, tensors):
     """None if a GGUF header is of a model the server runs (Qwen3.8-27B's text model, the first part of
     Qwen4-35B-A3B, Muse Glimmer, or NemoChonk Nano in one file or the first of several) with block types the engine
     runs, else why not (the engine checks the same, and every shape, when it loads the file)."""
+    if "adapter.type" in kv:
+        return "a LoRA adapter, not a model: name it in model.lora (QJET_LORA) beside the weights"
     arch = kv.get("general.architecture")
     dims = (kv.get(f"{arch}.embedding_length"), kv.get(f"{arch}.block_count"))
     split = kv.get("split.count") or 1

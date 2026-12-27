@@ -28,6 +28,8 @@ tower are part of it; a GGUF of it is named like any): the release alone, or the
 Muse Glimmer 1.5 30B (--weights glimmer or its repository): the checkpoint, or a GGUF (muse-glimmer, one file) with the
 repository's mmproj GGUF (not with VISION=off), and the model's DFlash 2 drafter (paths.GLIMMER_DFLASH2; not with
 --no-draft).
+The LoRA adapters QJET_LORA (model.lora) names come with the main checkpoint: of their repositories only the
+adapter's files.
 The tokenizer, the chat template and the end-of-turn tokens of a GGUF come from the file.
 
 huggingface_hub under WSL with a 9p mount of a Windows drive leaves links (LX symlinks) that Windows programs cannot
@@ -78,7 +80,7 @@ if __name__ == "__main__":  # (the weights and the draft of the chosen profile, 
     except config.ConfigError as e:
         sys.exit(f"settings: {e}")
 
-from qwen27b import ggufmeta, paths  # noqa: E402
+from qwen27b import adapters, ggufmeta, paths  # noqa: E402
 
 HF = "https://huggingface.co"
 CHUNK = 8 << 20
@@ -561,6 +563,8 @@ def safetensors_compat(repo, commit, snap, names, sizes, listing):
         if "params.json" in names:
             return {"format": None, "why": "a checkpoint in Mistral's format other than the release: the server reads "
                                            f"{paths.NEMOCHONK[0]} (nemochonk) and GGUF files"}
+        if any(p.endswith(adapters.WEIGHTS) for p in names):
+            return {"format": None, "why": "a LoRA adapter, not a checkpoint: name it in model.lora (QJET_LORA) beside the weights"}
         return {"format": None, "why": "no config.json and no GGUF model file: not a checkpoint the server reads"}
     cfg = json.loads(small_file(repo, commit, "config.json", snap))
     mt = cfg.get("model_type")
@@ -706,11 +710,24 @@ def main():
     vision = os.environ.get("VISION") != "off"
     mtp = (os.environ.get("QWEN4_SPEC") or "").startswith("mtp")
 
+    try:
+        lora = adapters.parse(os.environ.get("QJET_LORA"))
+    except ValueError as e:
+        fail(str(e))
+
     def add(*new):
         pins.extend(p for p in new if p not in pins)
 
     def add_drafter(family, main):
-        """The drafter the main checkpoint, of the model `family`, is served with, when it is another checkpoint."""
+        """What the main checkpoint, of the model `family`, is served with besides: the drafter, when it is another
+        checkpoint, and the LoRA adapters of QJET_LORA (model.lora)."""
+        for a in lora if main else ():
+            if not models.of(family).lora:
+                fail(f"model.lora: LoRA adapters are not supported with {models.of(family).name}")
+            if a.repo:
+                add((a.repo, a.revision or "main", "lora", (a.which, family)))
+            elif not a.path.exists():  # (a path inside the container, perhaps)
+                say(f"model.lora: {a.path} is not on this system; the server looks for it when it starts", "note")
         pin = models.of(family).drafter(os.environ.get("SPEC"))
         if main and not args.no_draft and pin:
             add((*pin, None, None))
@@ -754,7 +771,7 @@ def main():
                 commit = ref.read_text(encoding="utf-8").strip()  # (the commit downloaded before: --update moves it)
             else:
                 commit = commit_of(repo, rev)
-            listing = [f for f in files_of(repo, commit) if only is None or check in ("gguf", "table") or f[0] == only]
+            listing = [f for f in files_of(repo, commit) if only is None or check in ("gguf", "table", "lora") or f[0] == only]
         except OSError as e:  # (offline: a snapshot already here is used as it is)
             try:
                 snap = paths.repo_snapshot(repo, rev)
@@ -778,6 +795,17 @@ def main():
             if why:
                 fail(f"{repo}@{commit[:7]}: {why}")
             listing = [f for f in listing if f[0] == only]
+        if check == "lora":
+            which, family = only
+            try:
+                only = adapters.pick(names, which)
+                why = None if args.no_check else adapters.check_gguf(gguf_header(repo, commit, only[0], snap / only[0])[0], family) \
+                    if only[0].endswith(".gguf") else adapters.check_config(small_file(repo, commit, only[1], snap))
+            except (OSError, ValueError, KeyError, struct.error) as e:
+                why = str(e)
+            if why:
+                fail(f"model.lora: {repo}@{commit[:7]}: {why}")
+            listing = [f for f in listing if f[0] in only]
         if check == "gguf":
             try:
                 only = ggufmeta.pick(names, only)

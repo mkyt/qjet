@@ -7,6 +7,7 @@
 
 #include "glimmer.h"
 #include "kernels.h"
+#include "linear.h"
 #include "spec.h"
 
 namespace q27 {
@@ -20,6 +21,7 @@ struct Fp4Rows {
   const uint8_t* sf = nullptr;
   float global = 0.f;  // weight_scale_2
   int rows = 0, K = 0;
+  LoraMat lora;
 };
 
 // out[r][k] = e2m1 * e4m3 of rows r0 .. r0 + n - 1 (exact in BF16; the global scale is the GEMM's alpha).

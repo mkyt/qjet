@@ -15,6 +15,7 @@ import threading
 
 import models
 import moe_plan
+from qwen27b import adapters
 from qwen27b.paths import (WEIGHT_VARIANTS, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem, model_type,
                            snapshot)
 
@@ -290,6 +291,10 @@ class Launch:
                "Q27_GGUF": None if gg else GGUF_ENV or None,  # (a GGUF: the engine opens it from model_dir)
                "Q27_ACT_A4X2": s["act_a4x2"]}
         model, draft = m.engine_files(s["weights"], path, gg, s["spec"], env)
+        if value := os.environ.get("QJET_LORA"):
+            if not m.lora:
+                raise ValueError(f"model.lora: LoRA adapters are not supported with {m.name}")
+            env["QJET_LORA"] = adapters.engine_spec(value) or None
         return dict(self.base, model=model, model_dir=str(path), model_type=m.family,
                     prefill_chunk=self.base.get("prefill_chunk") or m.prefill_chunk(model),
                     weights=s["weights"], draft=draft, max_tokens=s["max_tokens"], kv_dtype=s["kv_dtype"],
@@ -318,7 +323,7 @@ class Launch:
                     continue
                 try:
                     cfg = self.config(s)
-                except FileNotFoundError as e:
+                except (FileNotFoundError, ValueError) as e:
                     out[i] = {"error": str(e)}
                     continue
                 job = {"model": cfg["model"], "draft": cfg["draft"], "max_tokens": s["max_tokens"],

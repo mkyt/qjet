@@ -157,6 +157,7 @@ SIGNATURES = {
     "q27t_vision_pixels": ([P, P, P, I, I, P], I),
     "q27t_gemm_bf16_ex": ([I, I, I, P, P, F, P, F, P], I),
     "q27t_gdn_verify": ([P, I, I, P, P, P, P, P, P] + [P] * 8 + [P, P, P, P, P, P, I, P, F, P, P, F, I], I),
+    "q27t_lora": ([I] * 7 + [P] * 6 + [F, I, I64, P, I64, P], I),
     "q27t_topk_rows": ([P, I, I, I, P, P], I),
     "q27_destroy": ([P], None),
     "q27_reset": ([P], I),

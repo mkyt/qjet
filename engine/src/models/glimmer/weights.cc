@@ -302,5 +302,43 @@ void Weights::load(cudaStream_t s) {
   log("loaded %.2f GB of weights in %.1f s (%.2f GB/s)", total / 1e9, sec, total / 1e9 / sec);
 }
 
+void Weights::plan_lora(LoraSet& set, Pool& dev) {
+  using GM = Glimmer30B;
+  using Map = LoraSet::RowMap;
+  auto at = [](int row0) -> Map { return [=](int64_t r) { return row0 + r; }; };
+  // q and k of a GGUF adapter: rows in llama.cpp's rotary order within each head, as its model's (gguf.cc unrotate).
+  const Map rot = [](int64_t r) {
+    constexpr int64_t d = GM::kHeadDim;
+    const int64_t e = r % d;
+    return r - e + (e < d / 2 ? 2 * e : 2 * (e - d / 2) + 1);
+  };
+  constexpr int Q = GM::kHeads * GM::kHeadDim, K = GM::kKvHeads * GM::kHeadDim, D = GM::kHidden, I = GM::kInter;
+  for (int i = 0; i < GM::kLayers; i++) {
+    LayerWeights& L = layers[size_t(i)];
+    const std::string h = "layers." + std::to_string(i) + ".", g = "blk." + std::to_string(i) + ".", a = h + "self_attn.";
+    set.add(h + "qkvg", GM::kQkvg, D,
+            {{a + "q_proj", g + "attn_q", Q, {}, {}, rot},
+             {a + "k_proj", g + "attn_k", K, at(Q), {}, rot},
+             {a + "v_proj", g + "attn_v", K, at(Q + K)},
+             {a + "gate_proj", g + "attn_gate", Q, at(Q + 2 * K)}},
+            {{gguf ? &L.qkvg_g.lora : &L.qkvg.lora, 0, GM::kQkvg, -1}});
+    set.add(h + "o", D, Q, {{a + "o_proj", g + "attn_output", D}}, {{gguf ? &L.o_g.lora : &L.o.lora, 0, D, -1}});
+    LoraSet::Module gate{h + "mlp.gate_proj", g + "ffn_gate", I}, up{h + "mlp.up_proj", g + "ffn_up", I, at(I)};
+    std::vector<LoraSet::View> views = {{&L.glu_g.lora, 0, 2 * I, -1}, {&L.lora_glu[0], 0, I, 0}, {&L.lora_glu[1], I, I, 1}};
+    if (!gguf) {  // (interleaved, the alphas applied after the GEMM: gate_up)
+      gate.dst = [](int64_t r) { return glu_row(r, 0); };
+      up.dst = [](int64_t r) { return glu_row(r, 1); };
+      gate.div = &L.gate.alpha.alpha[0], up.div = &L.up.alpha.alpha[0];
+      views = {{&L.gate_up.lora, 0, 2 * I, -1}};
+    }
+    set.add(h + "gate | up", 2 * I, D, {gate, up}, views);
+    set.add(h + "down", D, I, {{h + "mlp.down_proj", g + "ffn_down", D}},
+            {{gguf ? &L.down_g.lora : &L.down.lora, 0, D, -1}});
+  }
+  set.add("lm_head", GM::kVocab, D, {{"lm_head", "output", GM::kVocab}},
+          {{gguf ? &head_g.lora : &lm_head.lora, 0, GM::kVocab, -1}});
+  set.plan(dev);
+}
+
 }  // namespace glimmer
 }  // namespace q27

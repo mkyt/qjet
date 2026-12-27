@@ -6,6 +6,7 @@
 
 #include "kernels.h"
 #include "linear.h"
+#include "lora.h"
 #include "memory.h"
 #include "qwen38_27b.h"
 #include "safetensors.h"
@@ -17,6 +18,7 @@ struct GdnWeights {
   LinearQ qkv, z, out;
   LinearQ qkvz;  // qkv | z as one GEMM (adjacent in memory, same input scale)
   const bf16 *a = nullptr, *b = nullptr;  // [48][5120]
+  LoraMat lora_ab, lora_a, lora_b;        // (a then b, and the parts)
   const bf16 *A_log = nullptr, *dt_bias = nullptr, *conv = nullptr, *norm = nullptr;
 };
 
@@ -68,6 +70,8 @@ class Weights {
                  Pool* head_pool = nullptr);
   bool gguf = false;
   LinearGg lm_head_g;  // (gguf)
+  // LoRA adapters (lora.h): the modules of every layer, planned into dev; after plan / plan_gguf.
+  void plan_lora(LoraSet& set, Pool& dev);
   // Reads the checkpoints into the committed pools.
   void load(cudaStream_t s);
   bool fp4_proj = false;  // the GDN / attention projections are NVFP4

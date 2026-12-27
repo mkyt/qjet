@@ -42,6 +42,7 @@ UI = {
     "model.spec": ("Speculative decoding", "speculative", "advanced", None, None),
     "model.drafter": ("Drafter", "speculative", "advanced", None, None),
     "model.vision": ("Images and video", "multimodal", "basic", None, None),
+    "model.lora": ("LoRA adapters", "model", "advanced", None, None),
     "model.ple_table": ("N-gram table (PLE) from", "model", "advanced", None, None),
     "model.mmproj": ("Vision tower file (GGUF)", "multimodal", "dev", None, None),
     "model.served_model_name": ("Model name in the API", "model", "advanced", None, None),
@@ -122,6 +123,8 @@ def schema_json(family=None):
             continue
         images_only = model is not None and not model.video
         if images_only and s.key.startswith("engine.video_"):
+            continue
+        if s.key == "model.lora" and model is not None and not model.lora:
             continue
         choices = model.choices(s.key, s.choices) if model else s.choices
         rows.append({"key": s.key, "env": s.env, "kind": s.kind, "choices": list(choices) if choices else None,

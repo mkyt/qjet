@@ -64,6 +64,7 @@ def read_jsonl(path):
 def cmd_ref(args):
     import torch
 
+    from qwen27b.lora import LoraCheckpoint
     from qwen27b.model import Qwen38Reference, SeqState
     from qwen27b.weights import BF16, QUASAR, TARGET, Checkpoint, snapshot
 
@@ -79,6 +80,8 @@ def cmd_ref(args):
         ckpt = Checkpoint(snapshot(*QUASAR), lm_head_from=Checkpoint(snapshot(*TARGET)))
     else:
         ckpt = Checkpoint(snapshot(*(BF16 if args.model == "bf16" else TARGET)))
+    if args.lora:
+        ckpt = LoraCheckpoint(ckpt, args.lora)
     ref = Qwen38Reference(ckpt, device=args.device, act_quant=not args.no_act_quant,
                           kv_dtype=args.kv_dtype, head_terms=args.lm_head_terms, act_terms=args.act_terms)
     head = ref.lm_head()
@@ -96,6 +99,8 @@ def cmd_ref(args):
             f.write(json.dumps({"name": p["name"], "ids": p["ids"], "topk": topk}) + "\n")
             f.flush()
             print(p["name"], "next:", topk[-1][0], file=sys.stderr)
+    if args.lora:
+        ckpt.check()
 
 
 def cmd_ref_glimmer(args):
@@ -103,9 +108,13 @@ def cmd_ref_glimmer(args):
     import torch
 
     from glimmer.model import GlimmerReference, SeqState
+    from qwen27b.lora import LoraCheckpoint
     from qwen27b.weights import GLIMMER, Checkpoint, snapshot
 
-    ref = GlimmerReference(Checkpoint(snapshot(*GLIMMER)), device=args.device, act_quant=not args.no_act_quant,
+    ckpt = Checkpoint(snapshot(*GLIMMER))
+    if args.lora:
+        ckpt = LoraCheckpoint(ckpt, args.lora)
+    ref = GlimmerReference(ckpt, device=args.device, act_quant=not args.no_act_quant,
                            kv=args.kv_dtype)
     with open_text(args.out, "w") as f:
         for p in read_jsonl(args.prompts):
@@ -121,6 +130,8 @@ def cmd_ref_glimmer(args):
             f.write(json.dumps({"name": p["name"], "ids": p["ids"], "topk": topk}) + "\n")
             f.flush()
             print(p["name"], "next:", topk[-1][0], file=sys.stderr)
+    if args.lora:
+        ckpt.check()
 
 
 def cmd_ref_nemochonk(args):
@@ -258,6 +269,7 @@ def main():
                    help="checkpoint (quasar: allfp4 candidate, bf16: the original, gguf: unsloth UD-Q4_K_XL or --gguf, "
                         "glimmer: Muse Glimmer 1.5 30B NVFP4, --kv-dtype bf16 | nvfp4 | fp8 | fp32 for its global layers)")
     p.add_argument("--gguf", help="a GGUF file for --model gguf (default: the pinned UD-Q4_K_XL)")
+    p.add_argument("--lora", help="a LoRA adapter (PEFT directory) merged into the weights (the engines: QJET_LORA)")
     p.add_argument("--no-act-quant", action="store_true")
     p.add_argument("--lm-head-terms", type=int, default=2, choices=[1, 2],
                    help="terms of an NVFP4 lm_head's activations (2: the engine's default, 1: W4A4)")

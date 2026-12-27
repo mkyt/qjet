@@ -8,7 +8,9 @@
 #include <vector>
 
 #include "capi.h"
+#include "fs.h"
 #include "common.h"
+#include "lora.h"
 #include "draft.h"
 #include "kernels.h"
 #include "model.h"
@@ -55,6 +57,7 @@ Options engine_options(const char* model_dir, int max_tokens, int prefill_chunk,
   // MAX_TOKENS_FIT=1: lower max_tokens to what the VRAM budget fits (q27_max_tokens) instead of failing.
   if (const char* e = getenv("MAX_TOKENS_FIT"); e && *e) o.fit_max_tokens = atoi(e) != 0;
   if (const char* e = getenv("MIN_KV_TOKENS"); e && *e) o.min_kv_tokens = atoi(e);
+  o.lora = lora_env();
   return o;
 }
 

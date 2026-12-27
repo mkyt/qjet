@@ -35,11 +35,48 @@ script reads a checkpoint's headers first and refuses weights the engine cannot 
 | Images / videos | yes / yes | yes / yes | yes / yes | yes / no |
 | Speculative decoding (`SPEC`) | DSpine, or DFlash2 | DFlash 2, or MTP | DFlash 2 | MTP |
 | KV cache types (default first) | `nvfp4`, `fp8k_nvfp4v`, `fp8`, `bf16` | `fp8`, `nvfp4`, `fp8k_nvfp4v`, `fp16` | `fp8`, `fp8k_nvfp4v`, `nvfp4`, `bf16` | `fp8`, `fp8k_nvfp4v`, `nvfp4` |
+| [LoRA adapters](#lora-adapters) | yes | yes, but not on the routed experts | yes | no |
 | Host RAM of the PC, at least | 16 GB | 16 GB (32 GB for 1M tokens) | 16 GB | about 28 GB free for the release, 13 GB for the GGUF `IQ3_XXS` |
 | Shipped profiles | `qwen3.8-27b`, `qwen3.8-27b-gguf` | `qwen4-35b`, `qwen4-35b-1m` | `muse-glimmer-30b`, `muse-glimmer-30b-gguf` | `nemochonk-nano`, `nemochonk-nano-gguf` |
 
 Tool calls, structured output, a prefix cache and the OpenAI and Anthropic APIs work with all of them
 ([api.md](../api.md)). Speeds side by side: [benchmarks.md](../benchmarks.md#all-models).
+
+## LoRA adapters
+
+`model.lora` (`QJET_LORA`) applies LoRA adapters to the weights, whether they are NVFP4 or a GGUF:
+
+```bash
+# in .env, or as lora = "..." under [model] of a profile
+QJET_LORA=ORG/NAME                        # an adapter's repository
+QJET_LORA=ORG/NAME:checkpoint-500*0.5     # one of several in it (a folder or a file), at half strength
+QJET_LORA=ORG/ONE,ORG/TWO*0.8             # two at once: their changes add up
+scripts/download-weights.sh && docker compose up -d serve
+```
+
+- **Formats.** PEFT adapters (`adapter_config.json` with `adapter_model.safetensors`; rsLoRA, `rank_pattern` and
+  `alpha_pattern` included) and llama.cpp's GGUF adapters (F32, F16, BF16, Q8_0). A path to a PEFT folder or a `.gguf`
+  file works too; with Docker, one the container sees (`./hf` is `/hf` there).
+- **What they may change.** The attention, GDN and MLP projections and the `lm_head`; of Qwen4-35B-A3B the shared
+  expert's, not the routed experts'. An adapter that changes anything else (embeddings, whole modules, biases, DoRA),
+  or is of another model, stops the start with a message that names it.
+- **How.** The weights stay as they are; each projection adds the adapter's own product to its output, in decode,
+  speculative steps, prefill and batches. The adapters are chosen when the engine starts and apply to every request.
+- **Cost.** VRAM from the KV pool (about 0.3 GiB for rank 16 on every projection of Qwen3.8-27B), and time for each
+  adapted projection. Measured with one published adapter per model (RTX 5090 at 400 W, WSL2, in-process, a prompt of
+  16,384 tokens, without → with the adapter):
+
+  | Model, adapter | Prefill (tok/s) | Decode step (ms) | Speculative step (ms) |
+  | --- | ---: | ---: | ---: |
+  | Qwen3.8-27B `gdnfp4`, rank 16 on every projection | 12,850 → 8,160 | 10.7 → 13.2 | 14.1 → 17.5 |
+  | Qwen4-35B-A3B `UD-Q4_K_XL`, rank 32 on attention, GDN and the shared expert | 15,940 → 14,140 | 3.8 → 4.7 | 3.7 → 4.9 |
+  | Muse Glimmer 1.5 30B NVFP4, rank 32 on the attention of 13 layers | 13,090 → 12,740 | 12.3 → 12.5 | 14.5 → 16.7 |
+
+- **The model's habits change with the adapter.** One trained without reasoning may answer without it. With thinking on,
+  `tool_choice` `required` or a named function then does not take effect: the server forces the call after the
+  reasoning's end. Turn thinking off for such requests.
+- **Speculative decoding** keeps working: the drafter does not know the adapter, so a strong one lowers the acceptance,
+  not the correctness.
 
 ## Strengths and limits
 

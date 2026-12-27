@@ -10,6 +10,7 @@
 #include <vector>
 
 #include "linear.h"
+#include "lora.h"
 #include "memory.h"
 #include "ops.h"
 #include "safetensors.h"
@@ -25,6 +26,7 @@ struct GgRows {
   LinearGg part[kMaxParts];
   int row0[kMaxParts] = {};
   int n = 0, rows = 0, K = 0;
+  LoraMat lora;  // (of all the rows)
 };
 
 struct LayerWeights {
@@ -34,6 +36,7 @@ struct LayerWeights {
   LinearFp4 gate, up, down;  // (gate / up: their alphas and the input scale; the weights are gate_up's)
   LinearFp4 gate_up;         // interleaved in blocks of 64 rows (kernels.h glu_row), alpha 1
   GgRows qkvg_g, o_g, glu_g, down_g;  // (a GGUF's, instead: glu_g gate | up)
+  LoraMat lora_glu[2];                // (GGUF: glu_g.lora's gate and up, for two block types)
 };
 
 class Weights {
@@ -43,6 +46,8 @@ class Weights {
   // The vision tower (after plan): the layers' quantized matrices in big (the device pool, or a pinned host pool for
   // VISION=host), the rest on the device.
   void plan_vision(Pool& big);
+  // LoRA adapters (lora.h): the modules of every layer, planned into dev; after plan / plan_gguf.
+  void plan_lora(LoraSet& set, Pool& dev);
   void load(cudaStream_t s);
   // The same from a GGUF of the model: the embedding's rows in host (pinned). The vision tower from the mmproj GGUF
   // `mmproj`. load() reads either.

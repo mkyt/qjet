@@ -2,7 +2,7 @@
 // in ".gguf" opens a GGUF file (llama.cpp's format, v2 / v3) instead: its tensors by their GGUF names, dtype "GGML"
 // with the ggml type id in `ggml`, the shape row-major (the reverse of GGUF's), and no config.json (gguf_meta() has the
 // file's scalar metadata). A directory in Mistral's layout (params.json, consolidated*.safetensors) reads the same way,
-// with params.json as config().
+// with params.json as config(). A path ending in ".safetensors" is that one file, without a config().
 #pragma once
 
 #include <map>
