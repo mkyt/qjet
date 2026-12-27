@@ -525,7 +525,9 @@ class Scheduler:
             now = time.time()  # (shortest rest first, aged: a long prompt overtakes after about rest / PREFILL_AGING s)
             return ("prefill", min(prefills, key=lambda s: (s.rest() - PREFILL_AGING * (now - s.arrival), s.arrival)))
         if self.batch and len(decodes) >= 2:
-            return ("batch", decodes)
+            # By parking area, the running one last: the engine's batched CUDA graphs are captured per lane order, and a
+            # request that takes the place of a finished one then finds them again (by age every lane would move up).
+            return ("batch", sorted(decodes, key=lambda s: (s.area is None, s.area or 0)))
         if decodes:
             return ("decode", min(decodes, key=lambda s: s.last_run))
         return None
