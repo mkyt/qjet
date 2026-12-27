@@ -680,8 +680,13 @@ int Model::grow_state_cache(int n) {
   int added = 0;
   for (size_t i = 0; i < slot_mem_.size() && added < n; i++)
     if (!slot_mem_[i]) {
-      Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&slot_mem_[i]), ckpt_bytes_,
-                             cudaHostAllocMapped | cudaHostAllocPortable));
+      slot_mem_[i] = static_cast<char*>(host_alloc_optional(
+          ckpt_bytes_, cudaHostAllocMapped | cudaHostAllocPortable, "another prefix cache slot (STATE_HOST_CACHE)"));
+      if (!slot_mem_[i]) {  // (the cache does with the slots it has, perhaps none)
+        slot_mem_.resize(i);
+        slot_used_.resize(i);
+        break;
+      }
       added++;
     }
   return added;
@@ -708,7 +713,7 @@ void Model::save_checkpoint_from(const char* area, const std::vector<int32_t>& i
     for (size_t i = 0; i < slot_used_.size() && slot < 0; i++)
       if (slot_mem_[i] && !slot_used_[i]) slot = int(i);
     if (slot >= 0) break;
-    if (!grow_state_cache(1) && !evict_checkpoint()) fail("checkpoint: no state slot");
+    if (!grow_state_cache(1) && !evict_checkpoint()) return;  // (no host memory for a single slot)
   }
   Checkpoint ck;
   ck.ids = ids;

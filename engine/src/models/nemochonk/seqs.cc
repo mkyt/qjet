@@ -109,14 +109,13 @@ int NemoChonkModel::cache_grow(int n) {
   int added = 0;
   while (added < n && int(slot_mem_.size()) < max_slots_) {
     // (the experts took what there was: fewer checkpoints, not an error; past a few, memory is left for the server)
-    if (!host_ram_fits(state_bytes() + (int(slot_mem_.size()) < kFewSlots ? 0 : kSlotRoom))) {
-      log("nemochonk: no host memory for more than %zu of %d prefix cache slots", slot_mem_.size(), max_slots_);
+    void* m = host_alloc_optional(state_bytes(), cudaHostAllocDefault, "another prefix cache slot (STATE_HOST_CACHE)",
+                                  int(slot_mem_.size()) < kFewSlots ? 0 : kSlotRoom);
+    if (!m) {
       max_slots_ = int(slot_mem_.size());
       break;
     }
-    float* m = nullptr;
-    Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&m), state_bytes(), cudaHostAllocDefault));
-    slot_mem_.push_back(m);
+    slot_mem_.push_back(static_cast<float*>(m));
     slot_used_.push_back(false);
     added++;
   }

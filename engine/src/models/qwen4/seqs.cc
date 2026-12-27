@@ -12,6 +12,7 @@
 
 #include "common.h"
 #include "kernels.h"
+#include "memory.h"
 #include "model.h"
 
 namespace q27 {
@@ -320,7 +321,13 @@ int Qwen4Model::cache_grow(int n) {
   int added = 0;
   for (size_t i = 0; i < slot_mem_.size() && added < n; i++)
     if (!slot_mem_[i]) {
-      Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&slot_mem_[i]), area_bytes_, cudaHostAllocDefault));
+      slot_mem_[i] = static_cast<char*>(
+          host_alloc_optional(area_bytes_, cudaHostAllocDefault, "another prefix cache slot (STATE_HOST_CACHE)"));
+      if (!slot_mem_[i]) {  // (the cache does with the slots it has, perhaps none)
+        slot_mem_.resize(i);
+        slot_used_.resize(i);
+        break;
+      }
       added++;
     }
   return added;

@@ -328,6 +328,22 @@ void host_ram_check(size_t bytes, const std::string& what) {
                 std::to_string(ram_reserve() >> 20) + " MiB free");
 }
 
+void* host_alloc_optional(size_t bytes, unsigned flags, const char* what, size_t room) {
+  if (!host_ram_fits(bytes + room)) {
+    log("no host memory for %s: %zu MiB asked, %zu MiB available (QJET_RAM_RESERVE_GIB)", what, bytes >> 20,
+        host_ram_available() >> 20);
+    return nullptr;
+  }
+  void* m = nullptr;
+  if (const cudaError_t e = cudaHostAlloc(&m, bytes, flags); e == cudaErrorMemoryAllocation) {
+    log("no host memory for %s: %zu MiB could not be pinned", what, bytes >> 20);
+    return nullptr;
+  } else {
+    Q27_CUDA(e);
+  }
+  return m;
+}
+
 size_t kv_ram_budget() {
   const char* e = qjet_env("QJET_KV_RAM_GIB");
   return e && *e ? size_t(std::max(0.0, atof(e)) * kGiB) : 0;

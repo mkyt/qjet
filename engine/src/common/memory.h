@@ -118,6 +118,9 @@ size_t host_ram_available();
 void host_ram_check(size_t bytes, const std::string& what);
 // The same as a question.
 bool host_ram_fits(size_t bytes);
+// Pinned host memory (cudaHostAlloc's flags) for something that works with less of it, such as a prefix cache slot:
+// null, with a log line, when `bytes` + `room` do not fit as above or the system refuses to pin them.
+void* host_alloc_optional(size_t bytes, unsigned flags, const char* what, size_t room = 0);
 
 // QJET_KV_RAM_GIB (default 0: none): pinned host memory for KV pages moved out of VRAM (the prefix cache's least
 // recently used checkpoints, before they would be dropped), in bytes.

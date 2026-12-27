@@ -1970,9 +1970,12 @@ bool Qwen4Model::kvh_take(int n, std::vector<int>& out) {
   while (int(kvh_free_.size()) < n) {
     const size_t chunk = size_t(kKvhChunk) * kvh_page_bytes_;
     if ((kvh_chunks_.size() + 1) * chunk > kvh_budget_) return false;
-    host_ram_check(chunk, "QJET_KV_RAM_GIB");
-    char* m = nullptr;
-    Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&m), chunk, cudaHostAllocDefault));
+    char* m = static_cast<char*>(
+        host_alloc_optional(chunk, cudaHostAllocDefault, "more checkpoint KV pages (QJET_KV_RAM_GIB)"));
+    if (!m) {  // (the checkpoints beyond are dropped, as past the budget)
+      kvh_budget_ = kvh_chunks_.size() * chunk;
+      return false;
+    }
     const int base = int(kvh_chunks_.size()) * kKvhChunk;
     kvh_chunks_.push_back(m);
     for (int i = kKvhChunk - 1; i >= 0; i--) kvh_free_.push_back(base + i);

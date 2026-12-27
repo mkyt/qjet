@@ -274,3 +274,25 @@ def test_finish_cur_resets_when_other_requests_alive_or_cancelled():
     sch.alive, sch.by_id, sch.cur = [a], {1: a}, a
     sch.finish(a, "stop")
     assert eng.calls == ["checkpoint"] and sch.cur is a
+
+
+def test_idle_cache_growth_stops_when_no_slot_was_added():
+    # Idle polls allocate state slots one by one until cache_grow returns 0 (all are, or host memory is short).
+    class GrowEngine(FakeEngine):
+        left, calls = 2, 0
+
+        def cache_grow(self, n):
+            self.calls += 1
+            self.left -= 1
+            return int(self.left >= 0)
+
+    class IdleConn(Conn):
+        def poll(self, timeout):
+            return False
+
+    eng = GrowEngine(free=100)
+    sch = scheduler(eng)
+    sch.conn, sch.cache_full, sch.returns, sch.decoder = IdleConn(), False, collections.deque(), None
+    for _ in range(5):
+        sch.poll(True)
+    assert sch.cache_full and eng.calls == 3

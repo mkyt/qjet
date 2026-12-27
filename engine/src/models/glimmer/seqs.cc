@@ -198,22 +198,20 @@ void GlimmerModel::seq_suspend(int a) {
 int GlimmerModel::take_slot() {
   for (size_t i = 0; i < slot_used_.size(); i++)
     if (!slot_used_[i]) return slot_used_[i] = true, int(i);
-  if (int(slot_mem_.size()) >= max_slots_) return -1;
-  host_ram_check(slot_bytes_, "a prefix cache slot (STATE_HOST_CACHE)");
-  char* m = nullptr;
-  Q27_CUDA(cudaHostAlloc(&m, slot_bytes_, cudaHostAllocDefault));
-  slot_mem_.push_back(m);
-  slot_used_.push_back(true);
+  if (!cache_grow(1)) return -1;
+  slot_used_.back() = true;
   return int(slot_mem_.size()) - 1;
 }
 
 int GlimmerModel::cache_grow(int n) {
   int added = 0;
   while (added < n && int(slot_mem_.size()) < max_slots_) {
-    host_ram_check(slot_bytes_, "a prefix cache slot (STATE_HOST_CACHE)");
-    char* m = nullptr;
-    Q27_CUDA(cudaHostAlloc(&m, slot_bytes_, cudaHostAllocDefault));
-    slot_mem_.push_back(m);
+    void* m = host_alloc_optional(slot_bytes_, cudaHostAllocDefault, "another prefix cache slot (STATE_HOST_CACHE)");
+    if (!m) {  // (the cache does with the slots it has, perhaps none)
+      max_slots_ = int(slot_mem_.size());
+      break;
+    }
+    slot_mem_.push_back(static_cast<char*>(m));
     slot_used_.push_back(false);
     added++;
   }

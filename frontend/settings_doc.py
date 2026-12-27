@@ -147,7 +147,8 @@ DETAILS = {
         "GiB of pinned host memory for prefix-cache checkpoints (4 = 21 checkpoints of Qwen3.8-27B, 46 of "
         "Qwen4-35B-A3B; 0 disables the cache; the server sets 4 when unset, the engine library defaults to 0). The "
         "slots are not allocated at startup (pinning 4 GiB takes about 1.8 s on WSL2): one by one while the server "
-        "is idle, or when a checkpoint needs one"),
+        "is idle, or when a checkpoint needs one, while that leaves `QJET_RAM_RESERVE_GIB` of RAM available (with less, "
+        "the cache does with the slots it has)"),
     "engine.checkpoint_interval": (
         "Distance between checkpoints inside a long prompt (a multiple of 64)"),
     "engine.act_a4x2": (

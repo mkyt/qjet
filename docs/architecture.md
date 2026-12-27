@@ -554,7 +554,8 @@ Responses API (for Codex), and Anthropic messages and count_tokens (for Claude C
 - Loading (`engine/src/common/prefetch.cc`): the loaders plan the byte ranges they read, `QJET_LOAD_THREADS` threads read
   them ahead into pinned slots (the embedding straight into its pinned table), and the loaders upload them in plan
   order as before. The prefix cache's pinned state slots (4 GiB) are allocated after startup, one by one while the
-  engine is idle (`q27_cache_grow`) or when a checkpoint needs one.
+  engine is idle (`q27_cache_grow`) or when a checkpoint needs one. When host memory runs short
+  (`QJET_RAM_RESERVE_GIB`) the cache stays at the slots it has, perhaps none (`scripts/cache_slots_test.py`).
 
 ## 13. Correctness
 
