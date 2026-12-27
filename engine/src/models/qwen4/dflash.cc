@@ -240,7 +240,8 @@ void Qwen4Model::df_alloc() {
   df_lat_ = dalloc_t<float>(size_t(nlanes_) * DF::kDraft * DF::kSelK * DF::kSelK);
   df_out_ = dalloc_t<int32_t>(ND);
   df_ws_ = dalloc_t<float>(
-      std::max(size_t(nlanes_) * qw4::df_attn_ws_floats(df_splits_), qw4::df_top16_ws_floats(ND)));
+      std::max({size_t(nlanes_) * qw4::df_attn_ws_floats(df_splits_),
+                size_t(std::min(nlanes_, kDfWideLanes)) * qw4::df_attn_ws_floats(), qw4::df_top16_ws_floats(ND)}));
 }
 
 void Qwen4Model::df_mm(const LinearGg& l, const float* x, int64_t ld, int T, float* y, cudaStream_t st) {
@@ -302,7 +303,7 @@ void Qwen4Model::df_draft_body() {
     df_mm(L.qkv, df_hc_, kD, B, df_qkv_);
     qw4::df_qk(df_qkv_, DF::kQkv, DF::kHeads, AQ, AQ + DF::kKvHeads * DF::kHeadDim, L.q_norm, L.k_norm, pos_d_, 0, B,
                df_q_, rk, rv, s_, df_ring_type_);
-    qw4::df_attn(df_q_, rk, rv, pos_d_, B, df_ao_, df_ws_, s_, df_ring_type_, df_splits_);
+    qw4::df_attn(df_q_, rk, rv, pos_d_, B, df_ao_, df_ws_, s_, df_ring_type_);
     df_mm(L.o, df_ao_, AQ, B, df_y_);
     qw4::df_conv(df_y_, df_coef_, 1, L.attn_base, B, df_x_, true, s_);
     // the MLP, likewise
@@ -365,7 +366,7 @@ int Qwen4Model::df_draft_lanes_body(int nd) {
     }
     qw4::df_qk_lanes(df_qkv_, DF::kQkv, DF::kHeads, AQ, AQ + DF::kKvHeads * DF::kHeadDim, L.q_norm, L.k_norm, dl, B,
                      df_q_, s_, df_ring_type_);
-    qw4::df_attn_lanes(df_q_, dl, B, df_ao_, df_ws_, s_, df_ring_type_, df_splits_);
+    qw4::df_attn_lanes(df_q_, dl, B, df_ao_, df_ws_, s_, df_ring_type_, n <= kDfWideLanes ? 64 : df_splits_);
     df_mm(L.o, df_ao_, AQ, R, df_y_);
     qw4::df_conv(df_y_, df_coef_, 1, L.attn_base, R, df_x_, true, s_, B);
     qw4::df_rms_rows(df_x_, kD, R, kD, L.post_norm, DF::kEps, df_hn_, s_);

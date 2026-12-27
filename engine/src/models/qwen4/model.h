@@ -732,7 +732,9 @@ class Qwen4Model {
   };
   bool dflash_ = false;
   qw4::DfRingType df_ring_type_ = qw4::DfRingType::kF16;
-  int df_splits_ = 16;  // key splits of the sliding-window attention (64 with an FP32 ring)
+  // Key splits of the sliding-window attention of a batched step (64 with an FP32 ring, one request or few lanes).
+  int df_splits_ = 16;
+  static constexpr int kDfWideLanes = 3;
   size_t df_ring_elem_bytes() const {
     return df_ring_type_ == qw4::DfRingType::kF32 ? 4 : 2;
   }
