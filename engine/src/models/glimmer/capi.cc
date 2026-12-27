@@ -26,7 +26,7 @@ double env_double(const char* name, double dflt) {
 
 GlimmerModel::Options options(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type,
                              const char* draft_dir) {
-  Q27_CHECK(kv_type >= 0 && kv_type <= 2, "glimmer: KV type code 0..2");
+  Q27_CHECK(kv_type >= 0 && kv_type <= 3, "glimmer: KV type code 0..3");
   GlimmerModel::Options o;
   o.model_dir = model_dir;
   if (draft_dir) o.draft_dir = draft_dir;
@@ -46,9 +46,10 @@ GlimmerModel::Options options(const char* model_dir, int max_tokens, int prefill
 
 extern "C" {
 
-// model_dir: the checkpoint directory; kv_type: the global layers' KvType code (0 BF16, 1 FP8, 2 NVFP4); draft_dir:
-// the DFlash2 drafter's checkpoint (null / empty: no speculative decoding). From the environment: MAX_SEQS (1), STATE_HOST_CACHE (GiB, 0: no prefix
-// cache), CHECKPOINT_INTERVAL (8192), KV_POOL_TOKENS (0: what the VRAM budget leaves), MAX_TOKENS_FIT.
+// model_dir: the checkpoint directory; kv_type: the global layers' KvType code (0 BF16, 1 FP8, 2 NVFP4, 3 FP8 K and
+// NVFP4 V); draft_dir: the DFlash2 drafter's checkpoint (null / empty: no speculative decoding). From the environment:
+// MAX_SEQS (1), STATE_HOST_CACHE (GiB, 0: no prefix cache), CHECKPOINT_INTERVAL (8192), KV_POOL_TOKENS (0: what the
+// VRAM budget leaves), MAX_TOKENS_FIT.
 void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type, const char* draft_dir) {
   GlimmerModel* m = nullptr;
   guard([&] { m = new GlimmerModel(options(model_dir, max_tokens, prefill_chunk, kv_type, draft_dir)); });

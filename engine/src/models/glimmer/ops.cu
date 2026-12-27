@@ -265,9 +265,9 @@ __global__ void __launch_bounds__(kD) qk_prep_kernel(const float* p, int ldp, co
     if (h < M::kHeads) {
       q_out[(int64_t(t) * M::kHeads + h) * kD + d] = bf16r(x);
     } else if (h < M::kHeads + M::kKvHeads) {
-      kv_store(kv.k, kv.type, kv_slot(pages, pos, h - M::kHeads), x, d);
+      kv_store(kv.k, kv.ktype, kv_slot(pages, pos, h - M::kHeads), x, d);
     } else {
-      kv_store(kv.v, kv.type, kv_slot(pages, pos, h - M::kHeads - M::kKvHeads), x, d);
+      kv_store(kv.v, kv.vtype, kv_slot(pages, pos, h - M::kHeads - M::kKvHeads), x, d);
     }
   }
 }
@@ -323,8 +323,8 @@ __global__ void __launch_bounds__(kAThreads) attention_kernel(const float* q, co
       float kx[16], vx[16];
       if (kpos >= kmin && kpos <= khi) {
         const int64_t slot = kv_slot(pages, kpos, g);
-        kv_load16(kv.k, kv.type, slot, ld, kx);
-        kv_load16(kv.v, kv.type, slot, ld, vx);
+        kv_load16(kv.k, kv.ktype, slot, ld, kx);
+        kv_load16(kv.v, kv.vtype, slot, ld, vx);
       } else {
 #pragma unroll
         for (int i = 0; i < 16; i++) kx[i] = vx[i] = 0.f;
@@ -487,8 +487,8 @@ __global__ void __launch_bounds__(kQ * M::kGqa * 4) attention_dec_kernel(const f
       rin[c] = kpos >= lo && kpos <= hi && (tr < 0 || kpos < tree0 || kpos - tree0 <= kv.tree->depth[tr]);
       if (rin[c]) {
         const int64_t slot = kv_slot(pages, tr >= 0 && kpos >= tree0 ? tree0 + kv.tree->path[tr][kpos - tree0] : kpos, g);
-        kv_raw_load(kv.k, kv.type, slot, (idx % 8) * 16, rk[c]);
-        kv_raw_load(kv.v, kv.type, slot, (idx % 8) * 16, rv[c]);
+        kv_raw_load(kv.k, kv.ktype, slot, (idx % 8) * 16, rk[c]);
+        kv_raw_load(kv.v, kv.vtype, slot, (idx % 8) * 16, rv[c]);
       }
     }
   };
@@ -502,8 +502,8 @@ __global__ void __launch_bounds__(kQ * M::kGqa * 4) attention_dec_kernel(const f
       const int idx = tid + kThr * c, lk = idx / 8, ld = (idx % 8) * 16;
       float kx[16], vx[16];
       if (rin[c]) {
-        kv_raw_cvt(kv.type, rk[c], kx);
-        kv_raw_cvt(kv.type, rv[c], vx);
+        kv_raw_cvt(kv.ktype, rk[c], kx);
+        kv_raw_cvt(kv.vtype, rv[c], vx);
       } else {
 #pragma unroll
         for (int i = 0; i < 16; i++) kx[i] = vx[i] = 0.f;
@@ -592,14 +592,18 @@ constexpr int kFQ = 64, kFH = 2, kFWarps = kFH * kFQ / 16, kFK = 32, kFSplitMin 
 constexpr int kFRow = 2 * kD;                // a BF16 row (bytes)
 constexpr int kFChunk = 2 * kFK * kFRow;     // a chunk's K then V in BF16
 // kT: 0 BF16 KV, 1 FP8 KV (converted to BF16), 2 NVFP4 KV (to BF16), 3 FP8 KV on FP8 MMAs (below), 4 BF16 KV on FP8
-// MMAs (each chunk's K and V rounded to E4M3 in shared memory as the FP8 cache stores them: the sliding layers).
+// MMAs (each chunk's K and V rounded to E4M3 in shared memory as the FP8 cache stores them: the sliding layers), 5 FP8 K
+// and NVFP4 V on FP8 MMAs (V rounded to E4M3 as its transpose is made: a product of a code and its scale has at most 5
+// significant bits, E4M3 holds 4), 6 the same KV converted to BF16.
 template <int kT>
-constexpr int kFRaw = kT == 0 || kT == 4 ? kFRow : kT == 2 ? kD / 2 + kD / 16 : kD;  // a cache row: BF16, NVFP4, E4M3
+constexpr int kFRaw = kT == 0 || kT == 4 ? kFRow : kT == 2 ? kD / 2 + kD / 16 : kD;  // a cache row of K: BF16, NVFP4, E4M3
 template <int kT>
-constexpr int kFStage = 2 * kFK * kFRaw<kT>;
-constexpr int kFVt = kD * kFK;  // V^T of a chunk in E4M3 (kT 3)
+constexpr int kFRawV = kT >= 5 ? kD / 2 + kD / 16 : kFRaw<kT>;  // (of V)
 template <int kT>
-constexpr int kFSmem = 2 * kFStage<kT> + (kT == 3 ? kFVt : kT == 4 ? 2 * kFK * kD + kFVt : kT ? kFChunk : 0);
+constexpr int kFStage = kFK * (kFRaw<kT> + kFRawV<kT>);
+constexpr int kFVt = kD * kFK;  // V^T of a chunk in E4M3 (kT 3 - 5)
+template <int kT>
+constexpr int kFSmem = 2 * kFStage<kT> + (kT == 3 || kT == 5 ? kFVt : kT == 4 ? 2 * kFK * kD + kFVt : kT ? kFChunk : 0);
 
 // The split of a tile ending at bend: a global layer's at half the tile end past kFSplitMin; a sliding layer's at the
 // middle of its keys, past 1,568 (unsplit, the 2 x 32 x 16 CTAs of a 2,048-row chunk filled 3.01 waves of 170 SMs).
@@ -624,11 +628,18 @@ __device__ __forceinline__ void st_shared4(uint32_t a, const uint32_t* w) {
   asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(a), "r"(w[0]), "r"(w[1]), "r"(w[2]), "r"(w[3]));
 }
 
+// The two NVFP4 codes of a byte (the low 8 bits), the even dim in the low nibble.
+__device__ __forceinline__ float2 fp4pair(uint32_t byte) {
+  uint32_t h;
+  asm("{\n .reg .b8 t;\n cvt.u8.u32 t, %1;\n cvt.rn.f16x2.e2m1x2 %0, t;\n}" : "=r"(h) : "r"(byte & 0xffu));
+  return __half22float2(*reinterpret_cast<const __half2*>(&h));
+}
+
 template <int kT>
 __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const float* q, const float* gate, int ldg, int T,
                                                                        int pos0, int window, GKv kv, bf16* out,
                                                                        float* part) {
-  constexpr int kRaw = kFRaw<kT>, kStage = kFStage<kT>;
+  constexpr int kRaw = kFRaw<kT>, kRawV = kFRawV<kT>, kStage = kFStage<kT>;
   extern __shared__ __align__(128) uint8_t fsm[];
   const uint32_t sbase = uint32_t(__cvta_generic_to_shared(fsm)), cbase = sbase + 2 * kStage;
   const int lead = pos0 % kFQ, ntiles = (lead + T + kFQ - 1) / kFQ;
@@ -662,9 +673,17 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
         const int u = threadIdx.x + j * kFWarps * 32, r = u / (kRaw / 16), col = u % (kRaw / 16), key = c * kFK + r;
         const bool ok = key >= kbeg && key < kend;
         const int64_t slot = ok ? kv_slot(kv.pages, key, g) : 0;
-        const uint32_t off = kT == 0 ? fswz(r, col) : kT == 3 ? f8swz(r, col) : r * kRaw + col * 16;
+        const uint32_t off = kT == 0 ? fswz(r, col) : kT == 3 || kT == 5 ? f8swz(r, col) : r * kRaw + col * 16;
         cp_async16z(st + off, kp + slot * kRaw + col * 16, ok);
-        cp_async16z(st + kFK * kRaw + off, vp + slot * kRaw + col * 16, ok);
+        if constexpr (kT < 5) cp_async16z(st + kFK * kRaw + off, vp + slot * kRaw + col * 16, ok);
+      }
+      if constexpr (kT >= 5) {  // (V: 72-byte rows)
+        for (int u = threadIdx.x; u < kFK * (kRawV / 8); u += kFWarps * 32) {
+          const int r = u / (kRawV / 8), col = u % (kRawV / 8), key = c * kFK + r;
+          const bool ok = key >= kbeg && key < kend;
+          const int64_t slot = ok ? kv_slot(kv.pages, key, g) : 0;
+          cp_async8z(st + kFK * kRaw + r * kRawV + col * 8, vp + slot * kRawV + col * 8, ok);
+        }
       }
     }
   };
@@ -676,9 +695,9 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
   // Q of this warp's 16 tokens as A fragments (rows = tokens, k = dims); rows outside the call are zeros.
   const int r0 = lane / 4, c2 = 2 * (lane % 4), lm = lane / 8, lr = lane % 8;
   const int ta = warp * 16 + r0, tb = ta + 8;
-  constexpr bool kF8 = kT == 3 || kT == 4;
+  constexpr bool kF8 = kT >= 3 && kT <= 5;
   uint32_t qa[kF8 ? kD / 32 : kD / 16][4];
-  float sq[2] = {1.f, 1.f};  // kT 3: the rows' Q scales (times the softmax scale and log2 e)
+  float sq[2] = {1.f, 1.f};  // kF8: the rows' Q scales (times the softmax scale and log2 e)
   if constexpr (kF8) {
     auto ld4 = [&](int t, int d) {
       if (q0 + t < 0 || q0 + t >= T) return make_float4(0.f, 0.f, 0.f, 0.f);
@@ -719,7 +738,7 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
       qa[kk][2] = pack_bf16(c.x, c.y), qa[kk][3] = pack_bf16(d.x, d.y);
     }
   }
-  const uint32_t vtbase = sbase + 2 * kStage + (kT == 4 ? 2 * kFK * kD : 0);  // (kT 3, 4)
+  const uint32_t vtbase = sbase + 2 * kStage + (kT == 4 ? 2 * kFK * kD : 0);  // (kF8)
   const float scale = rsqrtf(float(kD));
   const int pa = pos0 + q0 + ta, pb = pos0 + q0 + tb;  // the two rows' positions
   const int wfirst = pos0 + q0 + warp * 16;              // the warp's first row
@@ -734,42 +753,33 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
     cp_wait<1>();
     __syncthreads();
     uint32_t ks = sbase + (c % 2) * kStage;
-    if constexpr (kT == 1) {  // E4M3 -> BF16 (exact): unit = 16 values -> two swizzled units
+    if constexpr (kT != 0 && !kF8) {  // the stage's K and V rows -> BF16 (exact): unit = 16 values -> two swizzled units
 #pragma unroll
       for (int j = 0; j < 2 * kFK * 8 / (kFWarps * 32); j++) {
         const int u = threadIdx.x + j * kFWarps * 32, kvh = u / (kFK * 8), r = u / 8 % kFK, col = u % 8;
-        uint32_t w[4];
-        asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
-                     : "=r"(w[0]), "=r"(w[1]), "=r"(w[2]), "=r"(w[3])
-                     : "r"(ks + (kvh * kFK + r) * kRaw + col * 16));
+        const uint32_t row = ks + (kvh ? kFK * kRaw + r * kRawV : r * kRaw);
         uint32_t b[8];
+        if (kT == 1 || (kT == 6 && !kvh)) {  // E4M3
+          uint32_t w[4];
+          asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
+                       : "=r"(w[0]), "=r"(w[1]), "=r"(w[2]), "=r"(w[3])
+                       : "r"(row + col * 16));
 #pragma unroll
-        for (int x = 0; x < 8; x++) {
-          const __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(w[x / 2] >> (16 * (x % 2))), __NV_E4M3);
-          const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h2));
-          b[x] = pack_bf16(f.x, f.y);
-        }
-        const uint32_t d = cbase + kvh * kFK * kFRow;
-        st_shared4(d + fswz(r, 2 * col), b), st_shared4(d + fswz(r, 2 * col + 1), b + 4);
-      }
-    } else if constexpr (kT == 2) {  // NVFP4 -> BF16 (exact): unit = 8 code bytes + their scale -> two units
+          for (int x = 0; x < 8; x++) {
+            const __half2_raw h2 = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(w[x / 2] >> (16 * (x % 2))), __NV_E4M3);
+            const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&h2));
+            b[x] = pack_bf16(f.x, f.y);
+          }
+        } else {  // NVFP4: 8 code bytes and their scale
+          uint32_t w[2], sc;
+          asm volatile("ld.shared.v2.u32 {%0, %1}, [%2];" : "=r"(w[0]), "=r"(w[1]) : "r"(row + col * 8));
+          asm volatile("ld.shared.u8 %0, [%1];" : "=r"(sc) : "r"(row + kD / 2 + col));
+          const float sf = float(__half(__nv_cvt_fp8_to_halfraw(__nv_fp8_storage_t(sc), __NV_E4M3)));
 #pragma unroll
-      for (int j = 0; j < 2 * kFK * 8 / (kFWarps * 32); j++) {
-        const int u = threadIdx.x + j * kFWarps * 32, kvh = u / (kFK * 8), r = u / 8 % kFK, col = u % 8;
-        const uint32_t row = ks + (kvh * kFK + r) * kRaw;
-        uint32_t w[2], sc;
-        asm volatile("ld.shared.v2.u32 {%0, %1}, [%2];" : "=r"(w[0]), "=r"(w[1]) : "r"(row + col * 8));
-        asm volatile("ld.shared.u8 %0, [%1];" : "=r"(sc) : "r"(row + kD / 2 + col));
-        const float sf = float(__half(__nv_cvt_fp8_to_halfraw(__nv_fp8_storage_t(sc), __NV_E4M3)));
-        uint32_t b[8];
-#pragma unroll
-        for (int x = 0; x < 8; x++) {
-          uint32_t hv;
-          asm("{\n .reg .b8 t;\n cvt.u8.u32 t, %1;\n cvt.rn.f16x2.e2m1x2 %0, t;\n}"
-              : "=r"(hv)
-              : "r"((w[x / 4] >> (8 * (x % 4))) & 0xffu));
-          const float2 f = __half22float2(*reinterpret_cast<const __half2*>(&hv));
-          b[x] = pack_bf16(f.x * sf, f.y * sf);
+          for (int x = 0; x < 8; x++) {
+            const float2 f = fp4pair(w[x / 4] >> (8 * (x % 4)));
+            b[x] = pack_bf16(f.x * sf, f.y * sf);
+          }
         }
         const uint32_t d = cbase + kvh * kFK * kFRow;
         st_shared4(d + fswz(r, 2 * col), b), st_shared4(d + fswz(r, 2 * col + 1), b + 4);
@@ -808,7 +818,16 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
 #pragma unroll
       for (int i = 0; i < 4; i++) {
         const int key = 16 * hh + 2 * j + (i & 1) + 8 * (i >> 1);
-        asm volatile("ld.shared.u32 %0, [%1];" : "=r"(w[i]) : "r"(vraw + f8swz(key, dg / 4) + 4 * (dg % 4)));
+        if constexpr (kT == 5) {  // (NVFP4 -> E4M3)
+          uint32_t cb, sc;
+          asm volatile("ld.shared.u16 %0, [%1];" : "=r"(cb) : "r"(vraw + key * kRawV + 2 * dg));
+          asm volatile("ld.shared.u8 %0, [%1];" : "=r"(sc) : "r"(vraw + key * kRawV + kD / 2 + dg / 4));
+          const float sf = float(__half(__nv_cvt_fp8_to_halfraw(__nv_fp8_storage_t(sc), __NV_E4M3)));
+          const float2 f0 = fp4pair(cb), f1 = fp4pair(cb >> 8);
+          w[i] = pack_e4m3x4(f0.x * sf, f0.y * sf, f1.x * sf, f1.y * sf);
+        } else {
+          asm volatile("ld.shared.u32 %0, [%1];" : "=r"(w[i]) : "r"(vraw + f8swz(key, dg / 4) + 4 * (dg % 4)));
+        }
       }
       const uint32_t t0 = __byte_perm(w[0], w[1], 0x5140), t1 = __byte_perm(w[2], w[3], 0x5140);
       const uint32_t t2 = __byte_perm(w[0], w[1], 0x7362), t3 = __byte_perm(w[2], w[3], 0x7362);
@@ -946,7 +965,7 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
         *reinterpret_cast<float2*>(po + dt * 8 + c2) = make_float2(o[dt][2 * r], o[dt][2 * r + 1]);
       if (c2 == 0)
         *reinterpret_cast<float2*>(part + int64_t(T) * M::kHeads * 2 * kD + (row * 2 + split) * 2) =
-            make_float2(kF8 ? m[r] * 0.6931471805599453f : m[r], l[r]);  // (kT 3: m in log2 units)
+            make_float2(kF8 ? m[r] * 0.6931471805599453f : m[r], l[r]);  // (kF8: m in log2 units)
       continue;
     }
     const float inv = l[r] > 0.f ? 1.f / l[r] : 0.f;
@@ -1031,12 +1050,12 @@ __global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* 
       const int cell = idx / 8, seg = idx % 8;
       const int64_t slot = kv_slot(pages, tree0 + cell, g);
       KvRaw rk, rv;
-      kv_raw_load(kv.k, kv.type, slot, seg * 16, rk);
-      kv_raw_load(kv.v, kv.type, slot, seg * 16, rv);
+      kv_raw_load(kv.k, kv.ktype, slot, seg * 16, rk);
+      kv_raw_load(kv.v, kv.vtype, slot, seg * 16, rv);
       float x[16];
-      kv_raw_cvt(kv.type, rk, x);
+      kv_raw_cvt(kv.ktype, rk, x);
       stage(tK, cell, seg, x);
-      kv_raw_cvt(kv.type, rv, x);
+      kv_raw_cvt(kv.vtype, rv, x);
       stage(tV, cell, seg, x);
     }
   }
@@ -1064,8 +1083,8 @@ __global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* 
       rin[cc] = idx < kSeg && key >= lo && key <= hi && !(tree && key >= tree0);
       if (rin[cc]) {
         const int64_t slot = kv_slot(pages, key, g);
-        kv_raw_load(kv.k, kv.type, slot, (idx % 8) * 16, rk[cc]);
-        kv_raw_load(kv.v, kv.type, slot, (idx % 8) * 16, rv[cc]);
+        kv_raw_load(kv.k, kv.ktype, slot, (idx % 8) * 16, rk[cc]);
+        kv_raw_load(kv.v, kv.vtype, slot, (idx % 8) * 16, rv[cc]);
       }
     }
   };
@@ -1084,13 +1103,13 @@ __global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* 
       if (idx >= kSeg) continue;
       float x[16];
       if (rin[cc]) {
-        kv_raw_cvt(kv.type, rk[cc], x);
+        kv_raw_cvt(kv.ktype, rk[cc], x);
       } else {
 #pragma unroll
         for (int i = 0; i < 16; i++) x[i] = 0.f;
       }
       stage(sK, idx / 8, idx % 8, x);
-      if (rin[cc]) kv_raw_cvt(kv.type, rv[cc], x);
+      if (rin[cc]) kv_raw_cvt(kv.vtype, rv[cc], x);
       stage(sV, idx / 8, idx % 8, x);
     }
     __syncthreads();
@@ -1648,16 +1667,15 @@ void set_prefill_bf16_fp8(bool on) { bf16_fp8_ = on; }
 void prefill_attention(const float* q, const float* gate, int ldg, int T, int pos0, int window, GKv kv, bf16* out,
                        float* ws, cudaStream_t s, bool fp8_mma) {
   if (T == 0) return;
-  if (kv.type == KvType::BF16 && fp8_mma && bf16_fp8_)
-    prefill_launch<4>(q, gate, ldg, T, pos0, window, kv, out, ws, s);
-  else if (kv.type == KvType::BF16)
-    prefill_launch<0>(q, gate, ldg, T, pos0, window, kv, out, ws, s);
-  else if (kv.type == KvType::FP8 && fp8_mma)
-    prefill_launch<3>(q, gate, ldg, T, pos0, window, kv, out, ws, s);
-  else if (kv.type == KvType::FP8)
-    prefill_launch<1>(q, gate, ldg, T, pos0, window, kv, out, ws, s);
+  auto launch = [&](auto t) { prefill_launch<decltype(t)::value>(q, gate, ldg, T, pos0, window, kv, out, ws, s); };
+  if (kv.ktype == KvType::BF16)
+    fp8_mma && bf16_fp8_ ? launch(std::integral_constant<int, 4>()) : launch(std::integral_constant<int, 0>());
+  else if (kv.ktype == KvType::NVFP4)
+    launch(std::integral_constant<int, 2>());
+  else if (kv.vtype == KvType::NVFP4)
+    fp8_mma ? launch(std::integral_constant<int, 5>()) : launch(std::integral_constant<int, 6>());
   else
-    prefill_launch<2>(q, gate, ldg, T, pos0, window, kv, out, ws, s);
+    fp8_mma ? launch(std::integral_constant<int, 3>()) : launch(std::integral_constant<int, 1>());
   if (pf_splits(((pos0 + T - 1) | (kFQ - 1)) + 1, window) == 2)  // (the last tile splits: the combine has rows)
     prefill_combine_kernel<<<dim3(T, M::kHeads / 8), 256, 0, s>>>(gate, ldg, T, pos0, window, ws, out);
   Q27_CUDA(cudaGetLastError());
@@ -1714,7 +1732,7 @@ void attention_dec(const float* q, const float* gate, int ldg, int T, const int3
 
 __global__ void tree_compact_kv_kernel(KvPlanes kv, TreeCommit c) {
   const int l = blockIdx.x;
-  const KvType type = KvType(kv.type[l]);
+  const KvType type = KvType(blockIdx.y ? kv.vtype[l] : kv.ktype[l]);
   char* base = static_cast<char*>(blockIdx.y ? kv.v[l] : kv.k[l]);
   const int32_t* pages = kv.pages[l];
   const int cell = kv_row_bytes(type) * M::kKvHeads, words = cell / 4;

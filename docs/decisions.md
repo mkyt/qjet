@@ -701,6 +701,10 @@ gate without an explicit decision, recorded below with its numbers.
   gives 0.0445 (both projections in two terms: 0.0371, 13% slower). With the GLU fused into the gate | up GEMM's
   epilogue, FP8 MMAs for the sliding layers' prefill attention and the drafter's context limited to its window, a
   10K prompt goes from 8,000 to 12,600 tokens/s in-process. Decode, verify and batched rows stay W4A16.
+- **PU-26: `KV_DTYPE=fp8k_nvfp4v` for the global layers.** 1.28 times the tokens of FP8. An NVFP4 value has up to five
+  significant bits, one more than E4M3, so FP8 MMAs in the prefill round the values: KL to SGLang 0.0434 against 0.0420
+  with exact BF16 MMAs (FP8 KV 0.0425, NVFP4 0.0458), for 8,331 against 5,942 tokens/s at 120K. The rounding is the
+  default, as the sliding layers' already is. FP8 stays the default KV type: it holds 1M tokens with 8 requests.
 
 ## NemoChonk Nano 95B A7B
 

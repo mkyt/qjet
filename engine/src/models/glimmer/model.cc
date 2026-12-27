@@ -21,6 +21,8 @@ size_t kv_row_bytes(KvType t) {
   return t == KvType::BF16 ? 2 * GM::kHeadDim : t == KvType::FP8 ? GM::kHeadDim : GM::kHeadDim / 2 + GM::kHeadDim / 16;
 }
 
+const char* const kKvNames[] = {"bf16", "fp8", "nvfp4", "fp8k_nvfp4v"};  // (by KvType)
+
 constexpr double kGiB = 1073741824.0;
 // Device memory outside the pools (cuBLAS workspaces, the kernels' lazy areas, later the CUDA graphs).
 constexpr size_t kReserve = size_t(512) << 20;
@@ -29,7 +31,8 @@ constexpr size_t kReserve = size_t(512) << 20;
 
 GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   const KvType kv = opt_.kv;
-  Q27_CHECK(kv == KvType::BF16 || kv == KvType::FP8 || kv == KvType::NVFP4, "glimmer: KV type bf16, fp8 or nvfp4");
+  Q27_CHECK(int(kv) >= 0 && int(kv) <= int(KvType::FP8_NVFP4), "glimmer: KV type bf16, fp8, nvfp4 or fp8k_nvfp4v");
+  gk_type_ = kv == KvType::FP8_NVFP4 ? KvType::FP8 : kv, gv_type_ = kv == KvType::FP8_NVFP4 ? KvType::NVFP4 : kv;
   Q27_CHECK(opt_.prefill_chunk >= 1 && opt_.max_tokens >= 1, "glimmer: bad sizes");
   Q27_CHECK(opt_.max_seqs >= 1 && opt_.max_seqs <= kMaxLanes, "glimmer: MAX_SEQS 1..8");
   Q27_CHECK(opt_.checkpoint_interval >= kPageTokens, "glimmer: CHECKPOINT_INTERVAL of 64 tokens at least");
@@ -67,7 +70,8 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   const int C = opt_.prefill_chunk, R = std::max(C, opt_.max_seqs > 1 ? kGemvLaneRows : 64);
   const int R128 = int(round_up(R, 128));
   spage_bytes_ = size_t(kPageTokens) * M::kKvHeads * kv_row_bytes(KvType::BF16);
-  gpage_bytes_ = size_t(kPageTokens) * M::kKvHeads * kv_row_bytes(kv);
+  gkpage_bytes_ = size_t(kPageTokens) * M::kKvHeads * kv_row_bytes(gk_type_);
+  gvpage_bytes_ = size_t(kPageTokens) * M::kKvHeads * kv_row_bytes(gv_type_);
   auto add = [&](const char* what, size_t bytes) { return act_.add(what, bytes); };
   const size_t o_gpt = add("page tables", size_t(max_pages_) * 4 * 2), o_pos = add("position", 4),
                o_ids = add("ids", size_t(R) * 4), o_x = add("x", size_t(R) * M::kHidden * 4),
@@ -126,7 +130,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   // Global: KV_POOL_TOKENS, else what the budget leaves.
   const int spages = opt_.max_seqs * (kWindowPages + 1) + (C + kPageTokens - 1) / kPageTokens + 2;
   const size_t sbytes = size_t(spages) * spage_bytes_ * 2 * M::kSwaLayers;
-  const size_t gpp = gpage_bytes_ * 2 * M::kGlobalLayers;  // (one page of every global layer, K and V)
+  const size_t gpp = (gkpage_bytes_ + gvpage_bytes_) * M::kGlobalLayers;  // (one page of every global layer, K and V)
   int gpages = 0;
   if (opt_.kv_pool_tokens > 0) {
     gpages = (opt_.kv_pool_tokens + kPageTokens - 1) / kPageTokens + 1;
@@ -149,9 +153,10 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   std::vector<std::pair<size_t, size_t>> kvo;
   for (int i = 0; i < M::kLayers; i++) {
     const bool g = M::is_global(i);
-    const size_t plane = g ? size_t(gpages) * gpage_bytes_ : size_t(spages) * spage_bytes_;
+    const size_t kplane = g ? size_t(gpages) * gkpage_bytes_ : size_t(spages) * spage_bytes_;
+    const size_t vplane = g ? size_t(gpages) * gvpage_bytes_ : size_t(spages) * spage_bytes_;
     const std::string n = (g ? "global layer " : "sliding layer ") + std::to_string(i);
-    kvo.push_back({kv_.add(n + " K", plane), kv_.add(n + " V", plane)});
+    kvo.push_back({kv_.add(n + " K", kplane), kv_.add(n + " V", vplane)});
   }
 
   // The prefix cache: pinned slots of one sliding window each, allocated as needed.
@@ -253,7 +258,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
       cache_on_ ? std::to_string(max_slots_) + " slots of " + std::to_string(slot_bytes_ >> 20) + " MiB" : "off";
   log("glimmer: %d tokens, prefill chunk %d, global KV %s, %d sequences; KV pools: global %d pages (%d tokens, "
       "%.2f GiB), sliding %d pages (%.2f GiB); prefix cache %s",
-      opt_.max_tokens, C, kv == KvType::BF16 ? "bf16" : kv == KvType::FP8 ? "fp8" : "nvfp4", opt_.max_seqs, gpages - 1,
+      opt_.max_tokens, C, kKvNames[int(kv)], opt_.max_seqs, gpages - 1,
       (gpages - 1) * kPageTokens, double(gpages) * double(gpp) / kGiB, spages, double(sbytes) / kGiB, cache.c_str());
 }
 
@@ -312,7 +317,7 @@ GKv GlimmerModel::kv_of(int i) const {
   GKv kv;
   kv.k = kv_k_[i], kv.v = kv_v_[i];
   kv.tree = fwd_tree_;
-  kv.type = M::is_global(i) ? opt_.kv : KvType::BF16;
+  if (M::is_global(i)) kv.ktype = gk_type_, kv.vtype = gv_type_;  // (sliding: BF16)
   kv.pages = M::is_global(i) ? gpt_ : spt_;
   if (lanes_fwd_) {  // (a batched step: the lanes' tables in the upload)
     kv.pages = lio_dev_->tables() + (M::is_global(i) ? 0 : size_t(kMaxLanes) * max_pages_);
@@ -547,7 +552,7 @@ std::string GlimmerModel::memory_report() const {
   o << "pool\tstate cache\t1\t" << slots << "\n";
   if (slots) o << "item\tstate cache\tprefix cache sliding windows (STATE_HOST_CACHE)\t" << slots << "\n";
   o << "slots\t" << slot_mem_.size() << "\t" << slot_bytes_ << "\n";
-  o << "kvpage\t" << gpage_bytes_ * 2 * M::kGlobalLayers << "\n";
+  o << "kvpage\t" << (gkpage_bytes_ + gvpage_bytes_) * M::kGlobalLayers << "\n";
   return o.str();
 }
 

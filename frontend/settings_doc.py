@@ -110,7 +110,10 @@ DETAILS = {
         "BFCL `parallel` is about 3 points lower than FP8 on short prompts and the same after 32K / 96K of agent "
         "context (P4-11, P7-8, P7-9). NemoChonk Nano: `fp8` (the format the release is trained with, the default), "
         "`fp8k_nvfp4v` or `nvfp4`, no `bf16`: 5.7 / 4.7 / 3.7 KiB per token, and what the KV cache leaves free holds "
-        "more experts (`nvfp4` frees 2 GiB at 1M tokens)"),
+        "more experts (`nvfp4` frees 2 GiB at 1M tokens). Muse Glimmer 1.5 30B: the type of its 13 global layers "
+        "(the sliding ones are BF16): `fp8` (the default), `fp8k_nvfp4v`, `nvfp4` or `bf16`, 6.5 / 5.1 / 3.7 / 13 KiB "
+        "per token; `fp8k_nvfp4v` holds 1.28 times the tokens of FP8 and prefills nearly as fast, `nvfp4` holds 1.78 "
+        "times and prefills long contexts about 30% slower (KL to SGLang 0.0434 / 0.0458 against 0.0425)"),
     "engine.max_tokens": (
         "Context limit of one request (at most 262,144; Muse Glimmer and NemoChonk 1,048,576; Qwen4-35B-A3B 1,048,576, past what the VRAM holds with "
         "`QWEN4_KV_RAM_GIB`). If the KV pool cannot hold it, `MAX_TOKENS_FIT` lowers it; the value in effect is in "

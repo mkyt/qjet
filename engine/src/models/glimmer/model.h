@@ -308,7 +308,9 @@ class GlimmerModel {
   // KV pools: page p of layer i holds K rows [64][kKvHeads] at kv_k_[i] + p * page bytes (V likewise); page 0 is the
   // scratch page of unmapped table entries.
   PagePool gpool_, spool_;
-  size_t gpage_bytes_ = 0, spage_bytes_ = 0;  // one layer's K (or V) rows of a page
+  KvType gk_type_ = KvType::BF16, gv_type_ = KvType::BF16;  // the global layers' K and V (opt_.kv)
+  size_t gkpage_bytes_ = 0, gvpage_bytes_ = 0;  // one global layer's K, V rows of a page
+  size_t spage_bytes_ = 0;                      // one sliding layer's K (or V) rows of a page
   std::vector<char*> kv_k_, kv_v_;  // per layer
   char** splanes_ = nullptr;        // device [kSwaLayers * 2]: the sliding layers' K, V planes
   int32_t *gpt_ = nullptr, *spt_ = nullptr;  // device page tables of the running sequence [max_pages_]

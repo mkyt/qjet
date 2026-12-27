@@ -680,7 +680,7 @@ tokens.
 | MLP | NVFP4 weights and activations (W4A4: activations quantized with the checkpoint's static scales), FP4 tensor cores | 15.7 GB of VRAM with the rest of the language model |
 | Attention projections | NVFP4 weights (W4A16 in the checkpoint): a GEMV on BF16 activations for decode and verify rows; prefill chunks as W4A4, the activations NVFP4 with a scale per row (the o projection's in two terms) | |
 | Embedding, LM head | NVFP4 weights, BF16 activations (W4A16): a GEMV for decode and verify rows, widened to BF16 for prefill GEMMs | |
-| KV cache, the 13 global layers | `KV_DTYPE` (FP8 by default): 6.5 KiB per token | the paged pool the prefix cache shares: 1.59M tokens with 8 requests and the drafter |
+| KV cache, the 13 global layers | `KV_DTYPE` (FP8 by default): 6.5 KiB per token (`fp8k_nvfp4v` 5.1, `nvfp4` 3.7) | the paged pool the prefix cache shares: 1.59M tokens with 8 requests and the drafter |
 | KV cache, the 39 sliding layers | BF16, a request's last 2,048 tokens only | a separate pool of pages; pages that leave the window go back |
 | Drafter | DFlash 2 (meta-models' `-assistant`), 5 layers, NVFP4 W4A16 | 1.8 GB of VRAM |
 | Vision tower | MXFP8 and NVFP4 matrices (1.6 GB), widened to BF16 a layer at a time | pinned host memory (`VISION=host`), copied a layer ahead |
@@ -694,8 +694,9 @@ prompt (a file being rewritten) a lookup in the request's own tokens extends the
 (`GLIMMER_SPEC_EXTEND`). Every row's token is drawn with its position's key, so the output is that of plain decoding,
 greedy or sampled. Up to eight requests run batched steps, each request's rows computed as in a step of its own.
 Prefill attention runs on tensor cores; with the FP8 KV cache it reads the keys and values in FP8 and multiplies in
-FP8 (`GLIMMER_ATTN_FP8`), and the sliding layers round their BF16 keys and values to FP8 in shared memory for the same
-MMAs (`GLIMMER_PREFILL_SWA_FP8`).
+FP8 (`GLIMMER_ATTN_FP8`; with `fp8k_nvfp4v` the NVFP4 values are rounded to FP8 in shared memory for them, with
+`nvfp4` both are widened to BF16), and the sliding layers round their BF16 keys and values to FP8 in shared memory
+for the same MMAs (`GLIMMER_PREFILL_SWA_FP8`).
 
 **Prefill.** At 400 W the prefill is power-bound (the clock near 1.95 GHz), so it gains from doing less work rather
 than from more parallelism. The attention projections run as W4A4 GEMMs with the activations quantized to NVFP4 per

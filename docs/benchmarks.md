@@ -623,6 +623,20 @@ requests sharing about 1.49M tokens. `KV_DTYPE=bf16` does not fit 1M; `nvfp4` co
 reads the whole context). A 921K-token prompt also runs at the end of the soak test below, after 1,000 other requests,
 in 415 s.
 
+### KV types of the global layers
+
+`KV_DTYPE`, in-process with one request, `MAX_TOKENS=131072` and the drafter (2026-12-27, one run each, 400 W). KL and
+top-1 are against SGLang over the golden prompts: 23,040 prefill positions, and the last 128 tokens of six prompts
+decoded one at a time.
+
+| | `fp8` (default) | `fp8k_nvfp4v` | `nvfp4` |
+| --- | ---: | ---: | ---: |
+| KV pool, tokens | 1,761,088 | 2,254,208 | 3,130,816 |
+| Prefill at 60K / 120K, tok/s | 10,618 / 8,763 | 10,459 / 8,331 | 8,604 / 6,247 |
+| Plain decode at 120K, tok/s | 74.8 | 74.9 | 74.9 |
+| KL, prefill / decode | 0.0425 / 0.0340 | 0.0434 / 0.0349 | 0.0458 / 0.0368 |
+| Top-1, prefill / decode | 90.4 / 93.6% | 90.4 / 94.0% | 90.3 / 92.3% |
+
 ### Muse Glimmer quality
 
 The engine is compared with SGLang's Muse Glimmer branch (`lmsysorg/sglang:dev-cu13-muse-glimmer-15`) on the same

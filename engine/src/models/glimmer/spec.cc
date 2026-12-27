@@ -96,7 +96,8 @@ glimmer::KvPlanes GlimmerModel::kv_planes() const {
   glimmer::KvPlanes p{};
   for (int i = 0; i < M::kLayers; i++) {
     const glimmer::GKv kv = kv_of(i);
-    p.k[i] = kv.k, p.v[i] = kv.v, p.pages[i] = kv.pages, p.type[i] = uint8_t(kv.type);
+    p.k[i] = kv.k, p.v[i] = kv.v, p.pages[i] = kv.pages;
+    p.ktype[i] = uint8_t(kv.ktype), p.vtype[i] = uint8_t(kv.vtype);
   }
   return p;
 }

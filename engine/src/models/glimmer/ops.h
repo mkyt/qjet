@@ -54,7 +54,8 @@ void post_add_norm_quant(float* x, const float* y, const bf16* wp, const bf16* w
                          uint8_t* sf, cudaStream_t s);
 
 // A layer's KV cache: pages of kPageTokens tokens x kKvHeads rows (bf16 / e4m3 values of kHeadDim, or NVFP4 rows
-// of kHeadDim / 2 code bytes + kHeadDim / 16 scales), K and V in separate planes; the page table maps a position's
+// of kHeadDim / 2 code bytes + kHeadDim / 16 scales), K and V in separate planes, each of its own format (BF16, FP8 or
+// NVFP4; KV_DTYPE fp8k_nvfp4v: K FP8, V NVFP4); the page table maps a position's
 // page (pos / kPageTokens) to its physical page.
 // Batched steps (lanes): rows of several sequences packed, lane z in rows lfirst[z] .. lfirst[z + 1] - 1 (device
 // [n + 1]), row t's lane rlane[t]; row t is at position pos_dev[z] + t - lfirst[z] and reads lane z's page table
@@ -63,7 +64,7 @@ void post_add_norm_quant(float* x, const float* y, const bf16* wp, const bf16* w
 struct GKv {
   void* k = nullptr;
   void* v = nullptr;
-  KvType type = KvType::BF16;
+  KvType ktype = KvType::BF16, vtype = KvType::BF16;
   const int32_t* pages = nullptr;
   const int32_t *rlane = nullptr, *lfirst = nullptr, *lgroup = nullptr;
   int lane_stride = 0, ngroups = 0;
@@ -87,7 +88,8 @@ void attention(const float* q, const float* gate, int ldg, int T, const int32_t*
 
 // The same for prefill chunks on tensor cores (flash attention; pos0: the host's position of row 0). ws: at least
 // prefill_attention_ws_bytes(T) (the key splits' partials of the global layers' long tiles). fp8_mma: FP8 KV on FP8
-// MMAs (Q in E4M3 per row, P in E4M3) instead of the keys converted to BF16.
+// MMAs (Q in E4M3 per row, P in E4M3) instead of the keys converted to BF16; an NVFP4 V beside FP8 K is rounded to E4M3
+// for them.
 void prefill_attention(const float* q, const float* gate, int ldg, int T, int pos0, int window, GKv kv, bf16* out,
                        float* ws, cudaStream_t s, bool fp8_mma = true);
 size_t prefill_attention_ws_bytes(int T);
@@ -114,7 +116,7 @@ struct KvPlanes {  // every layer's cache of one sequence
   void* k[kMaxKvLayers];
   void* v[kMaxKvLayers];
   const int32_t* pages[kMaxKvLayers];
-  uint8_t type[kMaxKvLayers];
+  uint8_t ktype[kMaxKvLayers], vtype[kMaxKvLayers];
 };
 // Cells pos0 + path[k] -> pos0 + k of every layer's K and V, and rows path[k] -> k of rows (ld bytes apart, row_bytes
 // each; the drafter's context features). In k order per word, so a row is read before it is overwritten.

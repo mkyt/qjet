@@ -98,8 +98,8 @@ void GlimmerModel::release_behind(Seq& s) {
 void GlimmerModel::copy_global_page(int dst, int src) {
   for (int i = 0; i < M::kLayers; i++) {
     if (!M::is_global(i)) continue;
-    for (char* plane : {kv_k_[i], kv_v_[i]})
-      Q27_CUDA(cudaMemcpyAsync(plane + size_t(dst) * gpage_bytes_, plane + size_t(src) * gpage_bytes_, gpage_bytes_,
+    for (auto [plane, bytes] : {std::pair(kv_k_[i], gkpage_bytes_), std::pair(kv_v_[i], gvpage_bytes_)})
+      Q27_CUDA(cudaMemcpyAsync(plane + size_t(dst) * bytes, plane + size_t(src) * bytes, bytes,
                                cudaMemcpyDeviceToDevice, s_));
   }
 }
