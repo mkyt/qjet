@@ -37,12 +37,10 @@ test("changes, their effect, parsing", () => {
   assert.equal(L.parse({kind: "str"}, "abc"), "abc");
 });
 
-test("repositories and GGUF names", () => {
+test("repositories", () => {
   assert.equal(L.repoOf("https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main"), "unsloth/Qwen3.8-27B-GGUF");
   assert.equal(L.repoOf(" hf.co/a/b/ ".replace("hf.co", "https://hf.co")), "a/b");
   assert.equal(L.repoOf("owner/name"), "owner/name");
-  assert.ok(L.isGguf("unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL"));
-  assert.ok(!L.isGguf("gdnfp4"));
 });
 
 test("the API name and the checkpoint a first run starts with", () => {

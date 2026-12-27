@@ -34,6 +34,7 @@ The page asks (all JSON; GET without a body, POST with one):
 
 import argparse
 import contextlib
+import functools
 import http.server
 import json
 import os
@@ -55,6 +56,7 @@ sys.path[:0] = [str(ROOT / "frontend"), str(ROOT / "reference")]
 
 import catalog  # noqa: E402
 import config  # noqa: E402
+import models  # noqa: E402
 import moe_plan  # noqa: E402
 import plan as planner  # noqa: E402  (what you want → settings: plain functions, nothing of the engine imported)
 from qwen27b import paths  # noqa: E402
@@ -74,7 +76,8 @@ HUB_LOCK = threading.Lock()  # (paths.HF_HUB is a module global: one folder at a
 
 def hardware():
     """The GPU (name, total and free VRAM), the host RAM (total, available) and the CPU count."""
-    out = {"gpu": None, "vram_total": None, "vram_free": None, "ram_total": None, "ram_available": None,
+    ram_total, ram_available = moe_plan.host_memory()
+    out = {"gpu": None, "vram_total": None, "vram_free": None, "ram_total": ram_total, "ram_available": ram_available,
            "platform": moe_plan.platform()}
     try:
         from stats import Nvml
@@ -84,24 +87,6 @@ def hardware():
         out.update(gpu=nv.name, vram_total=g.get("total"),
                    vram_free=(g["total"] - g["used"]) if g.get("used") is not None else None)
     except (OSError, ImportError, AttributeError):
-        pass
-    try:
-        if os.name == "nt":
-            import ctypes
-
-            class Status(ctypes.Structure):
-                _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total", ctypes.c_ulonglong),
-                            ("avail", ctypes.c_ulonglong), ("pf_total", ctypes.c_ulonglong), ("pf_avail", ctypes.c_ulonglong),
-                            ("v_total", ctypes.c_ulonglong), ("v_avail", ctypes.c_ulonglong), ("ext", ctypes.c_ulonglong)]
-            st = Status()
-            st.length = ctypes.sizeof(Status)
-            ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st))
-            out.update(ram_total=st.total, ram_available=st.avail)
-        else:
-            info = dict(line.split(":", 1) for line in pathlib.Path("/proc/meminfo").read_text(encoding="ascii").splitlines() if ":" in line)
-            kb = lambda k: int(info[k].split()[0]) * 1024  # noqa: E731
-            out.update(ram_total=kb("MemTotal"), ram_available=kb("MemAvailable"))
-    except (OSError, KeyError, ValueError, AttributeError):
         pass
     return out
 
@@ -152,21 +137,6 @@ def hub(folder):
             paths.HF_HUB = saved
 
 
-def present(weights):
-    """Whether the weights are downloaded in paths.HF_HUB (the model's files; not its draft or vision tower)."""
-    try:
-        if paths.gguf_path(weights):
-            return True
-        if weights == "glimmer":
-            return (paths.snapshot(*paths.GLIMMER) / "config.json").is_file()
-        if weights == "nemochonk":  # (without making its model directory)
-            return paths.nemochonk_complete(paths.snapshot(*paths.NEMOCHONK))
-        target = paths.engine_target(weights)
-        return (target / "config.json").is_file()
-    except (FileNotFoundError, ValueError, KeyError, OSError):
-        return False
-
-
 def scan(folder):
     """What a folder holds: {path, exists, free, models: [{family, weights, label, known}], links: [repo]}: the
     known checkpoints downloaded there and the other checkpoints of the models (paths.downloaded_repos)."""
@@ -184,34 +154,16 @@ def scan(folder):
     known = catalog.known_checkpoints()
     with hub(folder):
         for weights, (fam, c) in known.items():
-            if present(weights):
+            if paths.is_downloaded(weights):
                 out["models"].append({"family": fam, "weights": weights, "label": c["label"], "known": True})
         try:
             others = paths.downloaded_repos()
         except OSError:
             others = {}
-        for weights, where in others.items():
+        for weights in others:
             if weights in known or any(m["weights"] == weights for m in out["models"]):
                 continue
-            fam = "qwen3_5"
-            try:
-                if str(where).endswith(".gguf"):
-                    fam = paths.gguf_model_type(where) or "qwen3_5"
-            except (OSError, ValueError, KeyError):
-                pass
-            out["models"].append({"family": fam, "weights": weights, "label": weights, "known": False})
-        for base in sorted(paths.HF_HUB.glob("models--*--*")):  # (Muse Glimmer's other checkpoints: by config.json)
-            repo = base.name.removeprefix("models--").replace("--", "/", 1)
-            if repo in (paths.GLIMMER[0], paths.GLIMMER_DFLASH2[0]):
-                continue
-            for snap in base.glob("snapshots/*"):
-                try:
-                    cfg = json.loads((snap / "config.json").read_text(encoding="utf-8"))
-                except (OSError, ValueError):
-                    continue
-                if cfg.get("model_type") == "muse_glimmer":
-                    out["models"].append({"family": "muse_glimmer", "weights": repo, "label": repo, "known": False})
-                    break
+            out["models"].append({"family": paths.model_type(weights), "weights": weights, "label": weights, "known": False})
         try:
             out["links"] = paths.unreadable_repos()
         except OSError:
@@ -386,8 +338,8 @@ TRY_PROMPTS = (  # (name, prompt, thinking, max_tokens)
     ("prose", "Explain in four sentences why the sky is blue.", False, 200),
     ("reasoning", "What is 17 times 23? Answer with the number.", True, 600),
 )
-LEFTOVER_MARKS = ("<|im_end|>", "<|im_start|>", "<|endoftext|>", "<think>", "</think>", "<tool_call>",
-                  "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]")
+# (control tokens that no answer has: the marks each model's parser takes out, and Qwen's others)
+LEFTOVER_MARKS = ("<|im_end|>", "<|im_start|>", "<|endoftext|>", "<think>", *dict.fromkeys(t for m in models.ALL for t in m.marks))
 LOW_ACCEPTANCE = 1.5  # tokens a step below which the draft model costs more than it saves (spec = none)
 
 
@@ -594,7 +546,10 @@ class App:
         self.path = pathlib.Path(cfg_path)
         self.token = secrets.token_urlsafe(24)
         self.downloads = Downloads()
-        self.hw = None
+
+    @functools.cached_property
+    def hw(self):
+        return hardware()
 
     def config(self):
         return config.Config(path=self.path)
@@ -614,8 +569,6 @@ class App:
         if change:
             out["changes"] = planner.want_change(model, values, change["name"], change["value"])
             values.update({k: (v if v is not None else config.BY_KEY[k].default_for(r.family)) for k, v in out["changes"].items()})
-        if self.hw is None:
-            self.hw = hardware()
         return {**out, **planner.want_options(model, values, self.hw)}
 
     def fit(self, cfg, model, weights):
@@ -623,8 +576,6 @@ class App:
         {ok, why, hint, need, ram (GiB of experts in host RAM), tok_s}, or None (another model, or an unknown GPU)."""
         if not model.get("split"):
             return None
-        if self.hw is None:
-            self.hw = hardware()
         try:
             values = dict(cfg.resolve(model["default_profile"]).values, **{"model.weights": weights})
         except config.ConfigError:
@@ -667,8 +618,6 @@ class App:
 
     def get(self, route, q):
         if route == "/api/state":
-            if self.hw is None:
-                self.hw = hardware()
             first = not self.path.exists()
             state = {"config": str(self.path), "first_run": first, "package": config.PACKAGE_FILE.is_file(),
                      "hardware": self.hw, "error": None, "server": None}
@@ -728,8 +677,6 @@ class App:
 
     def post(self, route, b):
         if route == "/api/plan":
-            if self.hw is None:
-                self.hw = hardware()
             total, device = self.hw["vram_total"], None
             # (a loaded server holds the VRAM that these settings would have: planned as on an idle GPU)
             if total and engine_loaded(self.config().resolve().values["server.port"]):

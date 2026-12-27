@@ -44,12 +44,6 @@ EXPERTS_RAM_GIB = 3     # experts moved to host RAM past the VRAM's context: the
 RAM_LEFT_GIB = 12       # host RAM the system and the server need besides what is pinned (a 32 GB PC takes 1M)
 
 
-def is_gguf(weights):
-    """A GGUF ("ORG/NAME:QUANT" or a .gguf file), as config.py tells them."""
-    w = str(weights or "")
-    return ":" in w or w.lower().endswith(".gguf")
-
-
 def want_of(model, values):
     """What you want, from a preset's settings (values by key; None or missing: the default): {ctx, seqs, images,
     quality}. quality is False, True (engine.act_a4x2 = "all") or another mode as it is."""
@@ -119,7 +113,7 @@ def split_fit(model, values, vram_total, ram_total, ctx=None):
     """moe_plan.plan of a preset's values on an idle PC with this VRAM and host RAM (None: unknown), with another
     context if given; None without the VRAM's size or for a GGUF whose sizes nobody listed."""
     weights = values.get("model.weights") or checkpoint_of(model, None)["weights"]
-    if not vram_total or (is_gguf(weights) and not checkpoint_sizes(model, weights)):
+    if not vram_total or (config.is_gguf(weights) and not checkpoint_sizes(model, weights)):
         return None
     s = {"weights": weights, "max_tokens": ctx or values.get("engine.max_tokens") or model["max_tokens"],
          "max_seqs": values.get("engine.max_seqs") or model["max_seqs"][1], "vision": values.get("model.vision") or "disk", "spec": values.get("model.spec"),
@@ -144,8 +138,9 @@ def split_note(p):
 
 def want_options(model, values, hardware=None):
     """The choices of what you want with the reason each cannot be taken (None: it can): {want, ctx: [{value,
-    reason, note}], seqs: [{value, reason}], quality: reason or None, images: reason or None}. hardware: {ram_total}
-    bytes (the configurator's), unknown: not a reason."""
+    reason, note, custom}], seqs: [{value, reason, custom}], quality: reason or None, images: reason or None,
+    images_gb}. custom: a value of the settings that is none of the usual choices; images_gb: the download that images
+    off saves, or None. hardware: {ram_total} bytes (the configurator's), unknown: not a reason."""
     w = want_of(model, values)
     name, kv = model["name"], values.get("engine.kv_dtype")
     ram = (hardware or {}).get("ram_total")
@@ -173,16 +168,19 @@ def want_options(model, values, hardware=None):
                              f"{ram / GIB:.0f} GiB" + (f". {hint}" if (hint := moe_plan.ram_hint()) else "")
                 elif ram:
                     reason = moe_plan.too_little_ram(0, ram / GIB, need)
-        ctx.append({"value": n, "reason": reason, "note": note})
+        ctx.append({"value": n, "reason": reason, "note": note, "custom": n not in CONTEXTS})
     lo, hi = model["max_seqs"]
-    seqs = [{"value": n, "reason": None if lo <= n <= hi else f"{name} takes {lo} to {hi} requests at once"}
+    seqs = [{"value": n, "reason": None if lo <= n <= hi else f"{name} takes {lo} to {hi} requests at once",
+             "custom": n not in SEQS}
             for n in sorted({*SEQS, w["seqs"]})]
     quality = None
     if not model.get("quality_mode"):
         quality = f"{name} has no quality mode"
-    elif is_gguf(values.get("model.weights")):
+    elif config.is_gguf(values.get("model.weights")):
         quality = "the quality mode is for NVFP4 weights, not a GGUF"
-    return {"want": w, "video": model.get("video", True), "ctx": ctx, "seqs": seqs, "quality": quality, "images": None}
+    gguf = config.is_gguf(values.get("model.weights") or checkpoint_of(model, None).get("weights"))
+    return {"want": w, "video": model.get("video", True), "ctx": ctx, "seqs": seqs, "quality": quality, "images": None,
+            "images_gb": (model.get("files") or {}).get("mmproj") if gguf else None}
 
 
 # ------------------------------------------------------------ the plan of the settings (the script)

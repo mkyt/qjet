@@ -908,10 +908,14 @@ def import_profile(path, file, name=None, allow_env=False, replace=False):
     return name, target, summary(data)
 
 
+def is_gguf(weights):
+    """Whether weights name a GGUF ("ORG/NAME:QUANT" or a .gguf file)."""
+    return ":" in str(weights or "") or str(weights or "").lower().endswith(".gguf")
+
+
 def base_profile(weights):
     """The shipped profile of the model of these weights."""
-    is_gguf = ":" in str(weights) or str(weights).endswith(".gguf")
-    return models.of(family_of(weights)).profile(is_gguf)
+    return models.of(family_of(weights)).profile(is_gguf(weights))
 
 
 # ------------------------------------------------------------ by variable (the tray app)

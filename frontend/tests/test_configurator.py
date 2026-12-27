@@ -80,6 +80,34 @@ def test_scan_an_empty_folder(tmp_path):
     assert out["exists"] is False and out["models"] == [] and out["free"] is not None
 
 
+def test_scan_lists_other_checkpoints_under_their_model(tmp_path, monkeypatch):
+    def repo(name, commit, main=True, **cfg):
+        base = tmp_path / "hub" / f"models--{name.replace('/', '--')}"
+        (base / "snapshots" / commit).mkdir(parents=True)
+        (base / "refs").mkdir()
+        (base / "refs/main").write_text(commit if main else "0" * 40)
+        (base / "snapshots" / commit / "config.json").write_text(json.dumps(cfg))
+
+    qwen = {"hidden_size": 5120, "num_hidden_layers": 64, "vocab_size": 248320, "intermediate_size": 17408}
+    repo("org/qwen-tune", "a" * 40, model_type="qwen3_5", text_config=qwen, quantization_config={})
+    repo("org/glimmer-tune", "b" * 40, model_type="muse_glimmer", quantization_config={})
+    repo("org/glimmer-old", "c" * 40, main=False, model_type="muse_glimmer", quantization_config={})
+    repo("org/glimmer-bf16", "d" * 40, model_type="muse_glimmer")  # (not quantized: nothing the engine reads)
+    repo(configurator.paths.GLIMMER_DFLASH2[0], "e" * 40, model_type="muse_glimmer", quantization_config={})
+    found = {m["weights"]: m["family"] for m in configurator.scan(tmp_path)["models"]
+             if not m["known"]}  # (a development checkout has a copy of gdnfp4)
+    assert found == {"org/qwen-tune": "qwen3_5", "org/glimmer-tune": "muse_glimmer",
+                     "org/glimmer-old@" + "c" * 40: "muse_glimmer"}
+    # (the estimates and the start settings take what the page lists)
+    import launch
+
+    monkeypatch.setattr(configurator.paths, "HF_HUB", tmp_path / "hub")
+    settings = {"weights": "glimmer", "kv_dtype": "fp8", "spec": "none", "vision": "host", "max_seqs": 1, "max_tokens": 4096,
+                "vram_budget_gib": None}
+    monkeypatch.setattr(launch, "family", lambda w: "muse_glimmer" if "glimmer" in w else "qwen3_5")
+    assert launch.Launch({}, settings).validate({"weights": "org/glimmer-tune"}, check_budget=False)["weights"] == "org/glimmer-tune"
+
+
 def test_token_and_origin(tmp_path):
     app = configurator.App(tmp_path / "qjet.toml")
     configurator.Handler.app = app
@@ -149,7 +177,7 @@ def test_try_server_reads_the_timings(monkeypatch):
     answers = {
         "code": {"content": "def fib(n):\n    ...", "reasoning_content": None},
         "prose": {"content": "Rayleigh scattering.<|im_end|>", "reasoning_content": None},
-        "reasoning": {"content": "391", "reasoning_content": "17*23 = 391"},
+        "reasoning": {"content": "391<|eom|>", "reasoning_content": "17*23 = 391"},
     }
 
     def urlopen(req, timeout=None):
@@ -172,6 +200,7 @@ def test_try_server_reads_the_timings(monkeypatch):
     monkeypatch.setattr(configurator.urllib.request, "urlopen", urlopen)
     out = configurator.try_server(8000)
     by = {r["name"]: r for r in out["results"]}
+    assert by["reasoning"]["problems"] == ["<|eom|> left in the answer"]  # (Muse Glimmer's)
     assert by["code"]["problems"] == [] and by["reasoning"]["reasoning"] > 0 and by["code"]["tok_s"] == 200
     assert by["prose"]["problems"] == ["<|im_end|> left in the answer"]
     assert abs(out["acceptance"] - 1.25) < 1e-9 and out["tok_s"] == 200

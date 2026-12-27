@@ -399,9 +399,9 @@ _vocab_checked = {}
 
 
 def downloaded_repos():
-    """{weights value: snapshot} of the checkpoints of this model in the cache besides the weight variants' (by config.json:
-    Qwen3.8-27B's dimensions and a quantization config; the engine checks the rest when it plans them)."""
-    pinned = {r for r, _ in (TARGET, QUASAR, GDNFP4, BF16, DFLASH2, DSPINE)}
+    """{weights value: snapshot} of the models' checkpoints in the cache besides the weight variants, the releases and the
+    drafters (is_model, or a GGUF's header; the engine checks the rest when it plans them). model_type(weights): whose."""
+    pinned = {r for r, _ in (TARGET, QUASAR, GDNFP4, BF16, DFLASH2, DSPINE, GLIMMER, GLIMMER_DFLASH2, NEMOCHONK)}
     out = {}
     for base in sorted(HF_HUB.glob("models--*--*")):
         repo = base.name.removeprefix("models--").replace("--", "/", 1)
@@ -432,7 +432,7 @@ def unreadable_repos():
 
 
 def is_model(path: pathlib.Path) -> bool:
-    """Whether config.json describes a quantized Qwen3.8-27B (the engine's dims.h)."""
+    """Whether config.json describes a quantized Muse Glimmer (its model_type) or Qwen3.8-27B (the engine's dims.h)."""
     try:
         cfg = json.loads((path / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -440,7 +440,19 @@ def is_model(path: pathlib.Path) -> bool:
     text = cfg.get("text_config", cfg)
     dims = (text.get("hidden_size"), text.get("num_hidden_layers"), text.get("vocab_size"), text.get("intermediate_size"))
     quantized = "quantization_config" in cfg or (path / "hf_quant_config.json").is_file()
-    return dims == (5120, 64, 248320, 17408) and quantized
+    return quantized and (cfg.get("model_type") == "muse_glimmer" or dims == (5120, 64, 248320, 17408))
+
+
+def is_downloaded(weights) -> bool:
+    """Whether the files of weights are in HF_HUB (the model's: not its drafter or vision tower)."""
+    try:
+        if gguf_path(weights):
+            return True
+        if weights == "nemochonk":  # (engine_target would make its model directory)
+            return nemochonk_complete(snapshot(*NEMOCHONK))
+        return (engine_target(weights) / "config.json").is_file()
+    except (ValueError, KeyError, OSError):
+        return False
 
 
 def engine_target(weights: str = "nvidia") -> pathlib.Path:

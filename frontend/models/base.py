@@ -58,6 +58,15 @@ class Model:
     specs = property(lambda self: self.facts["specs"])
     video = property(lambda self: self.facts.get("video", True))
 
+    def choices(self, key, every):
+        """What it takes of the values `every` of a setting (its key in config.SCHEMA), as the pages list them."""
+        if key == "model.vision":
+            return tuple(self.visions)
+        if key == "model.drafter":
+            return tuple(self.facts.get("drafters") or every or ()) or None
+        own = {"model.spec": self.specs, "engine.kv_dtype": self.kv_dtypes}.get(key)
+        return every if own is None else tuple(v for v in every if v in own)
+
     def is_named(self, weights):
         return bool(self.name_pattern and re.search(self.name_pattern, weights or "", re.I))
 

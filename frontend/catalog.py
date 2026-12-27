@@ -17,12 +17,8 @@ A model's file:
   it; the configurator's Models page lists the measured ones and those in the folder), default, profile.
 """
 
-import pathlib
-import tomllib
-
 import config
-
-MODELS_DIR = pathlib.Path(__file__).resolve().parent / "models"
+import models as adapters
 
 # How a screen shows each setting: label, group, level (basic: the first screen; advanced: a model's settings; dev:
 # only in the list of all settings), unit, and requires (the setting means something only when another has a value:
@@ -94,13 +90,8 @@ LEVELS = ("basic", "advanced", "dev")
 
 
 def models():
-    """{family: the model's file as a dict}, in the order of config.FAMILIES."""
-    out = {}
-    for path in sorted(MODELS_DIR.glob("*.toml")):
-        with open(path, "rb") as f:
-            data = tomllib.load(f)
-        out[data["family"]] = data
-    return {f: out[f] for f in config.FAMILIES if f in out} | {f: d for f, d in out.items() if f not in config.FAMILIES}
+    """{family: the model's file as a dict}, in the order the screens list them (config.FAMILIES)."""
+    return {m.family: m.facts for m in adapters.ALL}
 
 
 def known_checkpoints():
@@ -123,24 +114,16 @@ def applies(key, family):
 def schema_json(family=None):
     """The settings as the configurator's page builds its rows from: the schema's facts and the UI's, only those of
     `family` when given."""
+    model = adapters.BY_FAMILY.get(family)
     rows = []
     for s in config.SCHEMA:
         if family and not applies(s.key, family):
             continue
-        images_only = family and models().get(family, {}).get("video") is False
+        images_only = model is not None and not model.video
         if images_only and s.key.startswith("engine.video_"):
             continue
-        choices = list(s.choices) if s.choices else None
-        if family and s.key == "model.spec":  # (DSpine: Qwen3.8-27B's only)
-            choices = [c for c in choices if c in models().get(family, {}).get("specs", choices)]
-        if family and s.key == "engine.kv_dtype":
-            choices = [c for c in choices if c in models().get(family, {}).get("kv_dtypes", choices)]
-        if family and s.key == "model.vision":
-            from launch import choices_of
-            choices = list(choices_of(family)["vision"])
-        if family and s.key == "model.drafter" and models().get(family, {}).get("drafters"):
-            choices = list(models()[family]["drafters"])  # (Qwen4-35B-A3B: DFlash 2 or MTP; another depth shows as itself)
-        rows.append({"key": s.key, "env": s.env, "kind": s.kind, "choices": choices,
+        choices = model.choices(s.key, s.choices) if model else s.choices
+        rows.append({"key": s.key, "env": s.env, "kind": s.kind, "choices": list(choices) if choices else None,
                      "lo": s.lo, "hi": s.hi, "apply": s.apply, "family": s.family, "global": config.is_global(s),
                      "default": s.default_for(family) if family else s.default, "doc": s.doc, **setting_ui(s.key),
                      **({"label": "Images"} if images_only and s.key == "model.vision" else {})})

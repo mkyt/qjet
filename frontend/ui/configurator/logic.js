@@ -5,9 +5,6 @@ export const defaultCheckpoint = model => model.checkpoints.find(c => c.default)
 // A setting's value as the page shows it: a change not saved yet, else the preset's.
 export const valueOf = (key, changes, saved) => (key in changes ? changes[key] : saved?.[key]);
 
-// The quality mode is for the NVFP4 weights only, not a GGUF ("repo:QUANT" or a .gguf file: config.py's rule).
-export const isGguf = weights => String(weights ?? "").includes(":") || String(weights ?? "").endsWith(".gguf");
-
 // A setting means something only when another has a value (catalog.py's `requires`).
 export function requiresMet(row, values) {
   if (!row.requires) return true;

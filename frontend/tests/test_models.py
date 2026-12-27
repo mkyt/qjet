@@ -70,6 +70,7 @@ def test_weights_not_downloaded_go_by_their_name():
 def test_no_branches_by_model_outside_the_adapters():
     """The server, the scheduler and the start settings ask the adapter (or q27_info), not the family."""
     pattern = re.compile(r"""[=!]= *["'](qwen3_5|qwen4_moe|muse_glimmer|nemochonk)["']|\bis_(qwen4|glimmer|nemochonk)\b""")
-    for name in ("server.py", "worker.py", "launch.py", "plan.py", "config.py", "catalog.py", "imageproc.py", "videoproc.py"):
+    for name in ("server.py", "worker.py", "launch.py", "plan.py", "config.py", "catalog.py", "imageproc.py", "videoproc.py",
+                 "configurator.py"):
         found = pattern.findall((ROOT / "frontend" / name).read_text(encoding="utf-8"))
         assert not found, (name, found)

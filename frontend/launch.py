@@ -111,8 +111,8 @@ def default_spec_of(weights):
 def choices_of(fam):
     """CHOICES for a model family, in the order the pages list them."""
     m = models.of(fam)
-    return dict(CHOICES, spec=tuple(v for v in CHOICES["spec"] if v in m.specs),
-                kv_dtype=tuple(v for v in CHOICES["kv_dtype"] if v in m.kv_dtypes), vision=m.visions)
+    return dict(CHOICES, **{name: m.choices("engine.kv_dtype" if name == "kv_dtype" else f"model.{name}", CHOICES[name])
+                            for name in ("spec", "kv_dtype", "vision")})
 
 
 def env_settings():
