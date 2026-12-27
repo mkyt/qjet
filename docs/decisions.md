@@ -734,6 +734,16 @@ gate without an explicit decision, recorded below with its numbers.
 - **PN-9: joined launches.** A step was bound by launches and by instruction-cache misses of short kernels, not by
   arithmetic: items that can run together share one kernel with compact loops. Prefetch instructions into the L2 cache
   were mostly dropped by the GPU; real reads are not.
+- **PN-9: a kernel of its own for steps of up to 8 rows.** The compiler assigns registers over the whole kernel, so a body
+  that needs many of them slows all the others even where it never runs (3 to 5% of a step). Without the bodies for many
+  rows, with weights through a ring in shared memory, products by assignment instead of by expert and a recurrent layer
+  as one item, a one-row step went from 4.6 to 4.1 ms: 11% more tokens/s on conversation, 14% on structured output, 10%
+  on prose. Not kept: sums finished by the reader, bodies as separate functions, items of half the size, a limit on the
+  blocks that work on the large products (all slower), reading weights further ahead (what the products gained, the
+  short items after them lost).
+- **PN-9, not taken: decoding an expert's weights once for several rows on the CPU.** Three rows of one expert took 37
+  instead of 49 microseconds, but most experts in RAM serve one row, which the memory's bandwidth bounds: no change in
+  tokens/s.
 - **PN-8: drafts by probability.** Drafts above 0.95 were accepted 0.8 of the time, below 0.85 about 0.3. Always
   drafting 1 / 2 / 3 tokens gave 212 / 208 / 198 tok/s on conversation; choosing by the probabilities 219.
 - **PN-8: lookup by number patterns.** Copying the text after an earlier match gave 5% on structured output; continuing
