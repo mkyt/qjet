@@ -17,11 +17,11 @@ struct ProductOp {
   GemmArgs a;
   Mx f;
   int nx, ny;
-  template <int G, class W>
-  __device__ __forceinline__ void run(int b, const W& ready) const {
-    const int x = b % nx, y = b / nx % ny, z = b / nx / ny;
-    if (f == Mx::W8) mx_gemm_staged<Mx::W8, G>(a, x, y, z, ready);
-    else mx_gemm_staged<Mx::B16, G>(a, x, y, z, ready);
+  template <int G, class W, class C>
+  __device__ __forceinline__ void run(int b, const W& ready, const C& chain) const {
+    static_assert(kGemmRing <= kBlockBytes);
+    if (f == Mx::W8) mx_gemm_staged<Mx::W8, G>(a, nx, ny, b, block_bytes(), ready, chain);
+    else mx_gemm_staged<Mx::B16, G>(a, nx, ny, b, block_bytes(), ready, chain);
   }
   // Item b's weights, into the L2 cache: a word of each sector is read (the prefetch instruction is dropped when the
   // memory is busy, most of the time). A thread has kReadsAhead of them on the way.
@@ -631,6 +631,19 @@ __device__ __forceinline__ Next next_item(const A& w, int& from, bool wait) {
   return x;
 }
 
+// A block's further items of a product (mx_gemm_staged), while there are more than the blocks could take at once: the
+// others have none to wait for.
+struct Chain {
+  int32_t* c;  // the task's counters
+  int items, blocks;
+  __device__ __forceinline__ int claim(int b) const {
+    if (b + blocks >= items) return -1;
+    const int n = count(c + 1);
+    return n < items ? n : -1;
+  }
+  __device__ __forceinline__ void done() const { __nv_atomic_fetch_add(c, 1, __NV_ATOMIC_RELEASE, __NV_THREAD_SCOPE_DEVICE); }
+};
+
 template <int G, class A>
 __global__ void __launch_bounds__(kStepThreads, kResident) flow_kernel(const __grid_constant__ A w) {
   pdl_trigger();
@@ -699,7 +712,7 @@ __global__ void __launch_bounds__(kStepThreads, kResident) flow_kernel(const __g
     bool more = true;
     switch (kind) {
       case kExperts: more = reinterpret_cast<const ExpertsOp*>(p)->run(b, ready); break;
-      case kProduct: reinterpret_cast<const ProductOp*>(p)->template run<G>(b, ready); break;
+      case kProduct: reinterpret_cast<const ProductOp*>(p)->template run<G>(b, ready, Chain{w.ctl + kHead + 8 * i, w.items[i], int(gridDim.x) - kOwners}); break;
       case kPort: reinterpret_cast<const PortOp*>(p)->run(b, ready); break;
       case kRoute: reinterpret_cast<const RouteOp*>(p)->run(b, ready); break;
       case kPublish: reinterpret_cast<const PublishOp*>(p)->run(b, ready); break;
@@ -788,6 +801,7 @@ void Flow::launch(int32_t* ctl, cudaStream_t s) {
   auto go = [&](auto k) {
     static const int resident = [&] {
       int n = 0;
+      Q27_CUDA(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
       Q27_CUDA(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&n, k, kStepThreads, 0));
       Q27_CHECK(n >= 1 && n * kSms > 2 * kOwners, "flow: the GPU is too small");
       return n;

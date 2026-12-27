@@ -188,105 +188,147 @@ __device__ __forceinline__ void mx_gemm_body(const GemmArgs& p, int bx, int by, 
   if (p.counters) mx_finish(p, bx, by, first, count);
 }
 
-// The CTA of a product (the bits of mx_gemm_body) that has its first segment's weights in registers before it calls
-// ready(): every thread does, it waits for the activations. Each further segment's are on the way while the one before
-// is added up: a block that streams p.segs segments has them in flight all the time.
-constexpr int kLoadBytes = 128;  // weights a lane asks for at once: more only queue at the memory, before the loads of
-                                // the short tasks that others wait for
-template <Mx F, int G, class W>
-__device__ __forceinline__ void mx_gemm_staged(const GemmArgs& p, int bx, int by, int bz, const W& ready) {
+// The CTA of a product (the bits of mx_gemm_body) next to a step's other work. The weights of its 128 rows go to a ring
+// of kSlots slots in shared memory by asynchronous copies, the first ones before ready() waits for the activations. A
+// slot fills again when it has been used: with what follows in the item's segments (it has p.segs), then with the item
+// that follows it (Chain, step.cu). So the loads, which take several times the arithmetic, are always under way, and the
+// registers stay free (in them the weights would spill others). b: the item (row blocks nx, activation groups ny, splits).
+constexpr int kSlots = 4, kSlotBytes = 1024, kGemmRing = kSlots * kWarps * (kSlotBytes + 128);  // (bytes a warp; and a scale a lane)
+struct GemmItem {
+  int bx, by, st, end;
+  __device__ __forceinline__ GemmItem(const GemmArgs& p, int seg_steps, int nx, int ny, int b)
+      : bx(b % nx), by(b / nx % ny), st(b / nx / ny * p.segs * seg_steps), end(min(p.K / 32, st + p.segs * seg_steps)) {}
+};
+__device__ __forceinline__ void cp_async4(uint32_t smem, const void* g) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(smem), "l"(g));
+}
+template <Mx F, int G, class W, class C>
+__device__ __forceinline__ void mx_gemm_staged(const GemmArgs& p, int nx, int ny, int b0, uint8_t* ring, const W& ready, const C& chain) {
   static_assert(F != Mx::W4);
-  constexpr int S = mx_seg(F) / 32, Q = S / 4, L = int(mx_step_bytes(F) / 32), R = L / 4, B = L >= kLoadBytes ? 1 : kLoadBytes / L;
-  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, r0 = lane / 4, t4 = lane % 4;
-  const int tile = bx * kWarps + warp;
-  const bool mine = tile * 16 < p.N;
-  const int steps = p.K / 32, st0 = bz * p.segs * S, st1 = min(steps, st0 + p.segs * S);
-  const int first = by * 8 * G, count = min(8 * G, p.rows - first);
-  const uint8_t* w = p.w + tile * mx_tile_bytes(F, p.K);
-  uint32_t a[S][R], sw[Q];
-  const uint32_t none = uint32_t(p.rows >> 31);
-  // Four steps of weights (past the end of K: any, their activations are zeros)
-  auto weights = [&](int i, int st) {
-    if constexpr (F == Mx::W8)
-      sw[i] = __ldg(reinterpret_cast<const uint32_t*>(w + steps * mx_step_bytes(F) + min(st, steps - 4) / 4 * 64) + r0 + (t4 == 1 ? 8 : 0));
+  // (kSteps: a slot's; Q: the slots of a segment; X, V: words of activations a step, bytes a value)
+  constexpr int kStep = int(mx_step_bytes(F)), kSteps = kSlotBytes / kStep, S = mx_seg(F) / 32, Q = S / kSteps, X = F == Mx::B16 ? 4 : 2, V = F == Mx::B16 ? 2 : 1;
+  static_assert(Q >= kSlots);
+  __shared__ int s_next[2];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, r0 = lane / 4, t4 = lane % 4, steps = p.K / 32;
+  const uint8_t* mem = ring + warp * (kSlots * kSlotBytes) + lane * 16;
+  const uint32_t* scale = reinterpret_cast<const uint32_t*>(ring + kWarps * kSlots * kSlotBytes) + warp * kSlots * 32 + lane;
+  const uint32_t mem_at = uint32_t(__cvta_generic_to_shared(mem)), scale_at = uint32_t(__cvta_generic_to_shared(scale));
+  // The weights of the steps from st on into slot k
+  auto fetch = [&](int bx, int st, int k) {
+    const int tile = bx * kWarps + warp;
+    if (tile * 16 < p.N && st < steps) {
+      const uint8_t* w = p.w + tile * mx_tile_bytes(F, p.K);
 #pragma unroll
-    for (int j = 4 * i; j < 4 * i + 4; j++) {
-      const uint8_t* src = w + min(st + j - 4 * i, steps - 1) * mx_step_bytes(F) + lane * L;
-      if (j >= B) src += a[j - B][R - 1] & none;  // (0: the load waits for the one B steps before)
+      for (int j = 0; j < kSlotBytes / 512; j++)
+        cp_async16z(mem_at + k * kSlotBytes + j * 512, w + st * kStep + (F == Mx::B16 ? lane * 32 + j * 16 : lane * 16 + j * 512), true);
+      if (F == Mx::W8 && t4 < 2) cp_async4(scale_at + k * 128, w + steps * kStep + st / 4 * 64 + (r0 + 8 * t4) * 4);
+    }
+    cp_commit();
+  };
+  // The activations of the steps from st on for the groups of `by`
+  struct Acts {
+    uint32_t b[kSteps][G][X], e[G];
+  };
+  auto acts = [&](Acts& a, int by, int st) {
 #pragma unroll
-      for (int k = 0; k < R; k += 4) {
-        const uint4 v = __ldg(reinterpret_cast<const uint4*>(src) + k / 4);
-        a[j][k] = v.x, a[j][k + 1] = v.y, a[j][k + 2] = v.z, a[j][k + 3] = v.w;
-      }
+    for (int g = 0; g < G; g++) {
+      const int64_t r = by * 8 * G + g * 8 + r0;
+      const bool ok = r < p.rows && st < steps;
+      const uint32_t* q = reinterpret_cast<const uint32_t*>(p.q + (r * p.K + st * 32 + (F == Mx::B16 ? 2 : 4) * t4) * V);
+#pragma unroll
+      for (int j = 0; j < kSteps; j++)
+#pragma unroll
+        for (int k = 0; k < X; k++) a.b[j][g][k] = ok ? q[8 * V * j + 4 * k] : 0u;
+      if constexpr (F == Mx::W8) a.e[g] = ok ? *reinterpret_cast<const uint32_t*>(p.e + r * steps + st / 4 * 4) : 0u;
     }
   };
-  if (mine)
-#pragma unroll
-    for (int i = 0; i < Q; i++) weights(i, st0 + 4 * i);
+  GemmItem cur(p, S, nx, ny, b0);
+#pragma unroll 1
+  for (int k = 0; k < kSlots; k++) fetch(cur.bx, cur.st + k * kSteps, k);
+  if (threadIdx.x == 0) s_next[0] = chain.claim(b0);
   ready();
-  if (!mine) return;
+  int next = s_next[0], turn = 1, then = -1, slot = 0;
+  Acts now;
+  acts(now, cur.by, cur.st);
   float tot[G][4], acc[G][4];
 #pragma unroll
   for (int g = 0; g < G; g++)
 #pragma unroll
     for (int i = 0; i < 4; i++) tot[g][i] = 0.f;
-  // Activations: b [step][group][]; their scales: a word a group (row r0's)
-  constexpr int X = F == Mx::B16 ? 4 : 2, C = F == Mx::B16 ? 2 : 1;  // (words a step, bytes a value)
-  uint32_t b[S][G][X], sa[Q][G];
-  auto load = [&](int i, int st) {
-#pragma unroll
-    for (int g = 0; g < G; g++) {
-      const bool ok = g * 8 + r0 < count && st < st1;
-      const int64_t r = first + g * 8 + r0;
-      const uint32_t* q = reinterpret_cast<const uint32_t*>(p.q + (r * p.K + st * 32 + (F == Mx::B16 ? 2 : 4) * t4) * C);
-#pragma unroll
-      for (int j = 0; j < 4; j++)
-#pragma unroll
-        for (int k = 0; k < X; k++) b[4 * i + j][g][k] = ok ? q[8 * C * j + 4 * k] : 0u;
-      if constexpr (F == Mx::W8) sa[i][g] = ok ? *reinterpret_cast<const uint32_t*>(p.e + r * steps + st) : 0u;
-    }
-  };
-  for (int st = st0; st < st1; st += S) {
+#pragma unroll 1
+  for (int st = cur.st;;) {
+    const bool last = st + S >= cur.end;
+    const GemmItem to = last && next >= 0 ? GemmItem(p, S, nx, ny, next) : cur;
+    const int st2 = last ? (next >= 0 ? to.st : steps) : st + S;  // (steps: nothing more)
+    if (last && next >= 0 && threadIdx.x == 0) then = chain.claim(next);  // (under way with the loads)
+    const int first = cur.by * 8 * G, count = min(8 * G, p.rows - first), tile = cur.bx * kWarps + warp;
+    const bool mine = tile * 16 < p.N;
 #pragma unroll
     for (int g = 0; g < G; g++)
 #pragma unroll
       for (int i = 0; i < 4; i++) acc[g][i] = 0.f;
-#pragma unroll
+#pragma unroll 1
     for (int i = 0; i < Q; i++) {
-      if constexpr (G > 1) load(i, st + 4 * i);
-      else if (i % 2 == 0) load(i, st + 4 * i), load(i + 1, st + 4 * i + 4);  // (half at a time: what the registers hold)
+      const int at = st + i * kSteps;
+      Acts soon;
+      if (i + 1 < Q) acts(soon, cur.by, at + kSteps);
+      else acts(soon, to.by, st2);
+      cp_wait<kSlots - 1>();
+      if (mine && at < steps) {
+        const uint32_t sw = F == Mx::W8 ? scale[slot * 32] : 0u;
 #pragma unroll
-      for (int j = 0; j < 4; j++) {
-        const uint32_t* v = a[4 * i + j];
-#pragma unroll
-        for (int g = 0; g < G; g++) {
-          const uint32_t* x = b[4 * i + j][g];
+        for (int j = 0; j < kSteps; j++) {
+          const uint4* m = reinterpret_cast<const uint4*>(mem + slot * kSlotBytes + j * kStep);
+          const uint4 v = m[0];
+          const uint32_t a[4] = {v.x, v.y, v.z, v.w};
           if constexpr (F == Mx::W8) {
-            mma_mx8(acc[g], v, x, (sw[i] >> (8 * j)) & 255u, (sa[i][g] >> (8 * j)) & 255u);
+            const int sh = 8 * (at % 4 + j);
+#pragma unroll
+            for (int g = 0; g < G; g++) mma_mx8(acc[g], a, now.b[j][g], (sw >> sh) & 255u, (now.e[g] >> sh) & 255u);
           } else {
-            mma_bf16_16816(acc[g], v, x);
-            mma_bf16_16816(acc[g], v + 4, x + 2);
+            const uint4 u = m[32];
+            const uint32_t a1[4] = {u.x, u.y, u.z, u.w};
+#pragma unroll
+            for (int g = 0; g < G; g++) mma_bf16_16816(acc[g], a, now.b[j][g]), mma_bf16_16816(acc[g], a1, now.b[j][g] + 2);
           }
         }
       }
-      if (st + S < st1) weights(i, st + S + 4 * i);
+      now = soon;
+      if (i + kSlots < Q) fetch(cur.bx, at + kSlots * kSteps, slot);
+      else fetch(to.bx, st2 + (i + kSlots - Q) * kSteps, slot);
+      slot = (slot + 1) % kSlots;
     }
 #pragma unroll
     for (int g = 0; g < G; g++)
 #pragma unroll
       for (int i = 0; i < 4; i++) tot[g][i] += acc[g][i];
-  }
-  float* out = p.part + int64_t(bz) * p.rows * p.N;
+    if (last) {
+      if (mine) {
+        float* out = p.part + int64_t(cur.st / (p.segs * S)) * p.rows * p.N;
 #pragma unroll
-  for (int g = 0; g < G; g++)
+        for (int g = 0; g < G; g++)
 #pragma unroll
-    for (int i = 0; i < 2; i++) {
-      const int r = g * 8 + 2 * t4 + i;
-      if (r >= count) continue;
-      float* o = out + int64_t(first + r) * p.N + tile * 16 + r0;
-      o[0] = tot[g][i], o[8] = tot[g][2 + i];
+          for (int i = 0; i < 2; i++) {
+            const int r = g * 8 + 2 * t4 + i;
+            if (r >= count) continue;
+            float* o = out + int64_t(first + r) * p.N + tile * 16 + r0;
+            o[0] = tot[g][i], o[8] = tot[g][2 + i];
+          }
+        mx_finish(p, cur.bx, cur.by, first, count);
+      }
+      if (next < 0) break;
+      __syncthreads();
+      if (threadIdx.x == 0) chain.done(), s_next[turn] = then;
+      __syncthreads();
+      next = s_next[turn], turn ^= 1, cur = to;
+#pragma unroll
+      for (int g = 0; g < G; g++)
+#pragma unroll
+        for (int i = 0; i < 4; i++) tot[g][i] = 0.f;
     }
-  mx_finish(p, bx, by, first, count);
+    st = st2;
+  }
+  cp_wait<0>();
 }
 
 // 32 values, one a lane, in the formats of a product's output: block b of row t of rows of N.

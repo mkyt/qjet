@@ -21,7 +21,7 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 // Shared memory for the larger arrays of a body, one at a time: a launch that holds several bodies would add theirs up,
 // and fewer of its blocks fit a multiprocessor.
-constexpr int kBlockBytes = 29 * 1024;
+constexpr int kBlockBytes = 36 * 1024;
 __device__ __forceinline__ uint8_t* block_bytes() {
   __shared__ alignas(16) uint8_t m[kBlockBytes];
   return m;

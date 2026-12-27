@@ -22,9 +22,6 @@ __global__ void __launch_bounds__(kWarps * 32) mx_gemm_kernel(const __grid_const
 // come through a ring of stages in shared memory (128 bytes a row and the rows' scales), the weights straight into the
 // registers a stage ahead. The sums and their order are mx_gemm_body's, so are the bits.
 constexpr int kRows = kMxGroupRows, kGroups = kRows / 8, kRing = 3, kRowBytes = 128;
-__device__ __forceinline__ void cp_async4(uint32_t smem, const void* g) {
-  asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" ::"r"(smem), "l"(g));
-}
 
 // C: the matrix by columns. Its codes come through the ring too, [step][two tiles][byte] 16 bytes: read in place, each
 // lane's would be on a cache line of its own.
