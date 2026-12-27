@@ -144,29 +144,50 @@ bool NemoChonkModel::evict_checkpoint() {
 }
 
 void NemoChonkModel::save_checkpoint(Seq& s) {
-  if (max_slots_ <= 0 || s.pos <= 0) return;
-  for (Checkpoint& c : ckpts_)
-    if (c.pos() == s.pos && std::equal(c.ids.begin(), c.ids.end(), s.ids.begin())) {
-      c.last_use = ++use_clock_;
-      return;
-    }
-  int slot = take_slot();
-  if (slot < 0) {
-    if (!evict_checkpoint()) return;
-    slot = take_slot();
-    if (slot < 0) return;
-  }
+  if (max_slots_ <= 0 || s.pos <= 0 || has_checkpoint(s, nullptr, s.pos)) return;
+  const int slot = claim_slot();
+  if (slot < 0) return;
   if (mtp_) flush_pending(s);  // (one hidden row left: the last position's)
+  Q27_CUDA(cudaMemcpyAsync(slot_mem_[size_t(slot)], slot_at(s.slot), state_bytes(), cudaMemcpyDeviceToHost, s_));
+  sync();
+  add_checkpoint(s, nullptr, s.pos, slot);
+}
+
+bool NemoChonkModel::has_checkpoint(const Seq& s, const int32_t* more, int pos) {
+  const int own = std::min(s.pos, pos);
+  for (Checkpoint& c : ckpts_)
+    if (c.pos() == pos && std::equal(c.ids.begin(), c.ids.begin() + own, s.ids.begin()) &&
+        std::equal(c.ids.begin() + own, c.ids.end(), more)) {
+      c.last_use = ++use_clock_;
+      return true;
+    }
+  return false;
+}
+
+int NemoChonkModel::claim_slot() {
+  const int slot = take_slot();
+  return slot < 0 && evict_checkpoint() ? take_slot() : slot;
+}
+
+void NemoChonkModel::add_checkpoint(const Seq& s, const int32_t* more, int pos, int slot) {
+  const int own = std::min(s.pos, pos);
   Checkpoint c;
-  c.ids.assign(s.ids.begin(), s.ids.begin() + s.pos);
-  c.pages.assign(s.pages.begin(), s.pages.begin() + (s.pos + kPageTokens - 1) / kPageTokens);
+  c.ids.assign(s.ids.begin(), s.ids.begin() + own);
+  c.ids.insert(c.ids.end(), more, more + (pos - own));
+  c.pages.assign(s.pages.begin(), s.pages.begin() + (pos + kPageTokens - 1) / kPageTokens);
   for (int p : c.pages) pool_.ref(p);
   c.slot = slot;
   c.last_use = ++use_clock_;
-  Q27_CUDA(cudaMemcpyAsync(slot_mem_[size_t(slot)], slot_at(s.slot), state_bytes(), cudaMemcpyDeviceToHost, s_));
-  sync();
   ckpts_.push_back(std::move(c));
   cstats_.saved++;
+}
+
+std::vector<NemoChonkModel::Mark> NemoChonkModel::marks(const int32_t* ids, int n) {
+  std::vector<Mark> m;
+  for (int p : seq_.plan)
+    if (p > seq_.pos && p < seq_.pos + n && !has_checkpoint(seq_, ids, p))
+      if (const int slot = claim_slot(); slot >= 0) m.push_back({p - seq_.pos, slot});
+  return m;
 }
 
 int NemoChonkModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, int nat) {

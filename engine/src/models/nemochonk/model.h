@@ -245,14 +245,19 @@ class NemoChonkModel {
   // A prompt's pass: every layer's experts run once for all of its rows, those in host memory copied into VRAM a batch at a
   // time; the rest of a layer runs in chunks of kChunk rows (cuts: their first rows and the end), whose results do not
   // depend on the pass around them.
-  static constexpr int kChunk = 1024, kMaxPass = 16384, kMaxCuts = kMaxPass / kChunk + 2;
+  static constexpr int kChunk = 1024, kMaxPass = 16384, kMaxMarks = 16, kMaxCuts = kMaxPass / kChunk + 2 + kMaxMarks;
   static constexpr int kExpertRows = 8192, kStaged = 32;  // of a batch, at most
   bool passes_ = false;            // (MXFP4 experts)
-  void forward_pass(const View& v, const std::vector<int>& cuts);
+  // A checkpoint inside a pass: one of its chunks ends there, and each layer's state after that chunk goes to the slot.
+  struct Mark {
+    int at, slot;  // tokens of the pass before it
+  };
+  std::vector<Mark> marks(const int32_t* ids, int n);
+  void forward_pass(const View& v, const std::vector<int>& cuts, const std::vector<Mark>& marks);
   void routed_pass(const Layer& L, int T);
   void mix(const Layer& L, const View& v, const Routed* ro);  // a block's mixer and feed-forward
   View part(const View& v, const std::vector<int>& cuts, int j) const;
-  std::vector<int> chunk_cuts(int pos, int n) const;
+  std::vector<int> chunk_cuts(int pos, int n, const std::vector<Mark>& marks) const;
   size_t pass_need(int T) const;
   nc::ExpertLink expert_link(const Layer& L) const;
   // Before a pass of T rows through the routed layers [first, first + count) (index in moe_) is launched.
@@ -311,6 +316,9 @@ class NemoChonkModel {
   void upload_table(const Seq& s, int from_page = 0);
   int alloc_page();
   void save_checkpoint(Seq& s);
+  bool has_checkpoint(const Seq& s, const int32_t* more, int pos);  // of s's tokens and `more` up to pos (used now)
+  int claim_slot();  // a free one, or the least recently used checkpoint's; -1: none
+  void add_checkpoint(const Seq& s, const int32_t* more, int pos, int slot);
   bool evict_checkpoint();
   int take_slot();
   int ckpt_pages() const;

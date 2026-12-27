@@ -4,7 +4,8 @@ itself run another way, token for token, greedy and sampled (each token is drawn
 Suites (--suites, comma-separated; default all):
   spec    spec_step with the MTP block's drafts == plain decode (forward_sample); tokens per step, tokens/s
   park    a sequence parked mid-answer while another runs, then resumed == uninterrupted
-  ckpt    a request resuming from a checkpoint (prefix_begin) == the same request continuing the held sequence
+  ckpt    a request resuming from a checkpoint (prefix_begin) == the same request continuing the held sequence;
+          and from checkpoints inside a prompt's pass == the prompt from its start
   lanes   batched steps (spec_step_lanes) of 2 .. MAX_SEQS sequences == each alone
 
     docker compose --profile dev run --rm dev python scripts/nemochonk_test.py --model <directory or GGUF> [--suites ...]
@@ -132,6 +133,22 @@ def main():
             outs.append((held, run(N // 2, [eng.spec_begin(full[held:], max_new=N // 2)])[0]))
         check(outs[0] == outs[1], f"ckpt: resumed from the checkpoint ({outs[1][0]} of {len(full)} tokens) == the held "
                                   f"sequence ({outs[0][0]}){same(outs[1][1], outs[0][1])}")
+
+        # Checkpoints inside a pass: its layers' states after the chunks that end there
+        long = [t for n in names[:4] for t in prompts[n]] * 2
+        cuts = [704, 1984, 2048 + 640]
+        tails = [prompts[names[1]][:n] for n in (40, 300, 700)]
+        fresh = []
+        for at, tail in zip(cuts, tails):
+            eng.reset()
+            fresh.append(run(48, [eng.spec_begin(long[:at] + tail, max_new=48)])[0])
+        whole = spec(long, 48)[0]
+        n0 = eng.prefix_begin(long, cuts)
+        check(run(48, [eng.spec_begin(long[n0:], max_new=48)])[0] == whole, f"ckpt: {len(long)} tokens with checkpoints inside == without")
+        for at, tail, want in zip(cuts, tails, fresh):
+            n0 = eng.prefix_begin(long[:at] + tail)
+            got = run(48, [eng.spec_begin((long[:at] + tail)[n0:], max_new=48)])[0]
+            check(n0 == at and got == want, f"ckpt: resumed inside the pass (at {n0} of {at}) == from the start{same(got, want)}")
 
     if "lanes" in suites:
         for lanes_n, samp in ((2, False), (eng.max_lanes, False), (eng.max_lanes, True)):
