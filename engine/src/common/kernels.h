@@ -448,6 +448,9 @@ void gg_moe_grouped(GgType type, int A, int experts, int N, int K, const int8_t*
                     const uint8_t* w, float* d, cudaStream_t s, const uint8_t* const* tw = nullptr);
 // s * q - m as ggml dequantizes, rounded.
 void gg_dequant(GgType type, const uint8_t* src, int rows, int K, int64_t src_row_bytes, bf16* out, cudaStream_t s);
+// out[i] = row ids[i] of such rows, in FP32.
+void gg_gather(GgType type, const uint8_t* src, const int32_t* ids, int n, int K, int64_t src_row_bytes, float* out,
+               cudaStream_t s);
 // The same for any number of tokens (prefill): 128 x 128 tiles, no K split (a token's outputs do not depend on M
 // either, but differ from skinny_gg's where that splits K). c may alias d.
 void gemm_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, const float* c,

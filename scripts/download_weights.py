@@ -16,8 +16,9 @@ A GGUF is named as llama.cpp's -hf names it: ORG/NAME[@REVISION]:QUANT (ORG/NAME
 Q4_K_M, or its only model file). Before a download its header (a few MB) is checked, and says which model it is:
   - Qwen3.8-27B (llama.cpp's qwen35): one file, the repository's mmproj GGUF (the vision tower; not with VISION=off)
     and the draft of SPEC; block types the engine runs.
-  - Qwen4-35B-A3B (qwen4exp): its two files (the second holds the n-gram table; a quantization
-    sharing it with one downloaded before links that file), the repository's mmproj GGUF
+  - Qwen4-35B-A3B (qwen4exp): its two files (the second holds the n-gram table; a quantization sharing it with one
+    downloaded before links that file) or one file, the table QWEN4_PLE_TABLE (model.ple_table) names instead of its
+    own, the repository's mmproj GGUF
     (not with VISION=off), llama.cpp's MTP GGUF of the repository with QWEN4_SPEC=mtp:D (of unsloth's repository: the
     updated one, paths.QWEN4_MTP, at its own commit), and the DFlash 2 drafter
     (paths.QWEN4_DFLASH2) unless SPEC=none.
@@ -484,6 +485,22 @@ def missing_bytes(snap, files, sizes):
     return sum(sizes.get(f, 0) for f in files if not ((snap / f).is_file() and (snap / f).stat().st_size == sizes.get(f)))
 
 
+def check_table(value):
+    """None if the n-gram table QWEN4_PLE_TABLE names is one the engine reads (a repository's: from its header), else
+    why not."""
+    spec = ggufmeta.parse(value)
+    if spec and spec[0] == "file":
+        return ggufmeta.check_table(ggufmeta.header(paths.table_path(value))[1])
+    repo, rev, quant = spec[1:] if spec else (*(paths.hf_repo(value) or (None, None)), None)
+    if not repo:
+        return f"QWEN4_PLE_TABLE: a .gguf file or ORG/NAME[@REVISION][:QUANT], not {value!r}"
+    commit, listing, _ = listing_of(repo, rev or "main")
+    name = ggufmeta.pick_table([p for p, _, _ in listing], quant)
+    snap = paths.HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots" / commit
+    why = ggufmeta.check_table(gguf_header(repo, commit, name, snap / name)[1])
+    return f"{repo}/{name}: {why}" if why else None
+
+
 def gguf_compat(repo, commit, snap, names, sizes, quant, all_quants):
     """compat() of a repository of GGUF files: every quantization with its size, and the chosen one's header checked
     (all of them with all_quants: a few MB each)."""
@@ -509,8 +526,10 @@ def gguf_compat(repo, commit, snap, names, sizes, quant, all_quants):
             model = ggufmeta.model_type(kv)
             why = check_gguf(kv, tensors)
             if not why and model == "qwen4_moe":
-                second = ggufmeta.parts(q["file"])[1]
-                why = ggufmeta.check_table(gguf_header(repo, commit, second, snap / second)[1])
+                table = os.environ.get("QWEN4_PLE_TABLE")
+                second = ggufmeta.parts(q["file"])[-1]
+                why = check_table(table) if table else ggufmeta.check_table(
+                    tensors if second == q["file"] else gguf_header(repo, commit, second, snap / second)[1])
         except (OSError, ValueError, KeyError, IndexError, struct.error) as e:
             why = str(e)
         q.update(checked=True, ok=why is None, why=why, family=model)
@@ -735,7 +754,7 @@ def main():
                 commit = ref.read_text(encoding="utf-8").strip()  # (the commit downloaded before: --update moves it)
             else:
                 commit = commit_of(repo, rev)
-            listing = [f for f in files_of(repo, commit) if only is None or check == "gguf" or f[0] == only]
+            listing = [f for f in files_of(repo, commit) if only is None or check in ("gguf", "table") or f[0] == only]
         except OSError as e:  # (offline: a snapshot already here is used as it is)
             try:
                 snap = paths.repo_snapshot(repo, rev)
@@ -750,6 +769,15 @@ def main():
         elif check == "check" and "config.json" in names:
             add_drafter(json.loads(small_file(repo, commit, "config.json", snap)).get("model_type"), main)
         gguf_ok = False
+        if check == "table":  # (Qwen4-35B-A3B's n-gram table from another repository, or another quantization's)
+            try:
+                only = ggufmeta.pick_table(names, only)
+                why = None if args.no_check else ggufmeta.check_table(gguf_header(repo, commit, only, snap / only)[1])
+            except (OSError, ValueError, KeyError, struct.error) as e:
+                why = str(e)
+            if why:
+                fail(f"{repo}@{commit[:7]}: {why}")
+            listing = [f for f in listing if f[0] == only]
         if check == "gguf":
             try:
                 only = ggufmeta.pick(names, only)
@@ -758,6 +786,14 @@ def main():
                 fail(f"{repo}@{commit[:7]}: {e}")
             model = ggufmeta.model_type(kv)
             wanted = ggufmeta.parts(only)
+            other_table = os.environ.get("QWEN4_PLE_TABLE") if model == "qwen4_moe" else None
+            if other_table:  # (the n-gram table from another file: the model's second one is not needed)
+                wanted = [only]
+                if (table := ggufmeta.parse(other_table)) and table[0] == "file":
+                    if not args.no_check and (why := check_table(other_table)):
+                        fail(why)
+                elif r := table[1:] if table else (*(paths.hf_repo(other_table) or fail(check_table(other_table))), None):
+                    add((r[0], r[1] or "main", "table", r[2]))
             pinned_mtp = mtp and model == "qwen4_moe" and repo == paths.QWEN4_MTP[0]
             wanted += ggufmeta.companions(names, only, mmproj=vision,
                                            mtp=not args.no_draft if model == "nemochonk" else mtp and model == "qwen4_moe" and not pinned_mtp)
@@ -770,9 +806,9 @@ def main():
             listing = [f for f in listing if f[0] in wanted]
             if not args.no_check:
                 why = check_gguf(kv, tensors)
-                if not why and model == "qwen4_moe":
-                    table = wanted[1]
-                    why = ggufmeta.check_table(gguf_header(repo, commit, table, snap / table)[1])
+                if not why and model == "qwen4_moe" and not other_table:
+                    table = ggufmeta.parts(only)[-1]
+                    why = ggufmeta.check_table(tensors if table == only else gguf_header(repo, commit, table, snap / table)[1])
                 if why:
                     fail(f"{repo}@{commit[:7]}/{only} cannot be served: {why}")
                 gguf_ok = True

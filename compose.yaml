@@ -88,6 +88,7 @@ services:
       SPEC: ${SPEC:-}                              # dspine (default; tencent/Qwen3.8-27B-DSpine-b16) | dflash2 | none
       QWEN4_SPEC: ${QWEN4_SPEC:-}                  # Qwen4-35B-A3B: the drafter, loaded alone: dflash:D (default dflash:7) | mtp:D | none (SPEC=none loads none)
       QWEN4_IDX_DTYPE: ${QWEN4_IDX_DTYPE:-}     # Qwen4-35B-A3B: the indexer's keys in the KV, fp8 (raw E4M3, pooled BF16) | bf16 | fp32 (the library's default)
+      QWEN4_PLE_TABLE: ${QWEN4_PLE_TABLE:-}        # Qwen4-35B-A3B: another n-gram table than the model's own: ORG/NAME[@REV][:QUANT] or a .gguf file
       QWEN4_PLE_IO: ${QWEN4_PLE_IO:-}              # Qwen4-35B-A3B: the n-gram table read from its file on demand (ssd, default; ~0.7 GB of RAM) | in pinned RAM (ram; 11.5 GB, decode 2-9% faster)
       QWEN4_EXPERTS_RAM_GIB: ${QWEN4_EXPERTS_RAM_GIB:-}  # Qwen4-35B-A3B: GiB of experts in pinned host RAM instead of VRAM (0, default; frees VRAM for the KV, decode slower)
       QWEN4_EXPERTS_ADAPT: ${QWEN4_EXPERTS_ADAPT:-}      # with QWEN4_EXPERTS_RAM_GIB: swap experts between VRAM and RAM as the routing changes (1, default: 1:32:2:16) | 0 | every:swaps[:every:swaps]

@@ -17,7 +17,7 @@ llama.cpp runs. Both load as they are: nothing is converted on disk.
 | Model | safetensors | GGUF |
 | --- | --- | --- |
 | [Qwen3.8-27B](qwen3.8-27b.md#weights) | **Yes**: NVFP4 (`gdnfp4`, `nvidia`, `quasar`, and other NVFP4 checkpoints and fine-tunes, `ORG/NAME`) | **Yes**: llama.cpp's quantizations from IQ1 to Q8_0, fine-tunes too |
-| [Qwen4-35B-A3B](qwen4-35b-a3b.md#weights) | No | **Yes**: unsloth's quantizations from `UD-IQ1_S` to `Q8_0`, except `UD-Q8_K_XL` |
+| [Qwen4-35B-A3B](qwen4-35b-a3b.md#weights) | No | **Yes**: unsloth's quantizations from `UD-IQ1_S` to `Q8_0`, except `UD-Q8_K_XL`; others' in the same types; the n-gram table from [another file](qwen4-35b-a3b.md#another-n-gram-table) if you like |
 | [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b.md#weights) | **Yes**: NVFP4 (`glimmer`, meta-models' checkpoint) | **Yes**: llama.cpp's quantizations, for example unsloth's `UD-Q4_K_XL` |
 | [NemoChonk Nano 95B A7B](nemochonk-nano-95b-a7b.md#weights) | **Yes**: MXFP4 (`nemochonk`, Mistral's release) | **Yes**: for example `IQ3_XXS`, for a PC with less host RAM |
 
@@ -103,6 +103,7 @@ profile of `config/qjet.toml` (or `QJET_PROFILE`), with `WEIGHTS` and `SPEC` of 
   `UD-Q4_K_XL` with host RAM for the full context (only `UD-Q4_K_XL` is measured)
   ([GGUF files](qwen3.8-27b.md#gguf-files), [Muse Glimmer](muse-glimmer-1.5-30b.md#gguf-files),
   [Qwen4-35B-A3B](qwen4-35b-a3b.md)).
+- **Another n-gram table for Qwen4-35B-A3B**: `QWEN4_PLE_TABLE=ORG/NAME:QUANT` ([details](qwen4-35b-a3b.md#another-n-gram-table)).
 - **Other NVFP4 checkpoints** of Qwen3.8-27B, such as fine-tunes: [Other checkpoints](qwen3.8-27b.md#nvfp4-checkpoints-safetensors).
 - **No draft.** `SPEC=none` downloads and loads no draft model (slower decode, a little more KV cache).
 - **Removing weights.** **Remove** in the configurator's Models view, or `scripts/download_weights.py --remove WEIGHTS`

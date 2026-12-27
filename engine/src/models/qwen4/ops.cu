@@ -106,8 +106,10 @@ __global__ void mm_rows_kernel(const bf16* mm, const int32_t* ids, int V, int K,
 // table may be in pinned host memory (the n-gram table, read over PCIe): a CTA first copies its rows to shared memory
 // in 8-byte words (one load per word, the warp's loads to consecutive words), then decodes from there. (Reading the
 // blocks byte by byte from host memory took a PCIe round trip per byte: 0.28 GB/s.) The decodes follow ggml's
-// dequantize_row_* (IQ4_NL and Q5_1 / Q8_0 blocks of 32, Q5_K / Q6_K blocks of 256): the token embedding is IQ4_NL,
-// Q5_K, Q6_K or Q8_0 and the n-gram table IQ4_NL, Q5_1 or Q8_0 among unsloth's quantizations.
+// dequantize_row_* (IQ4_NL and Q5_0 / Q5_1 / Q8_0 blocks of 32, Q5_K / Q6_K blocks of 256): the token embedding is
+// IQ4_NL, Q5_K, Q6_K or Q8_0 and the n-gram table IQ4_NL, Q5_1 or Q8_0 among unsloth's quantizations; others publish the
+// table in Q5_0, F16 and BF16 too (a token embedding of another block type: gg_gather).
+constexpr int kRowF16 = 1, kQ5_0 = 6, kQ5_1 = 7, kRowBf16 = 30;  // (ggml types of rows only)
 constexpr int kRowStageBytes = 4608;
 __device__ __forceinline__ float ld_half(const uint8_t* p) { return __half2float(*reinterpret_cast<const __half*>(p)); }
 template <int kT>
@@ -121,7 +123,17 @@ __device__ __forceinline__ float row_value(const uint8_t* row, int col) {
   } else if constexpr (kT == int(GgType::kQ8_0)) {
     const uint8_t* p = row + (col / 32) * 34;
     return ld_half(p) * float(int8_t(p[2 + col % 32]));
-  } else if constexpr (kT == 7) {  // Q5_1: d, m, 32 high bits, 16 bytes of low nibbles; d * q + m
+  } else if constexpr (kT == kRowF16) {
+    return ld_half(row + col * 2);
+  } else if constexpr (kT == kRowBf16) {
+    return __bfloat162float(reinterpret_cast<const bf16*>(row)[col]);
+  } else if constexpr (kT == kQ5_0) {  // d, 32 high bits, 16 bytes of low nibbles; d * (q - 16)
+    const int j = col % 32;
+    const uint8_t* p = row + (col / 32) * 22;
+    const uint32_t qh = uint32_t(p[2]) | uint32_t(p[3]) << 8 | uint32_t(p[4]) << 16 | uint32_t(p[5]) << 24;
+    const uint8_t q = p[6 + j % 16];
+    return ld_half(p) * float(((j < 16 ? q & 15 : q >> 4) | int((qh >> j) & 1) << 4) - 16);
+  } else if constexpr (kT == kQ5_1) {  // Q5_1: d, m, 32 high bits, 16 bytes of low nibbles; d * q + m
     const int j = col % 32;
     const uint8_t* p = row + (col / 32) * 24;
     const uint32_t qh = uint32_t(p[4]) | uint32_t(p[5]) << 8 | uint32_t(p[6]) << 16 | uint32_t(p[7]) << 24;
@@ -2389,10 +2401,13 @@ int64_t gg_row_bytes(int type, int K) {
   switch (type) {
     case int(GgType::kIQ4NL): return K % 32 ? -1 : K / 32 * 18;
     case int(GgType::kQ8_0): return K % 32 ? -1 : K / 32 * 34;
-    case 7: return K % 32 ? -1 : K / 32 * 24;
+    case kQ5_0: return K % 32 ? -1 : K / 32 * 22;
+    case kQ5_1: return K % 32 ? -1 : K / 32 * 24;
+    case kRowF16:
+    case kRowBf16: return int64_t(K) * 2;
     case int(GgType::kQ5K): return K % 256 ? -1 : K / 256 * 176;
     case int(GgType::kQ6K): return K % 256 ? -1 : K / 256 * 210;
-    default: return -1;
+    default: return gg_supported(type) && K % 256 == 0 ? int64_t(K / 256) * gg_source_bytes(GgType(type)) : -1;
   }
 }
 
@@ -2407,9 +2422,13 @@ void gg_rows(int type, const uint8_t* src, int64_t row_bytes, const int32_t* ids
   switch (type) {
     case int(GgType::kIQ4NL): launch_pdl(gg_rows_kernel<int(GgType::kIQ4NL)>, g, b, 0, s, src, row_bytes, ids, n, K, rpc, out); break;
     case int(GgType::kQ8_0): launch_pdl(gg_rows_kernel<int(GgType::kQ8_0)>, g, b, 0, s, src, row_bytes, ids, n, K, rpc, out); break;
-    case 7: launch_pdl(gg_rows_kernel<7>, g, b, 0, s, src, row_bytes, ids, n, K, rpc, out); break;
+    case kQ5_0: launch_pdl(gg_rows_kernel<kQ5_0>, g, b, 0, s, src, row_bytes, ids, n, K, rpc, out); break;
+    case kQ5_1: launch_pdl(gg_rows_kernel<kQ5_1>, g, b, 0, s, src, row_bytes, ids, n, K, rpc, out); break;
+    case kRowF16: launch_pdl(gg_rows_kernel<kRowF16>, g, b, 0, s, src, row_bytes, ids, n, K, rpc, out); break;
+    case kRowBf16: launch_pdl(gg_rows_kernel<kRowBf16>, g, b, 0, s, src, row_bytes, ids, n, K, rpc, out); break;
     case int(GgType::kQ5K): launch_pdl(gg_rows_kernel<int(GgType::kQ5K)>, g, b, 0, s, src, row_bytes, ids, n, K, rpc, out); break;
     case int(GgType::kQ6K): launch_pdl(gg_rows_kernel<int(GgType::kQ6K)>, g, b, 0, s, src, row_bytes, ids, n, K, rpc, out); break;
+    default: gg_gather(GgType(type), src, ids, n, K, row_bytes, out, s);
   }
   Q27_CUDA(cudaGetLastError());
 }

@@ -1,5 +1,5 @@
-"""Qwen4's row gathers (qw4::gg_rows, libqwen4): the token embedding (IQ4_NL, Q5_K, Q6_K, Q8_0 among unsloth's
-quantizations) and the n-gram table (IQ4_NL, Q5_1, Q8_0) against the reference decoders (reference/qwen27b/gguf.py)."""
+"""Qwen4's row gathers (qw4::gg_rows, libqwen4): the token embedding (any block type, F16, BF16) and the n-gram table
+(IQ4_NL, Q5_0, Q5_1, Q8_0, F16, BF16) against the reference decoders (reference/qwen27b/gguf.py)."""
 
 import ctypes
 import os
@@ -28,7 +28,9 @@ def qwen4_lib():
 
 
 @pytest.mark.parametrize("name,K", [("IQ4_NL", 2048), ("Q5_K", 2048), ("Q6_K", 2048), ("Q8_0", 2048),
-                                    ("IQ4_NL", 128), ("Q5_1", 128), ("Q8_0", 128)])
+                                    ("Q4_K", 2048), ("IQ4_XS", 2048), ("IQ3_S", 2048), ("Q2_K", 2048), ("BF16", 2048),
+                                    ("IQ4_NL", 128), ("Q5_0", 128), ("Q5_1", 128), ("Q8_0", 128), ("F16", 128),
+                                    ("BF16", 128)])
 def test_gg_rows_matches_reference(name, K):
     lib = qwen4_lib()
     V, n = 300, 77

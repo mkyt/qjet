@@ -4,7 +4,7 @@
 (`libqwen4.so`) behind the same server: 40 layers of Gated DeltaNet and Qwen Sparse Attention (an indexer picks the
 2,048 tokens each query reads), 256 experts of which 8 run per token, and a 10-million-row n-gram embedding table.
 
-Contents: [Specification](#specification) · [Weights](#weights) · [How it runs](#how-it-runs) ·
+Contents: [Specification](#specification) · [Weights](#weights) ([another n-gram table](#another-n-gram-table)) · [How it runs](#how-it-runs) ·
 [Settings and behavior](#settings-and-behavior) · [A 1M-token context](#a-1m-token-context) · [Speed](#speed) ·
 [Quality](#quality) · [Reproduce](#reproduce)
 
@@ -62,6 +62,32 @@ vocabulary (the same ids as Qwen3.8-27B's), with the GGUF's chat template (the c
 chat protocol), into `$HF_HOME/qjet/gguf/`. A path to the first `.gguf` file works too, with the second next to it.
 The server serves one model at a time: a profile switch (`POST /admin/engine` with `profile`) changes it with an
 engine restart.
+
+### Another n-gram table
+
+llama.cpp calls the n-gram embedding table PLE (per-layer token embedding). It is separate from the rest of the model,
+and `model.ple_table` (`QWEN4_PLE_TABLE`) takes it from another file: to run a small quantization with a finer table,
+or a model published without one (`no-ple-...`).
+
+```bash
+# unsloth's UD-Q4_K_XL with a Q8_0 table (21.8 GB, instead of the 11.5 GB one)
+export WEIGHTS=unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL QWEN4_PLE_TABLE=banyohavlusu23/Qwen4-35B-A3B-PLE-Q8_0-GGUF:Q8_0
+scripts/download-weights.sh && docker compose up -d serve
+```
+
+- **The value** is `ORG/NAME[@REVISION]:QUANT`, for a repository of tables or for the table of a model's quantization
+  (`unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K`: only its second file is downloaded), or the path of a `.gguf` file.
+- **Types.** IQ4_NL, Q5_0, Q5_1, Q8_0, F16 and BF16, with 160,003,584 rows of 128 values.
+- **Memory.** The table stays on the SSD, so a larger one takes no VRAM or host RAM; with `QWEN4_PLE_IO=ram` it needs
+  its size in host RAM.
+- **Models in one file.** A GGUF that holds the table beside the rest runs as it is, without this setting. One without a
+  table is refused at the start and by the download, with a message naming the setting.
+- **Other publishers' quantizations** run when their types are ones the engine reads: the token embedding and the small
+  matrices of the indexer and the n-gram layer (`indexer.*_proj`, `ple_key`, `ple_value`) in any GGUF block type or
+  BF16, the other matrices in block types. MXFP4 and BF16 projections or experts are refused.
+  `scripts/download_weights.py --check --all-quants --weights ORG/NAME` says which run.
+- **Checked** with the table of `UD-Q4_K_XL` rewritten in other types: in Q8_0 and BF16, and with the model in one file,
+  the outputs are the same bit for bit.
 
 ## How it runs
 

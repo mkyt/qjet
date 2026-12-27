@@ -577,6 +577,11 @@ gate without an explicit decision, recorded below with its numbers.
     attention projections and `lm_head` in BF16: a separate unquantized-activation path for it would gain no
     measurable quality over Q8_0 blocks, and its 31.5 GB leaves little room for a KV cache on a 32 GB card.
 
+- **PM-77: Qwen4-35B-A3B's n-gram table from another file.** One setting (`model.ple_table`) covers the ways publishers
+  split the model: tables on their own, models without one, both in one file, or two files. The rows are decoded in the
+  type they have, so swapping rewrites nothing. The indexer's and the n-gram layer's small matrices are widened from any
+  block type to BF16 when loading; they take 0.1 GB, not worth kernels of their own.
+
 ## Serving and concurrency
 
 - **P6-1: several sequences by time-sharing first.** The running sequence's state swaps in place with a parking

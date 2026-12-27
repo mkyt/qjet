@@ -640,7 +640,7 @@ embedding. The BF16 checkpoint is 113.6 GB.
 | Part | Format | Where |
 | --- | --- | --- |
 | Experts and the other projections | the GGUF's blocks as they are (`UD-Q4_K_XL`: experts Q4_K to Q6_K, the other projections Q8_0), int8 tensor cores with q8_1 activations as for Qwen3.8-27B's GGUF | 24.7 GB of VRAM |
-| n-gram embedding table | IQ4_NL, 11.5 GB | the SSD, read as tokens need it (`QWEN4_PLE_IO=ssd`, the default); with `ram`, pinned host memory: the GPU reads the 16 rows a token needs (72 bytes each) over PCIe, inside the CUDA graph, on a side stream during prefill |
+| n-gram embedding table | IQ4_NL, 11.5 GB (or `QWEN4_PLE_TABLE`'s: up to 16 bits a value) | the SSD, read as tokens need it (`QWEN4_PLE_IO=ssd`, the default); with `ram`, pinned host memory: the GPU reads the 16 rows a token needs (72 bytes each) over PCIe, inside the CUDA graph, on a side stream during prefill |
 | KV cache | `KV_DTYPE` (FP8 by default) for K and V, FP8 indexer keys (`QWEN4_IDX_DTYPE`) | 10 layers, 12,160 bytes per token with FP8: 262,144 tokens with four requests |
 | Recurrent state | GDN and the convolutions of the 30 GDN layers | 88 MiB per request, parked as with Qwen3.8-27B |
 | Drafter | DFlash 2 (RadixArk) or the MTP layer of llama.cpp's MTP GGUF (`QWEN4_SPEC`), one of them loaded | 0.8 GB or 2 GB |

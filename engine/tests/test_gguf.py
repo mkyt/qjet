@@ -14,13 +14,16 @@ TYPES = ["Q4_K", "Q5_K", "Q6_K", "Q3_K", "IQ4_XS", "IQ4_NL", "Q8_0", "Q4_0", "Q4
          "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M"]
 F16_AT = {"Q4_K": (0, 2), "Q5_K": (0, 2), "Q6_K": (208,), "Q3_K": (108,), "IQ4_XS": (0,), "IQ4_NL": (0,), "Q8_0": (0,),
           "Q4_0": (0,), "Q4_1": (0, 2), "Q2_K": (80, 82), "IQ2_XXS": (0,), "IQ2_XS": (0,), "IQ2_S": (0,),
-          "IQ3_XXS": (0,), "IQ3_S": (0,), "IQ1_S": (0,), "IQ1_M": (), "Q5_1": (0, 2)}
+          "IQ3_XXS": (0,), "IQ3_S": (0,), "IQ1_S": (0,), "IQ1_M": (), "Q5_1": (0, 2), "Q5_0": (0,)}
 WS = 64 << 20
 
 
 def random_rows(name, N, K, seed=0):
     """Random GGUF rows uint8 [N][row bytes] with small finite f16 scales."""
     rng = np.random.default_rng(seed)
+    if name in ("F16", "BF16"):
+        x = torch.from_numpy(rng.standard_normal((N, K), dtype=np.float32))
+        return x.to(torch.float16 if name == "F16" else torch.bfloat16).view(torch.uint8)
     _, n, nb = GGML_TYPES[TYPE_IDS[name]]
     blocks = rng.integers(0, 256, (N * K // n, nb), dtype=np.uint8)
     for o in F16_AT[name]:

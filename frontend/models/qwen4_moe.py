@@ -1,6 +1,8 @@
 """Qwen4-35B-A3B (libqwen4, GGUFs): Qwen's chat format, images and videos with its own reasoning efforts. Its drafter is
 the one QWEN4_SPEC names, DFlash 2 by default, on or off with SPEC."""
 
+import os
+
 import chat
 from models.base import Model
 
@@ -18,8 +20,11 @@ class Qwen4(Model):
 
     def engine_files(self, weights, path, gguf, spec, env):
         # The GGUF, the vision tower of the mmproj GGUF next to it, and one drafter (the other's VRAM goes to the KV).
-        from qwen27b.paths import qwen4_spec_drafts
+        # The n-gram table: model.ple_table's file (else the engine finds the model's own).
+        from qwen27b.paths import qwen4_spec_drafts, table_path
 
+        if value := os.environ.get("QWEN4_PLE_TABLE"):
+            env["QWEN4_PLE_TABLE"] = str(table_path(value))
         return str(gguf), qwen4_spec_drafts(gguf) or None if spec != "none" else None
 
     def drafter(self, spec):

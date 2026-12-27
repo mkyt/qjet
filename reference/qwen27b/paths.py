@@ -381,9 +381,45 @@ def gguf_path(weights: str):
     raise missing
 
 
+def table_path(value: str) -> pathlib.Path:
+    """The GGUF file of Qwen4-35B-A3B's n-gram table that a QWEN4_PLE_TABLE value names: a .gguf file, or
+    ORG/NAME[@REVISION][:QUANT] of a downloaded repository (ggufmeta.pick_table: a repository of tables, or the table of
+    a model's quantization). FileNotFoundError when it is not downloaded, ValueError when it names no single file."""
+    spec = ggufmeta.parse(value)
+    if spec and spec[0] == "file":
+        if not spec[1].is_file():
+            raise FileNotFoundError(f"model.ple_table: {value}: no such file")
+        return spec[1]
+    repo, rev, quant = spec[1:] if spec else (*(hf_repo(value) or (None, None)), None)
+    if not repo:
+        raise ValueError(f"model.ple_table: a .gguf file or ORG/NAME[@REVISION][:QUANT], not {value!r}")
+    missing = f"model.ple_table: {value} is not downloaded (scripts/download_weights.py with the model's weights)"
+    try:
+        commit = commit_of(repo, rev)
+    except FileNotFoundError:
+        raise FileNotFoundError(missing) from None
+    for snap in (LOCAL_COPIES / repo.replace("/", "--") / commit,
+                 HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots" / commit):
+        try:
+            return snap / ggufmeta.pick_table(gguf_files(snap) if snap.is_dir() else [], quant)
+        except ggufmeta.NotThere:
+            pass
+    raise FileNotFoundError(missing)
+
+
+def qwen4_table(path) -> pathlib.Path:
+    """The file the n-gram table of a Qwen4-35B-A3B GGUF comes from: QWEN4_PLE_TABLE's, else the second of its two
+    files, else the model's file."""
+    if value := os.environ.get("QWEN4_PLE_TABLE"):
+        return table_path(value)
+    path = pathlib.Path(path)
+    return path.with_name(pathlib.PurePosixPath(ggufmeta.parts(path.name)[-1]).name)
+
+
 def gguf_problem(path) -> str | None:
-    """None if the server runs a GGUF: the Qwen3.8-27B text model, Qwen4-35B-A3B (in two files), Muse Glimmer or
-    NemoChonk Nano in block types the engine runs, with the model's vocabulary (ggufmeta.vocabulary_problem)."""
+    """None if the server runs a GGUF: the Qwen3.8-27B text model, Qwen4-35B-A3B, Muse Glimmer or
+    NemoChonk Nano in block types the engine runs, with the model's vocabulary (ggufmeta.vocabulary_problem) and, for
+    Qwen4-35B-A3B, an n-gram table (qwen4_table)."""
     try:
         kv, tensors = ggufmeta.header(path)
     except (OSError, ValueError, KeyError) as e:
@@ -398,11 +434,15 @@ def gguf_problem(path) -> str | None:
     if _vocab_checked[key]:
         return _vocab_checked[key]
     if ggufmeta.model_type(kv) == "qwen4_moe":
-        rest = [pathlib.Path(path).with_name(pathlib.PurePosixPath(p).name) for p in ggufmeta.parts(pathlib.Path(path).name)[1:]]
         try:
-            return ggufmeta.check_table(ggufmeta.header(rest[0])[1])
+            table = qwen4_table(path)
+        except (FileNotFoundError, ValueError) as e:
+            return str(e)
+        try:
+            why = ggufmeta.check_table(tensors if table == pathlib.Path(path) else ggufmeta.header(table)[1])
         except (OSError, ValueError, KeyError) as e:
-            return f"the n-gram table, {rest[0].name}: {e}"
+            return f"the n-gram table, {table.name}: {e}"
+        return f"{table.name}: {why}" if why else None
     return None
 
 
@@ -532,7 +572,7 @@ def removal(weights: str) -> dict:
     parts) and the blobs no other file of the repository uses; its vision projector and MTP file stay with the others,
     and a file hard-linked from another quantization's (download_weights.py links the same bytes) frees no bytes.
     Draft models and other repositories stay. ValueError for a .gguf file outside the cache, FileNotFoundError when it
-    is not downloaded."""
+    is not downloaded. ORG/NAME:QUANT of a repository of Qwen4-35B-A3B's n-gram tables: that table."""
     spec = ggufmeta.parse(weights)
     if spec and spec[0] == "file":
         raise ValueError(f"{weights} is a file outside the models folder; delete it yourself")
@@ -553,10 +593,12 @@ def removal(weights: str) -> dict:
     snap = base / "snapshots" / commit_of(repo, spec[2])
     files = gguf_files(snap) if snap.is_dir() else []
     try:
-        mine = ggufmeta.parts(ggufmeta.pick(files, spec[3]))
+        tables = [f for f in files if ggufmeta.is_table_file(f) and ggufmeta.file_tag(f).lower() == spec[3].lower()]
+        mine = tables if len(tables) == 1 else ggufmeta.parts(ggufmeta.pick(files, spec[3]))
     except (ggufmeta.NotThere, ValueError):
         raise FileNotFoundError(f"{weights} is not downloaded") from None
-    others = [(s, f) for s in base.glob("snapshots/*") for f in ggufmeta.model_files(gguf_files(s))
+    others = [(s, f) for s in base.glob("snapshots/*") for names in [gguf_files(s)]
+              for f in ggufmeta.model_files(names) + [n for n in names if ggufmeta.is_table_file(n)]
               if not (s == snap and f in mine)]
     if not others:
         return whole

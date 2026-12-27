@@ -228,17 +228,40 @@ def test_glimmer_gguf_is_the_checkpoints_tokenizer():
 def test_qwen4_header_checks():
     assert ggufmeta.check(QWEN4_KV, QWEN4_TENSORS) is None and ggufmeta.model_type(QWEN4_KV) == "qwen4_moe"
     assert "BF16" in ggufmeta.check(QWEN4_KV, dict(QWEN4_TENSORS, **{"blk.0.attn_q.weight": (30, (1, 2048))}))
-    for t in (13, 14, 8):  # (Q5_K, Q6_K, Q8_0: unsloth's UD-IQ3_S, UD-IQ4_XS, UD-Q4_K_M and up)
+    for t in (13, 14, 8, 12, 23, 30):  # (Q5_K, Q6_K, Q8_0: unsloth's; Q4_K, IQ4_XS, BF16: others')
         assert ggufmeta.check(QWEN4_KV, dict(QWEN4_TENSORS, **{"token_embd.weight": (t, (7, 2048))})) is None
-    assert "IQ4_NL" in ggufmeta.check(QWEN4_KV, dict(QWEN4_TENSORS, **{"token_embd.weight": (12, (7, 2048))}))
-    assert "first of two files" in ggufmeta.check(dict(QWEN4_KV, **{"split.count": 1}), QWEN4_TENSORS)
-    assert "first of two files" in ggufmeta.check(dict(QWEN4_KV, **{"split.no": 1}), QWEN4_TENSORS)
+    table = (160003584, 128)
+    one = dict(QWEN4_KV, **{"split.count": 1})  # (a model in one file, with the table or without)
+    assert ggufmeta.check(one, QWEN4_TENSORS) is None
+    assert ggufmeta.check(one, dict(QWEN4_TENSORS, **{"per_layer_token_embd.weight": (6, table)})) is None
+    assert "Q4_K" in ggufmeta.check(one, dict(QWEN4_TENSORS, **{"per_layer_token_embd.weight": (12, table)}))
+    assert "first of two" in ggufmeta.check(dict(QWEN4_KV, **{"split.count": 3}), QWEN4_TENSORS)
+    assert "first of two" in ggufmeta.check(dict(QWEN4_KV, **{"split.no": 1}), QWEN4_TENSORS)
     assert "not Qwen4-35B-A3B" in ggufmeta.check(dict(QWEN4_KV, **{"qwen4exp.expert_count": 128}), QWEN4_TENSORS)
-    assert ggufmeta.check_table({"per_layer_token_embd.weight": (20, (512, 128))}) is None
-    for t in (7, 8):  # (Q5_1, Q8_0)
-        assert ggufmeta.check_table({"per_layer_token_embd.weight": (t, (512, 128))}) is None
-    assert "Q5_1" in ggufmeta.check_table({"per_layer_token_embd.weight": (12, (512, 128))})
+    for t in (20, 6, 7, 8, 1, 30):  # (IQ4_NL, Q5_0, Q5_1, Q8_0, F16, BF16)
+        assert ggufmeta.check_table({"per_layer_token_embd.weight": (t, table)}) is None
+    assert "Q5_1" in ggufmeta.check_table({"per_layer_token_embd.weight": (12, table)})
+    assert "another model's" in ggufmeta.check_table({"per_layer_token_embd.weight": (20, (512, 128))})
     assert "no n-gram table" in ggufmeta.check_table({})
+
+
+def test_qwen4_table_files():
+    """The n-gram tables among a repository's files, by the names in use, and which one a setting names."""
+    ple = [f"ple-Qwen4-35B-A3B-{t}.gguf" for t in ("BF16", "IQ4_NL", "Q8_0")]
+    models = ["no-ple-Qwen4-35B-A3B-IQ4_XS.gguf", "Qwen4-35B-A3B-IQ4_XS-engram_Q8.gguf", "Simple-Q4_K_M.gguf"]
+    for n in (*ple, "Qwen4-35B-A3B-PLE-Q8_0.gguf", "Qwen4-35B-A3B-ngram-IQ4_NL.gguf", "ngram/n-gram-Q8_0.gguf"):
+        assert ggufmeta.is_table_file(n), n
+    assert not any(ggufmeta.is_table_file(n) for n in models)
+    assert set(ggufmeta.model_files(ple + models)) == set(models)
+    assert ggufmeta.pick_table(ple + models, "q8_0") == ple[2]
+    assert ggufmeta.pick_table(ple[:1], None) == ple[0]
+    with pytest.raises(ValueError, match="name one: BF16, IQ4_NL, Q8_0"):
+        ggufmeta.pick_table(ple, None)
+    split = [f"{q}/m-{q}-0000{i}-of-00002.gguf" for q in ("UD-Q4_K_XL", "UD-Q6_K") for i in (1, 2)]
+    assert ggufmeta.pick_table(split, "UD-Q6_K") == split[3]
+    assert ggufmeta.pick_table(models[1:2], None) == models[1]  # (a model in one file: check_table looks inside)
+    with pytest.raises(ggufmeta.NotThere, match="BF16"):
+        ggufmeta.pick_table(ple, "Q5_1")
 
 
 def test_qwen4_tokenizer_json():
@@ -265,7 +288,7 @@ def test_qwen4_gguf_model_dir(tmp_path, monkeypatch):
     (snap / "MTP").mkdir()
     write_gguf(snap / "Q4" / "q4-Q4-00001-of-00002.gguf", QWEN4_KV, QWEN4_TENSORS)
     write_gguf(snap / "Q4" / "q4-Q4-00002-of-00002.gguf", {"split.count": 2, "split.no": 1},
-               {"per_layer_token_embd.weight": (20, (512, 128))})
+               {"per_layer_token_embd.weight": (20, (160003584, 128))})
     write_gguf(snap / "MTP" / "mtp-q4-Q8_0.gguf", {}, {})
     (hub / "models--org--q4-GGUF" / "refs").mkdir()
     (hub / "models--org--q4-GGUF" / "refs" / "main").write_text(commit)
@@ -290,8 +313,35 @@ def test_qwen4_gguf_model_dir(tmp_path, monkeypatch):
     assert paths.qwen4_drafts(gg, "dflash") is None and paths.qwen4_drafts(gg, "mtp") == mtp
     assert paths.qwen4_spec_drafts(gg, "") == mtp and paths.qwen4_spec_drafts(gg, "mtp:2") == mtp
     assert paths.qwen4_spec_drafts(gg, "none") is None and paths.qwen4_spec_drafts(gg, "dflash:7") is None
-    (snap / "Q4" / "q4-Q4-00002-of-00002.gguf").unlink()
+    own = snap / "Q4" / "q4-Q4-00002-of-00002.gguf"
+    assert paths.qwen4_table(gg) == own
+    own.unlink()
     assert "n-gram table" in launch.gguf_check(w)
+    # another table (model.ple_table): a repository of tables, a file, or none of them
+    tables = hub / "models--org--tables" / "snapshots" / commit
+    tables.mkdir(parents=True)
+    (hub / "models--org--tables" / "refs").mkdir()
+    (hub / "models--org--tables" / "refs" / "main").write_text(commit)
+    monkeypatch.setenv("QWEN4_PLE_TABLE", "org/tables:Q8_0")
+    assert "not downloaded" in launch.gguf_check(w)
+    for name, t in (("Q8_0", 8), ("Q4_K", 12)):
+        write_gguf(tables / f"q4-PLE-{name}.gguf", {}, {"per_layer_token_embd.weight": (t, (160003584, 128))})
+    q8 = tables / "q4-PLE-Q8_0.gguf"
+    assert paths.qwen4_table(gg) == q8 and launch.gguf_check(w) is None
+    env = {}
+    launch.model_of(w).engine_files(w, d, gg, "none", env)
+    assert env == {"QWEN4_PLE_TABLE": str(q8)}
+    monkeypatch.setenv("QWEN4_PLE_TABLE", str(q8))
+    assert paths.qwen4_table(gg) == q8 and launch.gguf_check(w) is None
+    monkeypatch.setenv("QWEN4_PLE_TABLE", "org/tables:Q4_K")
+    assert "Q4_K" in launch.gguf_check(w)
+    monkeypatch.setenv("QWEN4_PLE_TABLE", "org/tables")
+    assert "name one" in launch.gguf_check(w)
+    monkeypatch.setenv("QWEN4_PLE_TABLE", "nonsense")
+    assert "nonsense" in launch.gguf_check(w)
+    # (deleting one table leaves the other)
+    gone = paths.removal("org/tables:Q8_0")
+    assert "q4-PLE-Q8_0.gguf" in str(gone) and "Q4_K" not in str(gone)
 
 
 def test_qwen4_mtp_pinned(tmp_path, monkeypatch):

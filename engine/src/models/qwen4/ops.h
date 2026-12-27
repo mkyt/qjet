@@ -18,7 +18,8 @@ constexpr int kMaxLanes = 32;
 // out[r][d] = x[r][d] / rms(x[r]) * w[(r % wrows) * D + d], D a multiple of 32, rows ld floats apart (out: D apart).
 void rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, int wrows, float eps, float* out,
               cudaStream_t s);
-// Bytes of a row of K values in ggml type `type` if gg_rows reads it (IQ4_NL, Q5_1, Q8_0, Q5_K, Q6_K), else -1.
+// Bytes of a row of K values in ggml type `type` if gg_rows reads it, else -1: IQ4_NL, Q5_0, Q5_1, Q8_0, F16, BF16,
+// and with K a multiple of 256 every block type of gg_supported.
 int64_t gg_row_bytes(int type, int K);
 // out[i][k] = rows ids[i] of a table in ggml type `type` (src: row_bytes apart, may be mapped host memory), K values
 // each, decoded as ggml does.

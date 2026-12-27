@@ -870,18 +870,22 @@ void launch_type(const GgParams& p, dim3 grid, cudaStream_t s) {
 // One thread per (row, chunk of 256) of GGUF rows as in the file (src may be mapped host memory): the chunk's
 // blocks are rearranged into a unit (gg_tile's) in local memory, then decoded: s * q - m as ggml dequantizes, as
 // BF16 (out may be mapped host memory too).
-template <GgType kT>
-__global__ void gg_dequant_kernel(const uint8_t* src, int rows, int chunks, int64_t src_row_bytes, bf16* out) {
+// ids: the rows to decode, in order (null: rows 0 .. rows - 1).
+__device__ __forceinline__ void put(bf16& o, float v) { o = __float2bfloat16(v); }
+__device__ __forceinline__ void put(float& o, float v) { o = v; }
+template <GgType kT, class Out>
+__global__ void gg_dequant_kernel(const uint8_t* src, const int32_t* ids, int rows, int chunks, int64_t src_row_bytes,
+                                  Out* out) {
   const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
   if (i >= int64_t(rows) * chunks) return;
   const int row = int(i / chunks), c = int(i % chunks);
   constexpr int U = gg_unit_bytes(kT), S = gg_source_bytes(kT);
   uint32_t words[U / 4];
   uint8_t* d = reinterpret_cast<uint8_t*>(words);
-  const uint8_t* sp = src + row * src_row_bytes + int64_t(c) * S;
+  const uint8_t* sp = src + int64_t(ids ? ids[row] : row) * src_row_bytes + int64_t(c) * S;
   (void)S;
   gg_rearrange(kT, sp, d);
-  bf16* o = out + int64_t(row) * chunks * kChunk + c * kChunk;
+  Out* o = out + int64_t(row) * chunks * kChunk + c * kChunk;
   for (int u = 0; u < 8; u++)
 #pragma unroll
     for (int t = 0; t < 4; t++) {
@@ -889,8 +893,8 @@ __global__ void gg_dequant_kernel(const uint8_t* src, int rows, int chunks, int6
 #pragma unroll
       for (int j = 0; j < 4; j++) {
         const int q0 = int(int8_t(f.w0 >> (8 * j))), q1 = int(int8_t(f.w1 >> (8 * j)));
-        o[32 * u + 4 * t + j] = __float2bfloat16(f.s0 * float(q0) - f.m);
-        o[32 * u + 16 + 4 * t + j] = __float2bfloat16(f.s1 * float(q1) - (kMin16<kT> ? f.m1 : f.m));
+        put(o[32 * u + 4 * t + j], f.s0 * float(q0) - f.m);
+        put(o[32 * u + 16 + 4 * t + j], f.s1 * float(q1) - (kMin16<kT> ? f.m1 : f.m));
       }
     }
 }
@@ -1910,7 +1914,10 @@ int skinny_gg_parts(GgType type, int M, int N, int K, const int8_t* a, const flo
   return p.splits;
 }
 
-void gg_dequant(GgType type, const uint8_t* src, int rows, int K, int64_t src_row_bytes, bf16* out, cudaStream_t s) {
+namespace {
+template <class Out>
+void dequant_rows(GgType type, const uint8_t* src, const int32_t* ids, int rows, int K, int64_t src_row_bytes, Out* out,
+                  cudaStream_t s) {
   Q27_CHECK(K % kChunk == 0, "gg_dequant: K must be a multiple of 256");
   const int chunks = K / kChunk;
   const int64_t n = int64_t(rows) * chunks;
@@ -1918,11 +1925,21 @@ void gg_dequant(GgType type, const uint8_t* src, int rows, int K, int64_t src_ro
   const dim3 g(unsigned((n + 127) / 128)), b(128);
   switch (type) {
 #define Q27_GG_DQ(T) \
-  case T: gg_dequant_kernel<T><<<g, b, 0, s>>>(src, rows, chunks, src_row_bytes, out); break;
+  case T: gg_dequant_kernel<T><<<g, b, 0, s>>>(src, ids, rows, chunks, src_row_bytes, out); break;
     Q27_GG_TYPES(Q27_GG_DQ)
 #undef Q27_GG_DQ
   }
   Q27_CUDA(cudaGetLastError());
+}
+}  // namespace
+
+void gg_dequant(GgType type, const uint8_t* src, int rows, int K, int64_t src_row_bytes, bf16* out, cudaStream_t s) {
+  dequant_rows(type, src, nullptr, rows, K, src_row_bytes, out, s);
+}
+
+void gg_gather(GgType type, const uint8_t* src, const int32_t* ids, int n, int K, int64_t src_row_bytes, float* out,
+               cudaStream_t s) {
+  dequant_rows(type, src, ids, n, K, src_row_bytes, out, s);
 }
 
 void gemm_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, const float* c,

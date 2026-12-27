@@ -42,6 +42,7 @@ UI = {
     "model.spec": ("Speculative decoding", "speculative", "advanced", None, None),
     "model.drafter": ("Drafter", "speculative", "advanced", None, None),
     "model.vision": ("Images and video", "multimodal", "basic", None, None),
+    "model.ple_table": ("N-gram table (PLE) from", "model", "advanced", None, None),
     "model.mmproj": ("Vision tower file (GGUF)", "multimodal", "dev", None, None),
     "model.served_model_name": ("Model name in the API", "model", "advanced", None, None),
     "engine.kv_dtype": ("KV cache type", "memory", "advanced", None, None),

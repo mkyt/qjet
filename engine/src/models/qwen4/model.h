@@ -32,8 +32,9 @@ class VmmArea;
 class Qwen4Model {
  public:
   using M = Qwen4_35B_A3B;
-  // gguf: the model GGUF (the first file of unsloth's two) or a directory holding it; the n-gram table is the second
-  // file next to it (QWEN4_PLE_TABLE names another one). prefill_chunk: tokens per forward call at most.
+  // gguf: the model GGUF (the first file of unsloth's two) or a directory holding it; the n-gram table is in the second
+  // file next to it, or in the model's when it is one file (QWEN4_PLE_TABLE names another one). prefill_chunk: tokens
+  // per forward call at most.
   // drafts: the drafters, comma-separated (empty: none): the GGUF of the MTP block (or a directory holding one), the
   // directory of a DFlash 2 drafter (config.json + model.safetensors).
   // kv: the QSA KV cache (KvType::BF16 stands for f16 here).
@@ -815,7 +816,7 @@ class Qwen4Model {
   void* table_host_ = nullptr;      // the n-gram table, mapped pinned host memory
   const uint8_t* table_ = nullptr;  // its device pointer (QWEN4_PLE_IO=ssd: the rows of one forward, stage_host_)
   int64_t table_row_bytes_ = 0;
-  int table_type_ = 0;  // (the n-gram table's ggml type: IQ4_NL, Q5_1 or Q8_0)
+  int table_type_ = 0;  // (the n-gram table's ggml type: qw4::gg_row_bytes)
   // QWEN4_PLE_IO=ssd: the table stays in its file (ple_io.h); the rows' decode reads the staging rows in order.
   std::unique_ptr<PleIo> ple_io_;
   std::string table_path_;  // (set by load_table)

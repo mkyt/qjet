@@ -88,6 +88,14 @@ DETAILS = {
         "memory, copied a layer ahead and widened to BF16 on the GPU, `fp8` and `bf16` keep the same matrices in "
         "VRAM: the same output and speed (a 1036x1036 image, 1,369 tokens: 175 ms); its workspace (0.58 GiB) is its "
         "own. NemoChonk Nano (images, no videos): `disk` reads its tower (3.3 GB) from the checkpoint for each image (0.3-0.7 s from the page cache or a fast SSD, about 3 s from a slow one) and keeps nothing in memory; `host` keeps it in pinned host memory; `off`"),
+    "model.ple_table": (
+        "the file Qwen4-35B-A3B's n-gram table (per-layer token embedding, PLE: 160 million rows of 128) is taken from "
+        "instead of the model's own, to run a small quantization of the model with a finer table, or a model published "
+        "without one ([Another n-gram table](models/qwen4-35b-a3b.md#another-n-gram-table)). "
+        "`ORG/NAME[@REVISION]:QUANT`: a repository of tables (`banyohavlusu23/Qwen4-35B-A3B-PLE-Q8_0-GGUF:Q8_0`), or the "
+        "table of a model's quantization (`unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K`); without `:QUANT`, the repository's only "
+        "one. Or the path of a `.gguf` file. Types: IQ4_NL, Q5_0, Q5_1, Q8_0, F16 and BF16. The download script and the "
+        "Windows package fetch it with the model, and leave out a model's own table in a second file"),
     "model.mmproj": (
         "A GGUF of any model: the mmproj GGUF of the vision tower (images and videos; `VISION`), BF16. Default: "
         "the first `mmproj*.gguf` by name next to the model GGUF or in its parent directory (unsloth's "

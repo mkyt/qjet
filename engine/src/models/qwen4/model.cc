@@ -77,7 +77,7 @@ std::string table_file(const std::string& model) {
   std::string t = env_path("QWEN4_PLE_TABLE");
   if (!t.empty()) return t;
   const size_t at = model.rfind("-00001-of-00002");
-  Q27_CHECK(at != std::string::npos, model + ": set QWEN4_PLE_TABLE to the GGUF file of the n-gram table");
+  if (at == std::string::npos) return model;  // (one file with the table in it: load_table checks)
   t = model;
   t.replace(at, 15, "-00002-of-00002");
   return t;
@@ -315,20 +315,35 @@ const bf16* Qwen4Model::load_router(const SafeTensors& f, const std::vector<std:
 
 const bf16* Qwen4Model::load_bf16(const SafeTensors& f, const std::string& name, int64_t expect) {
   const TensorInfo& info = f.info(name);
-  Q27_CHECK(info.numel() == expect && info.ggml == kGgmlBf16, name + ": expected BF16 of the expected size");
+  const bool blocks = info.ggml >= 0 && gg_supported(info.ggml) && info.shape.back() % 256 == 0;
+  Q27_CHECK(info.numel() == expect && (blocks || info.ggml == kGgmlBf16),
+            name + ": expected BF16 or a GGUF block type, of the expected size");
+  bf16* d = dalloc_t<bf16>(expect);
+  if (blocks) {  // (others' quantizations have these small matrices in block types too: widened)
+    std::vector<uint8_t> raw(size_t(info.nbytes));
+    f.read(name, raw.data());
+    void* tmp = nullptr;
+    Q27_CUDA(cudaMalloc(&tmp, raw.size()));
+    Q27_CUDA(cudaMemcpyAsync(tmp, raw.data(), raw.size(), cudaMemcpyHostToDevice, s_));  // (on s_: see tile_host)
+    gg_dequant(GgType(info.ggml), static_cast<uint8_t*>(tmp), int(expect / info.shape.back()), int(info.shape.back()),
+               info.row_bytes, d, s_);
+    Q27_CUDA(cudaStreamSynchronize(s_));
+    Q27_CUDA(cudaFree(tmp));
+    return d;
+  }
   std::vector<uint16_t> v(expect);
   f.read(name, v.data());
-  bf16* d = dalloc_t<bf16>(expect);
   Q27_CUDA(cudaMemcpy(d, v.data(), expect * 2, cudaMemcpyHostToDevice));
   return d;
 }
 
 void Qwen4Model::load_table(const SafeTensors& f, const std::string& path) {
   const std::string name = "per_layer_token_embd.weight";
+  Q27_CHECK(f.has(name), path + ": no n-gram table (" + name + "); QWEN4_PLE_TABLE names the GGUF file of one");
   const TensorInfo& info = f.info(name);
   Q27_CHECK(info.shape.size() == 2 && info.shape[0] == M::kPleRows && info.shape[1] == M::kPleHeadDim &&
                 qw4::gg_row_bytes(info.ggml, M::kPleHeadDim) == info.row_bytes && info.row_bytes % 8 == 0,
-            name + ": expected [160003584][128] in IQ4_NL, Q5_1 or Q8_0 (unsloth's table file)");
+            name + ": expected [160003584][128] in IQ4_NL, Q5_0, Q5_1, Q8_0, F16 or BF16");
   table_type_ = info.ggml, table_row_bytes_ = info.row_bytes;
   const char* io = getenv("QWEN4_PLE_IO");
   const std::string mode = io && *io ? io : "ssd";  // (host RAM goes to QWEN4_EXPERTS_RAM_GIB first)
@@ -452,7 +467,7 @@ void Qwen4Model::load(const std::string& model_path, const std::string& table_pa
     const TensorInfo& info = f.info("token_embd.weight");
     Q27_CHECK(info.shape.size() == 2 && info.shape[0] == M::kVocab && info.shape[1] == kD &&
                   qw4::gg_row_bytes(info.ggml, kD) == info.row_bytes && info.row_bytes % 8 == 0,
-              "token_embd.weight: expected [248320][2048] in IQ4_NL, Q5_K, Q6_K or Q8_0");
+              "token_embd.weight: expected [248320][2048] in a GGUF block type, F16 or BF16");
     embed_type_ = info.ggml, embed_row_bytes_ = info.row_bytes;
     std::vector<uint8_t> v(size_t(info.nbytes));
     f.read("token_embd.weight", v.data());

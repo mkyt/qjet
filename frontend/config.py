@@ -203,6 +203,9 @@ SCHEMA = [
       "memory (host), in VRAM (fp8, bf16; Muse Glimmer: either keeps the checkpoint's MXFP8 / NVFP4 matrices), or none "
       "(off). NemoChonk (images only): disk, read from the checkpoint for each image, host or off",
       choices=("host", "fp8", "bf16", "disk", "off")),
+    S("model.ple_table", "QWEN4_PLE_TABLE", "str", None, "engine", "Qwen4-35B-A3B: another n-gram table (per-layer token "
+      "embedding, PLE) than the model's own: ORG/NAME[@REVISION][:QUANT] of a repository with one, or a .gguf file",
+      family=QWEN4, auto="the model's own"),
     S("model.mmproj", "QJET_MMPROJ", "str", None, "engine", "A GGUF's vision tower: the mmproj GGUF file",
       auto="mmproj-BF16.gguf of the GGUF's repository"),
     S("model.served_model_name", "SERVED_MODEL_NAME", "str", models.defaults("model.served_model_name"), "engine",

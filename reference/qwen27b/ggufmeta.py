@@ -11,7 +11,8 @@ The model is the one of the file's header (general.architecture): Qwen3.8-27B (q
 Muse Glimmer 1.5 30B (muse-glimmer) or NemoChonk Nano 95B A7B (nemochonk). None needs anything else: the tokenizer,
 the chat template and the end-of-turn tokens are made from the GGUF's (tokenizer_json, paths.gguf_model_dir), whose
 vocabulary must be the model's (vocabulary_problem), and the vision tower is the repository's mmproj GGUF
-(companions). Qwen4-35B-A3B comes as two files (the second holds the n-gram table).
+(companions). Qwen4-35B-A3B's n-gram table is in the second of its two files, in the model's when it is one file, or in
+a file of its own that a setting names (pick_table).
 """
 
 import hashlib
@@ -53,14 +54,25 @@ def parse(weights):
     return ("repo", m[1], m[2], m[3]) if m else None
 
 
+# A file of Qwen4-35B-A3B's n-gram table alone, by the names in use: ple-<model>-BF16, <model>-PLE-Q8_0,
+# <model>-ngram-IQ4_NL (not no-ple-<model>-IQ4_XS or <model>-IQ4_XS-engram_Q8, which are models).
+TABLE_FILE = re.compile(r"^(ple|n-?gram|engram)[-_.]|(^|[-_.])(ple|n-?gram|engram)-[a-z0-9_]+$")
+
+
+def is_table_file(name):
+    return name.lower().endswith(".gguf") and bool(TABLE_FILE.search(pathlib.PurePosixPath(name).name[:-5].lower()))
+
+
 def model_files(names):
     """The model files of a repository's listing: .gguf files except the vision projectors (mmproj), importance
-    matrices (imatrix), llama.cpp's MTP and DFlash drafts (mtp-*, dflash-*) and the later parts of split files."""
+    matrices (imatrix), llama.cpp's MTP and DFlash drafts (mtp-*, dflash-*), n-gram tables (is_table_file) and the
+    later parts of split files."""
     out = []
     for n in names:
         stem = pathlib.PurePosixPath(n).name
         low = stem.lower()
-        if not low.endswith(".gguf") or "mmproj" in low or "imatrix" in low or low.startswith(("mtp-", "dflash-")):
+        if not low.endswith(".gguf") or "mmproj" in low or "imatrix" in low or low.startswith(("mtp-", "dflash-")) \
+                or is_table_file(n):
             continue
         m = SPLIT.search(stem[:-5])
         if m and int(m[1]) != 1:
@@ -97,6 +109,24 @@ def pick(names, quant):
     if len(hits) > 1:
         raise ValueError(f"several files match {quant}: {', '.join(hits)}")
     return hits[0]
+
+
+def pick_table(names, quant):
+    """The file of a repository that holds Qwen4-35B-A3B's n-gram table in quantization `quant` (None: the only one):
+    a table's own file, else the second of a model's two files (`quant` is then the model's), else a model in one file
+    (check_table says whether it has one). NotThere / ValueError as pick()."""
+    seconds = [n for n in names if (m := SPLIT.search(pathlib.PurePosixPath(n).name[:-5])) and int(m[1]) == int(m[2]) == 2]
+    for files in ([n for n in names if is_table_file(n)], seconds):
+        hits = [f for f in files if quant is None or file_tag(f).lower() == quant.lower()]
+        if len(hits) == 1:
+            return hits[0]
+        if hits:
+            raise ValueError(f"several n-gram tables; name one: {', '.join(tags(hits))}")
+    try:
+        return pick(names, quant)
+    except NotThere:
+        have = tags([n for n in names if is_table_file(n)] + seconds)
+        raise NotThere(f"no {quant or 'n-gram table'} file in the repository" + (f": {', '.join(have)}" if have else "")) from None
 
 
 def parts(name):
@@ -221,9 +251,9 @@ def header(path):
     return _cache[key]
 
 
-# Qwen4-35B-A3B's small tensors the engine reads in F16 / BF16 (the indexer's projections and the n-gram embedding's
-# key, value and convolution), as unsloth's GGUF has them
-QWEN4_FLOATS = re.compile(r"\.(indexer\.[qk]_proj|ple_conv1d|ple_key|ple_value)\.weight$")
+# Qwen4-35B-A3B's tensors the engine also reads in F16 / BF16: the token embedding, the indexer's projections and the
+# n-gram embedding's key, value and convolution
+QWEN4_FLOATS = re.compile(r"^token_embd\.weight$|\.(indexer\.[qk]_proj|ple_conv1d|ple_key|ple_value)\.weight$")
 
 
 def model_type(kv):
@@ -231,10 +261,10 @@ def model_type(kv):
     return ARCHS.get(kv.get("general.architecture"))
 
 
-# The ggml types of Qwen4-35B-A3B's token embedding and n-gram table the engine decodes (qw4::gg_rows): among
-# unsloth's quantizations the embedding is IQ4_NL, Q5_K, Q6_K or Q8_0 and the table IQ4_NL, Q5_1 or Q8_0.
-QWEN4_EMBED_TYPES = {20: "IQ4_NL", 13: "Q5_K", 14: "Q6_K", 8: "Q8_0"}
-QWEN4_TABLE_TYPES = {20: "IQ4_NL", 7: "Q5_1", 8: "Q8_0"}
+# The ggml types of Qwen4-35B-A3B's n-gram table the engine decodes (qw4::gg_rows; unsloth's are IQ4_NL, Q5_1 or Q8_0).
+# Its token embedding may be in any block type the engine runs, F16 or BF16.
+QWEN4_TABLE_TYPES = {20: "IQ4_NL", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 1: "F16", 30: "BF16"}
+QWEN4_TABLE = "per_layer_token_embd.weight"
 
 
 def type_name(t):
@@ -252,14 +282,14 @@ def check(kv, tensors):
         if dims[0] != 2048 or kv.get("qwen4exp.expert_count") != 256 or kv.get("qwen4exp.ple.eos_token_id") is None:
             return f"not Qwen4-35B-A3B (qwen4exp, {dims[0]} wide, {kv.get('qwen4exp.expert_count')} experts; " \
                    "expected 2048, 256)"
-        if split != 2 or kv.get("split.no", 0) != 0:
-            return "expected the first of two files, the second holding the n-gram table (as unsloth's GGUF of " \
-                   f"Qwen4-35B-A3B; this file is {kv.get('split.no', 0) + 1} of {split})"
-        if (t := tensors.get("token_embd.weight", (None,))[0]) not in QWEN4_EMBED_TYPES:
-            return f"the token embedding is {type_name(t)}; the engine reads it in " \
-                   f"{', '.join(QWEN4_EMBED_TYPES.values())}"
+        if split > 2 or kv.get("split.no", 0) != 0 or "token_embd.weight" not in tensors:
+            return "expected a model in one file, or the first of two with the n-gram table in the second (as unsloth's " \
+                   f"GGUF of Qwen4-35B-A3B; this file is {kv.get('split.no', 0) + 1} of {split})"
+        if QWEN4_TABLE in tensors and (why := check_table(tensors)):
+            return why
         skip = "blk.40."  # (the MTP layer, if any, is read from llama.cpp's MTP file)
         floats = QWEN4_FLOATS
+        tensors = {n: t for n, t in tensors.items() if n != QWEN4_TABLE}
     elif arch == "qwen35" and dims[0] == 5120 and dims[1] in (64, 65):
         if split != 1:
             return f"split into {split} files, which the engine does not read for Qwen3.8-27B " \
@@ -293,11 +323,13 @@ def check(kv, tensors):
 
 
 def check_table(tensors):
-    """None if the second file of a Qwen4-35B-A3B GGUF holds the n-gram table the engine reads (QWEN4_TABLE_TYPES),
-    else why not."""
-    t = tensors.get("per_layer_token_embd.weight")
+    """None if a GGUF file holds the n-gram table of Qwen4-35B-A3B in a type the engine reads (QWEN4_TABLE_TYPES), else
+    why not."""
+    t = tensors.get(QWEN4_TABLE)
     if t is None:
-        return "the second file has no n-gram table (per_layer_token_embd.weight)"
+        return f"no n-gram table ({QWEN4_TABLE}) in the file; model.ple_table (QWEN4_PLE_TABLE) names one in another file"
+    if tuple(t[1]) != (160003584, 128):
+        return f"another model's n-gram table ({' x '.join(map(str, t[1]))}; expected 160003584 x 128)"
     if t[0] not in QWEN4_TABLE_TYPES:
         return f"the n-gram table is {type_name(t[0])}; the engine reads it in {', '.join(QWEN4_TABLE_TYPES.values())}"
     return None
