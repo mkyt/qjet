@@ -49,7 +49,7 @@ DETAILS = {
         "FP8). A GGUF, named as llama.cpp's `-hf` names it: `ORG/NAME:QUANT` or `ORG/NAME@REVISION:QUANT` (e.g. "
         "`unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL`), or a `.gguf` file; everything from it, llama.cpp's blocks as they "
         "are, the tokenizer and chat template from its header and the vision tower from the repository's "
-        "`mmproj-BF16.gguf` (see [GGUF files](#gguf-files); `scripts/download_weights.py --weights ORG/NAME:QUANT` "
+        "`mmproj-BF16.gguf` (see [GGUF files](models/qwen3.8-27b.md#gguf-files); `scripts/download_weights.py --weights ORG/NAME:QUANT` "
         "fetches both). unsloth's `UD-Q4_K_XL` (17.7 GB) is closer to the BF16 original than gdnfp4 (golden KL "
         "0.0071 against 0.043) but slower: prefill about 0.35 times, decode about 0.85 times. `quasar`: the "
         "QUASAR-QAT checkpoint, every projection NVFP4, weaker at parallel tool calls (`scripts/download-weights.sh "
@@ -57,10 +57,10 @@ DETAILS = {
         "NVFP4 checkpoint of Qwen3.8-27B on the Hugging Face Hub, e.g. a fine-tune: `ORG/NAME` (its main branch) or "
         "`ORG/NAME@REVISION`, downloaded with `scripts/download_weights.py --weights ORG/NAME` (which first checks "
         "that the engine takes it) or `scripts/download-weights.sh --repo ORG/NAME` (see [Other "
-        "checkpoints](#other-checkpoints)). A GGUF of Qwen4-35B-A3B, named the same way, e.g. "
+        "checkpoints](models/qwen3.8-27b.md#nvfp4-checkpoints-safetensors)). A GGUF of Qwen4-35B-A3B, named the same way, e.g. "
         "`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` (both files, the n-gram table in pinned host memory: 11.5 GB of "
-        "RAM), with RadixArk's DFlash 2 drafter (`libqwen4.so`; see [Qwen4-35B-A3B](#qwen4-35b-a3b)). `nemochonk`: Mistral's "
-        "release of NemoChonk Nano 95B A7B, or a GGUF of it (see [NemoChonk Nano](#nemochonk-nano-95b-a7b)). Or a model "
+        "RAM), with RadixArk's DFlash 2 drafter (`libqwen4.so`; see [Qwen4-35B-A3B](models/qwen4-35b-a3b.md)). `nemochonk`: Mistral's "
+        "release of NemoChonk Nano 95B A7B, or a GGUF of it (see [NemoChonk Nano](models/nemochonk-nano-95b-a7b.md)). Or a model "
         "directory inside the container. From Python: `qwen27b.weights.engine_target(...)`; scripts take `--weights`"),
     "model.spec": (
         "`dspine` (speculative decoding with the DSpine draft, `tencent/Qwen3.8-27B-DSpine-b16`: blocks of up to 16, "

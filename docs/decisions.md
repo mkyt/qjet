@@ -139,7 +139,7 @@ gate without an explicit decision, recorded below with its numbers.
   reasoning requests lost 5% (reasoning gains almost nothing from wider blocks, and lanes of one kind looked
   different by chance); now -1.7% (in-process). Against 8 rows each, greedy (the same output, so the comparison
   pairs): mixed prompts +9.1% / +4.3% at 4 / 8 requests, four code requests +20.6%, eight Japanese +4.4%. Through the
-  server on reasoning ([benchmarks.md](benchmarks.md#concurrent-requests)) four and eight requests are as fast as with
+  server on reasoning ([benchmarks.md](models/qwen3.8-27b.md#concurrent-requests)) four and eight requests are as fast as with
   v0.5.0 (899-901 and 1,313-1,314 tok/s), and DFlash2 is still 3% and 6% faster there. The width depends only on past steps, so the output distribution
   is unchanged (greedy output is identical to plain decoding; a chi-square test of the sampled tokens passes). Since
   2026-11-23 (P3-39) a lane may also verify only a prefix of its draft, chosen per step from the draft's own tables

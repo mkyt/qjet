@@ -15,11 +15,11 @@ profile is shared as its file ([Sharing a profile](#sharing-a-profile)).
 | Profile (`frontend/profiles/`) | What it serves |
 | --- | --- |
 | `qwen3.8-27b` | Qwen3.8-27B NVFP4 (`gdnfp4`), DSpine, 262K context, 8 requests at once (the built-in defaults) |
-| `qwen3.8-27b-gguf` | Qwen3.8-27B from unsloth's GGUF `UD-Q4_K_XL` ([GGUF files](#gguf-files)) |
-| `qwen4-35b` | Qwen4-35B-A3B from unsloth's GGUF `UD-Q4_K_XL`, DFlash 2, 262K context, 4 requests at once ([Qwen4-35B-A3B](#qwen4-35b-a3b)) |
+| `qwen3.8-27b-gguf` | Qwen3.8-27B from unsloth's GGUF `UD-Q4_K_XL` ([GGUF files](models/qwen3.8-27b.md#gguf-files)) |
+| `qwen4-35b` | Qwen4-35B-A3B from unsloth's GGUF `UD-Q4_K_XL`, DFlash 2, 262K context, 4 requests at once ([Qwen4-35B-A3B](models/qwen4-35b-a3b.md)) |
 | `qwen4-35b-1m` | Qwen4-35B-A3B as `qwen4-35b`, with the 1,048,576-token context: 12 GiB of the KV and 3 GiB of experts in pinned host RAM |
 | `muse-glimmer-30b` | Muse Glimmer 1.5 30B NVFP4 (`WEIGHTS=glimmer`, meta-models' checkpoint), FP8 KV (global layers), 1M context, 8 requests at once (batched steps), speculative decoding with its DFlash 2 drafter, images and video (vision tower in pinned host memory) |
-| `nemochonk-nano` | NemoChonk Nano 95B A7B (`WEIGHTS=nemochonk`, Mistral's release), its MTP block, FP8 KV, 128K context, 8 requests at once, the experts the VRAM does not hold in pinned host RAM; images ([NemoChonk Nano](#nemochonk-nano-95b-a7b)) |
+| `nemochonk-nano` | NemoChonk Nano 95B A7B (`WEIGHTS=nemochonk`, Mistral's release), its MTP block, FP8 KV, 128K context, 8 requests at once, the experts the VRAM does not hold in pinned host RAM; images ([NemoChonk Nano](models/nemochonk-nano-95b-a7b.md)) |
 | `nemochonk-nano-gguf` | The same model from ISTA-DASLab's GGUF `IQ3_XXS`, for a PC with less RAM: about 9 GiB of experts in host RAM instead of 25, about half the decode speed |
 
 - **The file**: `QJET_CONFIG`, by default `config/qjet.toml` (Docker mounts `config/` at `/config`; the Windows
@@ -148,7 +148,7 @@ The tables of a profile's file (`[model]` and so on; the top level has `descript
 
 | Key | Variable | Models | Default | Takes effect | Meaning |
 | --- | --- | --- | --- | --- | --- |
-| `weights` | `WEIGHTS` | both | `"gdnfp4"` | engine restart | `gdnfp4`: GDN projections in NVFP4, attention projections FP8 ([juzbox/Qwen3.8-27B-NVFP4-GDN](https://huggingface.co/juzbox/Qwen3.8-27B-NVFP4-GDN), pinned revision, `scripts/download-weights.sh`; PQ-14). `nvidia`: NVIDIA's checkpoint as is (GDN / attention projections FP8). A GGUF, named as llama.cpp's `-hf` names it: `ORG/NAME:QUANT` or `ORG/NAME@REVISION:QUANT` (e.g. `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL`), or a `.gguf` file; everything from it, llama.cpp's blocks as they are, the tokenizer and chat template from its header and the vision tower from the repository's `mmproj-BF16.gguf` (see [GGUF files](#gguf-files); `scripts/download_weights.py --weights ORG/NAME:QUANT` fetches both). unsloth's `UD-Q4_K_XL` (17.7 GB) is closer to the BF16 original than gdnfp4 (golden KL 0.0071 against 0.043) but slower: prefill about 0.35 times, decode about 0.85 times. `quasar`: the QUASAR-QAT checkpoint, every projection NVFP4, weaker at parallel tool calls (`scripts/download-weights.sh --quasar`; its BF16 `lm_head` is replaced by NVIDIA's NVFP4 one through `Q27_LM_HEAD_CKPT`). Or another NVFP4 checkpoint of Qwen3.8-27B on the Hugging Face Hub, e.g. a fine-tune: `ORG/NAME` (its main branch) or `ORG/NAME@REVISION`, downloaded with `scripts/download_weights.py --weights ORG/NAME` (which first checks that the engine takes it) or `scripts/download-weights.sh --repo ORG/NAME` (see [Other checkpoints](#other-checkpoints)). A GGUF of Qwen4-35B-A3B, named the same way, e.g. `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` (both files, the n-gram table in pinned host memory: 11.5 GB of RAM), with RadixArk's DFlash 2 drafter (`libqwen4.so`; see [Qwen4-35B-A3B](#qwen4-35b-a3b)). `nemochonk`: Mistral's release of NemoChonk Nano 95B A7B, or a GGUF of it (see [NemoChonk Nano](#nemochonk-nano-95b-a7b)). Or a model directory inside the container. From Python: `qwen27b.weights.engine_target(...)`; scripts take `--weights` |
+| `weights` | `WEIGHTS` | both | `"gdnfp4"` | engine restart | `gdnfp4`: GDN projections in NVFP4, attention projections FP8 ([juzbox/Qwen3.8-27B-NVFP4-GDN](https://huggingface.co/juzbox/Qwen3.8-27B-NVFP4-GDN), pinned revision, `scripts/download-weights.sh`; PQ-14). `nvidia`: NVIDIA's checkpoint as is (GDN / attention projections FP8). A GGUF, named as llama.cpp's `-hf` names it: `ORG/NAME:QUANT` or `ORG/NAME@REVISION:QUANT` (e.g. `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL`), or a `.gguf` file; everything from it, llama.cpp's blocks as they are, the tokenizer and chat template from its header and the vision tower from the repository's `mmproj-BF16.gguf` (see [GGUF files](models/qwen3.8-27b.md#gguf-files); `scripts/download_weights.py --weights ORG/NAME:QUANT` fetches both). unsloth's `UD-Q4_K_XL` (17.7 GB) is closer to the BF16 original than gdnfp4 (golden KL 0.0071 against 0.043) but slower: prefill about 0.35 times, decode about 0.85 times. `quasar`: the QUASAR-QAT checkpoint, every projection NVFP4, weaker at parallel tool calls (`scripts/download-weights.sh --quasar`; its BF16 `lm_head` is replaced by NVIDIA's NVFP4 one through `Q27_LM_HEAD_CKPT`). Or another NVFP4 checkpoint of Qwen3.8-27B on the Hugging Face Hub, e.g. a fine-tune: `ORG/NAME` (its main branch) or `ORG/NAME@REVISION`, downloaded with `scripts/download_weights.py --weights ORG/NAME` (which first checks that the engine takes it) or `scripts/download-weights.sh --repo ORG/NAME` (see [Other checkpoints](models/qwen3.8-27b.md#nvfp4-checkpoints-safetensors)). A GGUF of Qwen4-35B-A3B, named the same way, e.g. `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` (both files, the n-gram table in pinned host memory: 11.5 GB of RAM), with RadixArk's DFlash 2 drafter (`libqwen4.so`; see [Qwen4-35B-A3B](models/qwen4-35b-a3b.md)). `nemochonk`: Mistral's release of NemoChonk Nano 95B A7B, or a GGUF of it (see [NemoChonk Nano](models/nemochonk-nano-95b-a7b.md)). Or a model directory inside the container. From Python: `qwen27b.weights.engine_target(...)`; scripts take `--weights` |
 | `spec` | `SPEC` | both | dspine (dflash2 when only DFlash2 is downloaded); Muse Glimmer: dflash2 when its drafter is downloaded, else none | engine restart | `dspine` (speculative decoding with the DSpine draft, `tencent/Qwen3.8-27B-DSpine-b16`: blocks of up to 16, adaptive width; Qwen3.8-27B only), `dflash2` (the DFlash2 draft, blocks of 8; Qwen4-35B-A3B: the drafter `drafter` names, Muse Glimmer: its DFlash 2 drafter), `mtp` (NemoChonk: the MTP block of the checkpoint, up to 3 drafts per step) or `none`. A `dspine` of a Qwen4-35B-A3B or Muse Glimmer profile counts as `dflash2`. Unset with only DFlash2 downloaded (a checkout from before DSpine became the default), the server uses DFlash2 and logs a warning; `scripts/download-weights.sh` gets DSpine |
 | `drafter` | `QWEN4_SPEC` | Qwen4-35B-A3B | dflash:7 | engine restart | the drafter of the speculative steps (`spec_begin` / `spec_step`; `dflash:D` with D 1..7, `mtp:D`, `none` for plain steps). Default: `dflash:7` when the DFlash 2 drafter is loaded, else `mtp:3`. `Engine.spec_set_drafter` changes it at run time; the server loads only the drafter it names. Measured (greedy, 384 tokens, one request): DFlash 2 D 7 suits structured output and code (747 JSON / 589 code tok/s), MTP D 3 (unsloth's updated MTP GGUF of 2026-12-07) English prose (512; DFlash 2 476) and continuing a document (629 Python, 417 English); Japanese chat is about even (437; DFlash 2 457) |
 | `vision` | `VISION` | both | Qwen3.8-27B `"host"`; Qwen4-35B-A3B `"host"`; Muse Glimmer 1.5 30B `"host"`; NemoChonk Nano 95B A7B `"disk"` | engine restart | Image input. `host`: the vision tower's BF16 weights (0.86 GiB) stay in pinned host memory and are streamed to the GPU one layer ahead of the computation; the KV pool loses 192 tokens, small images take +13 ms (the copy is about 20 ms), 1024x1024 and larger +1–4 ms; output identical to `bf16`. `fp8`: E4M3 weights with per-row scales on the GPU, widened per layer (0.43 GiB; embedding error about 3x that of `bf16`, answers can change). `bf16`: BF16 weights on the GPU (fastest, 0.86 GiB). `off`: requests with images get HTTP 400 (the engine library's default). Activations and the weight staging (90 MiB) share the prefill's buffers. Muse Glimmer 1.5 30B: `host` keeps its tower's MXFP8 / NVFP4 matrices (1.6 GB) in pinned host memory, copied a layer ahead and widened to BF16 on the GPU, `fp8` and `bf16` keep the same matrices in VRAM: the same output and speed (a 1036x1036 image, 1,369 tokens: 175 ms); its workspace (0.58 GiB) is its own. NemoChonk Nano (images, no videos): `disk` reads its tower (3.3 GB) from the checkpoint for each image (0.3-0.7 s from the page cache or a fast SSD, about 3 s from a slow one) and keeps nothing in memory; `host` keeps it in pinned host memory; `off` |
@@ -558,7 +558,7 @@ its pools; a restart sees the same), or with the engine stopped the free memory 
 CUDA context (about 1.2 GiB on WSL2, measured at each start). Qwen3.8-27B and Muse Glimmer are planned this way;
 Qwen4-35B-A3B has no planner (its choices say "sized at load": `MAX_TOKENS_FIT` lowers the context when it loads, or
 the load is refused). NemoChonk Nano's choices show the free host RAM they need and the decode speed instead
-(`frontend/moe_plan.py`, [What fits](#what-fits)), since what a longer context takes there is host RAM. A row that
+(`frontend/moe_plan.py`, [What fits](models/nemochonk-nano-95b-a7b.md#what-fits)), since what a longer context takes there is host RAM. A row that
 means nothing for the model (the quality mode) and the weights of other models are left out.
 
 The page also shows when the settings file has an error, when settings wait for files, and when a restart waits for
@@ -612,264 +612,13 @@ the deepest match. The log line `[api] prompt N tokens, cached C of R reusable` 
 `q27:reusable_tokens_total` metrics show how well it hits. Clients must send the previous turns' reasoning back, since
 the chat template renders it.
 
-## Other checkpoints
+## Each model's settings
 
-`WEIGHTS=ORG/NAME[@REVISION]` serves another NVFP4 checkpoint of Qwen3.8-27B from the Hugging Face cache. The engine
-takes the layouts it already reads: the modelopt one of NVIDIA's checkpoint (projections in FP8 or NVFP4) and the
-compressed-tensors one of QUASAR, with NVFP4 activations (W4A4) and the model's dimensions. A BF16 `lm_head` (kept by
-QUASAR and its fine-tunes) is quantized to NVFP4 at load, with the block scales chosen for the smallest error (on
-QUASAR: KL to the BF16 model 0.0469, against 0.0462 with NVIDIA's NVFP4 `lm_head`). An NVFP4 `lm_head`, either kind,
-takes its activations in two terms (`Q27_LM_HEAD_A4X2`). The compressed-tensors
-"mixed-precision" layout of unsloth's and Red Hat's checkpoints loads as well: FP8 weights with per-output-channel
-scales (the GDN and attention projections, the last eight MLPs, unsloth's `lm_head`) run as they are, with the
-activations quantized per token at run time as the checkpoint specifies (`gemm_fp8_scaled`, `skinny_fp8_scaled`);
-an FP8 `lm_head` gives the logits itself, and the DFlash2 draft reads an NVFP4 copy of it made at load (with the
-draft vocabulary, only to build its own head: the copy then lives in the KV pool during the load and takes no VRAM
-afterwards). Weight-only checkpoints
-(NVFP4A16), other engines' formats and checkpoints that mix in other types are refused with the tensor at
-fault (GGUF files: [below](#gguf-files)). `scripts/download_weights.py` runs the engine's checks on the safetensors headers before it downloads anything
-(it needs the engine library, `QJET_LIB`).
-
-The stats page lists the downloaded checkpoints of the model under the start settings. The server keeps the tokenizer
-of the weights it started with, so it starts an engine only on weights whose tokenizer has the same ids (vocabulary,
-merges, added tokens); for a checkpoint with another one, start the server with `WEIGHTS` set to it. A
-`tokenizer.json` that another transformers version rewrote (e.g. Huihui's abliterated checkpoint: another
-pre-tokenizer pattern) counts as the same, and the server keeps its own. Prompts are rendered with the chat template
-of the weights the engine runs (e.g. unsloth's, which merges several system messages and takes conversations without
-a user message), switched with the engine. The DFlash2 draft was trained on the original
-model: it stays correct on a fine-tune (the target model checks every token), but accepts fewer tokens the further
-the fine-tune drifts.
-
-## GGUF files
-
-`WEIGHTS` takes a GGUF of Qwen3.8-27B (llama.cpp's `qwen35` export, a fine-tune's too) the way llama.cpp's `-hf`
-names it:
-
-| `WEIGHTS` | File |
-| --- | --- |
-| `ORG/NAME:QUANT` | the file of that quantization in the repository's main branch: its name ends with the tag (case-insensitive), e.g. `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` -> `Qwen3.8-27B-UD-Q4_K_XL.gguf` |
-| `ORG/NAME@REVISION:QUANT` | the same at a commit, branch or tag |
-| `ORG/NAME` | for a repository of GGUF files: `Q4_K_M`, as llama.cpp, or the repository's only model file |
-| a path ending in `.gguf` | that file |
-
-`scripts/download_weights.py --weights ORG/NAME:QUANT` downloads the one file and the repository's mmproj GGUF (the
-vision tower, `mmproj-BF16.gguf`; not with `VISION=off`); nothing else is needed. The server makes `tokenizer.json`,
-the chat template and the end-of-turn tokens from the GGUF's header (once per file, under
-`$HF_HOME/qjet/gguf/`), and the engine reads the vision tower from the mmproj GGUF next to the model file
-(`QJET_MMPROJ` names another). Before it downloads, the script reads the file's header (a few MB) and refuses a GGUF
-the server would not run:
-
-- another model than Qwen3.8-27B's text model (architecture, width, layers);
-- block types the engine does not run. It runs Q4_0, Q4_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS,
-  IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS (and F32 for the norms and the GDN's small tensors), but no F16 or
-  BF16 matrices. Of unsloth's files every one qualifies except `UD-Q8_K_XL` (BF16 attention projections and
-  `lm_head`);
-- another vocabulary than Qwen's (the byte-level BPE with Qwen's pre-tokenizer, its 248,044 normal tokens and the
-  ids of the end-of-turn, vision and reasoning marks), or no chat template (`tokenizer.chat_template`);
-- a file split in parts (`-00001-of-0000N`; `llama-gguf-split --merge` makes one file).
-
-The server checks the same when it starts. Prompts are rendered with the GGUF's chat template
-(`tokenizer.chat_template`) and its special tokens, as llama.cpp does. unsloth's differs from the original's: it
-merges several system and developer messages, takes `reasoning_effort: high` as `xhigh`, and refuses tool-call
-arguments given as a JSON string (the server always passes them parsed). The engine runs the text model only
-(`blk.64`, llama.cpp's MTP layer, is not read). The vision tower needs the `mmproj-BF16` file (its matrices are BF16,
-bit for bit the original model's; an `F16` or `F32` mmproj is refused).
-
-Smaller files cost quality: golden KL to the BF16 original (13 prompts, 35,328 positions, KV bf16) is 0.0076 for
-`UD-Q4_K_XL`, 0.0103 for `UD-Q4_K_M` and 0.090 for `UD-IQ3_XXS` (top-1 agreement 96.0 / 95.2 / 85.6%), within 0.001 of
-llama.cpp's on the same files.
-
-The weights take about the VRAM of their file (17.7 GB for `UD-Q4_K_XL`, 21.0 GB for `UD-Q5_K_XL`, 29.0 GB for
-`Q8_0`), so the larger ones leave less for the KV pool (the engine lowers `MAX_TOKENS` to what fits, `MAX_TOKENS_FIT`), and
-the largest may not fit with a draft model and the vision tower on a 32 GB card. `UD-Q4_K_XL`, `UD-Q4_K_M` and
-`UD-IQ3_XXS` have been measured (quality and speed: [benchmarks.md](benchmarks.md#gguf-weights)); the other block
-types run the same kernels.
-
-Before v0.10.0 a GGUF of Qwen3.8-27B took its tokenizer, configuration and vision tower from the gdnfp4 checkpoint,
-which the download fetched with it. Now everything comes from the GGUF and its `mmproj-BF16.gguf`: after the update,
-run the download of the GGUF once more to add the mmproj file (0.9 GB; the Windows package does it at its next
-start). gdnfp4 is then not needed for the GGUF.
-
-## Qwen4-35B-A3B
-
-Qwen4-35B-A3B is served from a GGUF, named in `WEIGHTS` as llama.cpp names one, with its own engine
-library (`libqwen4.so`, `qwen4.dll`): the model is the one of the GGUF's header. The measured and tested one is
-unsloth's `UD-Q4_K_XL` (24.7 GB on the GPU plus the 11.5 GB n-gram table in pinned host memory):
-
-```bash
-scripts/download-weights.sh --weights unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL   # into ./hf
-WEIGHTS=unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL docker compose up -d serve
-```
-
-The download takes the two files of the quantization (the second holds the n-gram table), the repository's
-`mmproj-BF16.gguf` (the vision tower; not with `VISION=off`), RadixArk's DFlash 2 drafter (0.8 GB; not with
-`SPEC=none`) and, with `QWEN4_SPEC=mtp:D`, llama.cpp's MTP GGUF of the repository (2 GB; of unsloth's repository the updated MTP layer of 2026-12-07, at its own commit, whichever commit the model files are at): 37.9 GB by default. Before
-that it checks the headers (`scripts/download_weights.py --check --all-quants --weights unsloth/Qwen4-35B-A3B-GGUF`
-reads every one and says), and nothing else is needed. The engine reads every unsloth quantization but `UD-Q8_K_XL`
-(BF16 experts) and `BF16`: the token embedding in IQ4_NL, Q5_K, Q6_K or Q8_0, the n-gram table in IQ4_NL (11.5 GB),
-Q5_1 (15.4 GB, `UD-Q5_*`) or Q8_0 (21.8 GB, `UD-Q6_*` and `Q8_0`). Only `UD-Q4_K_XL` is measured. The quantizations
-that share a table share its file: a second one links it rather than downloading it again. What the VRAM holds
-besides the weights, with the default profile (262K tokens, 4 requests, DFlash 2, images), estimated from the
-headers:
-
-| Quantization | Weights in VRAM | The default profile |
-| --- | ---: | --- |
-| `UD-IQ1_S` to `UD-Q4_K_M` | 9.2 to 22.0 GiB | fits, with room for a longer context (1M in VRAM up to `UD-IQ2_M`) |
-| `UD-Q4_K_XL` | 23.0 GiB | fits (measured) |
-| `UD-Q5_K_S` | 24.1 GiB | about 180K tokens in VRAM; 262K with the KV cache and about 5 GiB of experts in host RAM |
-| `UD-Q5_K_M`, `UD-Q5_K_XL` | 25.1, 25.9 GiB | about 85K and 15K tokens in VRAM; 262K with host RAM as above (6, 6 GiB of experts) |
-| `UD-Q6_K`, `UD-Q6_K_XL` | 27.0, 28.3 GiB | only with experts in host RAM (about 7 and 9 GiB, `engine.experts_ram_gib`) |
-| `Q8_0` | 35.3 GiB | only with about 16 GiB of experts in host RAM, the n-gram table on the SSD |
-
-The configurator's plans size the host RAM from these (`frontend/models/qwen4_moe.toml`). The tokenizer is made from the GGUF's
-vocabulary (the same ids as Qwen3.8-27B's), with the GGUF's chat template (the compatible Jinja template of Qwen4's
-chat protocol), into `$HF_HOME/qjet/gguf/`. A path to the first `.gguf` file works too, with the second next to it.
-The server serves one model at a time: a profile switch (`POST /admin/engine` with `profile`) changes it with an
-engine restart. Compared with
-Qwen3.8-27B:
-
-| | Qwen4-35B-A3B |
-| --- | --- |
-| Requests | Up to `MAX_SEQS` at once (default 4 for Qwen4, 1–32); prompts take turns on the GPU (a prefill chunk each, as with Qwen3.8-27B); requests in decode advance together in one batched speculative step (`BATCH_DECODE=1`, the default: each request's tokens and logprobs are the same as alone). The experts each request routes to differ, so the MoE reads grow with the requests: a step of 4 takes 14.2 ms against 6.3 ms for one (DFlash 2), about 1.8x the aggregate of requests taking turns (MTP D = 3: 11.8 against 5.4 ms, 1.8x), and a step of 8 takes 25.3 ms (MTP 19.5 ms). The DFlash 2 depth of a batched step falls with the lanes (`QWEN4_SPEC_ADAPT`): the full depth up to 3, 4 at 4, 3 up to 8, 2 up to 16 and 1 beyond. With `SPEC=none` the requests in decode also advance in one batched step (one row each, the recurrent states updated in place). In-process (RTX 5090 at 400 W, FP8 KV, greedy): 1,213 / 1,678 / 2,118 tok/s with DFlash 2 and 1,310 / 1,909 / 2,598 with `SPEC=none` at 8 / 16 / 32 requests. Each request beyond the first has an 88 MiB parking area for its recurrent state (with the vision tower on 32 GB and the defaults, `MAX_SEQS=8` fits a context of 243,712 tokens); the KV cache is paged (64 tokens a page) and shared by all requests |
-| Prefix cache | As Qwen3.8-27B's (`STATE_HOST_CACHE`, `CHECKPOINT_INTERVAL`): checkpoints inside a prompt and after each request, their KV pages shared by reference. A checkpoint is 88 MiB of host memory, so the default 4 GiB holds 46 |
-| Context | `MAX_TOKENS`, lowered to what the free VRAM holds (`MAX_TOKENS_FIT=1`), shared by the requests running at once. On a 32 GB card with `VISION=host` and the defaults (FP8 KV, FP8 indexer keys, DFlash 2 alone) the full 262,144 tokens with `MAX_SEQS=4` and 243,712 with `MAX_SEQS=8`; with FP16 KV (`fp16`) 148,480. The KV cache is `KV_DTYPE` (default `fp8`; see `KV_DTYPE` in [Serving](#serving)); per token and attention layer it holds K and V (2 KV heads of 256) and the sparse attention's indexer keys (`QWEN4_IDX_DTYPE`: 192 bytes as FP8, 640 as FP32), 1,216 bytes with FP8 KV. MTP adds a layer: with `QWEN4_SPEC=mtp:D` 235,520 tokens |
-| Speculative decoding | The drafter `QWEN4_SPEC` names is loaded alone (default `dflash:7`, DFlash 2; `mtp:3` suits prose, and makes the download take the MTP GGUF), none with `SPEC=none`. The other drafter's VRAM goes to the KV: with both loaded (FP32 indexer keys) the context was 126,976 tokens, with DFlash 2 alone 199,680 |
-| Sampling | Greedy or sampled (lossless with the drafts; a seed gives the same tokens with or without drafts and in any batch), top-k / top-p / min-p, presence / frequency penalties, `logit_bias`, `min_tokens`, `ignore_eos`, logprobs, stop strings, `tool_choice` |
-| Structured output | `response_format`, `structured_outputs`, the Responses / Anthropic formats (the grammar masks every verify row, as with Qwen3.8-27B) |
-| `reasoning_effort` | `xhigh`, `high` (the default), `low`, `off` / `none` (no reasoning); `medium` is `high` |
-| Images and videos | The vision tower of unsloth's `mmproj-BF16.gguf` (`VISION`, `IMAGE_MAX_PIXELS`, `IMAGE_TOKENS` as with Qwen3.8-27B; its workspace, 0.4 GiB for 4 MP images, is not shared with the prefill's buffers) |
-
-Tests that need the weights: `scripts/qwen4_test.py` checks the engine (speculative steps against plain decoding,
-logprobs, penalties, logit bias, stops, grammar masks, parked sequences, checkpoints and batched steps, each against
-the same sequence run another way); against a running server, `scripts/api_test.py`, `scripts/vision_api_test.py`
-and `scripts/concurrency_api_test.py` (second turns after other requests, images and text at once).
-
-## Muse Glimmer 1.5 30B
-
-Muse Glimmer 1.5 30B (meta-models' NVFP4 checkpoint, 15.7 GB on the GPU) has its own engine library
-(`libglimmer.so`): `WEIGHTS=glimmer` (or the profile `muse-glimmer-30b`) serves the tested revision.
-
-```bash
-scripts/download-weights.sh --weights glimmer   # the checkpoint and its DFlash 2 drafter, into ./hf
-QJET_PROFILE=muse-glimmer-30b docker compose up -d serve
-```
-
-Of its 52 layers, 13 attend to the whole context (their KV is the paged pool the prefix cache shares, `KV_DTYPE`) and
-39 to the last 2,048 tokens (BF16, only that window per request), so the KV is about 6.5 KiB per token with FP8 (the
-default; 13 with BF16, 3.7 with NVFP4): the native 1,048,576-token context with 8 requests at once and the drafter on a
-32 GB card (a pool of 1.59M tokens the requests share). FP8 is the default for its accuracy (KL to the reference
-0.0367; BF16 0.0364, NVFP4 0.0400) at the same decode speed; BF16 does not hold 1M (262K it does). A needle test
-finds 24 of 24 needles at 119K, 477K and 931K tokens (the 931K prompt: 427 s with the FP8 attention below, 765 s
-without). A prefix-cache checkpoint keeps its global KV pages in the
-pool and copies the sliding window (80 MiB) and the drafter's context (40 MiB) to pinned host memory
-(`STATE_HOST_CACHE`).
-Speculative decoding (`SPEC`, on when the drafter is downloaded) uses meta-models' DFlash 2 drafter
-(`Muse-Glimmer-1.5-30B-NVFP4-assistant`, 5 layers, NVFP4 W4A16, 1.8 GB): each step drafts 15 tokens in one pass over
-the drafter's context (the target's layers 1, 13, 25, 37 and 49 of the last 2,048 positions) and the target verifies
-them in one forward of 16 rows; every row's token is drawn with its position's key, so the output is the same as
-without the drafter (greedy and sampled). One request, in-process, 256 tokens (RTX 5090 at 400 W): 2.9–6.9 tokens per
-step greedy and 2.4–5.2 at temperature 1.0 (Japanese prose, English story, Python, arithmetic, C++ with Japanese
-comments), 161–382 tokens/s greedy (a step of 16 rows: 18 ms). Without the drafter, one token per step: 77 tokens/s at a 1K context, 73 at 16K,
-68 at 60K (decode attention splits each row's keys over 64 blocks). Prefill (FP8 KV, with the drafter; the W4A4 projections, `GLIMMER_PREFILL_W4A4`): 12,600 tokens/s for a 10K prompt, 11,200 for 40K (in-process); through the server 11,700 / 12,200 / 11,000 / 9,500 for 2.6K / 10K / 40K / 80K prompts (W4A16 projections: 8,000 for 10K). A request with grammar masks
-is drafted first, then each verify row is masked by the grammar after the drafts before it (the same tokens as
-without the drafter; 91 / 117 tokens/s greedy / sampled on a JSON answer, 77 one token at a time). Requests with
-logprobs, logit bias or penalties decode one token per step.
-The chat API takes the model's message format: the reasoning (`reasoning_content`), text for the user, and tool calls
-(`<atem:function_calls>`, one per message, parallel calls as consecutive messages); `reasoning_effort` is `low`,
-`medium`, `high` or `xhigh` (the template's default). The template has no thinking switch: thinking off
-(`enable_thinking: false`, `reasoning_effort: "none"`) renders an empty reasoning message, so the model answers or calls
-a tool at once; the server renders the history's assistant turns with the same empty reasoning, so a conversation's
-next turn reuses the cached outputs. The sampling defaults are the checkpoint's (temperature 1.0, top_p
-0.95, top_k 64).
-Images (`VISION=host` by default): the server resizes them as the checkpoint's processor does (the patch grid closest to
-the image's aspect ratio with at most 4,096 tokens, Lanczos) and expands the template's `<|patch|>` to
-`<|image_start|>`, a token per 28 x 28 pixels and `<|image_end|>` (as transformers' and vLLM's processors). The vision
-tower (50 layers, window attention with a full-attention layer every fourth) runs its MXFP8 / NVFP4 matrices widened
-to BF16 per layer, the residual stream in FP32: a 1036x1036 image (1,369 tokens) takes 175 ms, 616x392 (308) 40 ms.
-Its embeddings are closer to an FP32 run of the tower than transformers' BF16 modules are (relative error 0.13 against
-0.16), and with the same prompt the answers match SGLang's up to near-ties (log-probabilities within 0.05 on average).
-`scripts/vision_quality.py`: 69 of 70.
-Videos as vLLM's and SGLang's Muse Glimmer processors: 2 frames per second (at most `VIDEO_MAX_FRAMES`, the
-checkpoint's 600), each frame resized (Lanczos, on the GPU after NVDEC) to at most 256 tokens of 56 x 56 pixels, a pair
-of frames through the tower as one temporal patch and its output averaged over 2 x 2 patches (the checkpoint's
-`video_compression_ratio` 4) before the fold: `<|vid_start|>`, then per pair `Time: 1.0s` and its tokens,
-`<|vid_frame_separator|>` between pairs, `<|vid_end|>`. A 1080p video takes 252 tokens per second and 123 ms of the
-tower per second (300 s, the most frames: 75,600 tokens, 37 s). The prompts are SGLang's to the token, the answers
-the same up to near-ties.
-
-The requests decoding at once (`MAX_SEQS`, 8) run batched steps: one forward over every request's verify rows (each
-reads its own positions and pages), each row computed as in a step of its request alone, so the tokens are the same as
-one at a time (greedy and sampled). A drafted request verifies `GLIMMER_LANE_ROWS` rows (4; 16 in all at least: 8
-each with 2 requests), a masked one too (drafted before its masks are written); requests with penalties, logit bias
-or logprobs verify their last token alone.
-With the server (RTX 5090 at 400 W, 1,024 tokens per stream, `scripts/bench_concurrent.py`): 288 / 198 tokens/s with
-one request (reasoning / code), 672 / 595 in all with 4, 981 / 888 with 8.
-
-## NemoChonk Nano 95B A7B
-
-NemoChonk Nano 95B A7B (Mistral 5 Nano, preview) has its own engine library (`libnemochonk.so`). `WEIGHTS=nemochonk` (or
-the profile `nemochonk-nano`) serves Mistral's release, 63 GB: the routed experts in MXFP4, the other matrices in FP8.
-A GGUF of the model is named like any (`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS`; also those in
-several files), with its images' tower from the repository's `mmproj*.gguf`. Images as mistral_common 2.0 prepares them (at
-most 1540 pixels a side, a token per 28 x 28 pixels and one per line); no videos.
-
-```bash
-scripts/download-weights.sh --weights nemochonk
-QJET_PROFILE=nemochonk-nano docker compose up -d serve
-```
-
-The model is larger than the card, so the routed experts (45 GiB in MXFP4) are split: as many as fit stay in VRAM, the
-others in pinned host memory, where the CPU computes them in decode steps (a GGUF's the GPU reads over PCIe;
-`NEMOCHONK_VRAM_MARGIN_GIB`, `NEMOCHONK_EXPERTS_VRAM_GIB`). The experts used most move into VRAM as the server runs
-(`NEMOCHONK_ADAPT`). With a 32 GB card the release needs about 28 GB of free host RAM; under WSL2, which takes half of the
-PC's memory by default, raise `memory` in `.wslconfig` when the engine says it is short. A longer context (`MAX_TOKENS`, up to
-1,048,576; 131,072 by default), more requests and longer prompt chunks take VRAM from the experts: where host RAM is short
-of them, the engine shortens the chunks (its log says so), which slows long prompts. The vision tower (`VISION=disk`, the default) stays on the disk and is read when an
-image comes.
-
-The KV cache is FP8 as the release is trained (`KV_DTYPE=fp8`), or `fp8k_nvfp4v` or `nvfp4`, which take 17% and 35% less
-VRAM and leave it to the experts. That matters for long contexts: 2 GiB at 1M tokens, 0.3 GiB at 128K. Decoding is no
-faster for it, but less host RAM is needed, and a PC short of it can keep longer prompt passes ([measured](benchmarks.md#nemochonk-nano-kv-cache-types)).
-
-Speculative decoding (`SPEC=mtp`, the default) drafts up to 3 tokens per step with the checkpoint's MTP block, for a single
-request no more than their probabilities promise; a single request's steps also continue tables, counters and copied text
-by up to 31 tokens (`NEMOCHONK_LOOKUP`). Up to 8 requests decode in one batched step, each with its own drafts. Every row's token is drawn with its position's key, so
-drafts and other requests do not change what is sampled. Requests with penalties, logit bias or logprobs decode one
-token per step.
-
-### What fits
-
-The configurator and the stats page say before a load whether the model runs on this PC: how many of its experts stay
-in VRAM, how many go to host RAM, the free host RAM that takes and the decode speed (`frontend/moe_plan.py`, from the
-sizes in `frontend/models/nemochonk.toml`, or a GGUF's header; within 0.2 GiB of the engine's log in the six settings
-it was checked with). With 32 GB of VRAM, 8 requests at once and enough RAM for the longest prompt passes:
-
-| Weights | Context | Experts in host RAM | Free host RAM | Decode, one conversation (tok/s) |
-| --- | ---: | ---: | ---: | ---: |
-| `nemochonk` | 128K | 24.6 GiB | 30 GiB | 314 |
-| `nemochonk` | 256K | 25.4 GiB | 30 GiB | 310 |
-| `nemochonk` | 1M | 29.6 GiB | 35 GiB | 269 |
-| GGUF `IQ3_XXS` | 128K | 8.6 GiB | 13 GiB | 142 |
-| GGUF `IQ3_XXS` | 1M | 13.6 GiB | 18 GiB | 111 |
-
-The release also runs with about 1 GiB less, in shorter prompt passes (a WSL2 of 32 GB). The speeds were measured on one
-PC (an RTX 5090 at 400 W, a Core Ultra 9 285K).
-
-What counts as the PC's RAM, and what the messages suggest, depends on where the server runs:
-
-| Where | The RAM that counts | When it is short |
-| --- | --- | --- |
-| Linux | All of it, less about 2 GiB for the system | Close programs, a smaller GGUF, a shorter context |
-| WSL2 (Docker Desktop too) | What WSL2 gets, by default half of the PC's, less about 2 GiB | The same (programs in WSL2), or raise `memory` in `.wslconfig` |
-| Windows package | All of it, less about 5 GiB; the GPU can read at most half of the RAM ("Shared GPU memory" in the Task Manager), so the release needs a PC with 64 GB | Close programs, a smaller GGUF, a shorter context |
-
-On a PC with too little RAM for the release the first run of the
-configurator starts with a GGUF that fits. A load that finds too little memory says so in the log, on the stats page,
-at `/health` and in the answer to requests (503), with what to change.
-
-The server renders prompts with its own template of the release's format (`reference/qwen27b/templates/nemochonk.jinja`).
-`reasoning_effort` is `low`, `high` (the default) or `max`; thinking off (`enable_thinking: false`) is `low`, whose
-reasoning is not returned. The sampling defaults are the release's (temperature 1.0, top_p 1.0, min_p 0.005).
+What a setting does with one model, its defaults and what fits in VRAM and host RAM are on the model's page:
+[Qwen3.8-27B](models/qwen3.8-27b.md) (with [other NVFP4 checkpoints](models/qwen3.8-27b.md#nvfp4-checkpoints-safetensors)
+and [GGUF files](models/qwen3.8-27b.md#gguf-files)), [Qwen4-35B-A3B](models/qwen4-35b-a3b.md#settings-and-behavior),
+[Muse Glimmer 1.5 30B](models/muse-glimmer-1.5-30b.md#settings-and-behavior),
+[NemoChonk Nano 95B A7B](models/nemochonk-nano-95b-a7b.md#settings-and-behavior).
 
 ## Windows package
 
@@ -1065,7 +814,7 @@ All default to the faster setting. Except those marked static, they can be switc
 | `NEMOCHONK_SIFT=1` | `libnemochonk.so` with an MXFP8 output matrix: a 2-bit copy of it (220 MiB of VRAM) finds the rows that a request can pick, and only their logits are computed, with the same bits: greedy, `min_p` >= 0.001, or no `top_k`, `top_p` and `min_p` (the default; such a request draws from the whole vocabulary). The other requests (penalties, biases, grammars, logprobs, `top_k` or `top_p` without `min_p`) compute all. `0`: always all, no copy |
 | `NEMOCHONK_GRAPH=1` | `libnemochonk.so`: decode steps as captured CUDA graphs; `0` launches their kernels one by one |
 | `QWEN4_GRAPH_STATS` | Set to 1 to log cumulative lane graph calls, first-use misses, captures, replays and capacity evictions on engine shutdown. Leave unset to disable. |
-| `QWEN4_BATCH_ROWS` | Qwen4 verification budget at startup. Choose `auto` for adaptive batched MTP or an integer from 64 (default) through 128 for a fixed budget. With 32 workers and `QWEN4_SPEC=mtp:3`, auto chooses one, two or three drafts per worker (64, 96 or 128 rows including anchors). It estimates tokens per millisecond from recent acceptance and step times separately for each active worker count. Auto honors lower draft and prefill chunk limits and reserves space for up to four rows per worker, about 0.20 GiB extra at 32 workers. DFlash 2 and `QWEN4_BATCH_MTP=0` keep the default budget in auto mode. See [measurements](benchmarks.md#adaptive-mtp). |
+| `QWEN4_BATCH_ROWS` | Qwen4 verification budget at startup. Choose `auto` for adaptive batched MTP or an integer from 64 (default) through 128 for a fixed budget. With 32 workers and `QWEN4_SPEC=mtp:3`, auto chooses one, two or three drafts per worker (64, 96 or 128 rows including anchors). It estimates tokens per millisecond from recent acceptance and step times separately for each active worker count. Auto honors lower draft and prefill chunk limits and reserves space for up to four rows per worker, about 0.20 GiB extra at 32 workers. DFlash 2 and `QWEN4_BATCH_MTP=0` keep the default budget in auto mode. See [measurements](models/qwen4-35b-a3b.md#adaptive-mtp). |
 | `QWEN4_DF_RING=fp16` | `libqwen4.so`: the number format of DFlash 2's sliding-window KV (one ring per request) and with it the key splits of its attention in a batched step (16; one request, or up to 3 at once: 64, faster there). `fp32`: the earlier FP32 rings with 64 splits, 20.6 instead of 10.3 MiB per request and 132 instead of 33 MiB of partial sums at 32 requests. Only the drafts can differ, never the output |
 | `QWEN4_MOE_VEC_MAX` | `libqwen4.so`, for testing: rows of a batched verify (several requests' DFlash 2 / MTP steps) up to which the routed experts run as decode steps do (default: every row the step can hold). Past it they run as the prefill's grouped GEMM, whose results depend on the row count, so a request's batched tokens may then differ from its tokens alone |
 | `QWEN4_MTP_VOCAB=/path/ids.txt` | `libqwen4.so` with a drafter (`Engine(..., draft=...)`, comma-separated: unsloth's `mtp-*.gguf` or its directory, the directory of RadixArk's `Qwen4-35B-A3B-Dflash2`): the draft vocabulary of the MTP drafts and of the DFlash 2 candidates, token ids one per line (`tools/draft_vocab.py`); the drafts score only these rows of the lm_head (a draft outside it just gets rejected). `engine/python` sets `bench/draft-vocab/vocab-64k.txt` when unset; `none` for the full vocabulary |

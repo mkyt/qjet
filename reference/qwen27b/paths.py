@@ -24,7 +24,7 @@ BF16 = ("Qwen/Qwen3.8-27B", "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0")  # the o
 # NVFP4, the rest as TARGET). The serve default; scripts/download-weights.sh fetches it.
 GDNFP4 = ("juzbox/Qwen3.8-27B-NVFP4-GDN", "3e686408cf61c2b579c67ab21696c9fc94e41e25")
 # A GGUF (Phase G): llama.cpp blocks, read by reference/qwen27b/gguf.py (repo, revision, file). The one measured
-# (docs/benchmarks.md); WEIGHTS takes any GGUF of the model the way llama.cpp names it (ggufmeta), this one as GGUF_TESTED.
+# (docs/models/qwen3.8-27b.md); WEIGHTS takes any GGUF of the model the way llama.cpp names it (ggufmeta), this one as GGUF_TESTED.
 GGUF_Q4KXL = ("unsloth/Qwen3.8-27B-GGUF", "4af51b3542f775b0a8e4b310bfb3f17e01c306c9", "Qwen3.8-27B-UD-Q4_K_XL.gguf")
 GGUF_TESTED = f"{GGUF_Q4KXL[0]}@{GGUF_Q4KXL[1]}:UD-Q4_K_XL"
 # Qwen4-35B-A3B (libqwen4), a GGUF named like any (WEIGHTS=unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL): the one measured

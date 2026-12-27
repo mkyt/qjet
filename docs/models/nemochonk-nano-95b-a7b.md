@@ -1,0 +1,201 @@
+# NemoChonk Nano 95B A7B
+
+[NemoChonk Nano 95B A7B](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) (Mistral 5 Nano, preview) runs
+from Mistral's release (MXFP4 experts, 63 GB) or from a GGUF, with an engine of its own (`libnemochonk.so`).
+
+Contents: [Specification](#specification) · [Weights](#weights) · [How it runs](#how-it-runs) ·
+[Settings and behavior](#settings-and-behavior) · [What fits](#what-fits) · [Speed](#speed) ·
+[KV cache types](#kv-cache-types) · [Basalt on the same PC](#basalt-on-the-same-pc) · [Reproduce](#reproduce)
+
+## Specification
+
+| | |
+| --- | --- |
+| Layers | 40 blocks: 32 with a gated delta product (a recurrent state), 8 with sparse multi-query attention; an MTP block |
+| Experts | 512 per layer in 28 of the blocks, 10 per token (7B active parameters) |
+| Dimensions | width 3072 |
+| Weight formats | safetensors (MXFP4): **yes** · GGUF: **yes** |
+| Context | 131,072 tokens by default, up to 1,048,576 with fewer experts in VRAM |
+| KV cache | FP8 by default, 5,805 bytes per token |
+| Requests at once | 8 |
+| Speculative decoding | MTP, up to 3 tokens a step, and lookup |
+| Images and videos | images only |
+| Host RAM | about 28 GB free for the release, about 13 GB for the GGUF `IQ3_XXS` ([What fits](#what-fits)) |
+| Profiles | `nemochonk-nano`, `nemochonk-nano-gguf` |
+
+Design: [architecture.md](../architecture.md#16-nemochonk-nano-95b-a7b).
+
+## Weights
+
+| `WEIGHTS` | Format | Download | |
+| --- | --- | ---: | --- |
+| `nemochonk` | safetensors, MXFP4 | 63 GB | Mistral's release, with its MTP block and vision tower |
+| `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS` | GGUF | 37 GB | less host RAM, about half the decode speed (measured) |
+| `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:QUANT` | GGUF | 27–53 GB | `UD-IQ2_XXS`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `UD-Q3_K_XL`, `UD-Q4_K_XL` (speed not measured) |
+
+NemoChonk Nano 95B A7B (Mistral 5 Nano, preview) has its own engine library (`libnemochonk.so`). `WEIGHTS=nemochonk` (or
+the profile `nemochonk-nano`) serves Mistral's release, 63 GB: the routed experts in MXFP4, the other matrices in FP8.
+A GGUF of the model is named like any (`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS`; also those in
+several files), with its images' tower from the repository's `mmproj*.gguf`. Images as mistral_common 2.0 prepares them (at
+most 1540 pixels a side, a token per 28 x 28 pixels and one per line); no videos.
+
+```bash
+scripts/download-weights.sh --weights nemochonk
+QJET_PROFILE=nemochonk-nano docker compose up -d serve
+```
+
+## How it runs
+
+- **Experts in VRAM and in host RAM.** The routed experts take 46 GiB: about half stay in VRAM, the others in pinned
+  host memory, each in one place only. In decode steps the CPU computes the ones in RAM while the GPU computes its own,
+  with the same bits, and the experts a conversation uses move into VRAM as it goes.
+- **Speculative decoding** with the checkpoint's MTP block (up to 3 tokens a step, as many as their probabilities are
+  worth) and guesses that continue tables, counters and copied text (up to 31 tokens). Every token is the one plain
+  decoding of the request alone gives, also in batches of up to 8 (`scripts/nemochonk_test.py`).
+- **It always reasons.** `reasoning_effort` is low, high or max; with thinking off it reasons briefly and the server
+  leaves the reasoning out.
+- **Host RAM decides the speed.** With about 28 GB free the engine reads prompts 4,096 tokens at a time, with a few GB more
+  up to 16,384 (5,100 and 8,300 tok/s on a 14.9K-token prompt), and with too little it stops with a message; under WSL2 raise `memory` in `.wslconfig`. The GGUF `IQ3_XXS` (37 GB, profile `nemochonk-nano-gguf`)
+  needs about 13 GB and decodes about half as fast. The configurator and the stats page show
+  [what fits](#what-fits) before a load.
+
+## Settings and behavior
+
+The model is larger than the card, so the routed experts (45 GiB in MXFP4) are split: as many as fit stay in VRAM, the
+others in pinned host memory, where the CPU computes them in decode steps (a GGUF's the GPU reads over PCIe;
+`NEMOCHONK_VRAM_MARGIN_GIB`, `NEMOCHONK_EXPERTS_VRAM_GIB`). The experts used most move into VRAM as the server runs
+(`NEMOCHONK_ADAPT`). With a 32 GB card the release needs about 28 GB of free host RAM; under WSL2, which takes half of the
+PC's memory by default, raise `memory` in `.wslconfig` when the engine says it is short. A longer context (`MAX_TOKENS`, up to
+1,048,576; 131,072 by default), more requests and longer prompt chunks take VRAM from the experts: where host RAM is short
+of them, the engine shortens the chunks (its log says so), which slows long prompts. The vision tower (`VISION=disk`, the default) stays on the disk and is read when an
+image comes.
+
+The KV cache is FP8 as the release is trained (`KV_DTYPE=fp8`), or `fp8k_nvfp4v` or `nvfp4`, which take 17% and 35% less
+VRAM and leave it to the experts. That matters for long contexts: 2 GiB at 1M tokens, 0.3 GiB at 128K. Decoding is no
+faster for it, but less host RAM is needed, and a PC short of it can keep longer prompt passes ([measured](#kv-cache-types)).
+
+Speculative decoding (`SPEC=mtp`, the default) drafts up to 3 tokens per step with the checkpoint's MTP block, for a single
+request no more than their probabilities promise; a single request's steps also continue tables, counters and copied text
+by up to 31 tokens (`NEMOCHONK_LOOKUP`). Up to 8 requests decode in one batched step, each with its own drafts. Every row's token is drawn with its position's key, so
+drafts and other requests do not change what is sampled. Requests with penalties, logit bias or logprobs decode one
+token per step.
+
+The server renders prompts with its own template of the release's format (`reference/qwen27b/templates/nemochonk.jinja`).
+`reasoning_effort` is `low`, `high` (the default) or `max`; thinking off (`enable_thinking: false`) is `low`, whose
+reasoning is not returned. The sampling defaults are the release's (temperature 1.0, top_p 1.0, min_p 0.005).
+
+## What fits
+
+The configurator and the stats page say before a load whether the model runs on this PC: how many of its experts stay
+in VRAM, how many go to host RAM, the free host RAM that takes and the decode speed (`frontend/moe_plan.py`, from the
+sizes in `frontend/models/nemochonk.toml`, or a GGUF's header; within 0.2 GiB of the engine's log in the six settings
+it was checked with). With 32 GB of VRAM, 8 requests at once and enough RAM for the longest prompt passes:
+
+| Weights | Context | Experts in host RAM | Free host RAM | Decode, one conversation (tok/s) |
+| --- | ---: | ---: | ---: | ---: |
+| `nemochonk` | 128K | 24.6 GiB | 30 GiB | 314 |
+| `nemochonk` | 256K | 25.4 GiB | 30 GiB | 310 |
+| `nemochonk` | 1M | 29.6 GiB | 35 GiB | 269 |
+| GGUF `IQ3_XXS` | 128K | 8.6 GiB | 13 GiB | 142 |
+| GGUF `IQ3_XXS` | 1M | 13.6 GiB | 18 GiB | 111 |
+
+The release also runs with about 1 GiB less, in shorter prompt passes (a WSL2 of 32 GB). The speeds were measured on one
+PC (an RTX 5090 at 400 W, a Core Ultra 9 285K).
+
+What counts as the PC's RAM, and what the messages suggest, depends on where the server runs:
+
+| Where | The RAM that counts | When it is short |
+| --- | --- | --- |
+| Linux | All of it, less about 2 GiB for the system | Close programs, a smaller GGUF, a shorter context |
+| WSL2 (Docker Desktop too) | What WSL2 gets, by default half of the PC's, less about 2 GiB | The same (programs in WSL2), or raise `memory` in `.wslconfig` |
+| Windows package | All of it, less about 5 GiB; the GPU can read at most half of the RAM ("Shared GPU memory" in the Task Manager), so the release needs a PC with 64 GB | Close programs, a smaller GGUF, a shorter context |
+
+On a PC with too little RAM for the release the first run of the
+configurator starts with a GGUF that fits. A load that finds too little memory says so in the log, on the stats page,
+at `/health` and in the answer to requests (503), with what to change.
+
+## Speed
+
+`WEIGHTS=nemochonk` (Mistral's release, `QJET_PROFILE=nemochonk-nano`) with its defaults: FP8 KV cache, MTP drafts and
+lookup, `MAX_SEQS=8`, `MAX_TOKENS=131072`. Measured on 2026-12-27 on the code before v0.15.0 (GSM8K at an earlier
+commit), the same GPU and 400 W power limit. WSL2 has 40 GB of RAM (Core Ultra 9 285K, DDR5-4800): 21.7 GiB of the
+experts are in VRAM, 24.6 GiB in host memory, and prompts run in passes of 16,384 tokens.
+
+| Through the server | NemoChonk Nano, MXFP4 |
+| --- | ---: |
+| Decode, one request: code / JSON / prose (tok/s, median of 3) | 281 / 296 / 264 |
+| ... range | 259–291 / 281–300 / 234–269 |
+| Concurrent, sum at C=1 / 4 / 8 (tok/s; reasoning prompt, 4,096 tokens each, 1 run) | 304 / 649 / 824 |
+| Prefill of 18.3K / 68.8K tokens (tok/s, cold) | 7,428 / 8,023 |
+| Time to first token, cold / the same prompt again | 2.47 / 0.18 s, 8.57 / 0.13 s |
+| GSM8K, 100 questions, 8 at once | 93 / 100 |
+
+While another request decodes, a prompt runs 4,096 tokens at a time: beside a 16K-token prompt the longest pause of the
+other's stream was 0.59 s. With 32 GB for WSL2 the passes shrink to 4,096 tokens: 5,510 / 6,112 tok/s and 3.33 / 11.25 s
+to the first token for the same two prompts.
+
+The model always reasons, so the decode runs return the reasoning (`enable_thinking` true): most of their 1,024 tokens
+are reasoning about the task, also for JSON. These numbers cannot be compared row by row with the other models', which
+answer directly.
+
+## KV cache types
+
+`KV_DTYPE` on 2026-12-27, in-process, `MAX_SEQS=8`. Next-token log loss over 21,500 tokens of fixed text (English and
+Japanese prose, Python, C++), and its difference to FP8, which the release is trained with, with the standard error:
+
+| | `fp8` | `fp8k_nvfp4v` | `nvfp4` |
+| --- | ---: | ---: | ---: |
+| KV cache, bytes per token | 5,805 | 4,797 | 3,789 |
+| Log loss, English prose (4,096 tokens) | 1.962 | +0.002 ± 0.002 | +0.001 ± 0.002 |
+| Log loss, Japanese prose (16,384 tokens) | 2.007 | +0.001 ± 0.001 | +0.003 ± 0.001 |
+| Log loss, Python and C++ (512 tokens each) | 1.535, 1.079 | +0.006, -0.003 (± 0.006) | +0.006, -0.003 (± 0.007) |
+| KL divergence to the FP8 run, the four texts | | 0.006–0.012 | 0.006–0.014 |
+| Experts in host RAM at 128K / 1M (GiB) | 24.6 / 29.0 | 24.5 / – | 24.4 / 27.6 |
+| Decode at 128K, conversation / JSON / prose (tok/s, 1 run) | 311 / 1,315 / 300 | 287 / 1,290 / 299 | 298 / 1,291 / 294 |
+| ... at 1M | 279 / 1,215 / 272 | – | 262 / 1,216 / 274 |
+| Prefill of 14.9K tokens at 128K / 1M (tok/s) | 8,179 / 6,257 | 8,218 / – | 8,253 / 7,955 |
+
+The sampled answers differ between the types, and with them the accepted drafts; a step takes
+about the same time (6.1 / 6.3 / 6.1 ms on conversation at 128K, 6.8 / – / 6.9 ms at 1M). At 1M the VRAM that `nvfp4` leaves kept
+prompt passes of 16,384 tokens within the host RAM (40 GB for WSL2), where FP8 fell back to 8,192: that is its faster prefill.
+
+## Basalt on the same PC
+
+[Basalt](https://github.com/jesdga95/basalt) `d2c6d8d` (2026-12-26, `--kv int8 --seed 1`, otherwise its defaults) and
+QJet, on Basalt's own three prompts and its 14.9K-token prompt, each engine in-process and started cold (decode: every
+run, two of Basalt and three of QJet):
+
+| tok/s, WSL2 with 40 GB | Basalt, `--ram-reserve-mib 1024` | QJet |
+| --- | ---: | ---: |
+| Conversation (1,200 tokens) | 223, 202 | 317, 315, 309 |
+| Structured output (about 7,500 tokens) | 1,012, 1,027 | 1,313, 1,316, 1,329 |
+| Prose (1,200 tokens) | 242, 224 | 298, 297, 302 |
+| Prefill, 14.9K tokens | 3,591 | 8,282, 8,334 |
+
+Both hold all experts in VRAM and RAM here (Basalt 216 of 512 a layer in VRAM). QJet's slowest run is
+23 to 39% faster than Basalt's fastest, and QJet reads the prompt 2.3 times as fast. With 32 GB for WSL2 (the same day,
+QJet before its last decode work):
+
+| tok/s, WSL2 with 32 GB | Basalt, defaults | Basalt, `--ram-reserve-mib 256` | QJet | QJet without speculation |
+| --- | ---: | ---: | ---: | ---: |
+| Conversation | 62 | 99 | 223 | 172 |
+| Structured output (without speculation 1,200 tokens) | 399 | 565 | 906 | 195 |
+| Prose | 91 | 105 | 230 | 180 |
+| Prefill, 14.9K tokens | 1,078 | | 5,113 | |
+
+There Basalt read 7.1 GiB of the experts (4.0 GiB with the smaller reserve) from the SSD. On a PC whose RAM holds a copy
+of every expert Basalt's documentation gives 401 / 1,770 / 372 tok/s and a 16K prefill at 14,565 tok/s; QJet has not
+been measured on such a PC.
+
+## Reproduce
+
+```bash
+scripts/download-weights.sh --weights nemochonk
+QJET_PROFILE=nemochonk-nano docker compose up -d serve
+X='{"chat_template_kwargs":{"enable_thinking":true}}'
+uv run scripts/bench_agentic.py --label decode --scenarios decode --decode-reps 3 --extra-body "$X"
+uv run scripts/bench_concurrent.py --label concurrent --prompts reason --concurrency 1,4,8 --max-tokens 4096
+uv run scripts/bench_agentic.py --label prefill-s0 --seed 0 --scenarios longctx --longctx-tokens 32000,120000 --extra-body "$X"
+```
+
+The runs are [results/](../results/) `20261227-*-nemochonk-nano.json` and `20261226-205349-gsm8k-nemochonk-mxfp4.json` (its name is in UTC).

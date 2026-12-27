@@ -619,7 +619,7 @@ and computes plainly.
   must give the same tokens, and the first token's frequencies over the seeds must match draws from the row's own
   probabilities (chi-square test).
 - **Quality options** (weights, KV cache type, attention numerics) are judged on the BF16 original's distributions
-  (golden), GSM8K, BFCL, needle retrieval, a Japanese set and images ([benchmarks.md](benchmarks.md#quality)).
+  (golden), GSM8K, BFCL, needle retrieval, a Japanese set and images ([benchmarks.md](models/qwen3.8-27b.md#quality)).
 
 ## 14. Qwen4-35B-A3B
 
@@ -640,14 +640,14 @@ embedding. The BF16 checkpoint is 113.6 GB.
 | Part | Format | Where |
 | --- | --- | --- |
 | Experts and the other projections | the GGUF's blocks as they are (`UD-Q4_K_XL`: experts Q4_K to Q6_K, the other projections Q8_0), int8 tensor cores with q8_1 activations as for Qwen3.8-27B's GGUF | 24.7 GB of VRAM |
-| n-gram embedding table | IQ4_NL, 11.5 GB | pinned host memory; the GPU reads the 16 rows a token needs (72 bytes each) over PCIe, inside the CUDA graph, on a side stream during prefill |
+| n-gram embedding table | IQ4_NL, 11.5 GB | the SSD, read as tokens need it (`QWEN4_PLE_IO=ssd`, the default); with `ram`, pinned host memory: the GPU reads the 16 rows a token needs (72 bytes each) over PCIe, inside the CUDA graph, on a side stream during prefill |
 | KV cache | `KV_DTYPE` (FP8 by default) for K and V, FP8 indexer keys (`QWEN4_IDX_DTYPE`) | 10 layers, 12,160 bytes per token with FP8: 262,144 tokens with four requests |
 | Recurrent state | GDN and the convolutions of the 30 GDN layers | 88 MiB per request, parked as with Qwen3.8-27B |
 | Drafter | DFlash 2 (RadixArk) or the MTP layer of llama.cpp's MTP GGUF (`QWEN4_SPEC`), one of them loaded | 0.8 GB or 2 GB |
 
 The table is the reason this model fits on a 32 GB card: in VRAM it would leave no room for a KV cache. A token
-reads only 16 of its rows, so PCIe carries little, and reading it from the GPU with no round trip keeps decode in
-one CUDA graph.
+reads only 16 of its rows, little for the SSD or for PCIe; with the table in host memory the GPU reads them with no round
+trip, which keeps decode in one CUDA graph.
 
 **A 1M-token context: the KV cache in host RAM** (`QWEN4_KV_RAM_GIB`). The model's native context is 1,048,576
 tokens; its KV cache would take 12 GB. The KV pool is a set of CUDA virtual-memory arrays (a K, V, raw-key and
