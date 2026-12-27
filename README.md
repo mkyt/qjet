@@ -572,7 +572,8 @@ model may call a tool instead. A format that cannot be compiled is a 400. Gramma
 Tool choice: `tool_choice` forces a call in all three APIs: a named tool (OpenAI `{"type": "function", ...}`, Anthropic
 `{"type": "tool", "name": ...}`) gives one call of it, any tool (`required`, Anthropic `any`) at least one call. The
 server writes the start of the call into the answer (after the reasoning, with thinking on) and the model writes the
-arguments; they are not checked against the tool's schema. Responses `allowed_tools` is taken as its `mode` alone.
+arguments; they are not checked against the tool's schema. (Muse Glimmer and any tool: the output is held to a
+message to one of the tools instead, as in structured output.) Responses `allowed_tools` is taken as its `mode` alone.
 
 Logprobs: chat completions take `logprobs: true` and `top_logprobs` (0 to 20), completions `logprobs` (0 to 20), the
 Responses API `include: ["message.output_text.logprobs"]` and `top_logprobs` (0 to 20), also when streaming. The values

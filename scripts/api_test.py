@@ -326,6 +326,15 @@ def tool_choice_tests(cl):
           bool(calls) and calls[0]["function"]["name"] in ("read_file", "list_dir") and finish == ["tool_calls"],
           json.dumps(calls)[:300])
 
+    got = []
+    for seed in range(8):  # (sampled: the model would rather answer the user in some of them)
+        st, r = cl.post("/v1/chat/completions", {"messages": q, "tools": tools, "tool_choice": "required",
+                                                 "max_tokens": 2048, "temperature": 1.0, "seed": seed})
+        ch = r["choices"][0] if st == 200 else {}
+        got.append((ch.get("finish_reason"), len(ch.get("message", {}).get("tool_calls") or [])))
+    check("tool_choice: openai required, thinking on, 8 seeds: a call in each",
+          all(f == "tool_calls" and n for f, n in got), str(got))
+
     st, r = cl.post("/v1/chat/completions", {"messages": q, "tools": tools, "tool_choice": "none", "max_tokens": 512,
                                              "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}})
     check("tool_choice: none answers in text", st == 200 and "42" in (r["choices"][0]["message"]["content"] or "")

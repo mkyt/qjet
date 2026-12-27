@@ -2,6 +2,7 @@
 
 import pathlib
 import sys
+import types
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
@@ -84,8 +85,49 @@ def test_several_answers_joined():
 
 def test_forced_call():
     assert forced_call("auto", None) is None
-    assert forced_call("required", None) == "<|start|>assistant to="
+    assert forced_call("required", None) is None  # (a grammar: test_structured.py)
     assert forced_call("named", "a&b").endswith('<atem:invoke name="a&amp;b">\n')
+
+
+def test_required_grammar():
+    """tool_choice required: a message to one of the tools with a complete call, then anything."""
+    import llguidance
+    from server import Server
+    from tokenizers import AddedToken, Tokenizer, decoders, models, pre_tokenizers
+
+    vocab = {c: i for i, c in enumerate(sorted(pre_tokenizers.ByteLevel.alphabet()))}
+    tok = Tokenizer(models.BPE(vocab, [], byte_fallback=False))
+    tok.pre_tokenizer, tok.decoder = pre_tokenizers.ByteLevel(add_prefix_space=False), decoders.ByteLevel()
+    tok.add_special_tokens([AddedToken(t) for t in ("<|start|>", "<|message|>", "<|eom|>", "<|eot|>")])
+    lltok = llguidance.LLTokenizer(tok.to_str(), eos_token=tok.token_to_id("<|eot|>"))
+
+    def takes(grammar, text):  # (up to its <|eot|>, which the grammar must allow there)
+        m, ids = llguidance.LLMatcher(lltok, grammar), tok.encode(text.removesuffix("<|eot|>")).ids
+        return m.validate_tokens(ids) == len(ids) and m.consume_tokens(ids) and m.is_accepting()
+
+    class Tok:
+        def token_id(self, t):
+            return tok.token_to_id(t)
+
+    srv = object.__new__(Server)
+    srv.tok, srv.engine = Tok(), types.SimpleNamespace(cfg={"model_type": "muse_glimmer"})
+    tools = TOOLS + [{"type": "function", "function": {"name": "a&b", "parameters": {"type": "object"}}}]
+    g = srv.constrain(lambda: None, ("required", None), tools, True)
+    assert g["grammar_after"] == tok.token_to_id("<|eom|>") and srv.force(("required", None), True) is None
+    assert srv.constrain(lambda: None, ("required", None), tools, False)["grammar_after"] is None
+    assert srv.constrain(lambda: None, ("named", "a&b"), tools, True) is None
+    g = g["grammar"]
+    calls = TOOL[TOOL.index("<|start|>assistant to=get_weather"):]
+    assert takes(g, calls)  # (two calls)
+    one = calls[:calls.index("<|eom|>")]
+    assert takes(g, one) and takes(g, one + "<|eom|><|start|>assistant to=user<|message|>Done.")
+    assert takes(g, '<|start|>assistant to=a&b<|message|><atem:function_calls>\n<atem:invoke name="a&amp;b">\n'
+                    "</atem:invoke>\n</atem:function_calls>")
+    assert not takes(g, "<|start|>assistant to=user<|message|>42")
+    assert not takes(g, "<|start|>assistant to=commentary<|message|>42")
+    assert not takes(g, one.replace("</atem:function_calls>", ""))
+    assert not takes(g, one.replace("to=get_weather", "to=a&b"))
+    assert not takes(g, "")
 
 
 def test_with_empty_reasoning():

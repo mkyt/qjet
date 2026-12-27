@@ -9,6 +9,7 @@ Specs: ("json", schema or None for any JSON object), ("regex", pattern), ("choic
 GBNF text).
 """
 
+import html
 import json
 import re
 
@@ -140,6 +141,22 @@ def nemochonk_grammar(spec, marks, thinking, names):
     if spec:
         lark += "out: " + out + "\n"
     return checked(lark + rules)
+
+
+def glimmer_calls_grammar(marks, names):
+    """The grammar of Muse Glimmer's messages after the reasoning when a call is required: a message to one of the tools
+    `names` with a complete call of it, then anything (more calls: the output parser takes them). marks: the ids of
+    <|start|>, <|message|>, <|eom|>."""
+    start, message, eom = marks
+    ways = []
+    for n in names:
+        to = json.dumps("assistant to=" + n, ensure_ascii=False)
+        head = json.dumps(f'<atem:function_calls>\n<atem:invoke name="{html.escape(n, quote=True)}">\n',
+                          ensure_ascii=False)
+        ways.append(f"{to} <[{message}]> {head}")
+    return checked(f"start: <[{start}]> ({' | '.join(ways)}) rest (<[{eom}]> more*)?\n"
+                   + "rest: /(.|\\n)*<\\/atem:invoke>\\n<\\/atem:function_calls>/\n"
+                   + f"more: <[{start}]> | <[{message}]> | <[{eom}]> | /(.|\\n)+/\n")
 
 
 def grammar(spec, lead_ws=False, calls=None, glimmer=None):

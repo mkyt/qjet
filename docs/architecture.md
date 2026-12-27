@@ -511,7 +511,9 @@ Responses API (for Codex), and Anthropic messages and count_tokens (for Claude C
   a preemption does) and runs the prompt, the output and the forced tokens as a new prompt. The checkpoint matches
   when the tokens the step committed past `</think>` were the forced ones (the model was about to call a tool);
   otherwise the reasoning is computed again from an earlier checkpoint (about 0.1 s per 1,000 tokens). The forced
-  tokens are output tokens (usage, logprobs with logprob 0) and go through the same parser.
+  tokens are output tokens (usage, logprobs with logprob 0) and go through the same parser. Muse Glimmer picks a
+  message's recipient itself, so for any tool a forced header is not enough (it may write to the user): a grammar, as
+  below, holds the output after the reasoning to a message to one of the tools with a complete call.
 - **Structured output** (`response_format`, Responses `text.format`, vLLM `structured_outputs`, Anthropic
   `output_config.format`): the server compiles the format to an llguidance grammar (a JSON schema, any JSON object,
   a regex, a choice or a Lark / GBNF grammar; with tools and `tool_choice: auto`, also tool calls) and the scheduler

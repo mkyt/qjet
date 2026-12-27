@@ -1018,7 +1018,7 @@ class Server:
         call, at the start of the answer, or with thinking after the reasoning's end (`</think>`, then a blank line
         as the template renders it)."""
         if self.glimmer:  # (after the first message, the reasoning: its <|eom|>; thinking off: at once)
-            text = glimmer_forced_call(*choice)
+            text = glimmer_forced_call(*choice)  # (required: constrain()'s grammar)
             return None if text is None else (self.tok.token_id("<|eom|>") if thinking else None, self.encode(text))
         if self.nemochonk:  # (with thinking: constrain()'s grammar, as the model may answer without reasoning)
             text = None if thinking else nemochonk_forced_call(*choice)
@@ -1033,11 +1033,16 @@ class Server:
     def constrain(self, fmt, choice, tools, thinking, raw=False):
         """The worker's grammar of an output format ((what, value), structured.*_format; None: free text), or None. It
         applies after the reasoning; while the model may call tools (tool_choice auto) it may call them instead. A
-        forced tool call has no format. raw: the completions API's text (no chat format around it)."""
+        forced tool call has no format (Glimmer's required call is a grammar itself). raw: the completions API's text
+        (no chat format around it)."""
         try:
             spec = fmt()
             if self.nemochonk and not raw:
                 return self.nemochonk_grammar(spec, choice, tools, thinking)
+            if self.glimmer and not raw and choice[0] == "required":
+                ids = [self.tok.token_id(t) for t in ("<|start|>", "<|message|>", "<|eom|>")]
+                g = structured.glimmer_calls_grammar(ids, list(tool_schemas(tools)))
+                return {"grammar": g, "grammar_after": ids[2] if thinking else None}
             if spec is None or choice[0] in ("required", "named"):
                 return None
             if self.glimmer and not raw:  # (the answer: a message to the user after the reasoning, or tool calls)

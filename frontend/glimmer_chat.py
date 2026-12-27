@@ -72,10 +72,9 @@ def with_empty_reasoning(text):
 
 
 def forced_call(mode, name):
-    """The messages a tool_choice forces after the reasoning (None: none): a message to the tool with the start of
-    its call (named), or a message header the model names a tool in (required)."""
-    if mode == "required":
-        return START + "assistant to="
+    """What a named tool_choice forces after the reasoning: a message to the tool with the start of its call. None for
+    the other modes (required: structured.glimmer_calls_grammar, as a forced header alone lets the model write to the
+    user)."""
     if mode == "named":
         attr = html.escape(name, quote=True)
         return f'{START}assistant to={name}{MESSAGE}<atem:function_calls>\n<atem:invoke name="{attr}">\n'
