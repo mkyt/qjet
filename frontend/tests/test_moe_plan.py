@@ -36,12 +36,14 @@ def test_the_split_is_the_engines(weights, ctx, seqs, env, vram, ram, tok_s):
     assert p["device"] <= 30.2 * GiB
 
 
-def test_short_host_ram():
+def test_short_host_ram(monkeypatch):
+    monkeypatch.setattr(moe_plan, "platform", lambda: "wsl")
     # A 32 GB WSL2: shorter prompt passes, and it runs; 1M tokens and 16 GB do not; the GGUF runs with 16 GB.
     p = planned(total=31.3)
     assert p["fits"] and p["pass"] == 4096
     p = planned(ctx=1048576, total=31.3)
-    assert not p["fits"] and p["ram"]["short"] == "total" and "31 GiB in all" in p["ram"]["why"]
+    assert not p["fits"] and p["ram"]["short"] == "total" and "WSL2 has 31 GiB in all" in p["ram"]["why"]
+    assert ".wslconfig" in p["ram"]["hint"]
     assert not planned(total=15.5)["fits"] and planned(GGUF, total=15.5)["fits"]
     p = planned(available=20)  # (other programs hold it: a warning)
     assert p["fits"] and p["ram"]["short"] == "now" and "20 GiB are free now" in p["ram"]["why"]
@@ -66,7 +68,34 @@ def test_sizes_of_weights_the_file_does_not_list(monkeypatch):
     assert moe_plan.sizes_of(MODEL, "someone/fine-tune")["experts_gib"] == 46.22
 
 
-def test_the_contexts_say_what_they_cost():
+def test_native_linux_and_windows(monkeypatch):
+    # Native Linux: the PC's RAM and no word of WSL2. Windows: more of it is the system's, and the GPU reads half at most.
+    monkeypatch.setattr(moe_plan, "platform", lambda: "linux")
+    assert planned(total=31.3)["fits"]
+    p = planned(total=15.5)["ram"]
+    assert "this PC has 16 GiB" in p["why"] and "WSL" not in p["why"] and p["hint"] is None
+    monkeypatch.setattr(moe_plan, "platform", lambda: "windows")
+    assert not planned(total=31.3)["fits"]
+    p = planned(total=47.7)
+    assert not p["fits"] and "Windows allows half of the RAM for that, 24 GiB on this PC" in p["ram"]["why"] and p["ram"]["hint"] is None
+    assert planned(total=63.7)["fits"] and planned(GGUF, total=31.7)["fits"]
+
+
+def test_qwen4s_long_context_names_where_it_runs(monkeypatch):
+    q4 = catalog.models()["qwen4_moe"]
+    values = {"engine.max_tokens": 262144, "engine.max_seqs": 4, "engine.kv_dtype": "fp8"}
+
+    def reason(where, ram):
+        monkeypatch.setattr(moe_plan, "platform", lambda: where)
+        return next(c for c in plan.want_options(q4, values, {"ram_total": ram << 30})["ctx"] if c["value"] == 1048576)["reason"]
+    assert "WSL2 has 16 GiB" in reason("wsl", 16) and ".wslconfig" in reason("wsl", 16)
+    for where in ("linux", "windows"):
+        assert "this PC has 16 GiB" in reason(where, 16) and "WSL" not in reason(where, 16)
+        assert reason(where, 32) is None
+
+
+def test_the_contexts_say_what_they_cost(monkeypatch):
+    monkeypatch.setattr(moe_plan, "platform", lambda: "wsl")
     values = {"engine.max_tokens": 131072, "engine.max_seqs": 8, "engine.state_host_cache": 2.0, "model.weights": RELEASE}
     ctx = lambda hw: {c["value"]: c for c in plan.want_options(MODEL, values, hw)["ctx"]}  # noqa: E731
     big = ctx({"vram_total": 31.84 * GiB, "ram_total": 39.2 * GiB})
@@ -79,10 +108,19 @@ def test_the_contexts_say_what_they_cost():
 
 
 def test_a_load_that_found_too_little_memory_says_what_to_do(monkeypatch):
-    monkeypatch.setattr(moe_plan, "is_wsl", lambda: True)
-    text = worker.refusal("q27_create: check failed: the routed experts outside VRAM needs 25231 MiB of pinned host memory; "
-                          "20480 MiB are available and QJET_RAM_RESERVE_GIB keeps 2048 MiB free")
+    monkeypatch.setattr(moe_plan, "platform", lambda: "wsl")
+    short = "MiB of pinned host memory; 20480 MiB are available and QJET_RAM_RESERVE_GIB keeps 2048 MiB free"
+    experts = f"q27_create: check failed: the routed experts outside VRAM needs 25231 {short}"
+    text = worker.refusal(experts)
     assert text.startswith("not enough host RAM: the routed experts outside VRAM takes 24.6 GiB and 2 GiB stay free, 20.0 GiB")
-    assert "GGUF" in text and ".wslconfig" in text
+    assert "GGUF" in text and ".wslconfig" in text and "in WSL2" in text
+    pinned = "cudaHostAlloc(reinterpret_cast<void**>(&ex_host_), ram + spare, cudaHostAllocMapped) failed: out of memory at x.cc:77"
+    assert "Windows allows the GPU, WSL2 included," in worker.refusal(pinned)
+    monkeypatch.setattr(moe_plan, "platform", lambda: "windows")
+    assert "Windows allows the GPU about half" in worker.refusal(pinned) and "WSL" not in worker.refusal(experts)
+    monkeypatch.setattr(moe_plan, "platform", lambda: "linux")
+    assert not any(w in worker.refusal(e) for e in (experts, pinned) for w in ("WSL", "Windows"))
+    assert "lower or unset QWEN4_EXPERTS_RAM_GIB." in worker.refusal(f"check failed: QWEN4_EXPERTS_RAM_GIB needs 9000 {short}")
+    assert worker.refusal("cudaMalloc(&p, n) failed: out of memory at x.cc:1") is None
     assert worker.refusal("not enough VRAM: 3 GiB") == "not enough VRAM: 3 GiB"
     assert worker.refusal("CUDA error 700") is None

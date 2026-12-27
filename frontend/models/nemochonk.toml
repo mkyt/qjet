@@ -37,6 +37,7 @@ chunk_tokens = 2048
 pass_buffers_gib = {1024 = 0.48, 4096 = 0.78, 16384 = 1.61}
 chunk_buffers_gib = {1024 = 0.62, 2048 = 1.2}
 ram_gib = 2.4                          # host RAM besides the experts: the token embedding (1.5) and the engine
+embedding_gib = 1.5                    # (of ram_gib) pinned
 server_ram_gib = 3                     # the engine shortens its passes to leave the server this
 vision_gib = 3.1                       # model.vision = host
 

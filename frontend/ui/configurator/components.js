@@ -80,7 +80,7 @@ export function needs(files, lineRate) {
 // Whether a checkpoint with split experts runs here (/api/models' fit): nothing for the other models.
 export function fitPill(fit) {
   if (!fit) return nothing;
-  if (!fit.ok) return pill("bad", "too large for this PC");
+  if (!fit.ok) return pill("bad", /VRAM/.test(fit.why) ? "not enough VRAM" : "not enough RAM");
   return html`${pill("ok", "runs on this PC")}<span>${gibUp(fit.need)} of free RAM</span>${fit.tok_s ? html`<span>about ${Math.round(fit.tok_s / 10) * 10} tok/s</span>` : nothing}`;
 }
 
@@ -99,7 +99,7 @@ function splitEstimate(p) {
       ${p.tok_s ? html`<div title="One conversation, on an RTX 5090 at 400 W with a Core Ultra 9 285K">Decode<b>≈ ${Math.round(p.tok_s / 10) * 10} tok/s</b></div>` : nothing}
       <div>Fits<b>${p.fits ? "yes" : "no"}</b></div>
     </div>
-    ${warn ? banner(p.fits ? "warn" : "bad", html`It ${r.why}. ${p.fits ? "Close other programs before it loads" : "Choose a smaller checkpoint, or a shorter context"}.${r.hint ? html` ${r.hint}.` : nothing}`) : nothing}</div>`;
+    ${warn ? banner(p.fits ? "warn" : "bad", html`It ${r.why}. ${p.fits ? `Close other programs${S.st?.hardware?.platform === "wsl" ? " in WSL2" : ""} before it loads` : "Choose a smaller checkpoint, or a shorter context"}.${r.hint ? html` ${r.hint}.` : nothing}`) : nothing}</div>`;
 }
 
 // The estimate of plan.py (nothing loaded): /api/plan, or {loading}.
@@ -134,7 +134,7 @@ export function hardware(h, lineRate) {
   h = h || {};
   return html`<div class="hw">
     <span>GPU <b>${h.gpu || "not found"}</b>${h.vram_total ? `, ${gib(h.vram_total)}` : ""}</span>
-    <span>RAM <b>${h.ram_total ? gib(h.ram_total) : "?"}</b></span>
+    <span>RAM <b>${h.ram_total ? gib(h.ram_total) : "?"}</b>${h.platform === "wsl" ? " for WSL2" : ""}</span>
     ${lineRate ? html`<span>Line ≈ <b>${mbps(lineRate)}</b></span>` : nothing}</div>`;
 }
 

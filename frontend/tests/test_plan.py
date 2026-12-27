@@ -78,7 +78,8 @@ def test_a_value_set_by_hand_stays_when_another_choice_changes():
     assert 100000 in [c["value"] for c in o["ctx"]] and 3 in [s["value"] for s in o["seqs"]]  # (Custom)
 
 
-def test_choices_that_cannot_be_taken_say_why():
+def test_choices_that_cannot_be_taken_say_why(monkeypatch):
+    monkeypatch.setattr(plan.moe_plan, "platform", lambda: "linux")
     o = plan.want_options(Q27, {"engine.max_tokens": 262144, "engine.max_seqs": 8, "model.weights": "gdnfp4"})
     reason = {c["value"]: c["reason"] for c in o["ctx"]}
     assert reason[262144] is None and "at most 262,144" in reason[1048576]
@@ -97,9 +98,10 @@ def test_choices_that_cannot_be_taken_say_why():
     assert one_m(plan.want_options(GLIMMER, {"engine.max_tokens": 1048576}))["note"] is None  # (in VRAM)
 
 
-def test_qwen4_quantizations_size_the_vram_context():
+def test_qwen4_quantizations_size_the_vram_context(monkeypatch):
     """Larger quantizations than UD-Q4_K_XL hold less context in VRAM: 262K x 4 then needs host RAM, and weights
     past the default's move more experts there."""
+    monkeypatch.setattr(plan.moe_plan, "platform", lambda: "linux")
     def need(quant, ctx=262144):
         return plan.host_ram(Q4, ctx, "fp8", f"unsloth/Qwen4-35B-A3B-GGUF:{quant}")
 

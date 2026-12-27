@@ -159,7 +159,7 @@ def want_options(model, values, hardware=None):
             if p and p.get("error"):
                 reason = p["error"]
             elif p:
-                reason = p["ram"]["why"] if p["ram"]["short"] else None
+                reason = ". ".join(x for x in (p["ram"]["why"], p["ram"]["hint"]) if x) or None
                 note = None if reason else split_note(p)
         else:
             kv_gib, experts = host_ram(model, n, kv, values.get("model.weights"))
@@ -167,8 +167,11 @@ def want_options(model, values, hardware=None):
                 need = kv_gib + experts
                 note = f"keeps the KV cache in {kv_gib} GiB and {experts} GiB of experts in host RAM"
                 if ram and ram / GIB < need + RAM_LEFT_GIB:
-                    reason = f"needs about {need + RAM_LEFT_GIB} GiB of host RAM ({need} GiB pinned); this PC has " \
-                             f"{ram / GIB:.0f} GiB"
+                    has = "WSL2" if moe_plan.platform() == "wsl" else "this PC"
+                    reason = f"needs about {need + RAM_LEFT_GIB} GiB of host RAM ({need} GiB pinned); {has} has " \
+                             f"{ram / GIB:.0f} GiB" + (f". {hint}" if (hint := moe_plan.ram_hint()) else "")
+                elif ram:
+                    reason = moe_plan.too_little_ram(0, ram / GIB, need)
         ctx.append({"value": n, "reason": reason, "note": note})
     lo, hi = model["max_seqs"]
     seqs = [{"value": n, "reason": None if lo <= n <= hi else f"{name} takes {lo} to {hi} requests at once"}

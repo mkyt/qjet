@@ -5,7 +5,7 @@ the schema. The tests check both against the code (test_catalog.py).
 
 A model's file:
   family, name, summary (lines for its card), base_repos (Hugging Face repositories its derivatives name as their base
-  model), default_profile (the shipped profile a choice of the model starts from), recommended, max_tokens,
+  model), default_profile (the shipped profile a choice of the model starts from), max_tokens,
   vram_max_tokens (the longest context without host RAM, when lower), max_seqs = [low, high], kv_dtypes, specs,
   drafters (model.drafter values), video (false: images only), [split] (experts split between VRAM and host RAM: moe_plan.py), host_ram (whether host RAM can take KV or weights), quality_mode (engine.act_a4x2),
   [kv_bytes_per_token] (by engine.kv_dtype: plan.py sizes the KV in host RAM from it), vocabulary and added_tokens

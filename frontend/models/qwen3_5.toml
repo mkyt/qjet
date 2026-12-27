@@ -2,10 +2,9 @@
 # the tests check that these agree with them.
 family = "qwen3_5"
 name = "Qwen3.8-27B"
-summary = ["Coding agents, tools, images, video", "262K context, 8 requests at once"]
+summary = ["Dense 27B, images and video", "262K context, 8 requests at once"]
 base_repos = ["Qwen/Qwen3.8-27B"]      # Hugging Face's model tree: derivatives are found from these
 default_profile = "qwen3.8-27b"
-recommended = true
 max_tokens = 262144
 max_seqs = [1, 8]
 kv_dtypes = ["nvfp4", "fp8k_nvfp4v", "fp8", "bf16"]

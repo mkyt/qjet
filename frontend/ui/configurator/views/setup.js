@@ -61,19 +61,19 @@ function stepFolder() {
 function card(m) {
   const c = startCheckpoint(m);
   return html`<div class="card ${m.family === S.family ? "sel" : ""} ${c.present ? "have" : ""}" @click=${() => chooseFamily(m.family)}>
-    ${m.recommended ? html`<span class="tag">${pill("pri", "Recommended")}</span>` : nothing}
     <b class="t">${m.name}</b><span class="muted">${c.label}</span>
     <ul>${(m.summary || []).map(s => html`<li>${s}</li>`)}</ul>
-    <div class="size">${c.present ? html`${pill("ok", "weights in this folder")}` : c.size_gb ? `weights ${c.size_gb} GB` : ""}</div>
-    ${c.fit ? html`<div class="meta fit">${fitPill(c.fit)}</div>` : nothing}</div>`;
+    ${c.decode ? html`<div class="size">${c.decode}</div>` : nothing}
+    <div class="size">${c.size_gb ? `weights ${c.size_gb} GB ` : ""}${c.present ? pill("ok", "in this folder") : nothing}</div>
+    ${c.fit ? html`<div class="meta fit">${fitPill(c.decode ? {...c.fit, tok_s: null} : c.fit)}</div>` : nothing}</div>`;
 }
 
 // Why another checkpoint than the model's default was chosen here, or that none runs.
 function smaller(m) {
   const c = defaultCheckpoint(m), now = m.checkpoints.find(k => k.weights === weights());
-  if (now?.fit?.ok === false) return banner("bad", html`<b>${now.label} does not fit this PC.</b>${fitWhy(now.fit, true)}`);
+  if (now?.fit?.ok === false) return banner("bad", html`<b>${now.label} does not fit here.</b>${fitWhy(now.fit, true)}`);
   if (now === c || c.fit?.ok !== false) return nothing;
-  return banner("", html`<b>${c.label}</b> is the default, but not for this PC; ${now?.label || "the chosen checkpoint"} is smaller.${fitWhy(c.fit, true)}`);
+  return banner("", html`<b>${c.label}</b> needs more memory than there is here, so ${now?.label || "a smaller checkpoint"} is chosen.${fitWhy(c.fit, true)}`);
 }
 
 function modelSettings() {
@@ -87,7 +87,7 @@ function stepModel() {
   if (!S.models) return html`<p>${loading("Reading the models")}</p>`;
   const m = model();
   return html`<h3>Which model do you want to use?</h3>
-    <p class="muted small">You can add others later from <b>Models</b>, without stopping this one.</p>
+    <p class="muted small">You can add others later from <b>Models</b>, without stopping this one. Speeds: one request on an RTX 5090 at 400 W.</p>
     <div class="cards">${S.models.models.map(card)}</div>
     ${m ? html`
       <div class="row chosen"><b>${m.name}</b> ${needs(S.files, S.rate)}</div>${current(m)}${smaller(m)}
@@ -132,11 +132,8 @@ async function next() {
   const step = S.ui.step;
   if (step === 1) {
     ui({step: 2});
-    update({models: null, family: null});
-    await loadModels();
-    const all = S.models.models;
-    const have = all.filter(m => defaultCheckpoint(m).present);
-    return chooseFamily((have.find(m => m.recommended) || have[0] || all.find(m => m.recommended) || all[0]).family);
+    update({models: null, family: null, profile: null, settings: null, values: {}, files: null, plan: null, want: null});
+    return loadModels();  // (no model is chosen for the user)
   }
   if (step === 2) return S.files?.bytes ? download() : enterReady();
   if (step === 3) return enterReady();
@@ -167,7 +164,7 @@ function footer(show) {
     note = "Nothing is downloaded until step 3.";
     buttons = html`<button class="btn pri" ?disabled=${!S.folder} @click=${next}>Next</button>`;
   } else if (step === 2) {
-    note = busy || f.error ? "" : f.bytes ? `${gb(f.bytes)} to download.` : "Everything is in this folder: nothing to download.";
+    note = !S.family ? "Choose a model." : busy || f.error ? "" : f.bytes ? `${gb(f.bytes)} to download.` : "Everything is in this folder: nothing to download.";
     buttons = html`${back}<button class="btn pri" ?disabled=${busy || !!f?.error} @click=${next}>${!busy && f?.bytes ? "Download" : "Next"}</button>`;
   } else if (step === 3) {
     buttons = !j ? nothing : j.state === "running" ? html`<button class="btn" @click=${() => api.stopDownload(j.id)}>Pause</button>`

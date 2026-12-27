@@ -1096,18 +1096,26 @@ def lcp_bytes(a, b):
 
 def refusal(error):
     """What to tell about a load that found too little memory (a new try helps only once some is free), or None for
-    any other failure. Host RAM: what is short and what to do."""
+    any other failure. Host RAM: what is short and what to do where the server runs (Windows, WSL2 or Linux)."""
     if "not enough VRAM" in error:
         return error
-    m = re.search(r"([^:]*) needs (\d+) MiB of pinned host memory; (\d+) MiB are available and QJET_RAM_RESERVE_GIB keeps (\d+)", error)
-    if not m:
-        return None
-    from moe_plan import WSL_HINT, is_wsl
+    import moe_plan
 
-    need, available, reserve = (int(m[k]) / 1024 for k in (2, 3, 4))
-    todo = ["close other programs", "choose a smaller quantization (GGUF)", "lower the context"]
-    return (f"not enough host RAM: {m[1].strip()} takes {need:.1f} GiB and {reserve:g} GiB stay free, {available:.1f} GiB are "
-            f"available. To fix it, {', '.join(todo[:-1])} or {todo[-1]}." + (f" {WSL_HINT}." if is_wsl() else ""))
+    where, hint = moe_plan.platform(), moe_plan.ram_hint()
+    close = "close other programs" + (" in WSL2 (closing Windows programs does not help)" if where == "wsl" else "")
+    if m := re.search(r"([^:]*) needs (\d+) MiB of pinned host memory; (\d+) MiB are available and QJET_RAM_RESERVE_GIB keeps (\d+)", error):
+        what, (need, available, reserve) = m[1].strip(), (int(m[k]) / 1024 for k in (2, 3, 4))
+        setting = re.search(r"\b[A-Z][A-Z0-9]*_[A-Z_]+\b|\bVISION\b", what)  # (what a setting asked for)
+        less = f"lower or unset {setting[0]}" if setting else "choose a smaller quantization (GGUF), lower the context"
+        return (f"not enough host RAM: {what} takes {need:.1f} GiB and {reserve:g} GiB stay free, {available:.1f} GiB are "
+                f"available. What helps: {close}, {less}." + (f" {hint}." if hint else ""))
+    if re.search(r"cudaHostAlloc.* failed: (out of memory|OS call failed)", error, re.S):  # (free, and still refused)
+        limit = {"linux": "The driver could not lock more of the RAM: free some",
+                 "windows": "Windows allows the GPU about half of the PC's RAM (Task Manager: Shared GPU memory)",
+                 "wsl": "Windows allows the GPU, WSL2 included, about half of the PC's RAM (Task Manager: Shared GPU memory)"}[where]
+        return (f"not enough host RAM for the GPU: pinning it failed. {limit}. What helps: {close}, choose settings that "
+                "keep less in host RAM (a smaller quantization, a shorter context, a smaller prefix cache).")
+    return None
 
 
 def run(conn, cfg):

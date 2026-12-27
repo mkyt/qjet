@@ -55,6 +55,7 @@ sys.path[:0] = [str(ROOT / "frontend"), str(ROOT / "reference")]
 
 import catalog  # noqa: E402
 import config  # noqa: E402
+import moe_plan  # noqa: E402
 import plan as planner  # noqa: E402  (what you want → settings: plain functions, nothing of the engine imported)
 from qwen27b import paths  # noqa: E402
 
@@ -73,7 +74,8 @@ HUB_LOCK = threading.Lock()  # (paths.HF_HUB is a module global: one folder at a
 
 def hardware():
     """The GPU (name, total and free VRAM), the host RAM (total, available) and the CPU count."""
-    out = {"gpu": None, "vram_total": None, "vram_free": None, "ram_total": None, "ram_available": None}
+    out = {"gpu": None, "vram_total": None, "vram_free": None, "ram_total": None, "ram_available": None,
+           "platform": moe_plan.platform()}
     try:
         from stats import Nvml
 

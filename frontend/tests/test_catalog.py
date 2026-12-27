@@ -39,7 +39,7 @@ def test_models_match_the_code():
         for c in m["checkpoints"]:
             assert c.get("profile") is None or c["profile"] in shipped, c
             assert c["format"] in ("nvfp4", "mxfp4", "gguf"), c
-        assert sum(1 for x in models.values() if x.get("recommended")) == 1
+        assert "recommended" not in m, fam  # (the user chooses: no model is put before the others)
 
 
 def test_schema_json_for_a_model():

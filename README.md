@@ -299,7 +299,8 @@ Measured on 2026-12-27 ([benchmarks](docs/benchmarks.md#nemochonk-nano-95b-a7b))
   `QWEN4_PLE_IO=ram` pins 11.5 GB more, `QWEN4_EXPERTS_RAM_GIB` pins what it moves out of VRAM, and a 1M context
   pins about 12 GB more for its KV cache, `QWEN4_KV_RAM_GIB`: 32 GB in all); 16 GB for Muse Glimmer 1.5 30B (the
   vision tower and the prefix cache pin about 6 GB); 32 GB for the server alone for NemoChonk Nano's MXFP4 release
-  (it pins about 24 GB of experts), so a PC with more.
+  (it pins about 24 GB of experts), so a PC with more; 64 GB with the Windows package, where the GPU can use half of the
+  RAM ([what fits](docs/configuration.md#what-fits)).
 - Disk: the weights of the models you use (23 GB for the default, [Models and downloads](#models-and-downloads)); 380 MB
   for the serving image (a 120 MB download) or 100 MB for the Windows package (the development image, for the tests
   and benchmarks, is 20 GB).

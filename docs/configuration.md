@@ -849,7 +849,17 @@ it was checked with). With 32 GB of VRAM, 8 requests at once and enough RAM for 
 | GGUF `IQ3_XXS` | 1M | 13.6 GiB | 18 GiB | 111 |
 
 The release also runs with about 1 GiB less, in shorter prompt passes (a WSL2 of 32 GB). The speeds were measured on one
-PC (an RTX 5090 at 400 W, a Core Ultra 9 285K). On a PC with too little RAM for the release the first run of the
+PC (an RTX 5090 at 400 W, a Core Ultra 9 285K).
+
+What counts as the PC's RAM, and what the messages suggest, depends on where the server runs:
+
+| Where | The RAM that counts | When it is short |
+| --- | --- | --- |
+| Linux | All of it, less about 2 GiB for the system | Close programs, a smaller GGUF, a shorter context |
+| WSL2 (Docker Desktop too) | What WSL2 gets, by default half of the PC's, less about 2 GiB | The same (programs in WSL2), or raise `memory` in `.wslconfig` |
+| Windows package | All of it, less about 5 GiB; the GPU can read at most half of the RAM ("Shared GPU memory" in the Task Manager), so the release needs a PC with 64 GB | Close programs, a smaller GGUF, a shorter context |
+
+On a PC with too little RAM for the release the first run of the
 configurator starts with a GGUF that fits. A load that finds too little memory says so in the log, on the stats page,
 at `/health` and in the answer to requests (503), with what to change.
 
@@ -943,7 +953,7 @@ a token that every request must send, so other pages in the browser cannot use i
 ([How settings work](#how-settings-work)).
 
 - **Get started** (the first run): the folder for the models (folders that already have some come first; WSL links that
-  Windows cannot read are named, with the `--fix-links` command), the model (the ones in the folder are marked; the
+  Windows cannot read are named, with the `--fix-links` command), the model (none is chosen beforehand; the ones in the folder are marked, each with its speed; the
   download size and an estimate of the context it leaves), its settings (context, requests at once, images, quality,
   and the model's own settings), other checkpoints (in the folder, a list known to work, and a search of Hugging Face
   that checks a checkpoint's headers only: whether it runs, its size, whether its tokenizer and chat template are the
