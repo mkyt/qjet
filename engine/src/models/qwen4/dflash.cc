@@ -118,23 +118,15 @@ void Qwen4Model::load_dflash(const std::string& dir) {
     return p;
   };
   if (const char* e = getenv("QWEN4_DF_RING"); e && *e) {
-    if (!strcmp(e, "fp8") || !strcmp(e, "e4m3")) df_ring_type_ = qw4::DfRingType::kF8;
-    else if (!strcmp(e, "fp16") || !strcmp(e, "f16")) df_ring_type_ = qw4::DfRingType::kF16;
-    else if (!strcmp(e, "fp32") || !strcmp(e, "f32")) df_ring_type_ = qw4::DfRingType::kF32;
-    else Q27_CHECK(false, "QWEN4_DF_RING must be fp32, fp16, or fp8");
+    if (!strcmp(e, "fp16")) df_ring_type_ = qw4::DfRingType::kF16;
+    else if (!strcmp(e, "fp32")) df_ring_type_ = qw4::DfRingType::kF32;
+    else Q27_CHECK(false, "QWEN4_DF_RING must be fp16 or fp32");
   }
   df_splits_ = df_ring_type_ == qw4::DfRingType::kF32 ? 64 : 16;
-  if (const char* e = getenv("QWEN4_DF_SPLITS"); e && *e)
-    df_splits_ = std::clamp(atoi(e), 1, 64);
-  if (const char* e = getenv("QWEN4_DF_KPROJ_Q8"); e && *e)
-    df_kproj_q8_ = atoi(e) != 0;
   q8_cat({"fc.weight"}, DF::kCtxIn, df_fc_);
   df_hnorm_ = f32("hidden_norm.weight", kD);
   df_norm_ = f32("norm.weight", kD);
-  if (df_kproj_q8_)
-    q8_cat({"candidate_selector.hidden_projection.weight"}, kD, df_hproj_q8_);
-  else
-    df_hproj_ = bf_cat({"candidate_selector.hidden_projection.weight"}, kD);
+  df_hproj_ = bf_cat({"candidate_selector.hidden_projection.weight"}, kD);
   info("candidate_selector.predecessor_codebook", M::kVocab, DF::kSelRank);
   info("candidate_selector.successor_codebook", M::kVocab, DF::kSelRank);
   if (!vocab_ids_h_.empty()) {
@@ -188,13 +180,8 @@ void Qwen4Model::load_dflash(const std::string& dir) {
     L.mlp_base = f32(p + "mlp_conv.base_kernel", 4 * kD);
     info(p + "attention_conv.kernel_projection.weight", DF::kCoef, kD);
     info(p + "mlp_conv.kernel_projection.weight", DF::kCoef, kD);
-    if (df_kproj_q8_) {
-      q8_cat({p + "attention_conv.kernel_projection.weight"}, kD, L.attn_kproj_q8);
-      q8_cat({p + "mlp_conv.kernel_projection.weight"}, kD, L.mlp_kproj_q8);
-    } else {
-      L.attn_kproj = bf_cat({p + "attention_conv.kernel_projection.weight"}, kD);
-      L.mlp_kproj = bf_cat({p + "mlp_conv.kernel_projection.weight"}, kD);
-    }
+    L.attn_kproj = bf_cat({p + "attention_conv.kernel_projection.weight"}, kD);
+    L.mlp_kproj = bf_cat({p + "mlp_conv.kernel_projection.weight"}, kD);
     info(p + "self_attn.q_proj.weight", DF::kHeads * DF::kHeadDim, kD);
     info(p + "self_attn.k_proj.weight", DF::kKvHeads * DF::kHeadDim, kD);
     info(p + "self_attn.v_proj.weight", DF::kKvHeads * DF::kHeadDim, kD);
@@ -214,10 +201,9 @@ void Qwen4Model::load_dflash(const std::string& dir) {
   for (int i = 0; i < DF::kTargets; i++) df_tap_[DF::kTargetLayers[i] + 1] = i;
   f.drop_cache_all();
   dflash_ = true;
-  static const char* kRingNames[] = {"fp32", "fp16", "fp8"};
-  log("qwen4: DFlash 2 drafter loaded from %s (ring %s, splits %d%s%s)", dir.c_str(),
-      kRingNames[int(df_ring_type_)], df_splits_, df_kproj_q8_ ? ", kproj q8" : "",
-      !vocab_ids_h_.empty() ? ", cb compact" : "");
+  static const char* kRingNames[] = {"fp32", "fp16"};
+  log("qwen4: DFlash 2 drafter loaded from %s (ring %s, splits %d%s)", dir.c_str(),
+      kRingNames[int(df_ring_type_)], df_splits_, !vocab_ids_h_.empty() ? ", cb compact" : "");
 }
 
 void Qwen4Model::df_alloc() {
@@ -311,10 +297,7 @@ void Qwen4Model::df_draft_body() {
     void *rk = static_cast<char*>(df_ring_k_) + l * ring_bytes, *rv = static_cast<char*>(df_ring_v_) + l * ring_bytes;
     // attention between the two halves of its convolution (coefficients from the normed input)
     qw4::df_rms_rows(df_x_, kD, B, kD, L.in_norm, DF::kEps, df_hn_, s_);
-    if (df_kproj_q8_)
-      df_mm(L.attn_kproj_q8, df_hn_, kD, B, df_coef_);
-    else
-      qw4::linear_bf16w(df_hn_, kD, L.attn_kproj, B, DF::kCoef, kD, df_coef_, ws, wsb, s_);
+    qw4::linear_bf16w(df_hn_, kD, L.attn_kproj, B, DF::kCoef, kD, df_coef_, ws, wsb, s_);
     qw4::df_conv(df_hn_, df_coef_, 0, L.attn_base, B, df_hc_, false, s_);
     df_mm(L.qkv, df_hc_, kD, B, df_qkv_);
     qw4::df_qk(df_qkv_, DF::kQkv, DF::kHeads, AQ, AQ + DF::kKvHeads * DF::kHeadDim, L.q_norm, L.k_norm, pos_d_, 0, B,
@@ -324,10 +307,7 @@ void Qwen4Model::df_draft_body() {
     qw4::df_conv(df_y_, df_coef_, 1, L.attn_base, B, df_x_, true, s_);
     // the MLP, likewise
     qw4::df_rms_rows(df_x_, kD, B, kD, L.post_norm, DF::kEps, df_hn_, s_);
-    if (df_kproj_q8_)
-      df_mm(L.mlp_kproj_q8, df_hn_, kD, B, df_coef_);
-    else
-      qw4::linear_bf16w(df_hn_, kD, L.mlp_kproj, B, DF::kCoef, kD, df_coef_, ws, wsb, s_);
+    qw4::linear_bf16w(df_hn_, kD, L.mlp_kproj, B, DF::kCoef, kD, df_coef_, ws, wsb, s_);
     qw4::df_conv(df_hn_, df_coef_, 0, L.mlp_base, B, df_hc_, false, s_);
     df_mm(L.gate_up, df_hc_, kD, B, df_gu_);
     qw4::df_silu_mul(df_gu_, B, df_act_, s_);
@@ -340,10 +320,7 @@ void Qwen4Model::df_draft_body() {
   const LinearGg& head = vocab_lm_.out ? vocab_lm_ : lm_head_;
   mm(head, ND, logits_);
   qw4::df_top16(logits_, ND, head.out, df_cv_, df_ci_, df_ws_, s_);  // (logits: the walk is the same as on log-probs)
-  if (df_kproj_q8_)
-    df_mm(df_hproj_q8_, df_hn_, kD, ND, df_hp_);
-  else
-    qw4::linear_bf16w(df_hn_, kD, df_hproj_, ND, DF::kSelRank, kD, df_hp_, ws, wsb, s_);
+  qw4::linear_bf16w(df_hn_, kD, df_hproj_, ND, DF::kSelRank, kD, df_hp_, ws, wsb, s_);
   qw4::df_select(df_cv_, df_ci_, df_hp_, df_pred_, df_succ_, df_ids_, df_lat_, df_out_, s_, DF::kDraft,
                  vocab_lm_.out ? vocab_ids_d_ : nullptr, df_pred_inv_d_, df_pred_fallback_);
 }
@@ -371,10 +348,7 @@ int Qwen4Model::df_draft_lanes_body(int nd) {
   for (int l = 0; l < DF::kLayers; l++) {
     const DfLayer& L = df_l_[l];
     qw4::df_rms_rows(df_x_, kD, R, kD, L.in_norm, DF::kEps, df_hn_, s_);
-    if (df_kproj_q8_)
-      df_mm(L.attn_kproj_q8, df_hn_, kD, R, df_coef_);
-    else
-      qw4::linear_bf16w(df_hn_, kD, L.attn_kproj, R, DF::kCoef, kD, df_coef_, ws, wsb, s_, true);
+    qw4::linear_bf16w(df_hn_, kD, L.attn_kproj, R, DF::kCoef, kD, df_coef_, ws, wsb, s_, true);
     qw4::df_conv(df_hn_, df_coef_, 0, L.attn_base, R, df_hc_, false, s_, B);
     df_mm(L.qkv, df_hc_, kD, R, df_qkv_);
     qw4::DfLanes dl{};
@@ -395,10 +369,7 @@ int Qwen4Model::df_draft_lanes_body(int nd) {
     df_mm(L.o, df_ao_, AQ, R, df_y_);
     qw4::df_conv(df_y_, df_coef_, 1, L.attn_base, R, df_x_, true, s_, B);
     qw4::df_rms_rows(df_x_, kD, R, kD, L.post_norm, DF::kEps, df_hn_, s_);
-    if (df_kproj_q8_)
-      df_mm(L.mlp_kproj_q8, df_hn_, kD, R, df_coef_);
-    else
-      qw4::linear_bf16w(df_hn_, kD, L.mlp_kproj, R, DF::kCoef, kD, df_coef_, ws, wsb, s_, true);
+    qw4::linear_bf16w(df_hn_, kD, L.mlp_kproj, R, DF::kCoef, kD, df_coef_, ws, wsb, s_, true);
     qw4::df_conv(df_hn_, df_coef_, 0, L.mlp_base, R, df_hc_, false, s_, B);
     df_mm(L.gate_up, df_hc_, kD, R, df_gu_);
     qw4::df_silu_mul(df_gu_, R, df_act_, s_);
@@ -410,10 +381,7 @@ int Qwen4Model::df_draft_lanes_body(int nd) {
   const LinearGg& head = vocab_lm_.out ? vocab_lm_ : lm_head_;
   mm(head, n * ND, logits_);
   qw4::df_top16(logits_, n * ND, head.out, df_cv_, df_ci_, df_ws_, s_);
-  if (df_kproj_q8_)
-    df_mm(df_hproj_q8_, df_hn_, kD, n * ND, df_hp_);
-  else
-    qw4::linear_bf16w(df_hn_, kD, df_hproj_, n * ND, DF::kSelRank, kD, df_hp_, ws, wsb, s_, true);
+  qw4::linear_bf16w(df_hn_, kD, df_hproj_, n * ND, DF::kSelRank, kD, df_hp_, ws, wsb, s_, true);
   qw4::df_select_lanes(df_cv_, df_ci_, df_hp_, df_pred_, df_succ_, df_lids_, B, n, ND, df_lat_, df_out_, s_,
                        vocab_lm_.out ? vocab_ids_d_ : nullptr, df_pred_inv_d_, df_pred_fallback_);
   return B;

@@ -264,7 +264,7 @@ void df_conv(const float* h, const float* coef, int side, const float* base, int
              cudaStream_t s, int blk = 0);
 // Rows x [T] (ld apart): heads 0..nq-1 RMSNorm + RoPE into q [T][nq][128]; the 2 key heads at koff RMSNorm + RoPE and
 // the values at voff into the ring cells of positions *pos_d + pos_add + t.
-enum class DfRingType : int { kF32 = 0, kF16 = 1, kF8 = 2 };
+enum class DfRingType : int { kF32 = 0, kF16 = 1 };
 struct DfLanes {
   int n;
   const int* pos[kMaxLanes];

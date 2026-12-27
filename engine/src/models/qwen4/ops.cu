@@ -2880,9 +2880,7 @@ __device__ __forceinline__ float df_norm_rope(float x, const float* w, int pos, 
 
 template <DfRingType RT>
 __device__ __forceinline__ void df_ring_store(void* ring, int64_t c, float v) {
-  if constexpr (RT == DfRingType::kF8)
-    static_cast<uint8_t*>(ring)[c] = uint8_t(__nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3));
-  else if constexpr (RT == DfRingType::kF16)
+  if constexpr (RT == DfRingType::kF16)
     static_cast<__half*>(ring)[c] = __float2half_rn(v);
   else
     static_cast<float*>(ring)[c] = v;
@@ -2890,13 +2888,7 @@ __device__ __forceinline__ void df_ring_store(void* ring, int64_t c, float v) {
 
 template <DfRingType RT>
 __device__ __forceinline__ float4 df_ring_load4(const void* ring, int64_t c) {
-  if constexpr (RT == DfRingType::kF8) {
-    const uint32_t u = *reinterpret_cast<const uint32_t*>(static_cast<const uint8_t*>(ring) + c);
-    const __half2_raw r0 = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(u & 0xffffu), __NV_E4M3);
-    const __half2_raw r1 = __nv_cvt_fp8x2_to_halfraw2(__nv_fp8x2_storage_t(u >> 16), __NV_E4M3);
-    const float2 f0 = __half22float2(__half2(r0)), f1 = __half22float2(__half2(r1));
-    return make_float4(f0.x, f0.y, f1.x, f1.y);
-  } else if constexpr (RT == DfRingType::kF16) {
+  if constexpr (RT == DfRingType::kF16) {
     const uint2 u = *reinterpret_cast<const uint2*>(static_cast<const __half*>(ring) + c);
     const __half2 h0 = *reinterpret_cast<const __half2*>(&u.x);
     const __half2 h1 = *reinterpret_cast<const __half2*>(&u.y);
@@ -3417,10 +3409,7 @@ void df_qk(const float* x, int64_t ld, int nq, int koff, int voff, const float* 
            const int* pos_d, int pos_add, int T, float* q, void* ring_k, void* ring_v, cudaStream_t s, DfRingType rt) {
   if (T == 0) return;
   const dim3 g(T, nq + DF::kKvHeads), b(DF::kHeadDim);
-  if (rt == DfRingType::kF8)
-    launch_pdl(df_qk_kernel<DfRingType::kF8>, g, b, 0, s, x, ld, nq, koff, voff, q_norm, k_norm, pos_d, pos_add, q,
-               ring_k, ring_v);
-  else if (rt == DfRingType::kF16)
+  if (rt == DfRingType::kF16)
     launch_pdl(df_qk_kernel<DfRingType::kF16>, g, b, 0, s, x, ld, nq, koff, voff, q_norm, k_norm, pos_d, pos_add, q,
                ring_k, ring_v);
   else
@@ -3433,9 +3422,7 @@ void df_qk_lanes(const float* x, int64_t ld, int nq, int koff, int voff, const f
                  const DfLanes& L, int B, float* q, cudaStream_t s, DfRingType rt) {
   if (L.n == 0 || B == 0) return;
   const dim3 g(B, nq + DF::kKvHeads, L.n), b(DF::kHeadDim);
-  if (rt == DfRingType::kF8)
-    launch_pdl(df_qk_lanes_kernel<DfRingType::kF8>, g, b, 0, s, x, ld, nq, koff, voff, q_norm, k_norm, L, B, q);
-  else if (rt == DfRingType::kF16)
+  if (rt == DfRingType::kF16)
     launch_pdl(df_qk_lanes_kernel<DfRingType::kF16>, g, b, 0, s, x, ld, nq, koff, voff, q_norm, k_norm, L, B, q);
   else
     launch_pdl(df_qk_lanes_kernel<DfRingType::kF32>, g, b, 0, s, x, ld, nq, koff, voff, q_norm, k_norm, L, B, q);
@@ -3447,9 +3434,7 @@ void df_attn(const float* q, const void* ring_k, const void* ring_v, const int* 
   Q27_CHECK(T >= 1 && T <= DF::kBlock, "df_attn: 1..8 rows");
   Q27_CHECK(splits >= 1 && splits <= kDfSplits, "df_attn: 1..64 splits");
   const dim3 g(DF::kKvHeads, splits), b(8 * 32);
-  if (rt == DfRingType::kF8)
-    launch_pdl(df_attn_kernel<DfRingType::kF8>, g, b, 0, s, q, ring_k, ring_v, pos_d, T, splits, ws);
-  else if (rt == DfRingType::kF16)
+  if (rt == DfRingType::kF16)
     launch_pdl(df_attn_kernel<DfRingType::kF16>, g, b, 0, s, q, ring_k, ring_v, pos_d, T, splits, ws);
   else
     launch_pdl(df_attn_kernel<DfRingType::kF32>, g, b, 0, s, q, ring_k, ring_v, pos_d, T, splits, ws);
@@ -3477,9 +3462,7 @@ void df_attn_lanes(const float* q, const DfLanes& L, int B, float* out, float* w
   Q27_CHECK(B >= 1 && B <= DF::kBlock, "df_attn_lanes: 1..8 rows");
   Q27_CHECK(splits >= 1 && splits <= kDfSplits, "df_attn_lanes: 1..64 splits");
   const int64_t stride = int64_t(df_attn_ws_floats(splits));
-  if (rt == DfRingType::kF8)
-    launch_df_attn_lanes<DfRingType::kF8>(q, L, B, splits, ws, stride, s);
-  else if (rt == DfRingType::kF16)
+  if (rt == DfRingType::kF16)
     launch_df_attn_lanes<DfRingType::kF16>(q, L, B, splits, ws, stride, s);
   else
     launch_df_attn_lanes<DfRingType::kF32>(q, L, B, splits, ws, stride, s);
@@ -3820,9 +3803,7 @@ void ple_commit_lanes(const int32_t* ids, const float* normed, const CommitPleLa
 void df_ctx_store_lanes(const float* df_kv, int max_m, const CommitDfLanes& L, cudaStream_t s, DfRingType rt) {
   if (L.n == 0 || max_m <= 0) return;
   const dim3 g(max_m, DF::kLayers * DF::kKvHeads, L.n), b(DF::kHeadDim);
-  if (rt == DfRingType::kF8)
-    launch_pdl(df_ctx_store_lanes_kernel<DfRingType::kF8>, g, b, 0, s, df_kv, L);
-  else if (rt == DfRingType::kF16)
+  if (rt == DfRingType::kF16)
     launch_pdl(df_ctx_store_lanes_kernel<DfRingType::kF16>, g, b, 0, s, df_kv, L);
   else
     launch_pdl(df_ctx_store_lanes_kernel<DfRingType::kF32>, g, b, 0, s, df_kv, L);

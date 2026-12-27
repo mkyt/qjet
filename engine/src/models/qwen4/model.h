@@ -728,27 +728,24 @@ class Qwen4Model {
     const float *in_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *attn_base = nullptr, *mlp_base = nullptr;  // [2][2][2048]
     const bf16 *attn_kproj = nullptr, *mlp_kproj = nullptr;  // [512][2048] (BF16 as stored)
-    LinearGg attn_kproj_q8, mlp_kproj_q8;  // optional Q8_0 (QWEN4_DF_KPROJ_Q8=1)
     LinearGg qkv, o, gate_up, down;  // Q8_0 (rounded at load): [2560][2048], [2048][2048], [12288][2048], [2048][6144]
   };
   bool dflash_ = false;
-  qw4::DfRingType df_ring_type_ = qw4::DfRingType::kF32;
-  bool df_kproj_q8_ = false;
-  int df_splits_ = 64;
+  qw4::DfRingType df_ring_type_ = qw4::DfRingType::kF16;
+  int df_splits_ = 16;  // key splits of the sliding-window attention (64 with an FP32 ring)
   size_t df_ring_elem_bytes() const {
-    return df_ring_type_ == qw4::DfRingType::kF32 ? 4 : df_ring_type_ == qw4::DfRingType::kF16 ? 2 : 1;
+    return df_ring_type_ == qw4::DfRingType::kF32 ? 4 : 2;
   }
   DfLayer df_l_[DF::kLayers];
   LinearGg df_fc_, df_ctx_kv_;          // Q8_0: [2048][10240], [5 x 512][2048] (the layers' k | v)
   const bf16* df_hproj_ = nullptr;      // [256][2048]
-  LinearGg df_hproj_q8_;                // optional Q8_0 (QWEN4_DF_KPROJ_Q8=1)
   const bf16 *df_pred_ = nullptr, *df_succ_ = nullptr;  // codebooks (compacted to draft vocab when loaded)
   const bf16* df_pred_fallback_ = nullptr;              // pinned UVA full predecessor codebook for rare non-64K anchors
   const int32_t* df_pred_inv_d_ = nullptr;              // [kVocab]: full token id -> draft-vocab index (or -1)
   const float *df_hnorm_ = nullptr, *df_norm_ = nullptr;
   int df_tap_[M::kLayers + 1] = {};  // layer i's attention input is context feature df_tap_[i] (-1: none)
   int df_rows_ = 0;                  // rows of the context buffers: max(kSpecMax, min(chunk_, kWindow))
-  void *df_ring_k_ = nullptr, *df_ring_v_ = nullptr;  // [layer][kRing][2][128] (FP32, FP16, or FP8)
+  void *df_ring_k_ = nullptr, *df_ring_v_ = nullptr;  // [layer][kRing][2][128] (FP16; QWEN4_DF_RING=fp32: FP32)
   float *df_taps_ = nullptr;  // [df_rows_][10240]: the context features of the rows still to write
   float *df_ctx_ = nullptr, *df_kv_ = nullptr;  // [df_rows_][2048], [df_rows_][2560]
   int8_t* df_xq_ = nullptr;   // q8_1 activations of the drafter's products ([df_rows_][10240] at most)
