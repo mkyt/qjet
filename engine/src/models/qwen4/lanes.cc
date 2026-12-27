@@ -518,10 +518,7 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
       }
     }
     // sample_launch counted all raw_m accepted tokens (topk_mode == 0 whenever penalized); undo discarded tokens.
-    if (smp_dev() && penalized() && m < raw_m) {
-      Q27_CUDA(cudaMemcpyAsync(spec_out_d_, io_ti() + 1 + m, size_t(raw_m - m) * 4, cudaMemcpyHostToDevice, s_));
-      count_tokens(counts_d_, spec_out_d_, raw_m - m, -1, s_);
-    }
+    if (smp_dev() && penalized() && m < raw_m) count_tokens(counts_d_, spec_out_d_ + 1 + m, raw_m - m, -1, s_);
     // the commit of the block's first m tokens (the anchor, then the drafts)
     hist_.push_back(spec_last_);
     // Every output before the last is a verified draft, already in the sampler result.

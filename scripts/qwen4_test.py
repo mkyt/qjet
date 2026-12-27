@@ -12,6 +12,9 @@ Suites (--suites, comma-separated; default all except wide and adaptive):
   ckpt      the prefix cache: a later turn resumes a finished sequence after other requests ran (also seq_suspend), a
             prompt resumes from a checkpoint inside an earlier prompt (prefix_begin's `at`), the output equals a run
             without checkpoints; checkpoints are evicted when needed and their pages come back
+  cuts      steps cut short: presence / frequency penalties while an until token keeps ending steps (alone and
+            batched) == decoding without a drafter; a reply that copies the text before an image (the lookup extension
+            must stop at the image's ids; needs VISION=host, else skipped)
   lanes     batched steps (spec_step_lanes) over four sequences, in subsets and with swaps == each alone, logprobs too
   wide      32 workers with MTP at 64 / 96 / 128 verification rows against plain decoding (opt-in)
   adaptive  32 workers with adaptive MTP and varying depth caps against plain decoding (opt-in)
@@ -38,7 +41,7 @@ sys.path.insert(0, str(ROOT / "reference"))
 
 EOS = (248046, 248044)  # <|im_end|>, <|endoftext|>
 MODES = [("dflash", 7), ("mtp", 2), ("none", 1)]
-SUITES = ("features", "mask", "park", "ckpt", "lanes")
+SUITES = ("features", "mask", "cuts", "park", "ckpt", "lanes")
 
 fails = []
 
@@ -278,6 +281,61 @@ def suite_mask(eng, n):
                 put(i, [tgt[k]] if k < len(tgt) else None)
             out += eng.spec_step()
         check(out[6:18] == tgt, f"{kind}{D} spec_set_masked, then a forced sequence")
+
+
+# ---------------------------------------------------------------------------------------------------------------
+def suite_cuts(eng, n):
+    """Steps whose accepted tokens are not all kept (until), and drafts that would run into an image."""
+    def run(ids, kind, D, until, spans=(), **kw):
+        eng.spec_set_drafter(kind, D)
+        eng.reset()
+        if spans:
+            eng.mm_set(spans)
+            for i, (_, gh, gw) in enumerate(spans):
+                eng.mm_put(i, np.full((gh * gw, eng.mm_dim), 0x3C00, np.uint16))
+        eng.penalty_init([])
+        out = [eng.spec_begin(ids, until=until, ignore_eos=True, **kw)]
+        while len(out) < n:
+            out += eng.spec_step()
+        return out[:n]
+
+    struct, conv, _ = prompts()
+    sampled = dict(temperature=0.6, top_k=20, top_p=0.95, seed=3)
+    for name, ids in (("structured", struct), ("conversation", conv)):
+        for kw in (dict(presence=0.3, frequency=0.1), dict(presence=0.3, frequency=0.1, **sampled)):
+            print(f"== cuts: {name}, {'sampled' if 'seed' in kw else 'greedy'} with penalties", flush=True)
+            free = run(ids, "none", 1, None, **kw)
+            for until in sorted(set(free[4:]), key=lambda t: (-free.count(t), t))[:3]:
+                ref = run(ids, "none", 1, until, **kw)
+                check(ref == free, f"none: until {until} does not change the tokens")
+                for kind, D in MODES[:2]:
+                    out = run(ids, kind, D, until, **kw)
+                    check(out == ref, f"{kind}{D} until {until} ({free.count(until)}x) == no drafter"
+                          + ("" if out == ref else f" (differs at {first_diff(out, ref)})"))
+                    eng.reset()
+                    pair = [Run(eng, p, dict(kw, until=until, ignore_eos=True), n, limit=False) for p in (ids, ids[1:])]
+                    pair[1].begin()
+                    area = eng.seq_park()
+                    pair[0].begin()
+                    while min(len(r.out) for r in pair) < n:
+                        for r, t in zip(pair, eng.spec_step_lanes([None, area])):
+                            r.out += t
+                    out = pair[0].out[:n]
+                    check(out == ref, f"{kind}{D} until {until} batched == no drafter"
+                          + ("" if out == ref else f" (differs at {first_diff(out, ref)})"))
+                    eng.seq_drop(area)
+    if not eng.has_vision:
+        print("== cuts: a reply copying the text before an image: skipped (VISION=host)")
+        return
+    print("== cuts: a reply copying the text before an image", flush=True)
+    text, image = struct[:200], [300000000 + i for i in range(16)]  # (the server's image ids: past the vocabulary)
+    ids = (text + image) * 2 + text[:100]
+    spans = [(200, 4, 4), (416, 4, 4)]
+    ref = run(ids, "none", 1, None, spans)
+    print(f"  the reply copies {first_diff(ref + [-1], text[100:] + [-2])} of 100 tokens")
+    for kind, D in MODES[:2]:
+        out = run(ids, kind, D, None, spans)
+        check(out == ref, f"{kind}{D} == no drafter" + ("" if out == ref else f" (differs at {first_diff(out, ref)})"))
 
 
 # ---------------------------------------------------------------------------------------------------------------
@@ -610,6 +668,8 @@ def main():
             suite_features(eng, max(args.n, 64), tokenizer)
         elif s == "mask":
             suite_mask(eng, args.n)
+        elif s == "cuts":
+            suite_cuts(eng, max(args.n, 128))
         elif s == "park":
             suite_park(eng, args.n)
         elif s == "ckpt":

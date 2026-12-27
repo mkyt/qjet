@@ -274,4 +274,3 @@ def test_finish_cur_resets_when_other_requests_alive_or_cancelled():
     sch.alive, sch.by_id, sch.cur = [a], {1: a}, a
     sch.finish(a, "stop")
     assert eng.calls == ["checkpoint"] and sch.cur is a
-

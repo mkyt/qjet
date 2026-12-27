@@ -453,10 +453,7 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
     }
   }
   // sample_launch counted all raw_m accepted tokens; undo any tokens discarded after spec_left_ / EOS / until.
-  if (smp_dev() && penalized() && m < raw_m) {
-    Q27_CUDA(cudaMemcpyAsync(spec_out_d_, io_ti() + 1 + m, size_t(raw_m - m) * 4, cudaMemcpyHostToDevice, s_));
-    count_tokens(counts_d_, spec_out_d_, raw_m - m, -1, s_);
-  }
+  if (smp_dev() && penalized() && m < raw_m) count_tokens(counts_d_, spec_out_d_ + 1 + m, raw_m - m, -1, s_);
   const bool adapt = adapt_on_ && spec_kind_ == kDFlash && !smp_.masked;
   const double now = adapt ? std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count()
                            : 0.0;
