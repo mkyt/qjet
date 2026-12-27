@@ -103,6 +103,12 @@ struct GdpOut {
   int T = 0;
   Out out;
 };
+// The three tasks in one, for few rows: a hand-over takes longer than their work. An item a (lane, head).
+struct Gdp {
+  GdpPrep p;  // (q: not written)
+  GdpSteps t;  // (o: not written)
+  GdpOut u;
+};
 
 int product_splits(const Product& p);
 int product_counters(const Product& p);
@@ -112,7 +118,7 @@ int product_counters(const Product& p);
 class Flow {
  public:
   struct Args;
-  static constexpr int kTasks = 104, kDeps = 3;
+  static constexpr int kTasks = 104, kDeps = 3, kFewRows = 8;
   static constexpr int kCtl = 32 + 3 * kTasks;  // int32 of a launch's control block, 0 when it starts
   using Deps = std::initializer_list<int>;       // (-1: none)
   Flow();
@@ -126,6 +132,7 @@ class Flow {
   int add(const GdpPrep& g, Deps after);
   int add(const GdpSteps& g, Deps after);
   int add(const GdpOut& g, Deps after);
+  int add(const Gdp& g, Deps after);         // (at most kFewRows rows)
   int add(const KvStore& k, Deps after);
   void moves(const MovesLink& m);  // (the launches to come copy experts too)
   bool empty() const;

@@ -45,7 +45,7 @@ struct ProductOp {
     if (sum == 0x7f3a90c5u) *never = int32_t(sum);  // (else the compiler drops the reads)
   }
 };
-int group_of(int rows) { return rows <= 8 ? 1 : rows <= 16 ? 2 : 4; }
+int group_of(int rows) { return rows <= Flow::kFewRows ? 1 : rows <= 16 ? 2 : 4; }
 
 __device__ __forceinline__ Part whole(const float* p, int rows, int N) {
   Part o;
@@ -475,6 +475,160 @@ struct StepsOp {
                           g.b + r * M::kVHeads, T, g.ssm + g.lm->lane_slot[z] * g.stride, nullptr, g.o + r * M::kGv, ready);
   }
 };
+// GdpPrep, GdpSteps and GdpOut of one lane's head (the bits of gdp_prep_body, gdn_recurrent_body and gdp_out_body). Thread
+// (r, c) holds rows 32 r .. 32 r + 31 of the state's column c. Two rows of the step at a time: four warps prepare each.
+struct GdpOp {
+  GdpPrep p;
+  const float* ssm;
+  const float* w;
+  Out out;
+  explicit GdpOp(const Gdp& x) : p(x.p), ssm(x.t.ssm), w(x.u.w), out(x.u.out) { lanes = x.t.lanes; }
+  int lanes;
+  static int blocks(const Gdp& x) { return x.t.lanes * M::kVHeads; }
+  static constexpr int R = M::kUpdates, DK = M::kKDim, DV = M::kVDim, C = M::kConvK, H = M::kKHeads;
+  static constexpr int kCh = 6, kRows = DK * DV / kStepThreads, kParts = DK / 16;  // (channels a thread prepares: 4 of q or a k, 2 of a v)
+  struct Mem {
+    float f[4][32][kCh][C], old[4][32][kCh][C];  // the convolution's weights, the state's rows
+    struct Token {
+      float k[R][DK], q[DK], v[R][DV], g, b[R];
+    } tok[2];
+    float pk[kParts][DV], pq[kParts][DV], delta[DV], o[2][DV];
+  };
+  template <class W>
+  __device__ __forceinline__ void run(int item, const W& ready) const {
+    static_assert(M::kVHeads == H && kRows == 32 && DV == 64 && DK == 128 && C == 4);
+    const int tid = int(held(threadIdx.x)), warp = tid / 32, lane = tid % 32, z = item / H, h = item % H;
+    const int64_t slot = p.lm->lane_slot[z] * p.stride;
+    const int first = p.lm->first[z], T = p.lm->first[z + 1] - first;
+    auto& m = block_memory<Mem>();
+    const int kind = warp % 4;
+    // Channel i of the thread, in the convolution
+    auto channel = [&](int i) {
+      if (i < 4) return (kind == 0 ? h * DK : M::kQ + ((kind - 1) * H + h) * DK) + lane * 4 + i;
+      return M::kQ + R * M::kQ + (kind * H + h) * DV + lane * 2 + i - 4;  // (kind < R)
+    };
+    const int n = kind < R ? kCh : 4;
+    if (warp < 4)
+#pragma unroll
+      for (int i = 0; i < kCh; i++) {
+        if (i >= n) break;
+        const int at = channel(i);
+        *reinterpret_cast<float4*>(m.f[kind][lane][i]) = reinterpret_cast<const float4*>(p.conv_w)[at];
+        const float* q = p.conv + slot + at * (C - 1);
+        *reinterpret_cast<float4*>(m.old[kind][lane][i]) = make_float4(q[0], q[1], q[2], 0.f);
+      }
+    float S[kRows];
+    const float* st = ssm + slot + int64_t(h) * DK * DV;
+#pragma unroll
+    for (int i = 0; i < kRows; i++) S[i] = st[(tid / DV * kRows + i) * DV + tid % DV];
+    const float a_h = p.a[h], dt_h = p.dt[h];
+    const float4 nw = reinterpret_cast<const float4*>(w)[h * (DV / 4) + lane % 16];
+    ready();
+#pragma unroll 1
+    for (int t0 = 0; t0 < T; t0 += 2) {
+      const int j = warp / 4, dep = t0 + j, t = first + dep;
+      if (dep < T) {
+        float y[kCh];
+#pragma unroll
+        for (int i = 0; i < kCh; i++) {
+          y[i] = 0.f;
+          if (i >= n) break;
+          const int at = channel(i);
+          float x[C];
+#pragma unroll
+          for (int c = 0; c < C; c++) {
+            const int back = C - 1 - c;
+            x[c] = dep - back < 0 ? m.old[kind][lane][i][min(dep + c, C - 1)] : __ldcg(p.x + int64_t(t - back) * M::kGdpIn + at);
+          }
+          const float4 f = *reinterpret_cast<const float4*>(m.f[kind][lane][i]);
+          y[i] = siluf(fmaf(f.w, x[3], fmaf(f.z, x[2], fmaf(f.y, x[1], fmaf(f.x, x[0], 0.f)))));
+        }
+        auto& k = m.tok[j];
+        const int64_t row = int64_t(t) * R;
+        float r = rsqrtf(warp_sum(fmaf(y[3], y[3], fmaf(y[2], y[2], fmaf(y[1], y[1], y[0] * y[0])))) + 1e-6f);
+        if (kind == 0) r *= 0.08838834764831845f;  // 1 / sqrt(128)
+        const float4 u = make_float4(y[0] * r, y[1] * r, y[2] * r, y[3] * r);
+        reinterpret_cast<float4*>(kind == 0 ? k.q : k.k[kind - 1])[lane] = u;
+        if (kind) reinterpret_cast<float4*>(p.k + ((row + kind - 1) * H + h) * DK)[lane] = u;
+        if (kind < R) {
+          const float2 e = make_float2(y[4], y[5]);
+          reinterpret_cast<float2*>(k.v[kind])[lane] = e, reinterpret_cast<float2*>(p.v + ((row + kind) * H + h) * DV)[lane] = e;
+        } else if (lane < R) {
+          const float b = sigmoidf(__ldcg(p.beta + int64_t(t) * p.ld_b + lane * H + h));
+          const float g = lane ? 0.f : softplusf(__ldcg(p.alpha + int64_t(t) * p.ld_a + h) + dt_h) * a_h;
+          k.b[lane] = b, p.b[(row + lane) * H + h] = b, p.g[(row + lane) * H + h] = g;
+          if (lane == 0) k.g = g;
+        }
+      }
+      __syncthreads();
+      const int rr = tid / DV, c = tid % DV, here = min(2, T - t0);
+#pragma unroll 1
+      for (int s = 0; s < here * R; s++) {
+        const auto& k = m.tok[s / R];
+        const int u = s % R;
+        const bool last = u == R - 1;
+        const float decay = u == 0 ? expf(k.g) : 1.f;
+        const float4* k4 = reinterpret_cast<const float4*>(k.k[u]) + rr * (kRows / 4);
+        const float4* q4 = reinterpret_cast<const float4*>(k.q) + rr * (kRows / 4);
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+          float ak = 0.f, aq = 0.f;
+#pragma unroll
+          for (int i = 0; i < 4; i++) {
+            float* v = S + 16 * e + 4 * i;
+            v[0] *= decay, v[1] *= decay, v[2] *= decay, v[3] *= decay;
+            const float4 x = k4[4 * e + i];
+            ak = fmaf(v[3], x.w, fmaf(v[2], x.z, fmaf(v[1], x.y, fmaf(v[0], x.x, ak))));
+            if (last) {
+              const float4 q = q4[4 * e + i];
+              aq = fmaf(v[3], q.w, fmaf(v[2], q.z, fmaf(v[1], q.y, fmaf(v[0], q.x, aq))));
+            }
+          }
+          m.pk[2 * rr + e][c] = ak;
+          if (last) m.pq[2 * rr + e][c] = aq;
+        }
+        __syncthreads();
+        if (rr == 0) {
+          float kv = 0.f, qv = 0.f, kq = 0.f;
+#pragma unroll
+          for (int i = 0; i < kParts; i++) kv += m.pk[i][c];
+          const float dl = (k.v[u][c] - kv) * k.b[u];
+          m.delta[c] = dl;
+          if (last) {
+#pragma unroll
+            for (int i = 0; i < kParts; i++) qv += m.pq[i][c];
+#pragma unroll
+            for (int i = 0; i < DK / 32; i++) kq = fmaf(k.k[u][lane + 32 * i], k.q[lane + 32 * i], kq);
+            m.o[s / R][c] = fmaf(dl, warp_sum(kq), qv);
+          }
+        }
+        __syncthreads();
+        const float dl = m.delta[c];
+#pragma unroll
+        for (int i = 0; i < kRows / 4; i++) {
+          const float4 x = k4[i];
+          S[4 * i] = fmaf(x.x, dl, S[4 * i]), S[4 * i + 1] = fmaf(x.y, dl, S[4 * i + 1]);
+          S[4 * i + 2] = fmaf(x.z, dl, S[4 * i + 2]), S[4 * i + 3] = fmaf(x.w, dl, S[4 * i + 3]);
+        }
+      }
+      __syncthreads();
+      if (warp < here) {  // (a warp a row; its halves write the same)
+        const int l = lane % 16;
+        const int64_t t = first + t0 + warp;
+        const float4 a = reinterpret_cast<const float4*>(m.o[warp])[l];
+        const float4 g = __ldcg(reinterpret_cast<const float4*>(p.x + t * M::kGdpIn + M::kConvDim + h * DV) + l);
+        float4 v = make_float4(a.x * siluf(g.x), a.y * siluf(g.y), a.z * siluf(g.z), a.w * siluf(g.w));
+        float s = sq4(v);
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        s = rsqrtf(s / DV + M::kEps);
+        v.x *= s * nw.x, v.y *= s * nw.y, v.z *= s * nw.z, v.w *= s * nw.w;
+        emit4(out, (t * H + h) * (DV / 4) + l, v);
+      }
+      __syncthreads();
+    }
+  }
+};
 struct KvStoreOp {
   KvStore k;
   explicit KvStoreOp(const KvStore& x) : k(x) {}
@@ -494,7 +648,7 @@ struct GdpOutOp {
   template <class W>
   __device__ __forceinline__ void run(int b, const W& ready) const { gdp_out_body(g.o, g.z, g.ldz, g.w, g.T, g.out, int64_t(b) * kStepThreads + threadIdx.x, ready); }
 };
-enum Kind : uint8_t { kExperts, kProduct, kPort, kRoute, kPublish, kCombine, kPrep, kSteps, kGdpOut, kKvStore };
+enum Kind : uint8_t { kExperts, kProduct, kPort, kRoute, kPublish, kCombine, kPrep, kSteps, kGdpOut, kKvStore, kGdp };
 }  // namespace
 
 struct Flow::Args {
@@ -755,7 +909,7 @@ __global__ void __launch_bounds__(kStepThreads, kResident) flow_kernel(const __g
       }
       __syncthreads();
     };
-    if (kind == kPrep || kind == kSteps) settle();  // (they read the sequences' states first: the launch before may write them)
+    if (kind == kPrep || kind == kSteps || kind == kGdp) settle();  // (they read the sequences' states first: the launch before may write them)
     bool more = true;
     switch (kind) {
       case kExperts: more = reinterpret_cast<const ExpertsOp*>(p)->template run<G>(b, ready); break;
@@ -764,9 +918,18 @@ __global__ void __launch_bounds__(kStepThreads, kResident) flow_kernel(const __g
       case kRoute: reinterpret_cast<const RouteOp*>(p)->run(b, ready); break;
       case kPublish: reinterpret_cast<const PublishOp*>(p)->run(b, ready); break;
       case kCombine: reinterpret_cast<const CombineOp*>(p)->run(b, ready); break;
-      case kPrep: reinterpret_cast<const PrepOp*>(p)->run(b, ready); break;
-      case kSteps: reinterpret_cast<const StepsOp*>(p)->run(b, ready); break;
-      case kGdpOut: reinterpret_cast<const GdpOutOp*>(p)->run(b, ready); break;
+      case kPrep:  // (a kernel has the tasks of its rows only: see ExpertsOp::run)
+        if constexpr (G > 1) reinterpret_cast<const PrepOp*>(p)->run(b, ready);
+        break;
+      case kSteps:
+        if constexpr (G > 1) reinterpret_cast<const StepsOp*>(p)->run(b, ready);
+        break;
+      case kGdpOut:
+        if constexpr (G > 1) reinterpret_cast<const GdpOutOp*>(p)->run(b, ready);
+        break;
+      case kGdp:
+        if constexpr (G == 1) reinterpret_cast<const GdpOp*>(p)->run(b, ready);
+        break;
       default: reinterpret_cast<const KvStoreOp*>(p)->run(b, ready);
     }
     __syncthreads();
@@ -837,6 +1000,10 @@ int Flow::add(const Combine& w, Deps after) { return put(kCombine, CombineOp(w),
 int Flow::add(const GdpPrep& w, Deps after) { return put(kPrep, PrepOp(w), PrepOp::blocks(w), after); }
 int Flow::add(const GdpSteps& w, Deps after) { return put(kSteps, StepsOp(w), StepsOp::blocks(w), after); }
 int Flow::add(const GdpOut& w, Deps after) { return put(kGdpOut, GdpOutOp(w), GdpOutOp::blocks(w), after); }
+int Flow::add(const Gdp& w, Deps after) {
+  Q27_CHECK(w.p.T <= kFewRows, "flow: a GDP task's rows");
+  return put(kGdp, GdpOp(w), GdpOp::blocks(w), after);
+}
 int Flow::add(const KvStore& w, Deps after) { return put(kKvStore, KvStoreOp(w), KvStoreOp::blocks(w), after); }
 
 void Flow::launch(int32_t* ctl, cudaStream_t s) {

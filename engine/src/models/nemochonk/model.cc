@@ -844,17 +844,21 @@ void NemoChonkModel::forward_step(const View& v) {
       const int pin = f.add(product(L.in[0].l, cur.mix, T, to(x)), {at});
       g.x = x, g.alpha = al, g.beta = be, g.ld_a = L.ab[0].l.N, g.ld_b = L.ab[1].l.N;
       g.conv = v.conv + L.state * nc::kConvState, g.conv_w = L.conv_w, g.a = L.a, g.dt = L.dt, g.T = T;
-      g.q = f32(size_t(T) * R * M::kQ), g.k = rep_k_ + r3 * M::kQ, g.v = rep_v_ + r3 * M::kGv, g.g = rep_g_ + r3 * M::kKHeads;
+      g.k = rep_k_ + r3 * M::kQ, g.v = rep_v_ + r3 * M::kGv, g.g = rep_g_ + r3 * M::kKHeads;
       g.b = rep_b_ + r3 * M::kKHeads, g.lm = lm, g.stride = stride_;
-      const int prep = f.add(g, {pin, a0, a1});
       nc::GdpSteps t;
       t.q = g.q, t.k = g.k, t.v = g.v, t.g = g.g, t.b = g.b, t.lm = lm, t.lanes = v.lanes, t.ssm = v.ssm + L.state * nc::kSsmState;
-      t.stride = stride_, t.o = f32(size_t(T) * R * M::kGv);
-      const int steps = f.add(t, {prep});
+      t.stride = stride_;
       const In o = in(T, M::kGv, needs(L.out));
       nc::GdpOut u;
-      u.o = t.o, u.z = x + M::kConvDim, u.ldz = M::kGdpIn, u.w = L.o_norm, u.T = T, u.out = o.o;
-      const int gated = f.add(u, {steps});
+      u.z = x + M::kConvDim, u.ldz = M::kGdpIn, u.w = L.o_norm, u.T = T, u.out = o.o;
+      int gated;
+      if (T <= nc::Flow::kFewRows) {
+        gated = f.add(nc::Gdp{g, t, u}, {pin, a0, a1});
+      } else {
+        t.q = g.q = f32(size_t(T) * R * M::kQ), u.o = t.o = f32(size_t(T) * R * M::kGv);
+        gated = f.add(u, {f.add(t, {f.add(g, {pin, a0, a1})})});
+      }
       mixed = f.add(product(L.out[0].l, o, T, to(y)), {gated});
     } else {
       constexpr int Q = M::kHeads * M::kHeadDim, W = Q + 2 * M::kHeadDim;
