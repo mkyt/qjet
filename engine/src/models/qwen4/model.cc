@@ -1749,7 +1749,7 @@ void Qwen4Model::alloc_buffers() {
   Q27_CUDA(cudaHostAlloc(&lp_h_, sizeof(Logprobs), cudaHostAllocDefault));
   size_t fr = 0, tot = 0;
   Q27_CUDA(cudaMemGetInfo(&fr, &tot));
-  static const char* kKvNames[] = {"f16", "fp8", "nvfp4", "fp8k_nvfp4v"};
+  static const char* kKvNames[] = {"fp16", "fp8", "nvfp4", "fp8k_nvfp4v"};
   static const char* kIdxNames[] = {"fp32", "bf16", "fp8"};
   log("qwen4: ready, max_tokens %d, KV %s, indexer keys %s, prefill chunk %d, %.2f GiB of VRAM free", max_tokens_,
       kKvNames[int(kv_type_)], kIdxNames[int(idx_type_)], chunk_, fr / 1073741824.0);

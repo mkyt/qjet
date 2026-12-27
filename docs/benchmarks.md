@@ -345,7 +345,7 @@ the first token of a later turn). Decode is unchanged (code / JSON / prose 670 /
 
 12,160 bytes per token (10 attention layers of FP8 K and V, 2 heads of 256, and FP8 indexer keys): the full
 262,144-token context with `MAX_SEQS=4`, the vision tower and DFlash 2, 1.24 GiB of VRAM still free; 243,712 tokens
-with `MAX_SEQS=8`; 148,480 with an f16 KV cache. Other KV types and drafters:
+with `MAX_SEQS=8`; 148,480 with an FP16 KV cache. Other KV types and drafters:
 [configuration.md](configuration.md#qwen4-35b-a3b).
 
 ### A 1M-token context
@@ -370,7 +370,7 @@ library with an 8,192-token chunk and FP32 indexer keys, without the drafter: 1,
 another set of needles. With all experts in VRAM the server starts the same
 1M context with 110,208 tokens of the KV in VRAM.
 
-Where the KV pages are does not change the outputs. A 146K-token prompt (f16 KV, 111K of it in host RAM against all in
+Where the KV pages are does not change the outputs. A 146K-token prompt (FP16 KV, 111K of it in host RAM against all in
 VRAM): prefill 10.5 against 10.1 s, decode 162 against 173 tok/s; native Windows, 100K tokens (FP8 KV, 70K in RAM):
 prefill 7.2 against 6.7 s, decode 226 against 243 tok/s.
 
@@ -550,7 +550,7 @@ greedy, mean of three rounds), both together gave DFlash 2 at 8 / 16 / 32 worker
 There is no reference recording of the BF16 model (113.6 GB); the engine is checked against llama.cpp (`db7654fe`) on
 the same GGUF. Next-token distributions over a prefill and over 128 decoded tokens
 (teacher forcing, the top-20 distribution at each position): KL 0.053 (top-1 89.3%) and 0.034 with the default FP8 KV
-cache, 0.050 and 0.029 with f16; llama.cpp's own prefill and decode differ by 0.027. Tasks through the server,
+cache, 0.050 and 0.029 with FP16; llama.cpp's own prefill and decode differ by 0.027. Tasks through the server,
 thinking off, greedy, measured on 2026-12-07 on an earlier build:
 
 | Task | Qwen4-35B-A3B | llama.cpp, same GGUF | Qwen3.8-27B, GGUF `UD-Q4_K_XL` |

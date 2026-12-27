@@ -30,7 +30,7 @@ def test_models_match_the_code():
     shipped = {p.stem for p in config.PROFILE_DIR.glob("*.toml")}
     for fam, m in models.items():
         assert (m["max_tokens"], m["max_seqs"][1]) == caps[fam], fam
-        assert set(m["kv_dtypes"]) <= set(config.KV_DTYPES), fam
+        assert set(m["kv_dtypes"]) == set(launch.choices_of(fam)["kv_dtype"]), fam
         assert set(m["specs"]) <= set(config.BY_KEY["model.spec"].choices), fam
         assert m["default_profile"] in shipped, fam
         assert config.FAMILY_NAMES[fam] == m["name"]

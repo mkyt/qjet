@@ -162,7 +162,7 @@ class Setting:
 
 
 S = Setting
-KV_DTYPES = ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16")
+KV_DTYPES = ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16", "fp16")  # (by family: launch.choices_of, catalog kv_dtypes)
 SCHEMA = [
     # ---- global: the server and the machine
     S("profile", "QJET_PROFILE", "str", None, "engine", "The profile the engine starts with (none: the built-in defaults)"),
@@ -212,7 +212,8 @@ SCHEMA = [
       "The model's name in /v1/models (requests may use any name)"),
     # ---- profile: the engine and its memory
     S("engine.kv_dtype", "KV_DTYPE", "choice", {"qwen3_5": "nvfp4", QWEN4: "fp8", GLIMMER: "fp8", NEMOCHONK: "fp8"}, "engine", "KV cache "
-      "type (Qwen4-35B-A3B: bf16 is f16; Muse Glimmer: of its global layers, the sliding ones are bf16; NemoChonk: no bf16)", choices=KV_DTYPES),
+      "type (the 16-bit one is fp16 for Qwen4-35B-A3B, bf16 for Qwen3.8-27B and Muse Glimmer (its global layers' type, the "
+      "sliding ones are bf16); NemoChonk has none)", choices=KV_DTYPES),
     S("engine.max_tokens", "MAX_TOKENS", "int", {"qwen3_5": 262144, QWEN4: 262144, GLIMMER: 1048576, NEMOCHONK: 131072}, "engine",
       "Context limit of one request (Qwen3.8-27B at most 262,144; Qwen4-35B-A3B 1,048,576, past the VRAM with "
       "engine.kv_ram_gib; Muse Glimmer and NemoChonk 1,048,576)", lo=2048, hi=1048576),
@@ -515,6 +516,10 @@ class Config:
         weights = values.get("model.weights", BY_KEY["model.weights"].default)
         fam = family_of(weights, home)
         notes = shadowed
+        if fam == QWEN4 and values.get("engine.kv_dtype") == "bf16":  # (what fp16 was called up to v0.15.0)
+            values["engine.kv_dtype"] = "fp16"
+            notes.append(f"engine.kv_dtype: Qwen4-35B-A3B has no BF16 KV cache; bf16 is read as fp16 (set fp16 in the "
+                         f"{sources['engine.kv_dtype']})")
         for s in SCHEMA:
             if s.key not in values:
                 values[s.key], sources[s.key] = s.default_for(fam), "default"

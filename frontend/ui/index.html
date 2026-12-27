@@ -644,7 +644,7 @@ const L = { families: {}, saved: null, running: null, form: null, weights: {}, p
 const SPEC_NAMES = { dspine: "DSpine", dflash2: "DFlash2", mtp: "MTP" };
 const OPTS = [
   { key: "weights", label: "Weights", note: "model kind", names: { gdnfp4: ["gdnfp4", "GDN NVFP4, attn FP8"], nvidia: ["nvidia", "GDN / attn FP8"], quasar: ["quasar", "all NVFP4 (QAT)"] } },
-  { key: "kv_dtype", label: "KV cache", note: "quantization", names: { nvfp4: ["NVFP4"], fp8k_nvfp4v: ["FP8 K + NVFP4 V"], fp8: ["FP8"], bf16: ["BF16"] } },
+  { key: "kv_dtype", label: "KV cache", note: "quantization", names: { nvfp4: ["NVFP4"], fp8k_nvfp4v: ["FP8 K + NVFP4 V"], fp8: ["FP8"], bf16: ["BF16"], fp16: ["FP16"] } },
   { key: "spec", label: "Speculative decoding", note: "draft model", names: { dspine: ["DSpine", "default"], dflash2: ["DFlash2"], mtp: ["MTP", "the checkpoint's own block"], none: ["off"] } },
   { key: "vision", label: "Vision tower", note: "image input", names: { disk: ["disk", "read when an image comes"], host: ["host", "pinned RAM, streamed"], fp8: ["GPU FP8"], bf16: ["GPU BF16"], off: ["off", "no images"] } },
   { key: "max_seqs", label: "Requests at once", note: "MAX_SEQS" },

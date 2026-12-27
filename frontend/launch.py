@@ -16,7 +16,7 @@ import threading
 import moe_plan
 from qwen27b.paths import (DFLASH2, DRAFTS, DSPINE, GLIMMER_DFLASH2, WEIGHT_VARIANTS, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem,
                            model_type, nemochonk_source, qwen4_spec_drafts, snapshot, unreadable_repos)
-CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16"), "spec": ("dspine", "dflash2", "mtp", "none"), "vision": ("host", "fp8", "bf16", "disk", "off"),
+CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16", "fp16"), "spec": ("dspine", "dflash2", "mtp", "none"), "vision": ("host", "fp8", "bf16", "disk", "off"),
            "act_a4x2": ("off", "decode", "all")}
 # Q27_ACT_A4X2, the quality mode (two-term NVFP4 activations): off = one term (the default, fastest), decode = in the
 # decode / verify GEMMs only (prefill unchanged), all = every NVFP4 GEMM (prefill about -40%). The engine takes these
@@ -143,7 +143,7 @@ def max_seqs_cap(weights):
 
 
 def default_kv_dtype(weights):
-    """KV_DTYPE when unset: nvfp4, Qwen4-35B-A3B fp8 (its quality gate: FP8 KV about f16's KL against llama.cpp,
+    """KV_DTYPE when unset: nvfp4, Qwen4-35B-A3B fp8 (its quality gate: FP8 KV about FP16's KL against llama.cpp,
     NVFP4 +35%), Muse Glimmer fp8 for its global layers (KL to SGLang as BF16's, NVFP4 +10%; 1M tokens fit), NemoChonk
     fp8 (what the release is trained for)."""
     return "nvfp4" if family(weights) == "qwen3_5" else "fp8"
@@ -164,11 +164,11 @@ def spec_choices(model):
 
 
 def choices_of(model):
-    """CHOICES for a model family (NemoChonk: no BF16 KV; the vision tower read from the checkpoint or in host memory;
+    """CHOICES for a model family (the 16-bit KV: FP16 for Qwen4-35B-A3B, none for NemoChonk, else BF16; the vision tower read from the checkpoint or in host memory;
     only NemoChonk has VISION=disk)."""
-    own = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8"), "vision": ("disk", "host", "off")} if model == "nemochonk" else {
-        "vision": tuple(v for v in CHOICES["vision"] if v != "disk")}
-    return dict(CHOICES, spec=spec_choices(model), **own)
+    no_kv = {"nemochonk": ("bf16", "fp16"), "qwen4_moe": ("bf16",)}.get(model, ("fp16",))
+    return dict(CHOICES, spec=spec_choices(model), kv_dtype=tuple(v for v in CHOICES["kv_dtype"] if v not in no_kv),
+                vision=("disk", "host", "off") if model == "nemochonk" else tuple(v for v in CHOICES["vision"] if v != "disk"))
 
 
 def default_spec_of(weights):
@@ -327,6 +327,8 @@ class Launch:
         model = getattr(self, "model", None)
         if s["spec"] == "dspine" and "dflash2" in spec_choices(model) and "dspine" not in spec_choices(model):
             s["spec"] = "dflash2"  # (a file from before DSpine was Qwen3.8-27B's only: these models ran their drafter)
+        if s["kv_dtype"] == "bf16" and model == "qwen4_moe":
+            s["kv_dtype"] = "fp16"  # (its name up to v0.15.0; config.py notes it)
         for k, values in choices_of(model).items():
             if s[k] not in values:
                 raise ValueError(f"{k}: one of {', '.join(values)}")
@@ -369,7 +371,7 @@ class Launch:
                "Q27_ACT_A4X2": s["act_a4x2"]}
         model, kv_dtype = str(path), s["kv_dtype"]
         if qwen4:
-            # Qwen4-35B-A3B (libqwen4): the GGUF, the KV as KV_DTYPE (bf16: f16), MAX_SEQS - 1 parking areas, the
+            # Qwen4-35B-A3B (libqwen4): the GGUF, the KV as KV_DTYPE, MAX_SEQS - 1 parking areas, the
             # vision tower of the mmproj GGUF next to it (VISION as Qwen3.8-27B's); the drafter QWEN4_SPEC names
             # (DFlash 2 by default) when spec is not none, only that one (the other's VRAM goes to the KV).
             model = str(gg)

@@ -34,7 +34,7 @@ def test_validate():
     lc = settings()
     assert lc.validate({"kv_dtype": "fp8", "vram_budget_gib": 20}) == dict(DEFAULTS, kv_dtype="fp8", vram_budget_gib=20.0)
     assert lc.settings == DEFAULTS  # (validate does not change them)
-    for bad in ({"kv_dtype": "int4"}, {"max_seqs": 9}, {"max_seqs": 2.0}, {"max_tokens": 1 << 20}, {"vision": True},
+    for bad in ({"kv_dtype": "int4"}, {"kv_dtype": "fp16"}, {"max_seqs": 9}, {"max_seqs": 2.0}, {"max_tokens": 1 << 20}, {"vision": True},
                 {"vram_budget_gib": 2}, {"vram_budget_gib": "auto"}, {"what": 1}, {"weights": "/elsewhere"}):
         with pytest.raises(ValueError):
             lc.validate(bad)
@@ -47,6 +47,7 @@ def test_qwen4_context_up_to_1m():
     # Qwen4-35B-A3B's native context (its KV past the VRAM in host RAM, QWEN4_KV_RAM_GIB); 27B's stays 262,144
     lc = settings()
     lc.model = "qwen4_moe"
+    assert lc.validate({"kv_dtype": "fp16"})["kv_dtype"] == lc.validate({"kv_dtype": "bf16"})["kv_dtype"] == "fp16"
     assert lc.validate({"max_tokens": 1 << 20})["max_tokens"] == 1 << 20
     with pytest.raises(ValueError):
         lc.validate({"max_tokens": (1 << 20) + 1024})

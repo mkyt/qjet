@@ -45,6 +45,20 @@ def test_shipped_profiles_resolve():
     assert config.Config(environ={}, path="/nonexistent").resolve("qwen3.8-27b").family == "qwen3_5"
 
 
+def test_qwen4s_16_bit_kv_is_fp16(tmp_path):
+    """bf16, its name up to v0.15.0, is read as fp16 with a note, from a profile or the environment; other models keep it."""
+    mine = QWEN4_MODEL + '[engine]\nkv_dtype = "bf16"\n'
+    r = cfg(tmp_path, mine=mine).resolve("mine")
+    assert r["engine.kv_dtype"] == "fp16" and r.environ()["KV_DTYPE"] == "fp16"
+    assert [n for n in r.notes if "read as fp16" in n and "profile mine" in n]
+    r = cfg(tmp_path, environ={"KV_DTYPE": "bf16"}, mine=QWEN4_MODEL).resolve("mine")
+    assert r["engine.kv_dtype"] == "fp16" and any("in the environment" in n for n in r.notes)
+    r = cfg(tmp_path, mine=mine.replace('"bf16"', '"fp16"')).resolve("mine")
+    assert r["engine.kv_dtype"] == "fp16" and not r.notes
+    r = cfg(tmp_path, environ={"KV_DTYPE": "bf16"}).resolve()
+    assert r.family == "qwen3_5" and r["engine.kv_dtype"] == "bf16" and not r.notes
+
+
 def test_no_profile_is_the_built_in_defaults(tmp_path):
     """Without a file or QJET_PROFILE nothing is set: the server runs as before profiles."""
     r = cfg(tmp_path).resolve()

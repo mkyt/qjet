@@ -95,13 +95,13 @@ DETAILS = {
     "model.served_model_name": (
         "Name in `/v1/models` (requests may use any model name)"),
     "engine.kv_dtype": (
-        "`nvfp4`, `fp8k_nvfp4v`, `fp8` or `bf16`. Qwen4-35B-A3B: the same formats for its sparse-attention KV "
-        "(`bf16` is f16 there); its quality gate against llama.cpp (KL of prefill / decode tail) is 0.050 / 0.029 "
-        "with f16, 0.053 / 0.033 with FP8, 0.061 / 0.036 with `fp8k_nvfp4v` and 0.068 / 0.044 with NVFP4, so FP8 is "
+        "`nvfp4`, `fp8k_nvfp4v`, `fp8` or a 16-bit type: `bf16`, for Qwen4-35B-A3B `fp16`. Qwen4-35B-A3B (its "
+        "sparse-attention KV; no BF16: `bf16`, the name of `fp16` up to v0.15.0, is read as `fp16` with a note in the log): its quality gate against llama.cpp (KL of prefill / decode tail) is 0.050 / 0.029 "
+        "with FP16, 0.053 / 0.033 with FP8, 0.061 / 0.036 with `fp8k_nvfp4v` and 0.068 / 0.044 with NVFP4, so FP8 is "
         "its default; contexts on a 32 GB card with `MAX_SEQS=4`, the vision tower and the server's drafter (DFlash "
-        "2) and FP8 indexer keys (`QWEN4_IDX_DTYPE`): 148,480 (f16) and the full 262,144 with FP8, `fp8k_nvfp4v` or "
-        "NVFP4 (`MAX_SEQS=8`: 132,096 f16, 243,712 FP8, 262,144 NVFP4), and FP8 / NVFP4 prefill about 4% faster than "
-        "f16. Qwen3.8-27B: `fp8k_nvfp4v` stores K in FP8 and V in NVFP4 (25 KiB per token): with the GGUF weights "
+        "2) and FP8 indexer keys (`QWEN4_IDX_DTYPE`): 148,480 (FP16) and the full 262,144 with FP8, `fp8k_nvfp4v` or "
+        "NVFP4 (`MAX_SEQS=8`: 132,096 FP16, 243,712 FP8, 262,144 NVFP4), and FP8 / NVFP4 prefill about 4% faster than "
+        "FP16. Qwen3.8-27B: `fp8k_nvfp4v` stores K in FP8 and V in NVFP4 (25 KiB per token): with the GGUF weights "
         "about half NVFP4's error (perplexity +0.44% against +0.63% for NVFP4 and +0.36% for FP8, KL 0.0074 to the "
         "BF16 original like FP8's) and 376,256 tokens at 262K (434,048 with `gdnfp4`; PK-7). NVFP4 holds about 1.7x "
         "the tokens of FP8 (589,888 against 339,968 at 262K with gdnfp4), prefills as fast or faster (+1 / +6 / +9% "

@@ -632,8 +632,8 @@ def main():
     ap.add_argument("--n", type=int, default=80, help="tokens generated per sequence (features: also the plain run)")
     ap.add_argument("--model", help="the Qwen4-35B-A3B GGUF (default: the pinned download)")
     ap.add_argument("--drafts", help="the drafters, comma-separated: MTP GGUF, DFlash 2 directory (default: downloads)")
-    ap.add_argument("--kv-dtype", default="bf16", choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"],
-                    help="the KV cache (bf16: f16 for Qwen4; default bf16)")
+    ap.add_argument("--kv-dtype", default="fp16", choices=["fp16", "fp8", "nvfp4", "fp8k_nvfp4v"],
+                    help="the KV cache (default fp16)")
     args = ap.parse_args()
     suites = [s for s in args.suites.split(",") if s]
     if bad := set(suites) - set(SUITES) - {"wide", "adaptive"}:
