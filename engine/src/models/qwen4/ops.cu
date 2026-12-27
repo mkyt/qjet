@@ -2725,8 +2725,8 @@ void qsa_select_t(const float* q, const void* pooled, const Rows& R, int L, int3
     // At long contexts a wide batch can exceed the score workspace. Keep
     // global row indices for lane lookup but reuse the workspace per chunk.
     static const int cap = [] {
-      const char* e = getenv("QWEN4_QSA_SCORE_BLOCKS");
-      return e ? atoi(e) : 0;
+      const char* e = getenv("QWEN4_QSA_SCORE_BLOCKS");  // (0: a block per 64 groups of the KV pool)
+      return e && *e ? atoi(e) : 64;
     }();
     const int blocks = (L / M::kGroup + 63) / 64;
     for (int t0 = 0; t0 < T; t0 += rows) {
@@ -2770,7 +2770,7 @@ void qsa_attention(const float* q, const float* qg, int ldg, const uint8_t* kc, 
       if constexpr (KF == kF4 && VF == kF4) {
         static const bool warp_load = [] {
           const char* e = getenv("QWEN4_QSA_WARP_LOAD");
-          return e && atoi(e) != 0;
+          return !(e && *e && atoi(e) == 0);
         }();
         if (warp_load && sel) kernel = qsa_attn_split_kernel<KF, VF, false, true>;
       }
