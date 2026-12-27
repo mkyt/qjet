@@ -143,7 +143,7 @@ def test_qwen35_gguf_model_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "LOCAL_COPIES", tmp_path / "none")
     w = "org/m-GGUF:Q4_K_M"
     d = paths.engine_target(w)
-    assert d.parent == tmp_path / "qjet" / "gguf" and paths.model_type(w) == "qwen3_5" and not launch.is_qwen4(w)
+    assert d.parent == tmp_path / "qjet" / "gguf" and paths.model_type(w) == "qwen3_5" and launch.family(w) == "qwen3_5"
     cfg = json.loads((d / "config.json").read_text())
     assert cfg["model_type"] == "qwen3_5" and cfg["gguf"] == str(snap / "m-Q4_K_M.gguf")
     assert json.loads((d / "generation_config.json").read_text())["eos_token_id"] == [248046, 248044]
@@ -210,14 +210,14 @@ def test_qwen4_gguf_model_dir(tmp_path, monkeypatch):
     monkeypatch.setattr(ggufmeta, "vocabulary_problem", lambda kv: None)  # (a toy vocabulary: test_vocabulary_problem)
     w = "org/q4-GGUF:Q4"
     gg = snap / "Q4" / "q4-Q4-00001-of-00002.gguf"
-    assert paths.gguf_path(w) == gg and paths.model_type(w) == "qwen4_moe" and launch.is_qwen4(w)
-    assert paths.model_type("gdnfp4") == "qwen3_5" and not launch.is_qwen4("org/other:Q4")
+    assert paths.gguf_path(w) == gg and paths.model_type(w) == "qwen4_moe" and launch.family(w) == "qwen4_moe"
+    assert paths.model_type("gdnfp4") == "qwen3_5" and launch.family("org/other:Q4") == "qwen3_5"
     d = paths.engine_target(w)
     assert d.parent == tmp_path / "qjet" / "gguf" and paths.engine_target(w) == d  # (made once)
     assert json.loads((d / "config.json").read_text())["model_type"] == "qwen4_moe"
     assert json.loads((d / "generation_config.json").read_text())["eos_token_id"] == [4, 3]
     assert (d / "preprocessor_config.json").is_file() and (d / "video_preprocessor_config.json").is_file()
-    assert launch.gguf_check(w) is None and launch.template_of(w) == gg and launch.default_max_seqs(w) == 4
+    assert launch.gguf_check(w) is None and launch.template_of(w) == gg and launch.model_of(w).defaults["engine.max_seqs"] == 4
     tok = Tokenizer(d, template=gg)
     assert tok.render([{"role": "user", "content": "ab"}]) == "ab|<|im_end|>" and tok.encode("ab") == [2]
     assert paths.qwen4_drafts(gg).split(",")[0] == str(snap / "MTP" / "mtp-q4-Q8_0.gguf")

@@ -11,8 +11,11 @@ from PIL import Image
 
 sys.path[:0] = [str(pathlib.Path(__file__).resolve().parents[1]), str(pathlib.Path(__file__).resolve().parents[2] / "reference")]
 
+import models  # noqa: E402
 import server  # noqa: E402
 from tokenizer import Tokenizer  # noqa: E402
+
+GLIMMER = models.of("muse_glimmer")
 
 
 @pytest.fixture(scope="module")
@@ -33,11 +36,10 @@ def _png(w, h):
 
 def test_image_expands_to_start_rows_end(model):
     tok = Tokenizer(model)
-    pads = server.pads_of(tok)
+    pads = GLIMMER.pads(tok)
     patch, _, start, end = pads[:4]
     assert None not in pads
-    imgs = server.Images(model, 4194304)
-    assert imgs.glimmer
+    imgs = server.Images(model, 4194304, model=GLIMMER)
     url = _png(640, 400)
     msgs = [{"role": "user", "content": [{"type": "image_url", "image_url": {"url": url}},
                                          {"type": "text", "text": "What is this?"}]}]
@@ -69,7 +71,7 @@ def _vllm_indices(total, avg_fps, sampling_fps, max_frames, t=2):
 def test_video_plan_frames(model, total, fps):
     import videoproc
 
-    v = videoproc.processor(model)
+    v = GLIMMER.video_processor(model)
     assert isinstance(v, videoproc.GlimmerVideoProcessor) and v.pool == 2
     plan = v.plan(total, fps, 1920, 1080)
     assert list(plan.indices) == _vllm_indices(total, fps, 2.0, 600)
@@ -81,9 +83,8 @@ def test_video_plan_frames(model, total, fps):
 
 def test_video_plan_size(model):
     import imageproc
-    import videoproc
 
-    v = videoproc.processor(model)
+    v = GLIMMER.video_processor(model)
     for w, h in ((1920, 1080), (1080, 1920), (640, 480), (320, 240), (100, 3000)):
         plan = v.plan(10, 2.0, w, h)
         assert plan.size[::-1] == imageproc.glimmer_size(h, w, 56, 256)  # (height, width)
@@ -95,9 +96,9 @@ def test_video_prompt(model, monkeypatch):
     import videoproc
 
     tok = Tokenizer(model)
-    pads = server.pads_of(tok)
+    pads = GLIMMER.pads(tok)
     assert len(pads) == 7 and None not in pads
-    imgs = server.Images(model, 4194304)
+    imgs = server.Images(model, 4194304, model=GLIMMER)
     monkeypatch.setattr(imgs, "load", lambda url, kind="image": (b"video", (10, 2.0, 640, 360)))
     msgs = [{"role": "user", "content": [{"type": "video_url", "video_url": {"url": "x"}}, {"type": "text", "text": "Hi"}]}]
     ids = tok.prompt_ids(msgs)

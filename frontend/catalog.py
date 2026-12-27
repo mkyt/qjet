@@ -1,7 +1,7 @@
 """What the configurator knows of the models and the settings: a file per model in frontend/models/ (its limits, the
 choices it takes, the checkpoints known to work, with what was measured) and, for every setting of config.SCHEMA, how a
-screen shows it (UI). Screens are built from these, not written per model: a new model is a file here and its rows in
-the schema. The tests check both against the code (test_catalog.py).
+screen shows it (UI). Screens are built from these, not written per model: a new model is a file there, beside its
+adapter (models/__init__.py), and its rows in the schema. The tests check both against the code (test_catalog.py).
 
 A model's file:
   family, name, summary (lines for its card), base_repos (Hugging Face repositories its derivatives name as their base

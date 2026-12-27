@@ -123,6 +123,14 @@ as the engine runs it (whole, and shared with other requests), the rows of the i
 image, whether a step's rows count its drafts, and how a step's time grows with its lanes. The scheduler
 (`frontend/worker.py`) asks and has no branch by model.
 
+**A model on the Python side** is two files of `frontend/models/`, named after its `model_type`: an adapter (`.py`: its
+chat format, tool calls and reasoning efforts, how its images and videos become tokens, its weights and drafter, the
+defaults of its settings) and its facts (`.toml`: limits, KV cache types, drafters, the checkpoints known to work).
+`frontend/models/base.py` lists what an adapter answers, with Qwen's formats as the defaults; the server, the start
+settings and the plans ask the adapter, and `frontend/tests/test_models.py` fails on a branch by model outside them. A new
+model is an engine library with the C API above, these two files, and a line in `engine/python/q27lib.py` and
+`frontend/models/__init__.py`.
+
 ## 4. Weights
 
 | Part | Format in `gdnfp4` (default) | GiB on the GPU | Read every decode step |

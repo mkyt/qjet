@@ -218,14 +218,6 @@ class GlimmerVideoProcessor:
         return Plan(tuple(indices), (rw, rh), (n // t, rh // self.patch, rw // self.patch), times, 1)
 
 
-def processor(path):
-    """The video processor of a model directory: Muse Glimmer's (processor_config.json) or Qwen's."""
-    f = pathlib.Path(path) / "processor_config.json"
-    if f.is_file() and json.loads(f.read_text(encoding="utf-8")).get("processor_class") == "MuseGlimmerProcessor":
-        return GlimmerVideoProcessor(path)
-    return VideoProcessor(path)
-
-
 MAX_FRAMES = 768  # (the most frames a request may ask for by default: the processor's own max_frames)
 MAX_REQUEST_PIXELS = 1 << 40  # (size.longest_edge of a request at most; IMAGE_TOKENS bounds the tokens)
 

@@ -49,15 +49,14 @@ import re
 import sys
 import tomllib
 
+import models
+
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PROFILE_DIR = ROOT / "frontend/profiles"
 PACKAGE_FILE = ROOT / "package.toml"  # (the Windows package's defaults; none in a checkout)
-FAMILIES = ("qwen3_5", "qwen4_moe", "muse_glimmer", "nemochonk")
-QWEN4 = "qwen4_moe"
-GLIMMER = "muse_glimmer"
-NEMOCHONK = "nemochonk"
-FAMILY_NAMES = {"qwen3_5": "Qwen3.8-27B", QWEN4: "Qwen4-35B-A3B", GLIMMER: "Muse Glimmer 1.5 30B",
-                NEMOCHONK: "NemoChonk Nano 95B A7B"}
+FAMILIES = tuple(m.family for m in models.ALL)
+QWEN4 = "qwen4_moe"  # (the settings only it has)
+FAMILY_NAMES = {m.family: m.name for m in models.ALL}
 
 
 class ConfigError(ValueError):
@@ -192,7 +191,7 @@ SCHEMA = [
     S("model.weights", "WEIGHTS", "str", "gdnfp4", "engine", "The weights: a weight variant of Qwen3.8-27B NVFP4 (gdnfp4, "
       "nvidia, quasar), ORG/NAME[@REVISION] of a checkpoint, a GGUF as llama.cpp names it (ORG/NAME[@REVISION]:QUANT "
       "or a .gguf file), or a model directory"),
-    S("model.spec", "SPEC", "choice", {"qwen3_5": None, QWEN4: "dflash2", GLIMMER: None, NEMOCHONK: "mtp"}, "engine", "Speculative "
+    S("model.spec", "SPEC", "choice", models.defaults("model.spec"), "engine", "Speculative "
       "decoding: dspine, dflash2 or none (DSpine is Qwen3.8-27B's only; Qwen4-35B-A3B: dflash2, on with the drafter of "
       "model.drafter, or none; Muse Glimmer: dflash2, on with its DFlash 2 drafter, or none; dspine there means dflash2; "
       "NemoChonk: mtp, the checkpoint's own block, or none)",
@@ -200,26 +199,24 @@ SCHEMA = [
       "dflash2 when its drafter is downloaded, else none"),
     S("model.drafter", "QWEN4_SPEC", "str", None, "engine", "Qwen4-35B-A3B: the drafter, loaded alone: dflash:D (D 1..7) "
       "or mtp:D", family=QWEN4, auto="dflash:7"),
-    S("model.vision", "VISION", "choice", {"qwen3_5": "host", QWEN4: "host", GLIMMER: "host",
-      NEMOCHONK: "disk"}, "engine", "Image and video input: the vision tower in pinned host "
+    S("model.vision", "VISION", "choice", models.defaults("model.vision"), "engine", "Image and video input: the vision tower in pinned host "
       "memory (host), in VRAM (fp8, bf16; Muse Glimmer: either keeps the checkpoint's MXFP8 / NVFP4 matrices), or none "
       "(off). NemoChonk (images only): disk, read from the checkpoint for each image, host or off",
       choices=("host", "fp8", "bf16", "disk", "off")),
     S("model.mmproj", "QJET_MMPROJ", "str", None, "engine", "A GGUF's vision tower: the mmproj GGUF file",
       auto="mmproj-BF16.gguf of the GGUF's repository"),
-    S("model.served_model_name", "SERVED_MODEL_NAME", "str", {"qwen3_5": "qwen3.8-27b", QWEN4: "qwen4-35b-a3b",
-      GLIMMER: "muse-glimmer-1.5-30b", NEMOCHONK: "nemochonk-nano-95b-a7b"}, "engine",
+    S("model.served_model_name", "SERVED_MODEL_NAME", "str", models.defaults("model.served_model_name"), "engine",
       "The model's name in /v1/models (requests may use any name)"),
     # ---- profile: the engine and its memory
-    S("engine.kv_dtype", "KV_DTYPE", "choice", {"qwen3_5": "nvfp4", QWEN4: "fp8", GLIMMER: "fp8", NEMOCHONK: "fp8"}, "engine", "KV cache "
+    S("engine.kv_dtype", "KV_DTYPE", "choice", models.defaults("engine.kv_dtype"), "engine", "KV cache "
       "type (the 16-bit one is fp16 for Qwen4-35B-A3B, bf16 for Qwen3.8-27B and Muse Glimmer (its global layers' type, the "
       "sliding ones are bf16); NemoChonk has none)", choices=KV_DTYPES),
-    S("engine.max_tokens", "MAX_TOKENS", "int", {"qwen3_5": 262144, QWEN4: 262144, GLIMMER: 1048576, NEMOCHONK: 131072}, "engine",
+    S("engine.max_tokens", "MAX_TOKENS", "int", models.defaults("engine.max_tokens"), "engine",
       "Context limit of one request (Qwen3.8-27B at most 262,144; Qwen4-35B-A3B 1,048,576, past the VRAM with "
       "engine.kv_ram_gib; Muse Glimmer and NemoChonk 1,048,576)", lo=2048, hi=1048576),
     S("engine.max_tokens_fit", "MAX_TOKENS_FIT", "bool", True, "engine", "Lower max_tokens to what the KV pool holds "
       "(false: do not start instead)"),
-    S("engine.max_seqs", "MAX_SEQS", "int", {"qwen3_5": 8, QWEN4: 4, GLIMMER: 8, NEMOCHONK: 8}, "engine", "Requests the engine can run "
+    S("engine.max_seqs", "MAX_SEQS", "int", models.defaults("engine.max_seqs"), "engine", "Requests the engine can run "
       "at once; more wait (Qwen4-35B-A3B 1..32, the others 1..8)", lo=1, hi=32),
     S("engine.vram_budget_gib", "VRAM_BUDGET_GIB", "float", None, "engine", "VRAM budget of the engine (only lowers the "
       "automatic one)", lo=4, auto="free VRAM minus server.wddm_margin_gib"),
@@ -227,7 +224,7 @@ SCHEMA = [
       family="qwen3_5"),
     S("engine.kv_pool_tokens", "KV_POOL_TOKENS", "int", 0, "engine", "KV pool size in tokens (0: what the budget leaves)", lo=0,
       family="qwen3_5"),
-    S("engine.prefill_chunk", "PREFILL_CHUNK", "int", {"qwen3_5": 2048, NEMOCHONK: 16384}, "engine",
+    S("engine.prefill_chunk", "PREFILL_CHUNK", "int", models.defaults("engine.prefill_chunk"), "engine",
       "Prefill chunk in tokens", lo=64, hi=16384),
     S("engine.state_host_cache", "STATE_HOST_CACHE", "float", 4.0, "engine", "GiB of pinned host memory for "
       "prefix-cache checkpoints (0: no prefix cache)", lo=0),
@@ -278,7 +275,7 @@ SCHEMA = [
     # ---- profile: the defaults of a request (the request's own values win)
     S("request_defaults.temperature", None, "float", 1.0, "now", "Sampling temperature", lo=0),
     S("request_defaults.top_p", None, "float", 0.95, "now", "top_p", lo=0, hi=1),
-    S("request_defaults.top_k", None, "int", {"qwen3_5": 20, QWEN4: 20, GLIMMER: 64, NEMOCHONK: 0}, "now", "top_k (0 or less: none)"),
+    S("request_defaults.top_k", None, "int", models.defaults("request_defaults.top_k"), "now", "top_k (0 or less: none)"),
     S("request_defaults.min_p", None, "float", 0.0, "now", "min_p", lo=0, hi=1),
     S("request_defaults.presence_penalty", None, "float", 0.0, "now", "presence_penalty", lo=-2, hi=2),
     S("request_defaults.frequency_penalty", None, "float", 0.0, "now", "frequency_penalty", lo=-2, hi=2),
@@ -516,10 +513,11 @@ class Config:
         weights = values.get("model.weights", BY_KEY["model.weights"].default)
         fam = family_of(weights, home)
         notes = shadowed
-        if fam == QWEN4 and values.get("engine.kv_dtype") == "bf16":  # (what fp16 was called up to v0.15.0)
-            values["engine.kv_dtype"] = "fp16"
-            notes.append(f"engine.kv_dtype: Qwen4-35B-A3B has no BF16 KV cache; bf16 is read as fp16 (set fp16 in the "
-                         f"{sources['engine.kv_dtype']})")
+        old = values.get("engine.kv_dtype")
+        if kv := models.of(fam).renamed_kv.get(old):
+            values["engine.kv_dtype"] = kv
+            notes.append(f"engine.kv_dtype: {FAMILY_NAMES[fam]} has no {old.upper()} KV cache; {old} is read as {kv} (set {kv} "
+                         f"in the {sources['engine.kv_dtype']})")
         for s in SCHEMA:
             if s.key not in values:
                 values[s.key], sources[s.key] = s.default_for(fam), "default"
@@ -576,7 +574,7 @@ class Resolved:
 
 
 def family_of(weights, hf_home=None):
-    """qwen4_moe for Qwen4-35B-A3B weights, else qwen3_5: from the model's config when it is downloaded (in hf_home,
+    """The model of weights (models.ALL's families): from the model's config when it is downloaded (in hf_home,
     default: the one paths.py has), else the name."""
     try:
         sys.path.insert(0, str(ROOT / "reference"))
@@ -591,9 +589,7 @@ def family_of(weights, hf_home=None):
         finally:
             paths.HF_HUB = hub
     except (FileNotFoundError, ValueError, ImportError, KeyError, OSError):
-        return (QWEN4 if re.search(r"qwen4", weights or "", re.I) else
-                GLIMMER if re.search(r"glimmer", weights or "", re.I) else
-                NEMOCHONK if re.search(r"nemochonk", weights or "", re.I) else "qwen3_5")
+        return models.named(weights).family
 
 
 # ------------------------------------------------------------ the server's environment
@@ -915,13 +911,7 @@ def import_profile(path, file, name=None, allow_env=False, replace=False):
 def base_profile(weights):
     """The shipped profile of the model of these weights."""
     is_gguf = ":" in str(weights) or str(weights).endswith(".gguf")
-    if family_of(weights) == QWEN4:
-        return "qwen4-35b"
-    if family_of(weights) == GLIMMER:
-        return "muse-glimmer-30b"
-    if family_of(weights) == NEMOCHONK:
-        return "nemochonk-nano-gguf" if is_gguf else "nemochonk-nano"
-    return "qwen3.8-27b-gguf" if is_gguf else "qwen3.8-27b"
+    return models.of(family_of(weights)).profile(is_gguf)
 
 
 # ------------------------------------------------------------ by variable (the tray app)
@@ -985,7 +975,7 @@ def schema_markdown():
     from settings_doc import DETAILS
 
     # (which model a setting is for, where the family alone does not say all)
-    models = {"model.mmproj": "both (GGUF weights)", "engine.act_a4x2": "Qwen3.8-27B: NVFP4 weights"}
+    only_for = {"model.mmproj": "both (GGUF weights)", "engine.act_a4x2": "Qwen3.8-27B: NVFP4 weights"}
     titles = {"model": "`[model]`: the model", "engine": "`[engine]`: memory and the engine",
               "scheduler": "`[scheduler]`: requests at once", "request_defaults": "`[request_defaults]`: a request's options"}
     out = ["## Global settings", "",
@@ -1013,7 +1003,7 @@ def schema_markdown():
             meaning = re.sub(r"(?<!\\)[|]", r"\\|", meaning)  # (a | of the text, not one already escaped)
             which = ""
             if model_column:
-                which = models.get(s.key) or {None: "both", QWEN4: "Qwen4-35B-A3B"}.get(s.family, "Qwen3.8-27B")
+                which = only_for.get(s.key) or {None: "both", QWEN4: "Qwen4-35B-A3B"}.get(s.family, "Qwen3.8-27B")
                 which += " | "
             out.append(f"| `{keyed(s)}` | {f'`{s.env}`' if s.env else ''} | {which}{d} | {apply} | {meaning} |")
         out.append("")

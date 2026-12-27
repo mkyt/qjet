@@ -389,7 +389,7 @@ def with_profile(kw, profile, efforts):
 
 
 def _thinking(kw, thinking_default, efforts):
-    if efforts is QWEN4_EFFORT and kw.get("reasoning_effort") == "off":
+    if "off" in efforts and kw.get("reasoning_effort") == "off":
         del kw["reasoning_effort"]
         kw.setdefault("enable_thinking", False)
     kw.setdefault("enable_thinking", thinking_default)
@@ -574,9 +574,9 @@ def anthropic_template_kwargs(body, thinking_default=True, efforts=REASONING_EFF
     if isinstance(th, dict) and th.get("type") in ("enabled", "adaptive", "disabled"):
         kw["enable_thinking"] = th["type"] != "disabled"
     effort = (body.get("output_config") or {}).get("effort") if isinstance(body.get("output_config"), dict) else None
-    # (Qwen4: an effort with thinking disabled conflicts in the template)
-    qwen4_off = efforts is QWEN4_EFFORT and kw.get("enable_thinking") is False
-    if isinstance(effort, str) and effort in efforts and not qwen4_off:
+    # (a template with an effort "off", Qwen4's: another effort conflicts with thinking disabled)
+    off = "off" in efforts and kw.get("enable_thinking") is False
+    if isinstance(effort, str) and effort in efforts and not off:
         kw["reasoning_effort"] = efforts[effort]
     kw.update(body.get("chat_template_kwargs") or {})
     return _thinking(with_profile(kw, profile, efforts), thinking_default, efforts)

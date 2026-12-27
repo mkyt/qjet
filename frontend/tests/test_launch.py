@@ -239,19 +239,21 @@ def test_tokenizer_template_of_other_weights():
 
 def test_default_spec_falls_back_to_a_downloaded_dflash2(monkeypatch):
     # A checkout updated from before DSpine became the default has DFlash2 alone: the server still starts.
+    from qwen27b import paths
+
     have = set()
     monkeypatch.setattr(launch, "downloaded", lambda pin: pin in have)
     monkeypatch.delenv("SPEC", raising=False)
-    assert launch.default_spec() == "dspine"  # (nothing downloaded: the error names DSpine)
-    have.add(launch.DFLASH2)
-    assert launch.default_spec() == "dflash2"
-    have.add(launch.DSPINE)
-    assert launch.default_spec() == "dspine"
+    monkeypatch.delenv("WEIGHTS", raising=False)
+    assert launch.env_settings()["spec"] == "dspine"  # (nothing downloaded: the error names DSpine)
+    have.add(paths.DFLASH2)
+    assert launch.env_settings()["spec"] == "dflash2"
+    have.add(paths.DSPINE)
+    assert launch.env_settings()["spec"] == "dspine"
     monkeypatch.setenv("SPEC", "")  # (compose.yaml passes an empty SPEC when unset)
-    assert launch.default_spec() == "dspine"
-    have.discard(launch.DSPINE)
+    assert launch.env_settings()["spec"] == "dspine"
+    have.discard(paths.DSPINE)
     monkeypatch.setenv("SPEC", "dspine")  # (asked for: no fallback)
-    assert launch.default_spec() == "dspine"
     assert launch.env_settings()["spec"] == "dspine"
 
 
@@ -282,4 +284,4 @@ def test_dspine_is_qwen38_27bs_only(monkeypatch):
         lc = launch.Launch.__new__(launch.Launch)
         lc.model, lc.tokenizer = model, None
         assert lc.validate({}, base=settings)["spec"] == want
-        assert ("dspine" in launch.spec_choices(model)) == (model == "qwen3_5")
+        assert ("dspine" in launch.choices_of(model)["spec"]) == (model == "qwen3_5")

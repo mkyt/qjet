@@ -132,17 +132,6 @@ class NemoChonkImageProcessor:
         return (h - 1) // self.cell + 1, (w - 1) // self.cell + 1
 
 
-def processor(path):
-    """The image processor of a model directory: Muse Glimmer's (processor_config.json), NemoChonk's or Qwen's."""
-    f = pathlib.Path(path) / "processor_config.json"
-    if f.is_file() and json.loads(f.read_text(encoding="utf-8")).get("processor_class") == "MuseGlimmerProcessor":
-        return GlimmerImageProcessor(path)
-    f = pathlib.Path(path) / "preprocessor_config.json"
-    if f.is_file() and json.loads(f.read_text(encoding="utf-8")).get("image_processor_type") == "NemoChonkImageProcessor":
-        return NemoChonkImageProcessor(path)
-    return ImageProcessor(path)
-
-
 def rgb_as_is(raw):
     """The image's [height][width][3] uint8 bytes and its (width, height), not resized (NemoChonk)."""
     img = to_rgb(Image.open(io.BytesIO(raw)))

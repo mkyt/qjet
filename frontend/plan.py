@@ -24,6 +24,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "reference"), str(ROOT / "engine/python"), str(ROOT / "frontend")]
 
 import config  # noqa: E402
+import models  # noqa: E402
 import moe_plan  # noqa: E402
 
 if __name__ == "__main__":  # (the chosen profile's settings under the window's: HF_HOME and the variables win)
@@ -188,18 +189,10 @@ def want_options(model, values, hardware=None):
 
 
 def has_draft(spec, weights=None):
-    """Whether the draft of spec is downloaded (for Qwen4-35B-A3B weights: a drafter of theirs, any spec)."""
-    from launch import is_nemochonk, is_qwen4
-    from qwen27b import paths
+    """Whether the draft of spec is downloaded (of the model of `weights`)."""
+    from launch import family
 
-    if weights and is_nemochonk(weights):  # (the checkpoint's own MTP block)
-        return True
-    if weights and is_qwen4(weights):
-        return paths.qwen4_drafts(paths.gguf_path(weights)) is not None
-    try:
-        return (paths.snapshot(*paths.DRAFTS.get(spec, paths.DSPINE)) / "config.json").is_file()
-    except FileNotFoundError:
-        return False
+    return models.of(family(weights) if weights else None).has_draft(spec, weights)
 
 
 def start_settings(requested):

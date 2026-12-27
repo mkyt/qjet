@@ -1,0 +1,81 @@
+"""NemoChonk Nano 95B A7B (Mistral 5 Nano; libnemochonk: the release or a GGUF): Mistral's chat format
+(nemochonk_chat.py), images without videos, the checkpoint's MTP block as drafter, experts split between VRAM and host
+RAM (moe_plan.py)."""
+
+import os
+
+import nemochonk_chat
+from models.base import Model
+
+
+class NemoChonk(Model):
+    family = "nemochonk"
+    name_pattern = "nemochonk"
+    gguf_profile = "nemochonk-nano-gguf"
+    # KV: FP8, what the release is trained for. Context: its KV takes VRAM from the experts, and they RAM from a PC with
+    # 32 GB for the server. Prefill: a pass reads the experts in host memory once, so the longest one.
+    defaults = {"model.spec": "mtp", "model.vision": "disk", "model.served_model_name": "nemochonk-nano-95b-a7b",
+                "engine.kv_dtype": "fp8", "engine.max_tokens": 131072, "engine.max_seqs": 8, "engine.prefill_chunk": 16384,
+                "request_defaults.top_k": 0}
+    visions = ("disk", "host", "off")
+    extra_weights = ("nemochonk",)  # (the release beside a GGUF)
+    planner = "split"
+    marks = nemochonk_chat.NEMOCHONK_MARKS
+    efforts = nemochonk_chat.NEMOCHONK_EFFORT
+    own_reasoning = (nemochonk_chat.THINK, nemochonk_chat.THINK_END)
+    pad_tokens = ("[IMG]", None, None, None)  # (its lines' ends are part of the image)
+
+    def prefill_chunk(self, model):
+        """The engine takes a shorter one when host memory is short. A GGUF runs in chunks as the other models."""
+        return 2048 if str(model).endswith(".gguf") else self.defaults["engine.prefill_chunk"]
+
+    def engine_files(self, weights, path, gguf, spec, env):
+        from qwen27b.paths import nemochonk_source
+
+        env["NEMOCHONK_DRAFTS"] = os.environ.get("NEMOCHONK_DRAFTS") if spec != "none" else "0"
+        return nemochonk_source(weights), "mtp" if spec != "none" else None
+
+    def has_draft(self, spec, weights):
+        return True  # (the checkpoint's own)
+
+    def template(self, path, gguf):
+        """Always the server's own template, in the model directory (paths.NEMOCHONK_TEMPLATE)."""
+        return path
+
+    # ------------------------------------------------------------ chat format
+
+    def turns(self, tok):
+        return {"im_start": tok.token_id("[INST]"), "user": None}
+
+    def parser(self, thinking, tools):
+        return nemochonk_chat.NemoChonkParser(thinking, tools, marked=True)
+
+    def force(self, choice, thinking, token_id, encode):
+        """With thinking it is grammar()'s, as the model may answer without reasoning."""
+        text = None if thinking else nemochonk_chat.forced_call(*choice)
+        return None if text is None else (None, encode(text))
+
+    def grammar(self, spec, choice, tools, thinking, token_id):
+        """One grammar from the first token on, `[THINK]...[/THINK]` included, since the model chooses whether to reason. A
+        forced call without thinking is force()'s."""
+        import structured
+        from chat import tool_schemas
+
+        forced = choice[0] in ("required", "named")
+        if (spec is None and not forced) or (forced and not thinking):
+            return None
+        names = [choice[1]] if choice[0] == "named" else list(tool_schemas(tools)) if tools and choice[0] != "none" else []
+        ids = [token_id(t) for t in (nemochonk_chat.THINK, nemochonk_chat.THINK_END, nemochonk_chat.CALL, nemochonk_chat.ARGS)]
+        return structured.nemochonk_grammar(None if forced else spec, ids, thinking, names), None
+
+    # ------------------------------------------------------------ images
+
+    def image_processor(self, path):
+        import imageproc
+
+        return imageproc.NemoChonkImageProcessor(path)
+
+    def add_image(self, x, proc, raw, size):
+        """A token per cell and one per line's end; the engine resizes the image itself."""
+        gh, gw = proc.cells(size, x.max_pixels)
+        x.rows(raw + repr((gh, gw)).encode(), gh, gw + 1, ("image", raw, None, proc.norm), vocab=262144)

@@ -48,19 +48,14 @@ sys.path.insert(0, str(ROOT / "reference"))
 
 import catalog  # noqa: E402
 import config  # noqa: E402
+import models  # noqa: E402
 import reconcile  # noqa: E402
 import structured  # noqa: E402
 import worker  # noqa: E402
-from glimmer_chat import GLIMMER_EFFORT, GLIMMER_MARKS, GlimmerParser, with_empty_reasoning  # noqa: E402
-from glimmer_chat import forced_call as glimmer_forced_call  # noqa: E402
-from nemochonk_chat import NEMOCHONK_EFFORT, NEMOCHONK_MARKS, NemoChonkParser  # noqa: E402
-from nemochonk_chat import THINK as NC_THINK, THINK_END as NC_THINK_END  # noqa: E402
-from nemochonk_chat import forced_call as nemochonk_forced_call  # noqa: E402
-from launch import (CONFIG_KEYS, ENGINE_ENV_DEFAULTS, Launch, default_kv_dtype, default_max_seqs, default_max_tokens, default_spec,  # noqa: E402,F401
-                    default_spec_of, env_settings, gguf_check, is_glimmer, is_nemochonk, is_qwen4, max_seqs_cap, model_dir, model_type,
-                    set_engine_env, template_of)
+from launch import (CONFIG_KEYS, ENGINE_ENV_DEFAULTS, Launch, default_spec_of, env_settings, gguf_check, model_dir,  # noqa: E402,F401
+                    model_of, set_engine_env, template_of)
 from stats import HUB, request_meta  # noqa: E402
-from chat import (MARKS, QWEN4_EFFORT, REASONING_EFFORT, STOP_REASON, THINK_END, AnthropicError,  # noqa: E402,F401
+from chat import (MARKS, REASONING_EFFORT, STOP_REASON, AnthropicError,  # noqa: E402,F401
                   OutputParser, _partial_suffix, mark_strings, anthropic_messages, anthropic_template_kwargs,
                   forced_call, new_id, normalize_messages,
                   openai_call, parse_output, parse_tool_calls, responses_messages, responses_template_kwargs,
@@ -128,18 +123,6 @@ def with_video_parts(messages):
     return out
 
 
-def pads_of(tok):
-    """The ids of the image pad, the video pad and the image's start and end marks in the tokenizer's vocabulary
-    (Qwen's <|image_pad|> ..., NemoChonk's [IMG], else Muse Glimmer's <|patch|>, <|video|>, <|image_start|>, <|image_end|>)."""
-    names = ("<|image_pad|>", "<|video_pad|>", "<|vision_start|>", "<|vision_end|>")
-    if tok.token_id("[IMG]") is not None:  # (NemoChonk: no videos; its lines' ends are part of the image)
-        return tok.token_id("[IMG]"), None, None, None
-    if tok.token_id(names[0]) is None:  # (and its video's start, separator between pairs, end)
-        names = ("<|patch|>", "<|video|>", "<|image_start|>", "<|image_end|>", "<|vid_start|>", "<|vid_frame_separator|>",
-                 "<|vid_end|>")
-    return tuple(tok.token_id(t) for t in names)
-
-
 class Images:
     """Image and video inputs (P4-12): data URLs (or http(s) URLs) -> the token ids and, for the engine process,
     the encoded images with their resized size (it decodes only those it has to encode: imageproc.py), and the
@@ -148,13 +131,9 @@ class Images:
 
     MAX_BYTES = {"image": 32 << 20, "video": 256 << 20}
 
-    def __init__(self, path, max_pixels, max_tokens=16384):
-        from imageproc import GlimmerImageProcessor, NemoChonkImageProcessor, processor
-
-        self.path = path
-        self.proc = processor(path)
-        self.glimmer = isinstance(self.proc, GlimmerImageProcessor)
-        self.nemochonk = isinstance(self.proc, NemoChonkImageProcessor)
+    def __init__(self, path, max_pixels, max_tokens=16384, model=models.DEFAULT):
+        self.path, self.model = path, model
+        self.proc = model.image_processor(path)
         self.max_pixels = max_pixels
         self.max_tokens = max_tokens  # (IMAGE_TOKENS: the engine's embedding rows, reused within a request)
         self._video = None
@@ -162,9 +141,7 @@ class Images:
     @property
     def video(self):
         if self._video is None:
-            from videoproc import processor
-
-            self._video = processor(self.path)
+            self._video = self.model.video_processor(self.path)
         return self._video
 
     @staticmethod
@@ -219,81 +196,35 @@ class Images:
         """(ids with each image's and video's pad expanded, [(start, gh, gw)] per image and pair of video frames,
         [source per span], [(encoded video, videoproc.Plan) per video]). The source of an image's span is
         ("image", encoded image, resized (width, height), norm) for imageproc.rgb and q27_mm_encode_rgb, of a
-        video's pair ("video", video index, pair index, norm). pads: the ids of <|image_pad|>, <|video_pad|>,
-        <|vision_start|>, <|vision_end|> (Muse Glimmer: <|patch|>, <|video|>, <|image_start|>, <|image_end|>); encode(text) -> ids (the pairs' times). video_options: the request's
-        (videoproc.options_of)."""
-        import hashlib
-
-        from qwen27b.image_tokens import image_token_ids
-
-        image_pad, video_pad, vstart, vend, *vid = pads
+        video's pair ("video", video index, pair index, norm). pads: models.Model.pads; encode(text) -> ids (the pairs'
+        times). video_options: the request's (videoproc.options_of)."""
+        image_pad, video_pad = pads[:2]
         loaded = [(kind, *self.load(u, kind)) for kind, u in media]
-        out, spans, srcs, videos, k = [], [], [], [], 0
+        x, k = models.Expansion(pads, self.max_pixels, encode), 0
         for t in ids:
             if t not in (image_pad, video_pad) or k >= len(loaded):
-                out.append(t)
+                x.out.append(t)
                 continue
             kind, raw, size = loaded[k]
             if (kind == "video") != (t == video_pad):
                 raise ApiError(400, "the images and videos do not match the prompt's pads")
             k += 1
-            if self.nemochonk:
-                if kind == "video":
-                    raise ApiError(400, "NemoChonk Nano takes images, not videos")
-                gh, gw = self.proc.cells(size, self.max_pixels)
-                spans.append((len(out), gh, gw + 1))  # (each line's end is a column of its own)
-                srcs.append(("image", raw, None, self.proc.norm))
-                out.extend(image_token_ids(raw + repr((gh, gw)).encode(), gh * (gw + 1), 262144))
-                continue
             if kind == "image":
-                rsize = self.proc.size(size, self.max_pixels)
-                _, gh, gw = self.proc.grid(rsize)
-                n = gh * gw // 4
-                if self.glimmer:  # (its template writes one <|patch|>: <|image_start|> rows <|image_end|>)
-                    out.append(vstart)
-                spans.append((len(out), gh // 2, gw // 2))
-                srcs.append(("image", raw, rsize, self.proc.norm) + ((self.proc.resample,) if self.glimmer else ()))
-                out.extend(image_token_ids(raw + repr(([1, gh, gw], self.max_pixels)).encode(), n))
-                if self.glimmer:
-                    out.append(vend)
+                self.model.add_image(x, self.proc, raw, size)
                 continue
             try:
                 plan = self.video.plan(*size, frame_pixels=self.max_pixels, options=video_options)
             except ValueError as e:
                 raise ApiError(400, f"cannot use the video: {e}") from e
-            pairs, gh, gw = plan.grid
-            n = gh * gw // 4
-            digest = hashlib.sha256(raw).digest()
-            if self.glimmer:  # (<|vid_start|>, per pair its time and tokens, a separator; <|vid_end|> after the last)
-                pool = self.video.pool
-                n = n // (pool * pool)
-                out.append(vid[0])
-                for g in range(pairs):
-                    out.extend(encode(f"Time: {plan.times[g]:.1f}s"))
-                    spans.append((len(out), gh // (2 * pool), gw // (2 * pool)))
-                    srcs.append(("video", len(videos), g, self.video.norm))
-                    pair = plan.indices[2 * g:2 * g + 2]
-                    out.extend(image_token_ids(digest + repr((plan.grid, plan.size, g, pair)).encode(), n))
-                    out.append(vid[1] if g < pairs - 1 else vid[2])
-                videos.append((raw, plan))
-                continue
-            for g in range(pairs):
-                out.extend(encode(f"<{plan.times[g]:.1f} seconds>"))
-                out.append(vstart)
-                spans.append((len(out), gh // 2, gw // 2))
-                srcs.append(("video", len(videos), g, self.video.norm))
-                # (the pair's own frames: plans of other options may share the grid)
-                pair = plan.indices[2 * g:2 * g + 2]
-                out.extend(image_token_ids(digest + repr((plan.grid, plan.size, g, pair)).encode(), n))
-                out.append(vend)
-            videos.append((raw, plan))
+            self.model.add_video(x, self.video, raw, plan)
+            x.videos.append((raw, plan))
         if k != len(loaded):
             raise ApiError(400, f"{len(loaded)} images and videos for {k} pads in the prompt")
         # (any number of them: the engine's table holds the images near one prefill chunk at a time, worker.py mm_ready)
-        if (rows := max((gh * gw for _, gh, gw in spans), default=0)) > self.max_tokens:
+        if (rows := max((gh * gw for _, gh, gw in x.spans), default=0)) > self.max_tokens:
             raise ApiError(400, f"an image takes {rows} tokens, more than IMAGE_TOKENS ({self.max_tokens}; "
                                 "the server's setting)")
-        return out, spans, srcs, videos
+        return x.out, x.spans, x.srcs, x.videos
 
 
 # ---------------------------------------------------------------- the engine process
@@ -676,7 +607,8 @@ class Generation:
             self.stop_of.update({mark_with(s, marks): s for s in stop})
         self.stops = list(self.stop_of)
         # (a model that reasons whatever the request says: its stop strings are for what follows the reasoning)
-        self.reasoning = (marks[NC_THINK], marks[NC_THINK_END]) if marked and NC_THINK in marks else None
+        own = getattr(getattr(server, "model", None), "own_reasoning", None) if marked else None
+        self.reasoning = tuple(marks[t] for t in own) if own else None
         self.prompt_tokens = len(ids)
         self.finish, self.stop_sequence, self.cached = None, None, 0
         self.tokens, self.timings = 0, None
@@ -849,7 +781,7 @@ class Server:
         self.model_gen = 0                   # +1 at each profile switch (EngineClient.submit)
         self.local = threading.local()       # the HTTP thread's request: model_gen when it started
         self.switch_lock = threading.Lock()
-        self.pads = pads_of(tok)
+        self.pads = self.model.pads(tok)
 
     def set_model(self, m, resolved):
         """Serves the model of a model_setup() and its resolved settings from here on (a profile switch, with the
@@ -859,7 +791,7 @@ class Server:
             self.tok = m.tok
         with self.images_lock:
             self._images = None
-        self.pads = pads_of(m.tok)
+        self.pads = models.of(m.cfg["model_type"]).pads(m.tok)  # (the engine still has the old configuration)
         self.launch, self.max_tokens_conf, self.resolved, self.derived = m.launch, m.max_tokens, resolved, m.derived
         self.defaults = dict(DEFAULTS, **{k: v for k, v in resolved.request_defaults().items() if v is not None})
         MODEL_NAME = m.model_name
@@ -916,7 +848,7 @@ class Server:
             if self._images is None:
                 # (the model directory: a GGUF of Qwen4-35B-A3B has its own, paths.gguf_model_dir)
                 self._images = Images(cfg.get("model_dir") or cfg["model"], int(os.environ.get("IMAGE_MAX_PIXELS", 4194304)),
-                                      int(os.environ.get("IMAGE_TOKENS", 16384)))
+                                      int(os.environ.get("IMAGE_TOKENS", 16384)), self.model)
             return self._images
 
     def encode(self, text):
@@ -930,39 +862,32 @@ class Server:
                 "reasoning_effort": self.defaults.get("reasoning_effort")}
 
     @property
+    def model(self):
+        """The adapter of the engine's model (models/): its chat format, images and videos."""
+        return models.of((getattr(getattr(self, "engine", None), "cfg", None) or {}).get("model_type"))
+
+    @property
     def efforts(self):
-        """The reasoning_effort values of the engine's model (chat.REASONING_EFFORT, QWEN4_EFFORT, GLIMMER_EFFORT,
-        NEMOCHONK_EFFORT)."""
-        t = self.engine.cfg.get("model_type")
-        return {"qwen4_moe": QWEN4_EFFORT, "muse_glimmer": GLIMMER_EFFORT, "nemochonk": NEMOCHONK_EFFORT}.get(t, REASONING_EFFORT)
+        """The reasoning_effort values of the engine's model."""
+        return self.model.efforts
 
     @property
     def abilities(self):
         """For /v1/models (the chat page's controls): what the model reads, and its reasoning efforts, lowest first."""
         cfg = self.engine.cfg
-        video = [] if cfg.get("model_type") == "nemochonk" else ["video"]
+        video = ["video"] if self.model.video else []
         seen = (cfg.get("env") or {}).get("VISION", "off") != "off"
         return {"input_modalities": ["text", *(["image", *video] if seen else [])],
                 "reasoning_efforts": [e for e in ("low", "medium", "high", "xhigh", "max") if self.efforts.get(e) == e]}
 
     @property
-    def glimmer(self):
-        """Muse Glimmer's chat format (glimmer_chat.py) instead of `<think>` and qwen3_coder tool calls."""
-        return (getattr(getattr(self, "engine", None), "cfg", None) or {}).get("model_type") == "muse_glimmer"
-
-    @property
-    def nemochonk(self):
-        """NemoChonk's chat format (nemochonk_chat.py): `[THINK]` and `[TOOL_CALLS]`."""
-        return (getattr(getattr(self, "engine", None), "cfg", None) or {}).get("model_type") == "nemochonk"
-
-    @property
     def marks(self):
         """The control tokens the output parser splits at, as the detokenizer writes them (chat.MARKS)."""
-        return GLIMMER_MARKS if self.glimmer else NEMOCHONK_MARKS if self.nemochonk else MARKS
+        return self.model.marks
 
     def parser(self, thinking, tools):
         """The output parser of a chat request (tools: None when calls are not parsed)."""
-        return (GlimmerParser if self.glimmer else NemoChonkParser if self.nemochonk else OutputParser)(thinking, tools, marked=True)
+        return self.model.parser(thinking, tools)
 
     def use_template_of(self, weights):
         """Renders prompts with the chat template of `weights` from here on (an engine start on them; their tokenizer
@@ -981,10 +906,10 @@ class Server:
         the client wrote stay text (Tokenizer.prompt_ids): only the template opens and ends turns, and places
         images and videos."""
         messages = with_video_parts(messages)
+        model, thinking = self.model, kwargs.get("enable_thinking", True) is not False
         try:
             with self.tok_lock:
-                post = with_empty_reasoning if self.glimmer and kwargs.get("enable_thinking", True) is False else None
-                ids = self.tok.prompt_ids(messages, tools=tools or None, post=post, **kwargs)
+                ids = self.tok.prompt_ids(messages, tools=tools or None, post=model.history(thinking), **kwargs)
         except Exception as e:  # noqa: BLE001 - template errors (no user message, bad roles) are the client's
             raise ApiError(400, f"chat template: {e}") from e
         media, images = Images.collect(messages), None
@@ -993,75 +918,36 @@ class Server:
             if proc is None:
                 raise ApiError(400, "this server does not take images or videos (start the engine with VISION=host, "
                                     "fp8 or bf16)")
+            if not model.video and any(kind == "video" for kind, _ in media):
+                raise ApiError(400, f"{model.name} takes images, not videos")
             try:
                 from videoproc import options_of
 
-                opts = None if proc.nemochonk else options_of(video, proc.video.max_frames)
+                opts = options_of(video, proc.video.max_frames) if model.video else None
             except ValueError as e:
                 raise ApiError(400, str(e)) from e
             ids, spans, srcs, videos = proc.prepare(ids, media, self.pads, self.encode, opts)
             images = (spans, srcs, videos)
-        if self.glimmer and kwargs.get("enable_thinking", True) is False:
-            ids = ids + self.no_reasoning()
-        return ids, images
-
-    def no_reasoning(self):
-        """Glimmer's thinking off (its template has no switch): an empty reasoning message after the generation
-        prompt, so the output starts with the next message (`<|start|>assistant to=...`)."""
-        return self.encode(" to=self") + [self.tok.token_id("<|message|>"), self.tok.token_id("<|eom|>")]
+        return ids + model.answer_start(thinking, self.tok.token_id, self.encode), images
 
     def force(self, choice, thinking):
         """The worker's forced output of a tool choice ((mode, name), chat.tool_choice_of), or None: the start of a
-        call, at the start of the answer, or with thinking after the reasoning's end (`</think>`, then a blank line
-        as the template renders it)."""
-        if self.glimmer:  # (after the first message, the reasoning: its <|eom|>; thinking off: at once)
-            text = glimmer_forced_call(*choice)  # (required: constrain()'s grammar)
-            return None if text is None else (self.tok.token_id("<|eom|>") if thinking else None, self.encode(text))
-        if self.nemochonk:  # (with thinking: constrain()'s grammar, as the model may answer without reasoning)
-            text = None if thinking else nemochonk_forced_call(*choice)
-            return None if text is None else (None, self.encode(text))
-        text = forced_call(*choice)
-        if text is None:
-            return None
-        if not thinking:
-            return (None, self.encode(text))
-        return (self.tok.token_id(THINK_END), self.encode("\n\n" + text))
+        call, at the start of the answer, or with thinking after the reasoning's end."""
+        return self.model.force(choice, thinking, self.tok.token_id, lambda text: self.encode(text))
 
     def constrain(self, fmt, choice, tools, thinking, raw=False):
         """The worker's grammar of an output format ((what, value), structured.*_format; None: free text), or None. It
-        applies after the reasoning; while the model may call tools (tool_choice auto) it may call them instead. A
-        forced tool call has no format (Glimmer's required call is a grammar itself). raw: the completions API's text
-        (no chat format around it)."""
+        applies after the reasoning; while the model may call tools (tool_choice auto) it may call them instead. raw:
+        the completions API's text (no chat format around it)."""
         try:
             spec = fmt()
-            if self.nemochonk and not raw:
-                return self.nemochonk_grammar(spec, choice, tools, thinking)
-            if self.glimmer and not raw and choice[0] == "required":
-                ids = [self.tok.token_id(t) for t in ("<|start|>", "<|message|>", "<|eom|>")]
-                g = structured.glimmer_calls_grammar(ids, list(tool_schemas(tools)))
-                return {"grammar": g, "grammar_after": ids[2] if thinking else None}
-            if spec is None or choice[0] in ("required", "named"):
-                return None
-            if self.glimmer and not raw:  # (the answer: a message to the user after the reasoning, or tool calls)
-                ids = [self.tok.token_id(t) for t in ("<|start|>", "<|message|>", "<|eom|>")]
-                g = structured.grammar(spec, glimmer=(ids, bool(tools) and choice[0] == "auto"))
-                return {"grammar": g, "grammar_after": ids[2] if thinking else None}
-            calls = ((self.tok.token_id("<tool_call>"), self.tok.token_id("</tool_call>"))
-                     if tools and choice[0] == "auto" else None)
-            g = structured.grammar(spec, lead_ws=thinking, calls=calls)
+            if raw:
+                g = None if spec is None else (structured.grammar(spec), None)
+            else:
+                g = self.model.grammar(spec, choice, tools, thinking, self.tok.token_id)
         except ValueError as e:
             raise ApiError(400, str(e)) from None
-        return {"grammar": g, "grammar_after": self.tok.token_id(THINK_END) if thinking else None}
-
-    def nemochonk_grammar(self, spec, choice, tools, thinking):
-        """constrain() for NemoChonk: one grammar from the first token on, `[THINK]...[/THINK]` included, since the model
-        chooses whether to reason. A forced tool call without thinking is force()'s."""
-        forced = choice[0] in ("required", "named")
-        if (spec is None and not forced) or (forced and not thinking):
-            return None
-        names = [choice[1]] if choice[0] == "named" else list(tool_schemas(tools)) if tools and choice[0] != "none" else []
-        ids = [self.tok.token_id(t) for t in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]")]
-        return {"grammar": structured.nemochonk_grammar(None if forced else spec, ids, thinking, names), "grammar_after": None}
+        return g and {"grammar": g[0], "grammar_after": g[1]}
 
     def limit(self, n_prompt, anthropic=False):
         left = self.max_tokens - n_prompt - SPEC_MARGIN
@@ -2079,7 +1965,7 @@ def model_setup(cli=None):
 
     weights = opt("weights", "WEIGHTS", str, "gdnfp4")
     try:
-        qwen4 = is_qwen4(weights)
+        model = model_of(weights)
         path = model_dir(weights)  # (the tokenizer: other weights of the start settings must have the same)
     except (FileNotFoundError, ValueError) as e:
         raise SetupError(f"WEIGHTS={weights}: {e}") from None
@@ -2096,18 +1982,16 @@ def model_setup(cli=None):
                 "admit_kv": bool(opt("admit_kv", "ADMIT_KV", int, 1)), "kv_reserve": opt("kv_reserve", "KV_RESERVE_TOKENS", int, 4096),
                 "decode_share": opt("decode_share", "DECODE_SHARE", float, 0.5),
                 "quantum_ms": opt("quantum_ms", "SCHED_QUANTUM_MS", float, 50.0),
-                "batch_decode": bool(opt("batch_decode", "BATCH_DECODE", int, 1)), "im_start": tok.token_id("<|im_start|>") or tok.token_id("<|start|>") or tok.token_id("[INST]"),
-                # (None: the mark itself opens a user message, NemoChonk's [INST])
-                "user": None if tok.token_id("[INST]") is not None else tok.encode("user")[0], "breaks": tok.paragraph_breaks(),
+                "batch_decode": bool(opt("batch_decode", "BATCH_DECODE", int, 1)), **model.turns(tok), "breaks": tok.paragraph_breaks(),
                 "engine_python": str(ROOT / "engine/python"), "tokenizer": str(pathlib.Path(path) / "tokenizer.json")}
         # Images by default with the vision tower in pinned host memory (no KV pool cost); the library default is off.
         spec_set = opt("spec", "SPEC", str, None)
-        spec = spec_set or default_spec_of(weights)  # (Qwen4: on or none, DFlash 2 by default; Muse Glimmer: none)
-        max_tokens = opt("max_tokens", "MAX_TOKENS", int, default_max_tokens(weights))
+        spec = spec_set or default_spec_of(weights)
+        max_tokens = opt("max_tokens", "MAX_TOKENS", int, model.defaults["engine.max_tokens"])
         max_seqs = opt("max_seqs", "MAX_SEQS", int, 0)
         launch = Launch(base, dict(env_settings(), weights=weights,
-                                   kv_dtype=opt("kv_dtype", "KV_DTYPE", str, None) or default_kv_dtype(weights), spec=spec,
-                                   max_seqs=max(1, min(max_seqs or default_max_seqs(weights), max_seqs_cap(weights))),
+                                   kv_dtype=opt("kv_dtype", "KV_DTYPE", str, None) or model.defaults["engine.kv_dtype"], spec=spec,
+                                   max_seqs=max(1, min(max_seqs or model.defaults["engine.max_seqs"], model.max_seqs)),
                                    max_tokens=max_tokens),
                         tokenizer=fingerprint(path))
         cfg = launch.config(launch.settings)
@@ -2115,13 +1999,9 @@ def model_setup(cli=None):
         for k in derived:
             os.environ.pop(k, None)
         raise SetupError(str(e)) from None
-    note = None
-    if not spec_set and spec == "dflash2" and not qwen4:  # (default_spec: DSpine is not downloaded)
-        note = ("the DSpine draft (the default) is not downloaded, so the DFlash2 draft is used: "
-                "scripts/download-weights.sh gets DSpine (4.1 GB), or set SPEC=dflash2 to keep DFlash2")
-    name = env("SERVED_MODEL_NAME") or ("qwen4-35b-a3b" if qwen4 else "muse-glimmer-1.5-30b" if is_glimmer(weights)
-                                        else "nemochonk-nano-95b-a7b" if is_nemochonk(weights) else "qwen3.8-27b")
-    return types.SimpleNamespace(weights=weights, qwen4=qwen4, tok=tok, launch=launch, cfg=cfg, max_tokens=max_tokens,
+    note = None if spec_set else model.spec_note(spec)
+    name = env("SERVED_MODEL_NAME") or model.defaults["model.served_model_name"]
+    return types.SimpleNamespace(weights=weights, tok=tok, launch=launch, cfg=cfg, max_tokens=max_tokens,
                                  model_name=name, note=note, derived=derived)
 
 
