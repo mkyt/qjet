@@ -294,11 +294,12 @@ int mx_gemm(Mx f, int rows, int N, int K, const MxAct& a, const uint8_t* w, floa
   GemmArgs p = {};
   p.rows = rows, p.N = N, p.K = K, p.segs = splits > 1 ? 1 : (K + mx_seg(f) - 1) / mx_seg(f), p.div = 1;
   set_act(p, f, a), p.w = w, p.part = part;
-  if (rows > 32) {
+  // (a narrow result has few such blocks: those of 8 rows keep more of the GPU busy)
+  if (rows > 32 && row_blocks(N) > 1) {
     launch_rows(f, dim3(row_blocks(N), (rows + kRows - 1) / kRows), p, s);
     return splits;
   }
-  const int G = rows <= 8 ? 1 : rows <= 16 ? 2 : 4;
+  const int G = rows <= 8 || rows > 32 ? 1 : rows <= 16 ? 2 : 4;
   launch(f, G, dim3(row_blocks(N), (rows + 8 * G - 1) / (8 * G), splits), p, s);
   return splits;
 }
