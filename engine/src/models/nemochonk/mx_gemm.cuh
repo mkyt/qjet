@@ -238,7 +238,7 @@ __device__ __forceinline__ void mx_gemm_staged(const GemmArgs& p, int nx, int ny
   static_assert(Q >= kSlots);
   __shared__ int s_next[2];
   const int tid = int(held(threadIdx.x)), warp = tid / 32, lane = tid % 32, r0 = lane / 4, t4 = lane % 4, steps = p.K / 32;
-  const uint32_t mem_at = shared_at(ring + warp * (kSlots * kSlotBytes) + lane * 16), scale_at = held(mem_at + kWarps * kSlots * kSlotBytes - warp * (kSlots * kSlotBytes) - lane * 16 + (warp * kSlots * 32 + lane) * 4);
+  const uint32_t mem_at = shared_at(ring + warp * (kSlots * kSlotBytes) + lane * 16), scale_at = shared_at(ring + kWarps * kSlots * kSlotBytes + (warp * kSlots * 32 + lane) * 4);
   // The weights of the steps from st on into slot k
   auto fetch = [&](int bx, int st, int k) {
     const int tile = bx * kWarps + warp;
@@ -250,6 +250,24 @@ __device__ __forceinline__ void mx_gemm_staged(const GemmArgs& p, int nx, int ny
       if (F == Mx::W8 && t4 < 2) cp_async4(scale_at + k * 128, w + steps * kStep + st / 4 * 64 + (r0 + 8 * t4) * 4);
     }
     cp_commit();
+  };
+  // Few rows: a segment's activations in the shared memory, read once for all warps (and for the items that follow, most
+  // of which have the same). Slot by slot from the memory, they took longer than all else once the weights were there.
+  constexpr bool kOnce = G == 1;
+  constexpr int kRowBytes = mx_seg(F) * V;
+  __shared__ alignas(16) uint8_t s_q[kOnce ? 8 : 1][kRowBytes];
+  __shared__ alignas(16) uint8_t s_e[kOnce ? 8 : 1][16];
+  static_assert(kRowBytes == 512);
+  const uint32_t q_at = kOnce ? shared_at(s_q[r0] + 4 * t4) : 0u, e_at = kOnce ? shared_at(s_e[r0]) : 0u;
+  auto read = [&](int by, int st) {
+    const int64_t r = by * 8 + warp;
+    const bool ok = r < p.rows;
+    const uint8_t* q = p.q + (r * p.K + st * 32) * V + lane * 16;
+    const uint4 zero = make_uint4(0, 0, 0, 0);
+    const bool in = ok && (st * 32) * V + lane * 16 < p.K * V;
+    reinterpret_cast<uint4*>(s_q[warp])[lane] = in ? __ldcg(reinterpret_cast<const uint4*>(q)) : zero;
+    if constexpr (F == Mx::W8)
+      if (lane < 4) reinterpret_cast<uint32_t*>(s_e[warp])[lane] = ok && st + 4 * lane < steps ? __ldcg(reinterpret_cast<const uint32_t*>(p.e + r * steps + st) + lane) : 0u;
   };
   // The activations of the steps from st on for the groups of `by`
   struct Acts {
@@ -275,7 +293,13 @@ __device__ __forceinline__ void mx_gemm_staged(const GemmArgs& p, int nx, int ny
   ready();
   int next = s_next[0], turn = 1, then = -1, slot = 0;
   Acts now;
-  acts(now, cur.by, cur.st);
+  int seg = cur.st;  // (what s_q holds, of cur.by)
+  if constexpr (kOnce) {
+    read(cur.by, seg);
+    __syncthreads();
+  } else {
+    acts(now, cur.by, cur.st);
+  }
   float tot[G][4], acc[G][4];
 #pragma unroll
   for (int g = 0; g < G; g++)
@@ -289,6 +313,11 @@ __device__ __forceinline__ void mx_gemm_staged(const GemmArgs& p, int nx, int ny
     if (last && next >= 0 && threadIdx.x == 0) then = chain.claim(next);  // (under way with the loads)
     const int first = cur.by * 8 * G, count = min(8 * G, p.rows - first), tile = cur.bx * kWarps + warp;
     const bool mine = tile * 16 < p.N;
+    if (kOnce && seg != st) {  // (an item of several segments, or the next split's)
+      __syncthreads();
+      read(cur.by, seg = st);
+      __syncthreads();
+    }
 #pragma unroll
     for (int g = 0; g < G; g++)
 #pragma unroll
@@ -297,8 +326,18 @@ __device__ __forceinline__ void mx_gemm_staged(const GemmArgs& p, int nx, int ny
     for (int i = 0; i < Q; i++) {
       const int at = st + i * kSteps;
       Acts soon;
-      if (i + 1 < Q) acts(soon, cur.by, at + kSteps);
-      else acts(soon, to.by, st2);
+      if constexpr (kOnce) {
+        const uint32_t a = q_at + i * kSteps * 32 * V;
+#pragma unroll
+        for (int j = 0; j < kSteps; j++)
+#pragma unroll
+          for (int k = 0; k < X; k++) now.b[j][0][k] = shared_get<uint32_t>(a + (8 * V * j + 4 * k) * 4);
+        if constexpr (F == Mx::W8) now.e[0] = shared_get<uint32_t>(e_at + i * kSteps / 4 * 4);
+      } else if (i + 1 < Q) {
+        acts(soon, cur.by, at + kSteps);
+      } else {
+        acts(soon, to.by, st2);
+      }
       cp_wait<kSlots - 1>();
       if (mine && at < steps) {
         const uint32_t sw = F == Mx::W8 ? shared_get<uint32_t>(scale_at + slot * 128) : 0u;
@@ -319,7 +358,7 @@ __device__ __forceinline__ void mx_gemm_staged(const GemmArgs& p, int nx, int ny
           }
         }
       }
-      now = soon;
+      if constexpr (!kOnce) now = soon;
       if (i + kSlots < Q) fetch(cur.bx, at + kSlots * kSteps, slot);
       else fetch(to.bx, st2 + (i + kSlots - Q) * kSteps, slot);
       slot = (slot + 1) % kSlots;
@@ -380,9 +419,10 @@ __device__ __forceinline__ void emit_warp(float v, float* x, const MxAct& a, int
 __device__ __forceinline__ void mx_finish(const GemmArgs& p, int bx, int by, int first, int count) {
   __shared__ int seen;
   const int warps = min(kWarps, p.N / 16 - bx * kWarps);  // (the others have no rows)
+  int32_t* counter = p.counters + by * row_blocks(p.N) + bx;
   __threadfence();
   sync_first(warps * 32);
-  if (threadIdx.x == 0) seen = atomicAdd(p.counters + by * row_blocks(p.N) + bx, 1);
+  if (threadIdx.x == 0) seen = atomicAdd(counter, 1);
   sync_first(warps * 32);
   if (seen != p.splits - 1) return;
   __threadfence();
@@ -406,7 +446,7 @@ __device__ __forceinline__ void mx_finish(const GemmArgs& p, int bx, int by, int
     if (p.relu2) v = relu2f(v);
     emit_warp(v, p.x, p.o, t * (p.N / 32) + b);
   }
-  if (threadIdx.x == 0) p.counters[by * row_blocks(p.N) + bx] = 0;
+  if (threadIdx.x == 0) *counter = 0;
 }
 
 inline void set_act(GemmArgs& p, Mx f, const MxAct& a) {

@@ -12,7 +12,7 @@ namespace q27::nc {
 namespace {
 
 // Each task: its work items, blocks of kStepThreads threads (some leave part of them idle); run(b) one of them.
-constexpr int kReadsAhead = 4;  // reads of weights into the L2 cache that a thread has under way
+constexpr int kReadsAhead = 8;  // reads of weights into the L2 cache that a thread has under way
 struct ProductOp {
   GemmArgs a;
   Mx f;
@@ -27,7 +27,7 @@ struct ProductOp {
   // memory is busy, most of the time). A thread has kReadsAhead of them on the way.
   __device__ __forceinline__ void prefetch(int b, int32_t* never) const {
     constexpr int kUnroll = 8, kSector = 32;
-    const int x = b % nx, z = b / nx / ny, tile = x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int x = b % nx, z = b / nx / ny, tile = x * kWarps + threadIdx.x / 32, lane = threadIdx.x % 32;
     const int S = a.segs * (mx_seg(f) / 32), n = min(a.K / 32 - z * S, S);
     if (tile * 16 >= a.N) return;
     const uint8_t* q = a.w + tile * mx_tile_bytes(f, a.K) + z * S * mx_step_bytes(f);
@@ -687,8 +687,12 @@ __device__ __forceinline__ int first_owner(int kind) {
 // Blocks (on multiprocessors of their own) that copy the experts that move, and take items when there are none.
 constexpr int kMoverSms = 4, kMovers = kMoverSms * kResident;
 constexpr unsigned kPollNs = 64;
-constexpr int kStaged = 96;          // blocks that may wait with weights in their registers (never all: others run what they wait for)
-constexpr int kFetchers = 32;        // blocks that may read a later product's weights into the L2 cache at once
+// Blocks that may wait with an item's weights (never all: others run what they wait for), and that may read a later
+// product's weights into the L2 cache at once. (G: group_of the step's rows. With many rows the blocks have more to do.)
+template <int G>
+constexpr int kStaged = G == 1 ? 150 : 96;
+template <int G>
+constexpr int kFetchers = G == 1 ? 96 : 32;
 
 // This block's number among the owners, or kOwners and more (kOwners + kMovers and more: no mover). (All blocks are resident at once, kResident on each
 // multiprocessor.)
@@ -765,7 +769,7 @@ struct Next {
   int what, i, b;
 };
 // From task `from` on, all before which are taken (updated). wait: until there is something. In the first warp; the block's others wait.
-template <class A>
+template <int G, class A>
 __device__ __forceinline__ Next next_item(const A& w, int& from, bool wait) {
   __shared__ Next next;
   __shared__ int s_from;
@@ -803,8 +807,8 @@ __device__ __forceinline__ Next next_item(const A& w, int& from, bool wait) {
       if (later) {
         const int l = __ffs(later) - 1;
         if (lane == l) {
-          if (peek(w.ctl + 3) < kStaged) {
-            if (count(w.ctl + 3) < kStaged) x.i = j, x.b = count(w.ctl + kTaken + j), x.what = x.b < w.items[j] ? Next::kStage : Next::kIdle;
+          if (peek(w.ctl + 3) < kStaged<G>) {
+            if (count(w.ctl + 3) < kStaged<G>) x.i = j, x.b = count(w.ctl + kTaken + j), x.what = x.b < w.items[j] ? Next::kStage : Next::kIdle;
             if (x.what != Next::kStage) count(w.ctl + 3, -1);
           }
         }
@@ -813,8 +817,8 @@ __device__ __forceinline__ Next next_item(const A& w, int& from, bool wait) {
       }
       if (cold) {
         const int l = __ffs(cold) - 1;
-        if (lane == l && peek(w.ctl + 4) < kFetchers) {
-          if (count(w.ctl + 4) < kFetchers) x.i = j, x.b = count(w.ctl + kRead + j), x.what = x.b < w.items[j] ? Next::kPrefetch : Next::kIdle;
+        if (lane == l && peek(w.ctl + 4) < kFetchers<G>) {
+          if (count(w.ctl + 4) < kFetchers<G>) x.i = j, x.b = count(w.ctl + kRead + j), x.what = x.b < w.items[j] ? Next::kPrefetch : Next::kIdle;
           if (x.what != Next::kPrefetch) count(w.ctl + 4, -1);
         }
         x.i = __shfl_sync(0xffffffffu, x.i, l), x.b = __shfl_sync(0xffffffffu, x.b, l), x.what = __shfl_sync(0xffffffffu, x.what, l);
@@ -871,7 +875,7 @@ __global__ void __launch_bounds__(kStepThreads, kResident) flow_kernel(const __g
         __syncthreads();
         if (more) continue;
       }
-      const Next x = next_item(w, from, !mover);
+      const Next x = next_item<G>(w, from, !mover);
       if (x.what == Next::kIdle) continue;
       if (x.what == Next::kLeave) break;
       if (x.what == Next::kPrefetch) {
@@ -905,7 +909,7 @@ __global__ void __launch_bounds__(kStepThreads, kResident) flow_kernel(const __g
         }
         // (The fence empties the multiprocessor's L1 cache, weights and instructions' constants alike: only for the bodies
         // that read through it.)
-        if (kind <= kProduct || kind == kSteps || kind == kKvStore) __nv_atomic_thread_fence(__NV_ATOMIC_ACQUIRE, __NV_THREAD_SCOPE_DEVICE);
+        if ((kind == kProduct && G > 1) || kind == kExperts || kind == kSteps || kind == kKvStore) __nv_atomic_thread_fence(__NV_ATOMIC_ACQUIRE, __NV_THREAD_SCOPE_DEVICE);
       }
       __syncthreads();
     };
