@@ -8,6 +8,7 @@
 
 #include "launch.cuh"
 #include "mx_gemm.cuh"
+#include "spec.h"
 
 namespace q27::nc {
 namespace {
@@ -21,8 +22,9 @@ struct Work {
   uint32_t q[kGroups][kSteps / 4][32][8];  // int8 activations as the lanes' fragments of 4 steps
   uint32_t sp[kGroups][32][4];             // the special columns', 2 steps
   float qs[Sift::kRows], ss[Sift::kRows], norm[Sift::kRows], margin[Sift::kRows];
+  uint64_t key[Sift::kRows];
   int32_t sum[Sift::kRows];   // of q
-  int32_t best[Sift::kRows];  // the largest lower bound (ordered)
+  int32_t best[Sift::kRows];  // the largest lower bound (ordered; of a raced row: of its scores)
   int32_t count[kGroups], taken[kGroups];
   int32_t list[kGroups][kPairs];
 };
@@ -150,12 +152,16 @@ __global__ void sift_quant_kernel(Sift f) {
 
 // ---- a call
 
+// What a raced row (margin m < 0) goes by: the logit, or what its token's draw makes of it.
+__device__ __forceinline__ float race_score(float l, float temperature, uint64_t key, int32_t tok) { return l / temperature - logf(race_exp(key, tok)); }
+__device__ __forceinline__ float score(float l, float m, uint64_t key, int32_t tok) { return m < 0.f ? race_score(l, -m, key, tok) : l; }
+
 struct Margins {
   float v[Sift::kRows];
 };
 
 // Block per activation row (up to a multiple of 8): its int8 forms, sums and norm.
-__global__ void sift_act_kernel(Sift f, const float* x, int T, Work* w, const __grid_constant__ Margins margin) {
+__global__ void sift_act_kernel(Sift f, const float* x, int T, Work* w, const __grid_constant__ Margins margin, const uint64_t* keys) {
   pdl_trigger();
   pdl_wait();
   constexpr int kN = K / 256;
@@ -189,6 +195,7 @@ __global__ void sift_act_kernel(Sift f, const float* x, int T, Work* w, const __
   if (i == 0) {
     w->qs[t] = qs, w->ss[t] = ss, w->norm[t] = sqrtf(q[0]) * Sift::kSigmas, w->sum[t] = int(q[1]);
     w->margin[t] = t < T ? margin.v[t] : 0.f, w->best[t] = INT_MIN;
+    if (t < T && margin.v[t] < 0.f) w->key[t] = keys[t];
   }
 }
 
@@ -242,7 +249,10 @@ __global__ void __launch_bounds__(256) sift_scan_kernel(Sift f, int T, Work* w, 
       const float y1 = float(2 * d[g][2 + i] - sum) * qs * s1.x + float(ds[g][2 + i]) * ss * s1.y;
       float* o = logits + int64_t(t) * V + tile * 16 + r0;
       o[0] = y0, o[8] = y1;
-      atomicMax(top + t, ordered(fmaxf(y0 - n * e0, y1 - n * e1)));
+      const float m = w->margin[t];
+      const uint64_t key = w->key[t];
+      const int row = tile * 16 + r0;
+      atomicMax(top + t, ordered(fmaxf(score(y0 - n * e0, m, key, row), score(y1 - n * e1, m, key, row + 8))));
     }
   __syncthreads();
   if (threadIdx.x < min(T, 8 * G)) atomicMax(w->best + threadIdx.x, top[threadIdx.x]);
@@ -260,8 +270,9 @@ __global__ void sift_pick_kernel(Sift f, int T, Work* w, float* logits) {
     const int t = g * 8 + i;
     if (t >= T) break;
     float* l = logits + int64_t(t) * V + r;
-    const float n = w->norm[t], at = unordered(w->best[t]) - w->margin[t] - 0.01f;
-    keep |= !(l[0] + n * e0 < at) | !(l[8] + n * e1 < at);
+    const float n = w->norm[t], m = w->margin[t], at = unordered(w->best[t]) - (m < 0.f ? 0.01f - 0.01f / m : m + 0.01f);
+    const uint64_t key = w->key[t];
+    keep |= !(score(l[0] + n * e0, m, key, r) < at) | !(score(l[8] + n * e1, m, key, r + 8) < at);
     l[0] = -INFINITY, l[8] = -INFINITY;
   }
   const uint32_t m = __ballot_sync(0xffffffffu, keep);
@@ -337,6 +348,42 @@ __global__ void __launch_bounds__(kSegs * 32) sift_exact_kernel(Sift f, const ui
       }
     __syncthreads();
   }
+}
+
+// Block per row: the best score of the listed pairs (w null: of all).
+__global__ void race_kernel(const float* logits, int r0, float temperature, const uint64_t* keys, const Work* w, int32_t* out) {
+  pdl_trigger();
+  pdl_wait();
+  struct Best {
+    float v;
+    int32_t i;
+  };
+  __shared__ Best s_best[8];
+  const int t = r0 + blockIdx.x, g = t / 8, n = w ? w->count[g] : kPairs, lane = threadIdx.x % 32;
+  const float* l = logits + int64_t(t) * V;
+  const uint64_t key = keys[t];
+  auto better = [](const Best& a, const Best& b) { return a.v > b.v || (a.v == b.v && a.i < b.i); };
+  Best b = {-INFINITY, INT_MAX};
+  for (int i = threadIdx.x; i < n; i += 256) {
+    const int p = w ? w->list[g][i] : i, r = p / 8 * 16 + p % 8;
+    for (int j = 0; j < 2; j++) {
+      const Best c = {race_score(l[r + 8 * j], temperature, key, r + 8 * j), r + 8 * j};
+      if (better(c, b)) b = c;
+    }
+  }
+  auto merge = [&] {
+    for (int o = 16; o > 0; o >>= 1) {
+      const Best c = {__shfl_xor_sync(0xffffffffu, b.v, o), __shfl_xor_sync(0xffffffffu, b.i, o)};
+      if (better(c, b)) b = c;
+    }
+  };
+  merge();
+  if (lane == 0) s_best[threadIdx.x / 32] = b;
+  __syncthreads();
+  if (threadIdx.x >= 32) return;
+  b = lane < 8 ? s_best[lane] : Best{-INFINITY, INT_MAX};
+  merge();
+  if (lane == 0) out[t] = b.i;
 }
 
 // Block x of kProbBlocks of row y: its part of the sum of exp((l - l[id]) / t); the last one writes the inverse.
@@ -420,17 +467,24 @@ void draft_probs(const float* logits, int T, const int32_t* ids, const float* t,
   Q27_CUDA(cudaGetLastError());
 }
 
-void sift_head(const Sift& f, const float* x, const MxAct& a, int T, const float* margin, float* logits, cudaStream_t s) {
+void sift_head(const Sift& f, const float* x, const MxAct& a, int T, const float* margin, const uint64_t* keys, float* logits,
+               cudaStream_t s) {
   Q27_CHECK(f.on() && T >= 1 && T <= Sift::kRows, "sift_head: rows");
   Work* w = reinterpret_cast<Work*>(f.ws);
   Margins m = {};
   std::copy(margin, margin + T, m.v);
   const int G = T <= 8 ? 1 : T <= 16 ? 2 : 4;
-  launch_pdl(sift_act_kernel, dim3(8 * G), dim3(256), 0, s, f, x, T, w, m);
+  launch_pdl(sift_act_kernel, dim3(8 * G), dim3(256), 0, s, f, x, T, w, m, keys);
   auto scan = G == 1 ? sift_scan_kernel<1> : G == 2 ? sift_scan_kernel<2> : sift_scan_kernel<4>;
   launch_pdl(scan, dim3(V / 128), dim3(256), 0, s, f, T, w, logits);
   launch_pdl(sift_pick_kernel, dim3(kPairs / 256, (T + 7) / 8), dim3(256), 0, s, f, T, w, logits);
   launch_pdl(sift_exact_kernel, dim3(340), dim3(kSegs * 32), 0, s, f, a.q, a.e, T, w, logits);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void race_rows(const Sift& f, bool sifted, const float* logits, int r0, int T, float temperature, const uint64_t* keys, int32_t* out,
+               cudaStream_t s) {
+  launch_pdl(race_kernel, dim3(T), dim3(256), 0, s, logits, r0, temperature, keys, sifted ? reinterpret_cast<const Work*>(f.ws) : nullptr, out);
   Q27_CUDA(cudaGetLastError());
 }
 

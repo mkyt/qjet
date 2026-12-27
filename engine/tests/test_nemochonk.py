@@ -35,7 +35,7 @@ def lib():
     lib.nct_cpu_expert.argtypes = [P, P, I, P, P, P, I, I]
     lib.nct_mx_gemm.argtypes = [I, I, I, I, P, P, P, P, P, P]
     lib.nct_sift_bytes.argtypes, lib.nct_sift_bytes.restype = [I], I64
-    lib.nct_sift.argtypes = [P, P, P, P, P, P, P, I, P, P]
+    lib.nct_sift.argtypes = [P, P, P, P, P, P, P, I, P, P, P, P, P]
     lib.nct_read_norm.argtypes = [P, I, P, P, P]
     lib.nct_mqa.argtypes = [P, P, P, P, P, P, I, P, P, I, P, P, P, P, P]
     lib.nct_mqa_ws_bytes.argtypes, lib.nct_mqa_ws_bytes.restype = [I, I], I64
@@ -155,13 +155,40 @@ def test_sift_keeps_what_a_sampler_can_pick(lib):
         margin = torch.where(torch.arange(T) % 2 == 0, torch.zeros(T), 0.5 * std).contiguous()
         got = torch.empty(T, V, device=dev)
         ok(lib, lib.nct_sift(w.data_ptr(), mem.data_ptr(), ws.data_ptr(), norm_ptr, x.data_ptr(), q.data_ptr(), e.data_ptr(), T,
-                             margin.data_ptr(), got.data_ptr()))
+                             margin.data_ptr(), got.data_ptr(), None, None, None))
         norm_ptr = None
         need = full[:T] >= full[:T].amax(1, keepdim=True) - margin.to(dev)[:, None]
         kept = ~torch.isneginf(got)
         assert (kept | ~need).all()
         assert torch.equal(got[kept], full[:T][kept])
         assert kept.sum(1).float().median() < V / 8
+    # Draws from the whole distribution: the token the full logits give, few logits computed
+    keys = torch.randint(-2 ** 62, 2 ** 62, (32,), generator=g, device=dev)
+    draws = []
+    for T, scale in ((1, 1.0), (4, 1.0), (13, 0.5), (32, 0.25)):
+        temp = float(full[:T].std(1).median()) * scale
+        margin, got, out = torch.full((T,), -temp), torch.empty(T, V, device=dev), torch.empty(2 * T, dtype=torch.int32, device=dev)
+        ok(lib, lib.nct_sift(w.data_ptr(), mem.data_ptr(), ws.data_ptr(), None, x.data_ptr(), q.data_ptr(), e.data_ptr(), T,
+                             margin.data_ptr(), got.data_ptr(), keys.data_ptr(), full.data_ptr(), out.data_ptr()))
+        assert torch.equal(out[:T], out[T:])
+        draws.append(full[:T].double().div(temp).softmax(1).gather(1, out[:T, None].long()))
+    assert torch.cat(draws).min() > 1e-9  # (no token but by its probability)
+    # .. and as often as its probability says: 64 rounds of 32 keys on one row
+    row, temp, n = full[:1].expand(32, -1).contiguous(), float(full[0].std()) * 0.5, 64
+    margin, seen = torch.full((32,), -temp), []
+    for i in range(n):
+        keys, out = torch.randint(-2 ** 62, 2 ** 62, (32,), generator=g, device=dev), torch.empty(64, dtype=torch.int32, device=dev)
+        big = torch.empty(32, V, device=dev)
+        ok(lib, lib.nct_sift(w.data_ptr(), mem.data_ptr(), ws.data_ptr(), None, x[:1].expand(32, -1).contiguous().data_ptr(),
+                             q[:1].expand(32, -1).contiguous().data_ptr(), e[:1].expand(32, -1).contiguous().data_ptr(), 32,
+                             margin.data_ptr(), big.data_ptr(), keys.data_ptr(), row.data_ptr(), out.data_ptr()))
+        assert torch.equal(out[:32], out[32:])
+        seen.append(out[:32])
+    p = full[0].double().div(temp).softmax(0)
+    seen = torch.cat(seen).long()
+    for part in (p >= p.topk(64).values[-1], (p < p.topk(64).values[-1]) & (p >= p.topk(4096).values[-1])):
+        want = float(p[part].sum())
+        assert abs(float(part[seen].double().mean()) - want) < 4.5 * (want * (1 - want) / (32 * n)) ** 0.5 + 1e-3
 
 
 def test_cpu_expert_has_the_gpus_bits(lib):

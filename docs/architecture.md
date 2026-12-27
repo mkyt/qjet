@@ -745,9 +745,13 @@ RAM to a small stage, 32 at a time, and runs each over all its rows, so an exper
 (about 19 GB in 0.36 s; the rest of a layer runs in chunks of 1,024 tokens). A checkpoint inside a pass does not end it: each
 layer's state after the chunk that ends there is saved. In a decode step the CPU computes them (`cpu_experts.cc`, AVX2) while the GPU computes its own: a
 layer's kernel leaves the choices and the activations in host memory, a thread answers with the results and a sequence
-number the GPU waits for. Both sides compute the same integer products and round alike (`expert_math.h`), so the output
+number the GPU waits for. A step's rows are grouped by expert over the whole step, so an expert's weights are read once
+however many rows use it; the CPU's copies of the second matrix are stored by columns, since only 14% of the activations it
+multiplies are nonzero. Both sides compute the same integer products and round alike (`expert_math.h`), so the output
 does not depend on where an expert is. The experts found in RAM most often in the last steps trade places with the
 least used ones in VRAM, copied by the steps' own kernels: WSL2 does not run a copy of another stream beside kernels.
+Which experts start in VRAM comes from a table of how often each is used over a few dozen prompts
+(`expert_uses.inc`, written by `scripts/nemochonk_expert_uses.py`), so the first answers move fewer.
 An expert in RAM costs a step 0.03 to 0.04 ms; the bandwidth of the host's memory is the floor.
 
 **A decode step.** A step takes 5 to 9 ms and has hundreds of short kernels, so launches would dominate. A
@@ -755,7 +759,9 @@ step's work that can run at the same time goes in one launch whose blocks take i
 as a CUDA graph; an item reads its weights into the L2 cache ahead of the products. The output matrix (262,144 rows) is
 read only where it matters: a 2-bit copy of it (220 MiB) gives every logit approximately, and the full product runs for
 the rows that can still be sampled, within 8 standard deviations of the copy's error (`sift.cu`; 0.17 instead of
-0.51 ms). That test is statistical, not a proof: over the recorded activations the largest error was 6.7.
+0.51 ms). A request without `top_k`, `top_p` and `min_p` draws by a race: each token's score is its logit over the temperature
+plus Gumbel noise from the position's key, the best score wins, and only the rows whose approximate score can still win
+are computed. That test is statistical, not a proof: over the recorded activations the largest error was 6.7.
 
 **Speculative decoding.** The MTP block drafts up to 3 tokens. For a single request the step verifies only as many as
 their probabilities are worth, since each row costs experts in RAM. Without a draft model, `lookup.cc` continues text

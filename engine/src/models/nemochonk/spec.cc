@@ -90,9 +90,10 @@ void NemoChonkModel::flush_pending(Seq& s) {
 }
 
 // Rows r0 .. r0 + T - 1 of logits (one sequence's) -> out[r0 ..]; lane: the caller's lane (its mask rows, logprobs).
-void NemoChonkModel::sample_rows(const float* logits, int r0, int T, const Seq& q, int lane, uint64_t* keys, int32_t* out) {
+void NemoChonkModel::sample_rows(const float* logits, int r0, int T, const Seq& q, int lane, uint64_t* keys, int32_t* out, bool sifted) {
   float* l = const_cast<float*>(logits) + int64_t(r0) * M::kVocab;
   const Sampling& smp = q.smp;
+  if (raced(smp)) return nc::race_rows(sift_, sifted, logits, r0, T, smp.temperature, keys, out, s_);
   const LaneRows lr = LaneRows::one(T);
   Penalty pen;
   LogprobSink lps;
@@ -226,12 +227,12 @@ void NemoChonkModel::draft_step(bool whole) {
     for (int z = 0; z < v.T; z++) {
       qs[z].smp = lane_seq(p.lanes[z]).smp, qs[z].smp.masked = false;
       if (sift_.on()) qs[z].smp.min_p = std::max(qs[z].smp.min_p, kDraftMinP);
-      sift = (margin[z] = sift_margin(qs[z].smp)) >= 0.f && sift;
+      sift = (margin[z] = sift_margin(qs[z].smp)) >= 0.f && sift;  // (kDraftMinP: none is raced)
     }
     mtp_head(v.T, sift ? margin : nullptr);
     for (int z = 0; z < p.drafted; z++) {
       const Seq& q = qs[z];
-      sample_rows(logits_, z, 1, q, 0, io_d_->dkeys[d], draft_d_ + d * kMaxLanes);
+      sample_rows(logits_, z, 1, q, 0, io_d_->dkeys[d], draft_d_ + d * kMaxLanes, sift);
     }
     if (p.n > 1 || !sift || !confident) continue;
     // One sequence: no more drafts than are likely to be kept
@@ -291,12 +292,12 @@ void NemoChonkModel::step_lanes(const int32_t* lanes, int n, int32_t* out, int32
   bool sift = true;
   for (int z = 0; z < n; z++) {
     const float m = sift_margin(lane_seq(p.lanes[z]).smp);
-    sift = sift && m >= 0.f;
+    sift = sift && m != kAll;
     std::fill(margin + io_->ver.first[z], margin + io_->ver.first[z] + 1 + p.D[z] + p.more, m);
   }
-  head(0, v.T, logits_, sift ? margin : nullptr);
+  head(0, v.T, logits_, sift ? margin : nullptr, io_d_->keys);
   for (int z = 0; z < n; z++)
-    sample_rows(logits_, io_->ver.first[z], 1 + p.D[z] + p.more, lane_seq(p.lanes[z]), p.at[z], io_d_->keys, tok_d_);
+    sample_rows(logits_, io_->ver.first[z], 1 + p.D[z] + p.more, lane_seq(p.lanes[z]), p.at[z], io_d_->keys, tok_d_, sift);
   Q27_CUDA(cudaMemcpyAsync(tok_, tok_d_, nc::kStepRows * 4, cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaMemcpyAsync(draft_, draft_d_, size_t(M::kDrafts) * kMaxLanes * 4, cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaMemcpyAsync(lp_, lp_dev_, kMaxLanes * sizeof(Logprobs), cudaMemcpyDeviceToHost, s_));

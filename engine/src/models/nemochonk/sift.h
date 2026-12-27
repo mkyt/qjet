@@ -6,6 +6,10 @@
 // activations as int8, the others as the codes {-3 -1 1 3} times a scale a row. The error of a logit is close to normal
 // with sigma = the row's RMS error x the norm of the activations; a row is kept when its approximate logit + kSigmas
 // sigma reaches the largest (approximate logit - kSigmas sigma) - margin.
+//
+// A draw from the whole distribution (no top_k, top_p or min_p) can take any row, but spec.h's race decides it: the token
+// of the largest logit / temperature - ln E, and E is known before the logits are. So of a raced row those are kept whose
+// bound can still win, a few too, and the draw is among them.
 #pragma once
 
 #include <cstdint>
@@ -35,11 +39,15 @@ size_t sift_ws_bytes();
 // Makes the copy at mem (ws: sift_ws_bytes()) from the MXFP8 tiles w. norms: the weights of the norms whose outputs are
 // the activations ([K], host), for the choice of the special columns.
 Sift sift_build(const uint8_t* w, uint8_t* mem, uint8_t* ws, const float* const* norms, int n, cudaStream_t s);
-// logits [T][V]: those within margin[t] of row t's largest (and some others), the rest -inf. x: the activations in fp32,
-// a: in MXFP8.
 // p[r] = the probability of token ids[r] by row r of logits [T][V] at temperature t[r] (<= 0: at 1), of drafts: p in mapped
 // memory, there when the stream is done.
 void draft_probs(const float* logits, int T, const int32_t* ids, const float* t, float* p, cudaStream_t s);
-void sift_head(const Sift& f, const float* x, const MxAct& a, int T, const float* margin, float* logits, cudaStream_t s);
+// logits [T][V]: those within margin[t] of row t's largest (and some others), the rest -inf. x: the activations in fp32,
+// a: in MXFP8. margin[t] < 0: a raced row, at temperature -margin[t] with key keys[t] (device).
+void sift_head(const Sift& f, const float* x, const MxAct& a, int T, const float* margin, const uint64_t* keys, float* logits,
+               cudaStream_t s);
+// The draws of T raced rows from row r0 of logits on -> out[r0 ..], keys[r0 ..]. sifted: logits are the last sift_head's.
+void race_rows(const Sift& f, bool sifted, const float* logits, int r0, int T, float temperature, const uint64_t* keys, int32_t* out,
+               cudaStream_t s);
 
 }  // namespace q27::nc

@@ -166,9 +166,11 @@ __host__ __device__ __forceinline__ uint64_t sample_key(uint64_t seed, int64_t p
   return mix64(seed + (uint64_t(pos) * 8 + salt + 1) * 0x9E3779B97F4A7C15ull);
 }
 #ifdef __CUDACC__
-// E ~ Exp(1) of token tok under key (24 random bits, never 0 or infinite).
+// E ~ Exp(1) of token tok under key (24 random bits; the smallest of the 2^24 values, which would round to 0 and win
+// whatever the token's probability, by 24 more: never 0 or infinite).
 __device__ __forceinline__ float race_exp(uint64_t key, int32_t tok) {
   const uint64_t z = mix64(key ^ ((uint64_t(uint32_t(tok)) + 1) * 0xD1B54A32D192ED03ull));
+  if (z >> 40 == 0xffffff) return (float(~uint32_t(z >> 16) & 0xffffffu) + 0.5f) * 0x1p-48f;
   return -logf((float(z >> 40) + 0.5f) * (1.f / 16777216.f));
 }
 // The draw from p [n] (unnormalized, entries <= 0 never drawn) over the tokens id [n]; -1 when p has no mass.

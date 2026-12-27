@@ -967,24 +967,30 @@ void NemoChonkModel::mtp_head(int T, const float* margin) {
   x.o.x = mtp_h_;
   nc::mx_quant(mtp_h_, kD, T, kD, x.o.a, s_);
   ready(x, T);
-  if (margin) return nc::sift_head(sift_, mtp_h_, x.o.a, T, margin, logits_, s_);
+  if (margin) return nc::sift_head(sift_, mtp_h_, x.o.a, T, margin, nullptr, logits_, s_);
   nc::Out o;
   o.x = logits_;
   nc::reduce(mul(lm_head_, x, T), false, o, s_);
 }
 
-float NemoChonkModel::sift_margin(const Sampling& p) const {
-  if (!sift_.on() || p.biased || p.masked || p.presence != 0.f || p.frequency != 0.f || p.logprobs >= 0) return -1.f;
-  if (p.temperature <= 0.f || p.top_k == 1) return 0.f;
-  return p.min_p >= 0.001f ? -p.temperature * std::log(std::min(p.min_p, 1.f)) + 0.01f : -1.f;
+bool NemoChonkModel::raced(const Sampling& p) {
+  return p.temperature > 0.f && (p.top_k < 1 || p.top_k >= M::kVocab) && p.top_p >= 1.f && p.min_p <= 0.f && !p.biased && !p.masked &&
+         p.presence == 0.f && p.frequency == 0.f && p.logprobs < 0;
 }
 
-void NemoChonkModel::head(int row0, int T, float* logits, const float* margin) {
+float NemoChonkModel::sift_margin(const Sampling& p) const {
+  if (sift_.on() && raced(p)) return -p.temperature;
+  if (!sift_.on() || p.biased || p.masked || p.presence != 0.f || p.frequency != 0.f || p.logprobs >= 0) return kAll;
+  if (p.temperature <= 0.f || p.top_k == 1) return 0.f;
+  return p.min_p >= 0.001f ? -p.temperature * std::log(std::min(p.min_p, 1.f)) + 0.01f : kAll;
+}
+
+void NemoChonkModel::head(int row0, int T, float* logits, const float* margin, const uint64_t* keys) {
   phase();
   In x = in(T, kD, needs(lm_head_) | (margin ? unsigned(kF32) : 0u));
   nc::read_norm(h_ + int64_t(row0) * M::kStreams * kD, T, head_read_, head_norm_, x.o, s_);
   ready(x, T);
-  if (margin) return nc::sift_head(sift_, x.o.x, x.o.a, T, margin, logits, s_);
+  if (margin) return nc::sift_head(sift_, x.o.x, x.o.a, T, margin, keys, logits, s_);
   nc::Out o;
   o.x = logits;
   nc::reduce(mul(lm_head_, x, T), false, o, s_);
@@ -1144,9 +1150,10 @@ int NemoChonkModel::prefill(const int32_t* ids, int n, int budget) {
 int32_t NemoChonkModel::forward_sample(const int32_t* ids, int n, const Sampling& smp) {
   Q27_CHECK(n >= 1, "forward_sample: no tokens");
   int T = 0;
+  io_->keys[0] = sample_key(smp.seed, seq_.pos + n);  // (each chunk uploads it)
   for (int i = 0; i < n; i += T) T = chunk_cut(n - i), run_chunk(ids + i, T);
   const float margin = sift_margin(smp);
-  head(T - 1, 1, logits_, margin >= 0.f ? &margin : nullptr);
+  head(T - 1, 1, logits_, margin != kAll ? &margin : nullptr, io_d_->keys);
   Seq& q = seq_;
   const Sampling before = q.smp;
   q.smp = smp;
@@ -1155,7 +1162,7 @@ int32_t NemoChonkModel::forward_sample(const int32_t* ids, int n, const Sampling
   sync();
   io_->ver.end[0] = q.pos, io_->keys[0] = sample_key(smp.seed, q.pos);
   Q27_CUDA(cudaMemcpyAsync(io_d_, io_, sizeof(Io), cudaMemcpyHostToDevice, s_));
-  sample_rows(logits_, 0, 1, q, 0, io_d_->keys, tok_d_);
+  sample_rows(logits_, 0, 1, q, 0, io_d_->keys, tok_d_, margin != kAll);
   q.smp = before;
   Q27_CUDA(cudaMemcpyAsync(tok_, tok_d_, 4, cudaMemcpyDeviceToHost, s_));
   if (smp.logprobs >= 0) Q27_CUDA(cudaMemcpyAsync(lp_, lp_dev_, sizeof(Logprobs), cudaMemcpyDeviceToHost, s_));

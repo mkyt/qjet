@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -271,10 +272,12 @@ class NemoChonkModel {
   void mtp_forward(const int32_t* ids, const float* hid, const View& v);
   float* slot_at(int slot) const { return slots_ + slot * stride_; }
   float* pend_at(int slot) const { return slot_at(slot) + int64_t(gdps_) * (nc::kConvState + nc::kSsmState); }
-  // margin (or null): of each row; the logits further below its largest may be -inf (sift.h).
-  void head(int row0, int T, float* logits, const float* margin = nullptr);
+  // margin (or null: all logits): of each row, for sift_head (sift.h), keys: the raced rows'.
+  void head(int row0, int T, float* logits, const float* margin = nullptr, const uint64_t* keys = nullptr);
   void mtp_head(int T, const float* margin);  // mtp_h_ -> logits_
-  float sift_margin(const Sampling& p) const;  // what the sampler can pick; -1: any
+  static bool raced(const Sampling& p);       // drawn from the whole distribution (sift.h)
+  float sift_margin(const Sampling& p) const; // what the sampler can pick, a raced row's -temperature; kAll: any
+  static constexpr float kAll = -std::numeric_limits<float>::infinity();
   void run_chunk(const int32_t* ids, int n);
 
   // spec.cc
@@ -292,7 +295,8 @@ class NemoChonkModel {
   void plan_step(const int32_t* lanes, int n, bool masked_drafts, bool more);
   void draft_step(bool whole);         // whole: all the planned drafts, however unlikely
   int plan_lane(int row) const;      // the planned step's lane of a row
-  void sample_rows(const float* logits, int r0, int T, const Seq& q, int lane, uint64_t* keys, int32_t* out);
+  void sample_rows(const float* logits, int r0, int T, const Seq& q, int lane, uint64_t* keys, int32_t* out,
+                   bool sifted);  // sifted: logits are the last sift_head's
   Seq& lane_seq(int a) { return a < 0 ? seq_ : areas_[size_t(a)].seq; }
   struct Plan {
     bool ready = false;
