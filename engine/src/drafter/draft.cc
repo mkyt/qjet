@@ -156,12 +156,7 @@ Draft::Draft(const std::string& dir, Pool& weights, Pool& act, Pool& host, int m
     codebook_off_ = hpool_.add("draft codebook", size_t(cb.nbytes));
   }
 
-#ifdef Q27_DRAFT_GLIMMER
-  // Q27_DRAFT_VOCAB lists Qwen token ids; the Glimmer drafter reads its own list (default: the full vocabulary).
-  if (const std::string vf = env_path("GLIMMER_DRAFT_VOCAB"); !vf.empty()) {
-#else
-  if (const std::string vf = env_path("Q27_DRAFT_VOCAB"); !vf.empty()) {
-#endif
+  if (const std::string vf = env_path(kVocabEnv); !vf.empty()) {
     std::ifstream in(fs_path(vf));
     Q27_CHECK(in.good(), std::string("cannot read the draft vocabulary ") + vf);
     for (int64_t id; in >> id;) {

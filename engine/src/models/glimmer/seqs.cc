@@ -63,7 +63,7 @@ int GlimmerModel::alloc_page(bool global) {
   for (;;) {
     const int p = pool.alloc();
     if (p >= 0) return p;
-    if (!global || !evict_checkpoint()) return -1;  // (the checkpoints hold global pages only)
+    if (!global || !ckpts_.evict(gpool_, ckpt_slots_)) return -1;  // (the checkpoints hold global pages only)
   }
 }
 
@@ -195,66 +195,22 @@ void GlimmerModel::seq_suspend(int a) {
 
 // ---------------------------------------------------------------- prefix cache
 
-int GlimmerModel::take_slot() {
-  for (size_t i = 0; i < slot_used_.size(); i++)
-    if (!slot_used_[i]) return slot_used_[i] = true, int(i);
-  if (!cache_grow(1)) return -1;
-  slot_used_.back() = true;
-  return int(slot_mem_.size()) - 1;
-}
-
-int GlimmerModel::cache_grow(int n) {
-  int added = 0;
-  while (added < n && int(slot_mem_.size()) < max_slots_) {
-    void* m = host_alloc_optional(slot_bytes_, cudaHostAllocDefault, "another prefix cache slot (STATE_HOST_CACHE)");
-    if (!m) {  // (the cache does with the slots it has, perhaps none)
-      max_slots_ = int(slot_mem_.size());
-      break;
-    }
-    slot_mem_.push_back(static_cast<char*>(m));
-    slot_used_.push_back(false);
-    added++;
-  }
-  return added;
-}
-
-bool GlimmerModel::evict_checkpoint() {
-  if (ckpts_.empty()) return false;
-  auto it = std::min_element(ckpts_.begin(), ckpts_.end(),
-                             [](const Ckpt& a, const Ckpt& b) { return a.last_use < b.last_use; });
-  for (int p : it->gp) gpool_.unref(p);
-  if (it->slot >= 0) slot_used_[size_t(it->slot)] = false;
-  ckpts_.erase(it);
-  cstats_.evicted++;
-  return true;
-}
-
 void GlimmerModel::save_checkpoint(const Seq& s, int area) {
   if (!cache_on_ || s.pos <= 0) return;
-  for (Ckpt& c : ckpts_)
-    if (c.pos() == s.pos && std::equal(c.ids.begin(), c.ids.end(), s.ids.begin())) {
-      c.last_use = ++use_clock_;
-      return;
-    }
-  int slot = take_slot();
-  if (slot < 0) {
-    if (!evict_checkpoint()) return;
-    slot = take_slot();
-    if (slot < 0) return;
-  }
+  if (ckpts_.same(s.ids, s.pos)) return;
+  const int slot = ckpts_.take_slot(gpool_, ckpt_slots_);
+  if (slot < 0) return;
   Ckpt c;
   c.ids.assign(s.ids.begin(), s.ids.begin() + s.pos);
   const int np = (s.pos + kPageTokens - 1) / kPageTokens;
-  c.gp.assign(s.gp.begin(), s.gp.begin() + np);
-  for (int p : c.gp) gpool_.ref(p);
+  c.pages.assign(s.gp.begin(), s.gp.begin() + np);
+  for (int p : c.pages) gpool_.ref(p);
   c.slot = slot;
   c.sp0 = window_page0(s.pos);
   c.nsp = (s.pos - 1) / kPageTokens - c.sp0 + 1;
-  c.last_use = ++use_clock_;
-  window_copy(s.sp, c.sp0, c.nsp, slot_mem_[size_t(slot)], true);
-  ring_slot(slot_mem_[size_t(slot)], true, area);
-  ckpts_.push_back(std::move(c));
-  cstats_.saved++;
+  window_copy(s.sp, c.sp0, c.nsp, ckpt_slots_[slot], true);
+  ring_slot(ckpt_slots_[slot], true, area);
+  ckpts_.add(std::move(c));
 }
 
 void GlimmerModel::checkpoint() {
@@ -265,18 +221,11 @@ void GlimmerModel::checkpoint() {
 int GlimmerModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, int nat) {
   reset();
   if (!cache_on_) return 0;
-  cstats_.lookups++;
-  cstats_.prompt_tokens += n;
-  int best = -1;
-  for (int i = 0; i < int(ckpts_.size()); i++) {
-    const Ckpt& c = ckpts_[size_t(i)];
-    if (c.pos() <= n - 1 && (best < 0 || c.pos() > ckpts_[size_t(best)].pos()) &&
-        std::equal(c.ids.begin(), c.ids.end(), ids))
-      best = i;
-  }
+  ckpts_.stats.lookups++;
+  ckpts_.stats.prompt_tokens += n;
   int cached = 0;
-  if (best >= 0) {
-    Ckpt& c = ckpts_[size_t(best)];
+  if (Ckpt* best = ckpts_.longest(ids, n)) {
+    Ckpt& c = *best;
     const int P = c.pos();
     // The sliding window first (the copy of the partial global page below may evict this checkpoint).
     for (int lp = c.sp0; lp < c.sp0 + c.nsp; lp++) {
@@ -287,12 +236,12 @@ int GlimmerModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, int
       }
       seq_.sp[lp] = p;
     }
-    window_copy(seq_.sp, c.sp0, c.nsp, slot_mem_[size_t(c.slot)], false);
-    ring_slot(slot_mem_[size_t(c.slot)], false);
-    for (size_t lp = 0; lp < c.gp.size(); lp++) gpool_.ref(c.gp[lp]), seq_.gp[lp] = c.gp[lp];
+    window_copy(seq_.sp, c.sp0, c.nsp, ckpt_slots_[c.slot], false);
+    ring_slot(ckpt_slots_[c.slot], false);
+    for (size_t lp = 0; lp < c.pages.size(); lp++) gpool_.ref(c.pages[lp]), seq_.gp[lp] = c.pages[lp];
     seq_.ids = c.ids;
     seq_.pos = P;
-    c.last_use = ++use_clock_;
+    ckpts_.touch(c);
     if (P % kPageTokens) {  // (the restored sequence writes into its last page: a copy of its own)
       const int lp = P / kPageTokens, src = seq_.gp[size_t(lp)];
       const int q = alloc_page(true);
@@ -307,53 +256,16 @@ int GlimmerModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, int
     upload_tables(0);
     set_pos_dev();
     cached = P;
-    cstats_.hits++;
-    cstats_.cached_tokens += P;
+    ckpts_.stats.hits++;
+    ckpts_.stats.cached_tokens += P;
   }
-  // The checkpoints of the prefill that follows, rounded down to multiples of 64 as in the other models: the plan
-  // cuts the prompt's chunks there, and a chunk's rows run on other kernels at 64 rows or fewer (and at 16), so cuts
-  // at the exact positions the server asks for (some depend on earlier requests) would make a prompt's KV, and its
-  // output, depend on the cache's history; rounded, nearby positions cut at the same place.
-  std::vector<int32_t> plan;
-  for (int i = 0; i < nat; i++)
-    if (const int32_t p = at[i] / kPageTokens * kPageTokens; p > cached && p < n) plan.push_back(p);
-  std::sort(plan.begin(), plan.end());
-  plan.erase(std::unique(plan.begin(), plan.end()), plan.end());
-  // (and the last few CHECKPOINT_INTERVAL multiples more than 64 tokens away from those and from both ends)
-  std::vector<int32_t> fixed = plan;
-  fixed.push_back(cached), fixed.push_back(n);
-  const int I = opt_.checkpoint_interval;
-  for (int k = 0, m = (n - 1) / I * I; k < 4 && m > cached; k++, m -= I)
-    if (std::all_of(fixed.begin(), fixed.end(), [&](int32_t q) { return std::abs(q - m) > 64; })) plan.push_back(m);
-  std::sort(plan.begin(), plan.end());
-  seq_.plan = std::move(plan);
+  seq_.plan = checkpoint_plan(at, nat, cached, n, opt_.checkpoint_interval);
   return cached;
 }
 
-int GlimmerModel::ckpt_pages() const {
-  // Global pages whose references are all the checkpoints'.
-  std::vector<int> refs(size_t(gpool_.pages()), 0);
-  for (const Ckpt& c : ckpts_)
-    for (int p : c.gp) refs[size_t(p)]++;
-  int n = 0;
-  for (int p = 1; p < gpool_.pages(); p++) n += refs[size_t(p)] && refs[size_t(p)] == gpool_.refs(p);
-  return n;
-}
-
 void GlimmerModel::cache_stats(int64_t* out) const {
-  const int64_t v[12] = {cstats_.lookups,
-                         cstats_.hits,
-                         cstats_.prompt_tokens,
-                         cstats_.cached_tokens,
-                         cstats_.saved,
-                         cstats_.evicted,
-                         int64_t(ckpts_.size()),
-                         gpool_.free_pages(),
-                         ckpt_pages(),
-                         gpool_.pages() - 1,
-                         0,  // park_pages: a parked sequence keeps its own pages (the sliding pool has room for all)
-                         int64_t(slot_mem_.size())};
-  memcpy(out, v, sizeof v);
+  // (park_pages 0: a parked sequence keeps its own pages, and the sliding pool has room for all)
+  ckpts_.report(out, gpool_, 0, ckpt_slots_.size());
 }
 
 // ---------------------------------------------------------------- sampling

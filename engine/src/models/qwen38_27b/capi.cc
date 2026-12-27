@@ -280,7 +280,7 @@ int q27_cache_stats(void* m, int64_t* out) {
 
 // Allocates up to n more pinned state slots of the prefix cache (*added: how many; 0 once all are).
 int q27_cache_grow(void* m, int n, int* added) {
-  return guard([&] { *added = static_cast<Model*>(m)->grow_state_cache(n); });
+  return guard([&] { *added = static_cast<Model*>(m)->cache_grow(n); });
 }
 
 int q27_info(void* m, char* buf, int cap) {

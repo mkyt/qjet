@@ -893,15 +893,6 @@ __global__ void __launch_bounds__(256) select_kernel(const float* cand_v, const 
     return (c ? smp.pen.presence + smp.pen.frequency * float(c) : 0.f) - bias;
   };
   const bool best_first = smp.tree > 0;
-#ifdef Q27_DRAFT_GLIMMER
-  // (Glimmer: the tree's scores softened, softmax(0.6 score): the selector's stated chances run high, so the nodes go
-  // to alternatives near the root more and to long paths less; +2% tokens a step offline, PU-22)
-  constexpr float kBestFirstScale = 0.6f;
-  constexpr int kBfRows = kTreeMax;  // (no GDN states to keep: any tree of the verify rows)
-#else
-  constexpr float kBestFirstScale = 1.f;
-  constexpr int kBfRows = kBestFirstMax;
-#endif
   if (best_first) {
     // Best-first tree (P3-40): nodes are added by path probability, the product of the drafter's distributions
     // softmax(score) (temperature 1, penalties and bias as the walks take them) along the path, until the tree has

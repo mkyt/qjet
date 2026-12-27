@@ -8,6 +8,9 @@
 //   hidden state read into a 1,024-dim code, the anchor's from a codebook). The proposals: the top-16
 //   candidates of each row, then the last layer's write is redone for every candidate of the predecessor
 //   (its codebook row as the code), giving a 16 x 16 table of logits per position that the selector walks.
+//
+// Each model with such a drafter builds these sources into its library with the dimensions of its own: draft_dims.h of
+// its directory (dims::kVocab, the target's vocabulary, and the constants of ddims).
 #pragma once
 
 #include <memory>
@@ -16,76 +19,13 @@
 
 #include "kernels.h"
 #include "memory.h"
-#ifdef Q27_DRAFT_GLIMMER  // (libglimmer builds these sources again with the dimensions of Glimmer's drafter)
-#include "glimmer.h"
-#else
-#include "qwen38_27b.h"
-#endif
+#include "draft_dims.h"  // (the model's own)
 #include "safetensors.h"
 #include "spec.h"
 
 namespace q27 {
 
-#ifdef Q27_DRAFT_GLIMMER
-namespace dims {
-constexpr int kVocab = Glimmer30B::kVocab;
-}  // namespace dims
-#endif
-
 namespace ddims {
-#ifdef Q27_DRAFT_GLIMMER
-// Muse Glimmer 1.5 30B's DFlash2 (meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant, glimmer.h GlimmerDFlash2):
-// NVFP4 linear layers in the checkpoint, blocks of 16 (anchor + 15), the target's layers 1 / 13 / 25 / 37 / 49.
-using GD = GlimmerDFlash2;
-constexpr int kHidden = GD::kHidden;
-constexpr int kHeads = GD::kHeads;
-constexpr int kKvHeads = GD::kKvHeads;
-constexpr int kHeadDim = GD::kHeadDim;
-constexpr int kInter = GD::kInter;
-constexpr int kLayers = GD::kLayers;
-constexpr int kBlock = GD::kBlock;
-constexpr int kDraft = kBlock - 1;
-constexpr int kWindow = GD::kWindow;
-constexpr int kRingPad = 16;
-constexpr int kGroups = kHidden / 16;
-constexpr int kTaps = 2;
-constexpr int kCoef = 2 * kTaps * kGroups;
-constexpr int kSelK = 16;
-constexpr int kSelRank = 256;
-constexpr int kMaskId = Glimmer30B::kMask;
-constexpr int kCtxFeatures = GD::kTargets;
-constexpr int kCtxLayers[kCtxFeatures] = {1, 13, 25, 37, 49};
-constexpr int kQkv = (kHeads + 2 * kKvHeads) * kHeadDim;
-constexpr int kMaxK = kCtxFeatures * kHidden;
-constexpr float kRopeTheta = GD::kRopeTheta;
-constexpr float kEps = GD::kEps;
-#else
-constexpr int kHidden = 5120;
-constexpr int kHeads = 32;
-constexpr int kKvHeads = 8;
-constexpr int kHeadDim = 128;
-constexpr int kInter = 17408;
-constexpr int kLayers = 5;
-constexpr int kBlock = 8;          // anchor + 7 drafted tokens
-constexpr int kDraft = kBlock - 1;
-constexpr int kWindow = 2048;      // sliding window (window_left = 2047) and the context ring
-// The context ring has kRingPad slots past the window: a step launched ahead and dropped (spec_flush) has
-// written up to a block of rows past the position, which must not land on the slots of positions still in
-// the window (position p is slot p % (window + kRingPad)).
-constexpr int kRingPad = 16;
-constexpr int kGroups = 320;       // conv groups of 16 channels
-constexpr int kTaps = 2;
-constexpr int kCoef = 2 * kTaps * kGroups;  // kernel_projection outputs: [side][tap][group]
-constexpr int kSelK = 16;          // candidates per position
-constexpr int kSelRank = 256;
-constexpr int kMaskId = 248070;
-constexpr int kCtxFeatures = 5;
-constexpr int kCtxLayers[kCtxFeatures] = {5, 19, 33, 47, 61};  // target layers whose output is the context
-constexpr int kQkv = (kHeads + 2 * kKvHeads) * kHeadDim;      // 6144
-constexpr int kMaxK = kCtxFeatures * kHidden;                 // widest GEMM input (fc)
-constexpr float kRopeTheta = 1e7f;
-constexpr float kEps = 1e-6f;
-#endif
 // Head rows the candidate GEMM covers (the skinny FP4 GEMM takes N in multiples of 128): Glimmer's 202048-id
 // vocabulary drops its last 64 ids (reserved special tokens, never drafted); the Qwen vocabulary is whole.
 constexpr int kHeadRows = dims::kVocab / 128 * 128;

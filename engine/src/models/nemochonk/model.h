@@ -104,7 +104,7 @@ class NemoChonkModel {
   void spec_draft_lanes(const int32_t* lanes, int n, int32_t* chain);  // a masked step's first part: its verify tokens
   void spec_set_masked(int area);
   int last_lane_block(int z) const { return z >= 0 && z < kMaxLanes ? lane_block_[z] : 0; }
-  int cache_grow(int n);
+  int cache_grow(int n) { return ckpt_slots_.grow(n); }
   void cache_stats(int64_t* out) const;
   std::string memory_report() const;
   void device_memory(int64_t* out) const;
@@ -324,11 +324,7 @@ class NemoChonkModel {
   int alloc_page();
   void save_checkpoint(Seq& s);
   bool has_checkpoint(const Seq& s, const int32_t* more, int pos);  // of s's tokens and `more` up to pos (used now)
-  int claim_slot();  // a free one, or the least recently used checkpoint's; -1: none
   void add_checkpoint(const Seq& s, const int32_t* more, int pos, int slot);
-  bool evict_checkpoint();
-  int take_slot();
-  int ckpt_pages() const;
   void sync() const { Q27_CUDA(cudaStreamSynchronize(s_)); }
 
   std::unique_ptr<nc::Weights> w_;
@@ -353,12 +349,8 @@ class NemoChonkModel {
   std::map<std::array<int, 5>, StepGraph> graphs_;
   bool graphs_on_ = true;
   // Prefix cache
-  std::vector<Checkpoint> ckpts_;
-  std::vector<float*> slot_mem_;
-  std::vector<bool> slot_used_;
-  int max_slots_ = 0;
-  uint64_t use_clock_ = 0;
-  CacheStats cstats_;
+  CheckpointList<Checkpoint> ckpts_;
+  StateSlots ckpt_slots_;  // pinned [state_bytes()] each
   // Sampling
   uint32_t* pen_ = nullptr;     // penalty counts [slots][vocab]
   BiasList* bias_ = nullptr;    // [slots]

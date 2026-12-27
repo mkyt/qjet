@@ -152,7 +152,7 @@ class Model {
   void cache_stats(int64_t* out) const;
   // Allocates up to n more pinned state slots of the prefix cache (they are not allocated at startup); returns how
   // many it allocated (0: all are). A checkpoint that finds no free slot allocates one itself.
-  int grow_state_cache(int n);
+  int cache_grow(int n) { return ckpt_slots_.grow(n); }
   // Memory (stats UI): one line per pool ("pool\t<name>\t<host 0|1>\t<bytes>") followed by its reservations
   // ("item\t<name>\t<what>\t<bytes>"), and "slots\t<state cache slots>\t<bytes of a checkpoint>". Fixed after
   // the constructor. device_memory: out[4] = free now, total (cudaMemGetInfo), free at the start, budget.
@@ -238,7 +238,6 @@ class Model {
   void save_checkpoint_from(const char* area, const std::vector<int32_t>& ids, const std::vector<int32_t>& pages,
                             bool ring);
   int prompt_chunks(const int32_t* ids, int n, int budget, bool keep_tail, int* last);
-  bool evict_checkpoint();           // the least recently used one; false when there is none
   void spec_body(const SpecSampling& smp, int part = 0);  // part 1: the draft only, 2: the rest (0: all)
   void spec_part(const SpecSampling& smp, int part);      // a masked step's part, captured by its settings
   // Captures body; with update, updates that graph in place when only arguments / grids differ (else replaces it).
@@ -353,16 +352,13 @@ class Model {
 
   // Prefix cache.
   bool cache_on_ = false;
-  std::vector<Checkpoint> ckpts_;
+  CheckpointList<Checkpoint> ckpts_;
   size_t ckpt_bytes_ = 0;            // ssm + conv + draft ring
-  std::vector<char*> slot_mem_;      // pinned [ckpt_bytes_] per slot, allocated as needed (grow_state_cache)
-  std::vector<bool> slot_used_;
+  StateSlots ckpt_slots_;            // pinned [ckpt_bytes_] each
   char* stage_ = nullptr;            // device copy of one checkpoint on its way to the host
   cudaEvent_t stage_ev_ = nullptr, stage_in_ev_ = nullptr;  // staging free again / filled
   cudaStream_t cs_ = nullptr;        // device -> host copies of checkpoints
   std::vector<int32_t> plan_;        // checkpoint positions of the running prefill (ascending)
-  uint64_t use_clock_ = 0;
-  CacheStats cstats_;
   int32_t* pos_dev_ = nullptr;       // == pos_ between calls; read by the attention kernels
   float* conv_ = nullptr;            // [48][10240][3]
   float* ssm_ = nullptr;             // [48][48][128][128]: the current buffer (ssm_buf_[sbuf_host_])

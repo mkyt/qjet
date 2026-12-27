@@ -1,5 +1,5 @@
-// Speculative decoding of the Glimmer runner (GlimmerModel::spec_begin / spec_step): the DFlash2 drafter (Qwen3.8-27B's
-// draft.cc / draft.cu built with Glimmer's dimensions) drafts 15 tokens after the last one in one pass over its context
+// Speculative decoding of the Glimmer runner (GlimmerModel::spec_begin / spec_step): the DFlash2 drafter (src/drafter, with
+// the dimensions of draft_dims.h) drafts 15 tokens after the last one in one pass over its context
 // (the target's layers 1 / 13 / 25 / 37 / 49 of every position run), the target verifies the chain in one forward of
 // 16 rows, and every row's token is drawn with its position's key (spec.h's sample_key), so the output is the one
 // forward_sample gives token by token whatever was drafted. One host sync per step.

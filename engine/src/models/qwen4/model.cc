@@ -190,8 +190,7 @@ Qwen4Model::~Qwen4Model() {
   if (ex_cnt_h_) cudaFreeHost(ex_cnt_h_);
   if (ex_scratch_) cudaFree(ex_scratch_);
   ple_io_.reset();  // (after the sync above: no kernel waits for it any more)
-  for (char* p : slot_mem_)
-    if (p) cudaFreeHost(p);
+  for (char* p : ckpt_slots_.memory()) cudaFreeHost(p);
   if (h_io_) cudaFreeHost(h_io_);
   if (lp_h_) cudaFreeHost(lp_h_);
   if (mask_host_) cudaFreeHost(mask_host_);
@@ -1771,7 +1770,7 @@ size_t context_bytes(int L, int C, bool mtp, KvType kv, qw4::IdxType it) {
 
 void Qwen4Model::alloc_context() {
   alloc_areas();
-  if (!slot_mem_.empty()) kvh_budget_ = kv_ram_budget();
+  if (ckpt_slots_.max()) kvh_budget_ = kv_ram_budget();
   size_t fr = 0, tot = 0;
   Q27_CUDA(cudaMemGetInfo(&fr, &tot));
   const char* m = getenv("WDDM_MARGIN_GIB");

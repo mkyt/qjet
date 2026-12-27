@@ -36,7 +36,7 @@ int NemoChonkModel::alloc_page() {
   for (;;) {
     const int p = pool_.alloc();
     if (p >= 0) return p;
-    if (!evict_checkpoint()) return -1;
+    if (!ckpts_.evict(pool_, ckpt_slots_)) return -1;
   }
 }
 
@@ -100,72 +100,19 @@ void NemoChonkModel::seq_suspend(int a) {
 
 // ---------------------------------------------------------------- prefix cache
 
-namespace {
-constexpr int kFewSlots = 12;
-constexpr size_t kSlotRoom = size_t(3) << 29;
-}  // namespace
-
-int NemoChonkModel::cache_grow(int n) {
-  int added = 0;
-  while (added < n && int(slot_mem_.size()) < max_slots_) {
-    // (the experts took what there was: fewer checkpoints, not an error; past a few, memory is left for the server)
-    void* m = host_alloc_optional(state_bytes(), cudaHostAllocDefault, "another prefix cache slot (STATE_HOST_CACHE)",
-                                  int(slot_mem_.size()) < kFewSlots ? 0 : kSlotRoom);
-    if (!m) {
-      max_slots_ = int(slot_mem_.size());
-      break;
-    }
-    slot_mem_.push_back(static_cast<float*>(m));
-    slot_used_.push_back(false);
-    added++;
-  }
-  return added;
-}
-
-int NemoChonkModel::take_slot() {
-  for (int pass = 0; pass < 2; pass++) {
-    for (size_t i = 0; i < slot_used_.size(); i++)
-      if (!slot_used_[i]) return slot_used_[i] = true, int(i);
-    if (pass || !cache_grow(1)) break;
-  }
-  return -1;
-}
-
-bool NemoChonkModel::evict_checkpoint() {
-  if (ckpts_.empty()) return false;
-  auto it = std::min_element(ckpts_.begin(), ckpts_.end(),
-                             [](const Checkpoint& a, const Checkpoint& b) { return a.last_use < b.last_use; });
-  for (int p : it->pages) pool_.unref(p);
-  if (it->slot >= 0) slot_used_[size_t(it->slot)] = false;
-  ckpts_.erase(it);
-  cstats_.evicted++;
-  return true;
-}
-
 void NemoChonkModel::save_checkpoint(Seq& s) {
-  if (max_slots_ <= 0 || s.pos <= 0 || has_checkpoint(s, nullptr, s.pos)) return;
-  const int slot = claim_slot();
+  if (ckpt_slots_.max() <= 0 || s.pos <= 0 || has_checkpoint(s, nullptr, s.pos)) return;
+  const int slot = ckpts_.take_slot(pool_, ckpt_slots_);
   if (slot < 0) return;
   if (mtp_) flush_pending(s);  // (one hidden row left: the last position's)
-  Q27_CUDA(cudaMemcpyAsync(slot_mem_[size_t(slot)], slot_at(s.slot), state_bytes(), cudaMemcpyDeviceToHost, s_));
+  Q27_CUDA(cudaMemcpyAsync(ckpt_slots_[slot], slot_at(s.slot), state_bytes(), cudaMemcpyDeviceToHost, s_));
   sync();
   add_checkpoint(s, nullptr, s.pos, slot);
 }
 
 bool NemoChonkModel::has_checkpoint(const Seq& s, const int32_t* more, int pos) {
   const int own = std::min(s.pos, pos);
-  for (Checkpoint& c : ckpts_)
-    if (c.pos() == pos && std::equal(c.ids.begin(), c.ids.begin() + own, s.ids.begin()) &&
-        std::equal(c.ids.begin() + own, c.ids.end(), more)) {
-      c.last_use = ++use_clock_;
-      return true;
-    }
-  return false;
-}
-
-int NemoChonkModel::claim_slot() {
-  const int slot = take_slot();
-  return slot < 0 && evict_checkpoint() ? take_slot() : slot;
+  return ckpts_.same(s.ids.data(), own, more, pos - own, [](const Checkpoint&) { return true; }) != nullptr;
 }
 
 void NemoChonkModel::add_checkpoint(const Seq& s, const int32_t* more, int pos, int slot) {
@@ -176,38 +123,29 @@ void NemoChonkModel::add_checkpoint(const Seq& s, const int32_t* more, int pos, 
   c.pages.assign(s.pages.begin(), s.pages.begin() + (pos + kPageTokens - 1) / kPageTokens);
   for (int p : c.pages) pool_.ref(p);
   c.slot = slot;
-  c.last_use = ++use_clock_;
-  ckpts_.push_back(std::move(c));
-  cstats_.saved++;
+  ckpts_.add(std::move(c));
 }
 
 std::vector<NemoChonkModel::Mark> NemoChonkModel::marks(const int32_t* ids, int n) {
   std::vector<Mark> m;
   for (int p : seq_.plan)
     if (p > seq_.pos && p < seq_.pos + n && !has_checkpoint(seq_, ids, p))
-      if (const int slot = claim_slot(); slot >= 0) m.push_back({p - seq_.pos, slot});
+      if (const int slot = ckpts_.take_slot(pool_, ckpt_slots_); slot >= 0) m.push_back({p - seq_.pos, slot});
   return m;
 }
 
 int NemoChonkModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, int nat) {
   reset();
-  if (max_slots_ <= 0) return 0;
-  cstats_.lookups++;
-  cstats_.prompt_tokens += n;
-  int best = -1;
-  for (int i = 0; i < int(ckpts_.size()); i++) {
-    const Checkpoint& c = ckpts_[size_t(i)];
-    if (c.pos() <= n - 1 && (best < 0 || c.pos() > ckpts_[size_t(best)].pos()) &&
-        std::equal(c.ids.begin(), c.ids.end(), ids))
-      best = i;
-  }
+  if (ckpt_slots_.max() <= 0) return 0;
+  ckpts_.stats.lookups++;
+  ckpts_.stats.prompt_tokens += n;
   int cached = 0;
-  if (best >= 0) {
-    Checkpoint& c = ckpts_[size_t(best)];
+  if (Checkpoint* best = ckpts_.longest(ids, n)) {
+    Checkpoint& c = *best;
     const int P = c.pos();
-    c.last_use = ++use_clock_;
+    ckpts_.touch(c);
     // (everything out of the checkpoint first: the partial page's copy below may evict it)
-    Q27_CUDA(cudaMemcpyAsync(slot_at(seq_.slot), slot_mem_[size_t(c.slot)], state_bytes(), cudaMemcpyHostToDevice, s_));
+    Q27_CUDA(cudaMemcpyAsync(slot_at(seq_.slot), ckpt_slots_[c.slot], state_bytes(), cudaMemcpyHostToDevice, s_));
     sync();
     for (size_t lp = 0; lp < c.pages.size(); lp++) pool_.ref(c.pages[lp]), seq_.pages[lp] = c.pages[lp];
     seq_.ids = c.ids;
@@ -230,39 +168,15 @@ int NemoChonkModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, i
     }
     upload_table(seq_);
     cached = P;
-    cstats_.hits++;
-    cstats_.cached_tokens += P;
+    ckpts_.stats.hits++;
+    ckpts_.stats.cached_tokens += P;
   }
-  // The checkpoints of the prefill that follows, rounded down to multiples of 64: the plan cuts the prompt's chunks
-  // there, and nearby positions then cut at the same place (as the other models').
-  std::vector<int32_t> plan;
-  for (int i = 0; i < nat; i++)
-    if (const int32_t p = at[i] / kPageTokens * kPageTokens; p > cached && p < n) plan.push_back(p);
-  std::vector<int32_t> fixed = plan;
-  fixed.push_back(cached), fixed.push_back(n);
-  const int I = opt_.checkpoint_interval;
-  for (int k = 0, m = (n - 1) / I * I; k < 4 && m > cached; k++, m -= I)
-    if (std::all_of(fixed.begin(), fixed.end(), [&](int32_t q) { return std::abs(q - m) > 64; })) plan.push_back(m);
-  std::sort(plan.begin(), plan.end());
-  plan.erase(std::unique(plan.begin(), plan.end()), plan.end());
-  seq_.plan = std::move(plan);
+  seq_.plan = checkpoint_plan(at, nat, cached, n, opt_.checkpoint_interval);
   return cached;
 }
 
-int NemoChonkModel::ckpt_pages() const {
-  std::vector<int> refs(size_t(pool_.pages()), 0);
-  for (const Checkpoint& c : ckpts_)
-    for (int p : c.pages) refs[size_t(p)]++;
-  int n = 0;
-  for (int p = 1; p < pool_.pages(); p++) n += refs[size_t(p)] && refs[size_t(p)] == pool_.refs(p);
-  return n;
-}
-
 void NemoChonkModel::cache_stats(int64_t* out) const {
-  const int64_t v[12] = {cstats_.lookups,  cstats_.hits,    cstats_.prompt_tokens, cstats_.cached_tokens,
-                         cstats_.saved,    cstats_.evicted, int64_t(ckpts_.size()), pool_.free_pages(),
-                         ckpt_pages(),     pool_.pages() - 1, 0,                    int64_t(slot_mem_.size())};
-  memcpy(out, v, sizeof v);
+  ckpts_.report(out, pool_, 0, ckpt_slots_.size());  // (0: a parked sequence keeps its own pages)
 }
 
 // ---------------------------------------------------------------- reports, sampler state
@@ -289,10 +203,10 @@ std::string NemoChonkModel::memory_report() const {
   o << "pool\thost weights\t1\t" << expert_ram_ + emb << "\n";
   o << "item\thost weights\trouted experts\t" << expert_ram_ << "\n";
   o << "item\thost weights\ttoken embedding\t" << emb << "\n";
-  const size_t slots = slot_mem_.size() * state_bytes();
+  const size_t slots = size_t(ckpt_slots_.size()) * state_bytes();
   o << "pool\tstate cache\t1\t" << slots << "\n";
   if (slots) o << "item\tstate cache\tprefix cache states (STATE_HOST_CACHE)\t" << slots << "\n";
-  o << "slots\t" << slot_mem_.size() << "\t" << state_bytes() << "\n";
+  o << "slots\t" << ckpt_slots_.size() << "\t" << state_bytes() << "\n";
   o << "kvpage\t" << size_t(mqas_) * size_t(kvl_.bytes) << "\n";
   return o.str();
 }

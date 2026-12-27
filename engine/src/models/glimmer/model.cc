@@ -162,7 +162,9 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   // The prefix cache: pinned slots of one sliding window each, allocated as needed.
   cache_on_ = opt_.state_cache_gib > 0;
   slot_bytes_ = size_t(2 * M::kSwaLayers) * kWindowPages * spage_bytes_ + ring_bytes_;  // (and the drafter's ring)
-  max_slots_ = cache_on_ ? std::max(1, int(opt_.state_cache_gib * kGiB / double(slot_bytes_))) : 0;
+  ckpt_slots_.init(cache_on_ ? std::max(1, int(opt_.state_cache_gib * kGiB / double(slot_bytes_))) : 0, [this](int) {
+    return host_alloc_optional(slot_bytes_, cudaHostAllocDefault, "another prefix cache slot (STATE_HOST_CACHE)");
+  });
 
   // Every pool is sized above; the plan stops here (nothing allocated or loaded: Options::plan_only).
   if (opt_.plan_only) return;
@@ -255,7 +257,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   for (auto& a : areas_) a.seq = new_seq();
   reset();
   const std::string cache =
-      cache_on_ ? std::to_string(max_slots_) + " slots of " + std::to_string(slot_bytes_ >> 20) + " MiB" : "off";
+      cache_on_ ? std::to_string(ckpt_slots_.max()) + " slots of " + std::to_string(slot_bytes_ >> 20) + " MiB" : "off";
   log("glimmer: %d tokens, prefill chunk %d, global KV %s, %d sequences; KV pools: global %d pages (%d tokens, "
       "%.2f GiB), sliding %d pages (%.2f GiB); prefix cache %s",
       opt_.max_tokens, C, kKvNames[int(kv)], opt_.max_seqs, gpages - 1,
@@ -267,7 +269,7 @@ GlimmerModel::~GlimmerModel() {
     cudaStreamSynchronize(s_);
     cudaStreamDestroy(s_);
   }
-  for (char* m : slot_mem_) cudaFreeHost(m);
+  for (char* m : ckpt_slots_.memory()) cudaFreeHost(m);
   if (mask_host_) cudaFreeHost(mask_host_);
   if (lp_) cudaFreeHost(lp_);
   clear_graphs();
@@ -548,10 +550,10 @@ std::string GlimmerModel::memory_report() const {
     o << "pool\t" << p->name() << "\t" << (p->host() ? 1 : 0) << "\t" << p->size() << "\n";
     for (auto& [what, bytes] : p->items()) o << "item\t" << p->name() << "\t" << what << "\t" << bytes << "\n";
   }
-  const size_t slots = slot_mem_.size() * slot_bytes_;
+  const size_t slots = size_t(ckpt_slots_.size()) * slot_bytes_;
   o << "pool\tstate cache\t1\t" << slots << "\n";
   if (slots) o << "item\tstate cache\tprefix cache sliding windows (STATE_HOST_CACHE)\t" << slots << "\n";
-  o << "slots\t" << slot_mem_.size() << "\t" << slot_bytes_ << "\n";
+  o << "slots\t" << ckpt_slots_.size() << "\t" << slot_bytes_ << "\n";
   o << "kvpage\t" << (gkpage_bytes_ + gvpage_bytes_) * M::kGlobalLayers << "\n";
   return o.str();
 }

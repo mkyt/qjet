@@ -1,4 +1,5 @@
-// Prefix cache bookkeeping (host side, docs/architecture.md §9): the KV page pool and the state checkpoints.
+// Prefix cache bookkeeping (host side, docs/architecture.md §9): the KV page pool, the checkpoints and their slots, and
+// where a prefill saves some. What a checkpoint's slot holds, and how it is copied, is the model's.
 //
 // A GDN layer can only resume from a saved state, so the cache unit is a checkpoint: the token prefix
 // [0, pos), the KV pages covering it and a copy of the recurrent state (GDN + conv + the draft's
@@ -8,9 +9,13 @@
 // reference count; the last, partial page is copied before the resumed sequence writes into it.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <functional>
 #include <iterator>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace q27 {
@@ -83,10 +88,190 @@ struct Checkpoint {
   bool ring = false;           // the draft's context ring is valid for [pos - 2048, pos)
   uint64_t last_use = 0;
   int pos() const { return int(ids.size()); }
+  const std::vector<int32_t>& tokens() const { return ids; }
+  const std::vector<int32_t>& kv_pages() const { return pages; }
+};
+
+// The host memory of the checkpoints' states: up to max() slots, allocated as they are needed (or by grow, which the
+// server calls while the engine is idle).
+class StateSlots {
+ public:
+  // alloc(slots so far): the memory of another slot, null when there is none to have: the cache then does with the
+  // slots it has, perhaps none.
+  void init(int max, std::function<void*(int)> alloc) { max_ = std::max(0, max), alloc_ = std::move(alloc); }
+  int max() const { return max_; }
+  int size() const { return int(mem_.size()); }
+  char* operator[](int slot) const { return mem_[size_t(slot)]; }
+  const std::vector<char*>& memory() const { return mem_; }
+  // Allocates up to n more; how many it did.
+  int grow(int n) {
+    int added = 0;
+    for (; added < n && size() < max_; added++) {
+      void* m = alloc_(size());
+      if (!m) {
+        max_ = size();
+        break;
+      }
+      mem_.push_back(static_cast<char*>(m));
+      used_.push_back(false);
+    }
+    return added;
+  }
+  // A slot, in use from here on: the first free one, else another; -1 when every one is in use.
+  int take() {
+    int i = int(std::find(used_.begin(), used_.end(), false) - used_.begin());
+    if (i == size() && !grow(1)) return -1;
+    used_[size_t(i)] = true;
+    return i;
+  }
+  void give_back(int slot) {
+    if (slot >= 0) used_[size_t(slot)] = false;
+  }
+
+ private:
+  int max_ = 0;
+  std::function<void*(int)> alloc_;
+  std::vector<char*> mem_;
+  std::vector<bool> used_;
 };
 
 struct CacheStats {
   int64_t lookups = 0, hits = 0, prompt_tokens = 0, cached_tokens = 0, saved = 0, evicted = 0;
 };
+
+// The checkpoints. C: Checkpoint, or a model's own with its slot, last_use, pos(), tokens() and kv_pages().
+template <class C>
+class CheckpointList {
+ public:
+  using iterator = typename std::vector<C>::iterator;
+  iterator begin() { return list_.begin(); }
+  iterator end() { return list_.end(); }
+  typename std::vector<C>::const_iterator begin() const { return list_.begin(); }
+  typename std::vector<C>::const_iterator end() const { return list_.end(); }
+  int size() const { return int(list_.size()); }
+  bool empty() const { return list_.empty(); }
+
+  void touch(C& c) { c.last_use = ++clock_; }
+  void add(C c) {
+    touch(c);
+    list_.push_back(std::move(c));
+    stats.saved++;
+  }
+  void erase(iterator it) {
+    list_.erase(it);
+    stats.evicted++;
+  }
+
+  // The checkpoint of exactly the tokens ids [n] and then more [nmore], which counts as used; null without one. ok(c):
+  // whether c will do.
+  template <class F>
+  C* same(const int32_t* ids, int n, const int32_t* more, int nmore, F ok) {
+    for (C& c : list_) {
+      const auto& t = c.tokens();
+      if (c.pos() == n + nmore && ok(c) && std::equal(t.begin(), t.begin() + n, ids) &&
+          std::equal(t.begin() + n, t.begin() + n + nmore, more)) {
+        touch(c);
+        return &c;
+      }
+    }
+    return nullptr;
+  }
+  C* same(const std::vector<int32_t>& ids, int n) {
+    return same(ids.data(), n, nullptr, 0, [](const C&) { return true; });
+  }
+
+  // The longest checkpoint the prompt ids [n] starts with and goes on after (the last token always runs), or null.
+  template <class F>
+  C* longest(const int32_t* ids, int n, F ok) {
+    C* best = nullptr;
+    for (C& c : list_)
+      if (c.pos() < n && ok(c) && (!best || c.pos() > best->pos()) &&
+          std::equal(c.tokens().begin(), c.tokens().end(), ids))
+        best = &c;
+    return best;
+  }
+  C* longest(const int32_t* ids, int n) {
+    return longest(ids, n, [](const C&) { return true; });
+  }
+
+  // The least recently used one that ok(c) allows; end() without one.
+  template <class F>
+  iterator oldest(F ok) {
+    auto best = list_.end();
+    for (auto it = list_.begin(); it != list_.end(); ++it)
+      if (ok(*it) && (best == list_.end() || it->last_use < best->last_use)) best = it;
+    return best;
+  }
+  // Drops the least recently used one: its pages' references and its slot go back. False when there is none.
+  bool evict(PagePool& pool, StateSlots& slots) {
+    auto it = oldest([](const C&) { return true; });
+    if (it == list_.end()) return false;
+    for (int32_t p : it->kv_pages()) pool.unref(p);
+    slots.give_back(it->slot);
+    erase(it);
+    return true;
+  }
+
+  // A slot for another checkpoint, the least recently used one's when all are in use; -1 without any.
+  int take_slot(PagePool& pool, StateSlots& slots) {
+    const int slot = slots.take();
+    return slot < 0 && evict(pool, slots) ? slots.take() : slot;
+  }
+
+  // Pages only checkpoints hold: as many references (refs(p)) as checkpoints listing them. The scheduler counts them as
+  // room for a new request.
+  template <class F>
+  int own_pages(int pages, F refs) const {
+    std::vector<int32_t> n(size_t(pages), 0);
+    int k = 0;
+    for (const C& c : list_)
+      for (int32_t p : c.kv_pages()) k += ++n[size_t(p)] == int32_t(refs(p));
+    return k;
+  }
+
+  // q27_cache_stats, for a model whose pages are a PagePool.
+  void report(int64_t* out, const PagePool& pool, int park_pages, int slots) const {
+    const int64_t v[12] = {stats.lookups,
+                           stats.hits,
+                           stats.prompt_tokens,
+                           stats.cached_tokens,
+                           stats.saved,
+                           stats.evicted,
+                           size(),
+                           pool.free_pages(),
+                           own_pages(pool.pages(), [&](int32_t p) { return pool.refs(p); }),
+                           pool.pages() - 1,
+                           park_pages,
+                           slots};
+    std::copy(v, v + 12, out);
+  }
+
+  CacheStats stats;
+
+ private:
+  std::vector<C> list_;
+  uint64_t clock_ = 0;
+};
+
+// Where the prefill of a prompt of n tokens, `cached` of them reused, saves checkpoints (ascending): the positions
+// asked for (at [nat]), and the last few multiples of `interval` (0: none) more than 64 tokens away from those and from
+// both ends, as a chunk of 64 tokens or fewer runs on other kernels. Rounded down to multiples of 64: the prefill cuts
+// its chunks there, so nearby positions (some depend on earlier requests) cut at the same place, and a prefill resumed
+// there matches one that ran through.
+inline std::vector<int32_t> checkpoint_plan(const int32_t* at, int nat, int cached, int n, int interval) {
+  constexpr int kGrain = 64, kMultiples = 4;
+  std::vector<int32_t> plan;
+  for (int i = 0; i < nat; i++)
+    if (const int32_t p = at[i] / kGrain * kGrain; p > cached && p < n) plan.push_back(p);
+  std::vector<int32_t> fixed = plan;
+  fixed.push_back(cached);
+  fixed.push_back(n);
+  if (interval > 0)
+    for (int p = (n - 1) / interval * interval, k = 0; p > cached && k < kMultiples; p -= interval, k++)
+      if (std::all_of(fixed.begin(), fixed.end(), [&](int32_t q) { return std::abs(q - p) > kGrain; })) plan.push_back(p);
+  std::sort(plan.begin(), plan.end());
+  plan.erase(std::unique(plan.begin(), plan.end()), plan.end());
+  return plan;
+}
 
 }  // namespace q27

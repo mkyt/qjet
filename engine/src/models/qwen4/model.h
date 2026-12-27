@@ -20,6 +20,7 @@
 #include "mtp_width.h"
 #include "ple_io.h"
 #include "ops.h"
+#include "prefix_cache.h"
 #include "qwen4.h"
 #include "vision.h"
 
@@ -202,7 +203,7 @@ class Qwen4Model {
   void seq_drop(int a);
   void seq_suspend(int a);
   void checkpoint();
-  int cache_grow(int n);  // allocates up to n more slots; returns how many (0: all are)
+  int cache_grow(int n) { return ckpt_slots_.grow(n); }  // allocates up to n more slots; returns how many (0: all are)
   // For the server's stats (the C API's q27_cache_stats / q27_memory_report / q27_device_memory).
   void cache_stats(int64_t* out) const;
   std::string memory_report() const;
@@ -804,7 +805,6 @@ class Qwen4Model {
   const char* ditem_ = "main model";
   std::map<std::string, size_t> dmem_[kPools];
   void dtag(int pool, const char* item) { dpool_ = pool, ditem_ = item; }
-  int64_t cache_stats_[6] = {};  // prefix_begin: lookups, hits, prompt tokens, tokens reused; checkpoints saved, evicted
   std::vector<Layer> layers_;
   std::vector<State> st_;
   const uint8_t* embed_ = nullptr;  // token_embd, rows of ggml type embed_type_ on the device
@@ -856,14 +856,15 @@ class Qwen4Model {
   size_t area_bytes_ = 0;
   struct Ckpt {
     SeqHost h;             // h.hist: its tokens; h.pt: its pages (ceil(pos / kPageTokens), a reference each)
-    int slot = -1;         // slot_mem_[slot]: its seq_regions as an area holds them
+    int slot = -1;         // ckpt_slots_[slot]: its seq_regions as an area holds them
     uint64_t last_use = 0;
     std::vector<int> hp;   // QJET_KV_RAM_GIB: its pages moved to host RAM (kvh_page), h.pt then empty
+    int pos() const { return h.pos; }
+    const std::vector<int32_t>& tokens() const { return h.hist; }
+    const std::vector<int>& kv_pages() const { return h.pt; }
   };
-  std::vector<Ckpt> ckpts_;
-  std::vector<char*> slot_mem_;  // pinned [area_bytes_] each, allocated as needed (null: not yet)
-  std::vector<bool> slot_used_;
-  uint64_t use_clock_ = 0;
+  CheckpointList<Ckpt> ckpts_;
+  StateSlots ckpt_slots_;        // pinned [area_bytes_] each
   std::vector<int32_t> plan_;    // checkpoint positions of the running prefill (ascending)
   int ckpt_interval_ = 8192;     // CHECKPOINT_INTERVAL
   std::vector<uint16_t> page_refs_;  // per pool page: the sequences, parked sequences and checkpoints holding it
@@ -894,7 +895,7 @@ class Qwen4Model {
   void save_ckpt(const char* area, const SeqHost& h);  // the state in `area` (null: the running sequence's)
   void restore_ckpt(Ckpt& c);
   int ckpt_pages() const;  // pages only checkpoints hold
-  int ckpt_count() const { return int(ckpts_.size()); }
+  int ckpt_count() const { return ckpts_.size(); }
   int prefill_cut(int T, bool last) const;  // a chunk's length from pos_ (T at most): up to the next planned checkpoint
   void prefill_done();                     // after a prefill chunk: the planned checkpoint at pos_, if any
   void mtp_trim();  // the MTP's kept rows of a prompt chunk but its last one run now (at most kSpecMax kept)

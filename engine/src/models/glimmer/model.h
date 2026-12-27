@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 
-#include "../qwen38_27b/draft.h"  // (the DFlash2 drafter, built with Glimmer's dimensions)
+#include "draft.h"  // (the DFlash2 drafter, src/drafter)
 #include "glimmer.h"
 #include "memory.h"
 #include "ops.h"
@@ -121,7 +121,7 @@ class GlimmerModel {
   // restored sequence writes it) and its sliding window in a pinned slot.
   int prefix_begin(const int32_t* ids, int n, const int32_t* at, int nat);
   void checkpoint();
-  int cache_grow(int n);  // allocates up to n more slots; returns how many (0: all are)
+  int cache_grow(int n) { return ckpt_slots_.grow(n); }  // allocates up to n more slots; returns how many (0: all are)
   // out[12]: lookups, hits, prompt tokens, cached tokens, checkpoints saved, evicted, live checkpoints, free global
   // pages, global pages only checkpoints hold, global pool pages, sliding pool pages, slots allocated.
   void cache_stats(int64_t* out) const;
@@ -182,13 +182,8 @@ class GlimmerModel {
     Seq seq;
     size_t ring = 0;  // act_ offset of the parked sequence's drafter context ring (K then V)
   };
-  struct Ckpt {
-    std::vector<int32_t> ids;  // the tokens [0, pos)
-    std::vector<int32_t> gp;   // the global pages of [0, pos) (one reference each)
-    int slot = -1;             // the pinned slot holding the sliding window's pages
-    int sp0 = 0, nsp = 0;      // the window's logical pages sp0 .. sp0 + nsp - 1
-    uint64_t last_use = 0;
-    int pos() const { return int(ids.size()); }
+  struct Ckpt : Checkpoint {  // (pages: the global layers'; the slot holds the sliding window's and the drafter's ring)
+    int sp0 = 0, nsp = 0;     // the window's logical pages sp0 .. sp0 + nsp - 1
   };
 
   void chunk(int T, int last_layer = M::kLayers - 1);  // ids_ [T] at seq_.pos through the layers into x_
@@ -227,13 +222,10 @@ class GlimmerModel {
   int chunk_cut(int T) const;  // a chunk's length from seq_.pos: up to the next planned checkpoint
   void run(const int32_t* ids, int T);  // one forward chunk at seq_.pos (checkpoint when the plan says so)
   void save_checkpoint(const Seq& s, int area = -1);  // (area: s is parked there, with its drafter ring)
-  bool evict_checkpoint();
-  int take_slot();  // a free slot (allocating one if allowed), -1: none
   void park_rows(int a);  // exchanges the running sequence's penalty counts / bias with area a's
   Seq new_seq() const;
   void set_pos_dev();     // pos_dev_ = seq_.pos
   void sync() const;
-  int ckpt_pages() const;  // global pages only checkpoints hold
   // the drafter's context of rows r0 .. rows - 1 of cap_ (positions pos_dev_ + pos_add + r0 ..)
   void draft_ctx(int rows, int pos_add, int r0 = 0);
   void ring_copy(int a, int dir);                  // drafter ring -> area a's (dir 0), back (1), exchanged (2)
@@ -324,14 +316,10 @@ class GlimmerModel {
 
   // Prefix cache.
   bool cache_on_ = false;
-  std::vector<Ckpt> ckpts_;
+  CheckpointList<Ckpt> ckpts_;
   static constexpr int kWindowPages = (M::kWindow + kPageTokens - 2) / kPageTokens + 1;  // 33
   size_t slot_bytes_ = 0;
-  std::vector<char*> slot_mem_;
-  std::vector<bool> slot_used_;
-  int max_slots_ = 0;
-  uint64_t use_clock_ = 0;
-  CacheStats cstats_;
+  StateSlots ckpt_slots_;  // pinned [slot_bytes_] each
 
   // Sampling.
   uint32_t* pen_ = nullptr;     // penalty counts [1 + areas][vocab] (row 0: the running sequence)

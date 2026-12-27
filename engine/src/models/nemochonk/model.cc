@@ -94,7 +94,7 @@ NemoChonkModel::~NemoChonkModel() {
   if (s_) cudaStreamSynchronize(s_);
   tier_.reset();
   clear_graphs();
-  for (float* p : slot_mem_) cudaFreeHost(p);
+  for (char* p : ckpt_slots_.memory()) cudaFreeHost(p);
   if (mask_host_) cudaFreeHost(mask_host_);
   if (lp_) cudaFreeHost(lp_);
   if (prob_) cudaFreeHost(prob_);
@@ -256,12 +256,18 @@ void NemoChonkModel::alloc_buffers() {
   stride_ = int64_t(gdps_) * (nc::kConvState + nc::kSsmState) + int64_t(nc::kStepRows) * kD;
   slots_ = static_cast<float*>(dalloc(state_bytes() * size_t(opt_.max_seqs), "GDP states"));
   areas_.resize(size_t(opt_.max_seqs - 1));
-  max_slots_ = int(opt_.state_cache_gib * kGiB / double(state_bytes()));
+  // (the experts took what host memory there was: past a few slots, some is left for the server)
+  ckpt_slots_.init(int(opt_.state_cache_gib * kGiB / double(state_bytes())), [this](int have) {
+    constexpr int kFewSlots = 12;
+    constexpr size_t kRoom = size_t(3) << 29;
+    return host_alloc_optional(state_bytes(), cudaHostAllocDefault, "another prefix cache slot (STATE_HOST_CACHE)",
+                               have < kFewSlots ? 0 : kRoom);
+  });
   pages_ = max_tokens_ / kPageTokens;
   Q27_CHECK(opt_.kv != KvType::BF16, "NemoChonk's KV cache is FP8, NVFP4 or FP8 K with NVFP4 V");
   kvl_ = nc::kv_layout(opt_.kv);
   // (the pool: one full sequence at least; with other sequences or checkpoints 32K tokens more, and page 0)
-  const int more = opt_.max_seqs > 1 || max_slots_ > 0 ? 32768 : 0;
+  const int more = opt_.max_seqs > 1 || ckpt_slots_.max() > 0 ? 32768 : 0;
   const int pool = std::max(pages_, (opt_.kv_pool_tokens > 0 ? opt_.kv_pool_tokens : max_tokens_ + more) / kPageTokens) + 1;
   pool_.init(pool);
   kv_ = dalloc_t<uint8_t>(size_t(mqas_) * size_t(pool) * size_t(kvl_.bytes), "KV cache");
@@ -638,7 +644,7 @@ void NemoChonkModel::forward_pass(const View& v, const std::vector<int>& cuts, c
     for (int j = 0; j + 1 < int(cuts.size()); j++) {
       phase(), mix(L, part(v, cuts, j), nullptr);
       if (k == marks.size() || marks[k].at != cuts[size_t(j) + 1]) continue;
-      float* to = slot_mem_[size_t(marks[k++].slot)];
+      float* to = reinterpret_cast<float*>(ckpt_slots_[marks[k++].slot]);
       if (!L.gdp) continue;
       const int64_t conv = L.state * nc::kConvState, ssm = int64_t(gdps_) * nc::kConvState + L.state * nc::kSsmState;
       Q27_CUDA(cudaMemcpyAsync(to + conv, v.conv + conv, size_t(nc::kConvState) * 4, cudaMemcpyDeviceToHost, s_));
@@ -1078,7 +1084,7 @@ void NemoChonkModel::run_chunk(const int32_t* ids, int n) {
         Q27_CUDA(cudaMemcpyAsync(to, hid_ + int64_t(m) * kD, size_t(kD) * 4, cudaMemcpyDeviceToDevice, s_));
         for (const Mark& x : kept)
           if (x.at == at + m)
-            Q27_CUDA(cudaMemcpyAsync(slot_mem_[size_t(x.slot)] + (pend_at(0) - slot_at(0)), hid_ + int64_t(m) * kD, size_t(kD) * 4,
+            Q27_CUDA(cudaMemcpyAsync(reinterpret_cast<float*>(ckpt_slots_[x.slot]) + (pend_at(0) - slot_at(0)), hid_ + int64_t(m) * kD, size_t(kD) * 4,
                                      cudaMemcpyDeviceToHost, s_));
       }
       seq_.pend = 1;

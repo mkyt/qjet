@@ -61,7 +61,7 @@ target_link_libraries(qjet_common PRIVATE CUDA::cudart)
 function(qjet_add_model target output dir)
   add_library(${target} SHARED ${ARGN} $<TARGET_OBJECTS:qjet_common>)
   set_target_properties(${target} PROPERTIES OUTPUT_NAME ${output})
-  target_include_directories(${target} PRIVATE src/models/${dir} src/common)
+  target_include_directories(${target} PRIVATE src/models/${dir} src/common src/drafter)
   target_link_libraries(${target} PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
   # Undefined symbols fail the link (as with MSVC): common/capi.cc refers to every required function of engine_api.h.
   if(NOT MSVC)
@@ -77,8 +77,8 @@ qjet_add_model(q27 q27 qwen38_27b
   src/models/qwen38_27b/norm.cu
   src/models/qwen38_27b/gdn.cu
   src/models/qwen38_27b/attention.cu
-  src/models/qwen38_27b/draft.cu
-  src/models/qwen38_27b/draft.cc
+  src/drafter/draft.cu  # (with the dimensions of the model's draft_dims.h)
+  src/drafter/draft.cc
   src/models/qwen38_27b/model.cc
   src/models/qwen38_27b/capi.cc
 )
@@ -129,9 +129,7 @@ qjet_add_model(glimmer glimmer glimmer
   src/models/glimmer/capi.cc
   src/models/glimmer/vision.cu
   src/models/glimmer/vision.cc
-  # The DFlash2 drafter: Qwen3.8-27B's sources built again with the dimensions of Glimmer's (draft.h).
-  src/models/qwen38_27b/draft.cu
-  src/models/qwen38_27b/draft.cc
+  src/drafter/draft.cu  # (with the dimensions of the model's draft_dims.h)
+  src/drafter/draft.cc
 )
-target_compile_definitions(glimmer PRIVATE Q27_DRAFT_GLIMMER)
 

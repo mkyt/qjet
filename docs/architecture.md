@@ -106,7 +106,9 @@ counts toward Windows' "shared GPU memory" without slowing anything down.
   weight loader, drafts and the rest of its C API, and is built into its own library (Qwen3.8-27B: `libq27.so`,
   `q27.dll`; Qwen4-35B-A3B: `libqwen4.so`, `qwen4.dll`) with the common code linked in. A model's dimensions are a type (`struct Qwen38_27B` of static constexpr
   members) that the shared kernels take as a template argument, so each library's kernels are compiled for its sizes;
-  those kernels are headers (`common/*.cuh`) that the model's directory instantiates. The forward pass is written per
+  those kernels are headers (`common/*.cuh`) that the model's directory instantiates. The block drafter (DFlash 2 and
+  DSpine, `engine/src/drafter/`) is likewise built into each library that has one, with the sizes of the model's
+  `draft_dims.h`. The forward pass is written per
   model, with no generic layer graph, so a model's fusions stay its own. The frontend loads the library of the
   checkpoint's `config.json` `model_type`, or of a GGUF file's `general.architecture` (`engine/python/q27lib.py`);
   one server process runs one model.
@@ -391,6 +393,9 @@ was saved. The cache is therefore a list of **checkpoints**: a token sequence `[
 it (reference-counted, shared between checkpoints of the same conversation) and a copy of the state (GDN in FP32,
 convolution, the draft's context ring: 189.9 MiB).
 
+- **What the models share**: the bookkeeping (`engine/src/common/prefix_cache.h`: the pages' reference counts, the pinned
+  slots, finding the longest checkpoint, eviction, the positions below) is one for all models. What a checkpoint's slot
+  holds and how it is copied is each model's.
 - **Where checkpoints are taken**: at message boundaries the server marks (the end of the first message, which
   holds the system prompt and tools; the starts of the last message and of the generation prompt), after the last
   blank line of a final user message (a document followed by a question: a second question about the same document
