@@ -161,6 +161,20 @@ RowReader::RowReader(const std::string& path, int64_t offset, int64_t n_rows, in
     } else if (h >= 0) {
       close_table(h);
     }
+    const char* e = qjet_env("QJET_ROW_READ_SPLIT");  // threads that queue a lookup of kSplitMin reads or more (1: the caller)
+    const int split = std::clamp(e ? atoi(e) : 4, 1, 16);
+    for (int t = 0; async_ >= 0 && split > 1 && t < split; t++) {
+      Split sp;
+      sp.fd = open_table(path, &d, true);
+      if (sp.fd < 0) break;
+      sp.port = CreateIoCompletionPort(HANDLE(sp.fd), nullptr, 0, 1);
+      if (!sp.port) {
+        close_table(sp.fd);
+        break;
+      }
+      split_.push_back(std::move(sp));
+    }
+    for (int t = 1; t < int(split_.size()); t++) split_[size_t(t)].th = std::thread([this, t] { split_worker(t); });
   }
 #else
   fds_.assign(threads, fd_);  // (pread runs concurrently on one descriptor)
@@ -326,6 +340,16 @@ RowReader::~RowReader() {
   }
 #endif
 #ifdef _WIN32
+  {
+    std::lock_guard<std::mutex> g(split_mu_);
+    split_quit_ = true;
+  }
+  split_cv_.notify_all();
+  for (Split& sp : split_) {
+    if (sp.th.joinable()) sp.th.join();
+    CloseHandle(HANDLE(sp.port));
+    close_table(sp.fd);
+  }
 #ifdef QJET_HAVE_IORING
   if (ring_) ioring_api().close(HIORING(ring_));
 #endif
@@ -559,12 +583,67 @@ void RowReader::run_aio(AioQueue& q) {
 #endif
 
 #ifdef _WIN32
+// Jobs [j0, j1) queued on an overlapped handle and waited for on its completion port.
+void RowReader::iocp_part(intptr_t fd, void* port, int j0, int j1) {
+  OVERLAPPED* ovs = reinterpret_cast<OVERLAPPED*>(async_ov_.data());
+  int queued = 0;
+  for (int j = j0; j < j1; j++) {
+    const Job& job = jobs_[size_t(j)];
+    OVERLAPPED& ov = ovs[j];
+    ov = OVERLAPPED{};
+    const uint64_t off = uint64_t(job.page * kPage);
+    ov.Offset = DWORD(off), ov.OffsetHigh = DWORD(off >> 32);
+    if (ReadFile(HANDLE(fd), async_buf_ + size_t(j) * 2 * kPage, DWORD(job.pages * kPage), nullptr, &ov) ||
+        GetLastError() == ERROR_IO_PENDING)
+      queued++;  // (a completion comes either way)
+  }
+  OVERLAPPED_ENTRY ent[256];
+  for (int done = 0; done < queued;) {
+    ULONG n = 0;
+    if (!GetQueuedCompletionStatusEx(HANDLE(port), ent, 256, &n, INFINITE, FALSE)) continue;
+    for (ULONG i = 0; i < n; i++) {
+      const int j = int(ent[i].lpOverlapped - ovs);
+      const LONG st = LONG(ent[i].lpOverlapped->Internal);  // (an NTSTATUS)
+      async_got_[size_t(j)] = st >= 0 ? int64_t(ent[i].dwNumberOfBytesTransferred) : -1;
+    }
+    done += int(n);
+  }
+}
+
+// Helper t's share of each lookup read_async splits (part 0: the caller's).
+void RowReader::split_worker(int t) {
+  uint64_t seen = 0;
+  for (;;) {
+    {
+      std::unique_lock<std::mutex> g(split_mu_);
+      split_cv_.wait(g, [&] { return split_quit_ || split_gen_ != seen; });
+      if (split_quit_) return;
+      seen = split_gen_;
+    }
+    const int nj = int(jobs_.size()), parts = int(split_.size());
+    iocp_part(split_[size_t(t)].fd, split_[size_t(t)].port, nj * t / parts, nj * (t + 1) / parts);
+    split_left_.fetch_sub(1, std::memory_order_acq_rel);
+  }
+}
+
 // The jobs (at most kAsyncMax) all queued at once from this thread, into spans of async_buf_; a short or failed read
 // is done again synchronously.
 bool RowReader::read_async(std::string& err) {
   const int nj = int(jobs_.size());
   if (nj == 0) return true;
-  std::vector<int64_t> got(size_t(nj), -1);
+  std::vector<int64_t>& got = async_got_;
+  got.assign(size_t(nj), -1);
+  if (split_.size() > 1 && nj >= kSplitMin) {
+    async_ov_.resize(size_t(nj) * sizeof(OVERLAPPED));
+    split_left_ = int(split_.size()) - 1;
+    {
+      std::lock_guard<std::mutex> g(split_mu_);
+      split_gen_++;
+    }
+    split_cv_.notify_all();
+    iocp_part(split_[0].fd, split_[0].port, 0, nj / int(split_.size()));
+    while (split_left_.load(std::memory_order_acquire) > 0) YieldProcessor();
+  } else
 #ifdef QJET_HAVE_IORING
   if (ring_) {
     const IoRingApi& api = ioring_api();
@@ -593,29 +672,7 @@ bool RowReader::read_async(std::string& err) {
 #endif
   {
     async_ov_.resize(size_t(nj) * sizeof(OVERLAPPED));
-    OVERLAPPED* ovs = reinterpret_cast<OVERLAPPED*>(async_ov_.data());
-    int queued = 0;
-    for (int j = 0; j < nj; j++) {
-      const Job& job = jobs_[size_t(j)];
-      OVERLAPPED& ov = ovs[j];
-      ov = OVERLAPPED{};
-      const uint64_t off = uint64_t(job.page * kPage);
-      ov.Offset = DWORD(off), ov.OffsetHigh = DWORD(off >> 32);
-      if (ReadFile(HANDLE(async_), async_buf_ + size_t(j) * 2 * kPage, DWORD(job.pages * kPage), nullptr, &ov) ||
-          GetLastError() == ERROR_IO_PENDING)
-        queued++;  // (a completion comes either way)
-    }
-    OVERLAPPED_ENTRY ent[256];
-    for (int done = 0; done < queued;) {
-      ULONG n = 0;
-      if (!GetQueuedCompletionStatusEx(HANDLE(port_), ent, 256, &n, INFINITE, FALSE)) continue;
-      for (ULONG i = 0; i < n; i++) {
-        const int j = int(ent[i].lpOverlapped - ovs);
-        const LONG st = LONG(ent[i].lpOverlapped->Internal);  // (an NTSTATUS)
-        got[size_t(j)] = st >= 0 ? int64_t(ent[i].dwNumberOfBytesTransferred) : -1;
-      }
-      done += int(n);
-    }
+    iocp_part(async_, port_, 0, nj);
   }
   for (int j = 0; j < nj; j++) {
     const Job& job = jobs_[size_t(j)];

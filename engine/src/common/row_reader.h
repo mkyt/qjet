@@ -82,6 +82,17 @@ class RowReader {
   void run_aio(AioQueue& q);
   static constexpr int kAsyncMax = 512;  // Windows: lookups of up to this many reads go out at once
   bool read_async(std::string& err);
+  // Queueing a read costs a thread about 6 us (IOCP and IoRing alike), more than the SSD needs for it at depth: lookups
+  // of kSplitMin reads or more are shared among split_.size() threads, the caller the first, each with its own handle
+  // and completion port (128 reads: 0.40 ms; one thread 0.83 ms, one IoRing 0.78 ms).
+  static constexpr int kSplitMin = 48;
+  struct Split {
+    intptr_t fd = -1;
+    void* port = nullptr;
+    std::thread th;
+  };
+  void split_worker(int t);
+  void iocp_part(intptr_t fd, void* port, int j0, int j1);
   bool run_jobs(int t, std::string& err);  // thread t (the caller: the last) takes jobs until none is left
   void read_cached();  // the jobs whose rows are in the file cache done and removed
   bool read_span(intptr_t fd, int64_t page, int pages, uint8_t* buf, std::string& err);
@@ -94,6 +105,13 @@ class RowReader {
   void* port_ = nullptr;
   uint8_t* async_buf_ = nullptr;
   std::vector<uint8_t> async_ov_;  // (OVERLAPPED a job)
+  std::vector<int64_t> async_got_;  // bytes read a job, -1: failed
+  std::vector<Split> split_;
+  std::mutex split_mu_;
+  std::condition_variable split_cv_;
+  uint64_t split_gen_ = 0;  // (under split_mu_, as split_quit_)
+  bool split_quit_ = false;
+  std::atomic<int> split_left_{0};
   bool direct_ = false;
   std::string path_;
   intptr_t cache_fd_ = -1;            // (Linux) a buffered descriptor, once warm() runs
