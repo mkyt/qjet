@@ -40,7 +40,7 @@ class RowReader {
   bool read(const int32_t* ids, int n, uint8_t* out, std::string& err);
 
   bool direct() const { return direct_; }  // reads bypass the page cache
-  bool aio() const { return aio_ctx_ != 0; }  // Linux kernel AIO (else a pool of threads)
+  bool aio() const { return !aio_.empty(); }  // Linux kernel AIO (else a pool of threads)
   // Windows: how small lookups are queued: "IoRing", "IOCP" or "" (the threads)
   const char* async_api() const { return ring_ ? "IoRing" : port_ ? "IOCP" : ""; }
   int threads() const { return int(pool_.size()) + 1; }
@@ -52,11 +52,20 @@ class RowReader {
     int pages;      // 1 or 2
     int first, n;   // order_[first .. first + n): the rows (indices into the call's ids) in this span
   };
-  static constexpr int kAioDepth = 4096;  // reads queued at once (WSL2: 256 deep 180K reads / s, 4096 deep 340K)
+  // Kernel AIO: queues of kAioDepth reads, each with its thread (the caller's: the last). Calls of fewer than
+  // kAioSplit reads use the caller's alone. WSL2, random 4 KiB reads: one queue 228K / s at depth 1,024 and 509K at
+  // 4,096, four queues of 1,024 683K.
+  static constexpr int kAioQueues = 4, kAioDepth = 1024, kAioSplit = 512;
+  struct AioQueue {
+    uint64_t ctx = 0;
+    uint8_t* buf = nullptr;     // kAioDepth spans of two pages
+    std::vector<uint8_t> cbs;   // kAioDepth control blocks (struct iocb)
+    std::vector<int> free;      // free spans
+  };
   void worker(int t);
   void copy_rows(const Job& job, const uint8_t* buf);
   void account(int n, std::chrono::steady_clock::time_point t0);
-  bool read_aio(std::string& err);
+  void run_aio(AioQueue& q);
   static constexpr int kAsyncMax = 512;  // Windows: lookups of up to this many reads go out at once
   bool read_async(std::string& err);
   bool run_jobs(int t, std::string& err);  // thread t (the caller: the last) takes jobs until none is left
@@ -73,10 +82,7 @@ class RowReader {
   bool direct_ = false;
   int64_t offset_ = 0, n_rows_ = 0, file_size_ = 0;
   int row_bytes_ = 0;
-  uint64_t aio_ctx_ = 0;
-  uint8_t* aio_buf_ = nullptr;  // kAioDepth spans of two pages
-  std::vector<uint8_t> aio_cbs_;  // kAioDepth control blocks (struct iocb)
-  std::vector<int> aio_free_;     // free spans
+  std::vector<AioQueue> aio_;
 
   // the current call
   const int32_t* ids_ = nullptr;

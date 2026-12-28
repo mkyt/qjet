@@ -15,6 +15,8 @@ Suites (--suites, comma-separated; default all except wide and adaptive):
   cuts      steps cut short: presence / frequency penalties while an until token keeps ending steps (alone and
             batched) == decoding without a drafter; a reply that copies the text before an image (the lookup extension
             must stop at the image's ids; needs VISION=host, else skipped)
+  bulk      long prompt passes (QWEN4_BULK_MIN) against the short passes' arithmetic on two texts: the mean negative
+            log-likelihood within 0.03 (loads the model twice, without drafters)
   lanes     batched steps (spec_step_lanes) over four sequences, in subsets and with swaps == each alone, logprobs too
   wide      32 workers with MTP at 64 / 96 / 128 verification rows against plain decoding (opt-in)
   adaptive  32 workers with adaptive MTP and varying depth caps against plain decoding (opt-in)
@@ -41,7 +43,7 @@ sys.path.insert(0, str(ROOT / "reference"))
 
 EOS = (248046, 248044)  # <|im_end|>, <|endoftext|>
 MODES = [("dflash", 7), ("mtp", 5), ("none", 1)]  # (mtp 5: the depth of each step chosen by the engine)
-SUITES = ("features", "mask", "cuts", "park", "ckpt", "lanes")
+SUITES = ("features", "mask", "cuts", "park", "ckpt", "lanes", "bulk")
 
 fails = []
 
@@ -626,6 +628,26 @@ def suite_lanes(eng, n, modes=(("dflash", 7), ("mtp", 3), ("none", 1)), b_kw=Non
 kv_ram = any(float(os.environ.get(v) or 0) > 0 for v in ("QJET_KV_RAM_GIB", "QWEN4_KV_RAM_GIB"))
 
 
+def suite_bulk(model, kv_dtype):
+    from q27lib import Engine
+
+    texts = {json.loads(line)["name"]: json.loads(line)["ids"] for line in open(ROOT / "bench/golden/prompts.jsonl")}
+    nll = {}
+    for least in ("0", "1024"):
+        os.environ["QWEN4_BULK_MIN"] = least
+        eng = Engine(model, max_tokens=8192, prefill_chunk=2048, kv_dtype=kv_dtype)
+        for name in ("code-cpp-4096", "en-prose-4096"):
+            ids = texts[name]
+            eng.reset()
+            rows = [dict(r) for r in eng.forward_topk(ids, 20)]
+            nll[least, name] = -np.mean([r.get(t, min(r.values()) - 2) for r, t in zip(rows, ids[1:])])
+        eng.close()
+    del os.environ["QWEN4_BULK_MIN"]
+    for name in ("code-cpp-4096", "en-prose-4096"):
+        a, b = nll["0", name], nll["1024", name]
+        check(a != b and abs(a - b) < 0.03, f"bulk {name}: nll {b:.4f}, short passes' {a:.4f}")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--suites", default=",".join(SUITES), help=f"comma-separated: {', '.join(SUITES)}, wide, adaptive")
@@ -650,6 +672,12 @@ def main():
     from q27lib import Engine
 
     model = args.model or str(paths.qwen4_model())
+    if "bulk" in suites:
+        suite_bulk(model, args.kv_dtype)
+        suites.remove("bulk")
+        if not suites:
+            print("ALL OK" if not fails else f"FAILED ({len(fails)}): {fails}")
+            sys.exit(1 if fails else 0)
     wide_only = bool(wide) and len(suites) == 1
     drafts = args.drafts or (model if wide_only else paths.qwen4_drafts(model))
     if not drafts or (not wide_only and "," not in drafts):

@@ -6,9 +6,11 @@
 // costs about 0.9 ms a step. The rows come from a row cache when it has them, else from the file (RowReader).
 //
 // The cache is direct-mapped (a row's slot from its id; a new row replaces the slot's old one): it keeps rows that
-// recur in a conversation (a repeated bigram or trigram needs its rows again) and the rows of a prompt's next
-// chunks, which the thread reads ahead while the GPU runs the current one (hint: the rows the host computes from
-// the prompt's ids; a wrong guess only costs a read, since requests always look up the rows the GPU asks for).
+// recur in a conversation (a repeated bigram or trigram needs its rows again).
+//
+// A prompt's rows are read ahead while the GPU runs the chunks before them (hint: its ids, from which the thread
+// computes the rows as the kernel does) into a ring in the order the requests will ask for them. A request checks the
+// ids: a wrong guess only costs a read.
 #pragma once
 
 #include <atomic>
@@ -48,6 +50,7 @@ class PleIo {
   void prefetch();
   bool lookup(int32_t id, uint8_t* dst) const;
   void insert(int32_t id, const uint8_t* row);
+  void fetch_ahead(const int32_t* ids, int i, int n) const;
   void read_or_die(const int32_t* ids, int n, uint8_t* out);
 
   qw4::PleIds pid_;
@@ -67,12 +70,19 @@ class PleIo {
   std::vector<uint8_t> cache_;
   uint64_t hits_ = 0, misses_ = 0, prefetched_ = 0;
 
-  // read-ahead: the hinted rows; pf_at_ the next to read, consumed_ the rows requested since the hint
+  // Read-ahead: the hinted tokens (each after its two preceding ones), their rows numbered in order; rows before pf_at_
+  // are in the ring (row p at (ring_base_ + p) % its size), consumed_: the rows requested since the hint.
+  void token_rows(int t, int32_t* rows) const;
+  size_t hint_rows() const { return size_t(hint_n_) * size_t(heads_); }
   std::mutex hint_mu_;
-  std::vector<int32_t> hint_rows_;
-  size_t pf_at_ = 0;
+  std::vector<int32_t> hint_ids_;  // [2 previous tokens][n], or [n][3] of independent anchors
+  int hint_n_ = 0, heads_ = 0;
+  bool hint_ind_ = false;
+  size_t pf_at_ = 0, ring_base_ = 0;
   uint64_t consumed_ = 0;
   int64_t lookahead_ = 0;
+  std::vector<uint8_t> ring_;
+  std::vector<int32_t> ring_ids_;
 
   std::vector<int32_t> miss_ids_;
   std::vector<int> miss_at_;

@@ -93,6 +93,18 @@ __device__ __forceinline__ float ex2_approx(float x) {
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
 }
+// Two E4M3 codes, a in the low byte.
+__device__ __forceinline__ uint32_t fp8x2(float a, float b) {
+  uint16_t r;
+  asm("cvt.rn.satfinite.e4m3x2.f32 %0, %1, %2;" : "=h"(r) : "f"(b), "f"(a));
+  return r;
+}
+// ... and back.
+__device__ __forceinline__ __half2 fp8x2_to_half2(uint32_t v) {
+  uint32_t r;
+  asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(r) : "h"(uint16_t(v)));
+  return *reinterpret_cast<const __half2*>(&r);
+}
 // E4M3 of 2^a, 2^b (a in byte 0) through an f16x2 exp2: enough for the 3-bit mantissa of the result.
 __device__ __forceinline__ uint32_t exp2_e4m3x2(float a, float b) {
   uint32_t h;

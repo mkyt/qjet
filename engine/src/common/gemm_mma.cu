@@ -52,7 +52,10 @@ constexpr int kSfBytes = 2 * 512;              // two scale atoms per operand
 // NVFP4-quantized (the next GEMM's activations). (With gate and up stored apart, the tile took half of a gate
 // and half of an up atom: 50% more B-scale bytes per stage, ~3% of the GEMM time.)
 // kOutF32S: fp32 with per-row (activation) and per-column (weight) scales in place of alpha (gemm_fp8_scaled).
-enum { kOutF32, kOutBf16, kOutGlu, kOutF32S, kOutGluB };  // (kOutGluB: kOutGlu with Glimmer's BF16 roundings)
+enum { kOutF32, kOutBf16, kOutGlu, kOutF32S, kOutGluB, kOutBf16S };  // (kOutGluB: kOutGlu with Glimmer's BF16
+// roundings; kOutBf16S: kOutF32S rounded to BF16)
+template <int kOut>
+constexpr bool kIsBf16 = kOut == kOutBf16 || kOut == kOutBf16S;
 template <int kOut>
 constexpr bool kIsGlu = kOut == kOutGlu || kOut == kOutGluB;
 template <int kIn>
@@ -337,7 +340,7 @@ template <int kStages, int kWc, int kOut, int kIn>
 __device__ __forceinline__ void consumer(const MmaParams& p, const TmaDesc& map_d, uint32_t base, uint32_t full,
                                          uint32_t empty, uint32_t epi, uint32_t epi_bar, int mtiles, int ntiles, int wm,
                                          int lane) {
-  constexpr bool kBf16 = kOut == kOutBf16, kGlu = kIsGlu<kOut>;
+  constexpr bool kBf16 = kIsBf16<kOut>, kGlu = kIsGlu<kOut>, kScaled = kOut == kOutF32S || kOut == kOutBf16S;
   constexpr int wn = kGlu ? kWc * 16 : kWc * 32;  // (kGlu: gate rows wn .. + 15, up rows 64 further)
   const FragOffsets o(wm, wn, lane);
   const int g = lane / 4, t = lane % 4, ktiles = (p.K + kStageK<kIn> - 1) / kStageK<kIn>;
@@ -406,6 +409,12 @@ __device__ __forceinline__ void consumer(const MmaParams& p, const TmaDesc& map_
     // and one lane hands it to a TMA store, or for the in-place residual a TMA reduce-add (no read of C
     // by the SM). The store reads the buffer asynchronously; the next tile waits for that before writing.
     // (Plain 4 / 8 / 16-byte stores from every lane took 11-15% of the GEMM time.)
+    float2 ws[4];  // (kScaled: the weight scales of this thread's columns)
+    if constexpr (kScaled)
+#pragma unroll
+      for (int nt = 0; nt < 4; nt++)
+        ws[nt] = p.wscale ? *reinterpret_cast<const float2*>(p.wscale + n0 + wn + nt * 8 + 2 * t)
+                          : make_float2(p.alpha, p.alpha);  // (no wscale: alpha for every column)
     if constexpr (kBf16) {
       // Two halves of 2 boxes (m16 tiles) of 16 rows x 32 columns of BF16: 64-byte rows, 16-byte piece c of row r
       // at c ^ ((r / 2) % 4).
@@ -416,11 +425,14 @@ __device__ __forceinline__ void consumer(const MmaParams& p, const TmaDesc& map_
         for (int mi = 0; mi < 2; mi++)
 #pragma unroll
           for (int h = 0; h < 2; h++) {
-            const int mt = 2 * half + mi, r = mi * 16 + g + 8 * h;
+            const int mt = 2 * half + mi, r = mi * 16 + g + 8 * h, row = m0 + wm + mt * 32 + g + 8 * h;
+            float as = 0.f;
+            if constexpr (kScaled) as = row < p.M ? p.ascale[row] : 0.f;
 #pragma unroll
             for (int nt = 0; nt < 4; nt++) {
-              const __nv_bfloat162 v =
-                  __floats2bfloat162_rn(p.alpha * acc[mt][nt][2 * h], p.alpha * acc[mt][nt][2 * h + 1]);
+              float2 f = make_float2(p.alpha, p.alpha);
+              if constexpr (kScaled) f = make_float2(ws[nt].x * as, ws[nt].y * as);
+              const __nv_bfloat162 v = __floats2bfloat162_rn(f.x * acc[mt][nt][2 * h], f.y * acc[mt][nt][2 * h + 1]);
               st_shared_u32(epi + r * 64 + ((nt ^ ((r >> 1) & 3)) << 4) + 4 * t, *reinterpret_cast<const uint32_t*>(&v));
             }
           }
@@ -429,13 +441,6 @@ __device__ __forceinline__ void consumer(const MmaParams& p, const TmaDesc& map_
     } else {
       // Four boxes (m16 tiles) of 16 rows x 32 columns of fp32 in turn: 128-byte rows, 16-byte piece c of row r at
       // c ^ (r % 8).
-      constexpr bool kScaled = kOut == kOutF32S;
-      float2 ws[4];  // (kScaled: the weight scales of this thread's columns)
-      if constexpr (kScaled)
-#pragma unroll
-        for (int nt = 0; nt < 4; nt++)
-          ws[nt] = p.wscale ? *reinterpret_cast<const float2*>(p.wscale + n0 + wn + nt * 8 + 2 * t)
-                            : make_float2(p.alpha, p.alpha);  // (no wscale: alpha for every column)
 #pragma unroll
       for (int mt = 0; mt < 4; mt++) {
         epi_wait();
@@ -587,12 +592,14 @@ void launch(const TmaDesc& ma, const TmaDesc& mb, const TmaDesc& md, const MmaPa
 template <int kOut, int kIn = kInFp4>
 void run(const uint8_t* a, const uint8_t* b, const MmaParams& p, cudaStream_t s) {
   if (p.M == 0) return;
-  constexpr bool kBf16 = kOut == kOutBf16, kGlu = kIsGlu<kOut>;
+  constexpr bool kBf16 = kIsBf16<kOut>, kGlu = kIsGlu<kOut>;
   // (BF16: any N and K with 16-byte rows (K and N multiples of 8); TMA reads zeros past the edges and clips the
   // stores. An fp32 C apart from D is read by the threads, unguarded: full tiles only.)
   if (kIn == kInBf16)
     Q27_CHECK(p.N % 8 == 0 && p.K % 8 == 0 && (p.N % kBN == 0 || !p.c || (p.c == p.d && p.beta == 1.f)),
               "gemm_bf16_mma: N and K must be multiples of 8 (and of 128 with a separate C)");
+  else if (kIn == kInFp8 && (kOut == kOutF32S || kOut == kOutBf16S))  // (the same edges in N; wscale is read up to a multiple of 128)
+    Q27_CHECK(p.N % 32 == 0 && p.K % 128 == 0 && (p.N % kBN == 0 || !p.c), "gemm_fp8_scaled: N or K");
   else
     Q27_CHECK(p.N % kBN == 0 && p.K % 128 == 0, "gemm_*_mma: N and K must be multiples of 128");
   // (kGlu: B is the interleaved [2 N][K])
@@ -637,6 +644,12 @@ void gemm_fp8_scaled(int M, int N, int K, const uint8_t* a, const float* ascale,
   MmaParams p{M, N, K, nullptr, nullptr, 1.f, beta, c, d, nullptr};
   p.ascale = ascale, p.wscale = wscale;
   run<kOutF32S, kInFp8>(a, b, p, s);
+}
+void gemm_fp8_scaled(int M, int N, int K, const uint8_t* a, const float* ascale, const uint8_t* b, const float* wscale,
+                     bf16* d, cudaStream_t s) {
+  MmaParams p{M, N, K, nullptr, nullptr, 1.f, 0.f, nullptr, nullptr, d};
+  p.ascale = ascale, p.wscale = wscale;
+  run<kOutBf16S, kInFp8>(a, b, p, s);
 }
 
 void gemm_fp4_rows(int M, int N, int K, const uint8_t* a, const uint8_t* a_sf, const float* ascale, const uint8_t* b,

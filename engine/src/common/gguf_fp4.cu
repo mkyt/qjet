@@ -21,13 +21,15 @@ namespace q27 {
 namespace {
 
 constexpr int kU = gg_unit_bytes(GgType::kNVFP4);  // a row's 256 values: 16 scales, then the codes (gg_rearrange)
-constexpr int kRows = 128, kTk = 64;               // a CTA's outputs and activation rows (tokens x terms)
-constexpr int kWN = 4, kWM = 2, kWarps = kWN * kWM;
-constexpr int kNT = kTk / kWM / 8;                 // a warp's n8 tiles
-constexpr int kWSlot = kRows * kU;                 // 18 KiB
-constexpr int kAStage = kTk * (128 + 16);          // codes [kTk][128], scales [kTk][16]
-constexpr int kAS = 3;                             // ring stages of both (a chunk of 256 values each)
-constexpr int kSmem = kAS * (kWSlot + kAStage);    // 81 KiB
+constexpr int kRows = 256, kTk = 128;              // a CTA's outputs and activation rows (tokens x terms)
+constexpr int kWN = 4, kWM = 4, kWarps = kWN * kWM;  // a warp: 64 outputs x 32 rows
+constexpr int kMT = kRows / kWN / 16, kNT = kTk / kWM / 8;  // its m16 and n8 tiles
+// Two slots of weights, a chunk of 256 values each as it lies in memory (units of kU bytes: whole sectors, and rows 144
+// bytes apart meet no bank conflicts), and two of the rows, 128 values each.
+constexpr int kStageK = 128, kPerChunk = 256 / kStageK;
+constexpr int kWSlot = kRows * kU;                 // 36 KiB
+constexpr int kACodes = kTk * kStageK / 2, kAStage = kACodes + kTk * 16;  // 10 KiB
+constexpr int kSmem = 2 * (kWSlot + kAStage);      // 92 KiB
 
 __device__ __forceinline__ uint32_t e2m1x2(float lo, float hi) {
   uint16_t r;
@@ -40,9 +42,16 @@ __device__ __forceinline__ float2 e2m1x2_values(uint32_t codes) {  // (low nibbl
   return __half22float2(*reinterpret_cast<const __half2*>(&r));
 }
 
+__device__ __forceinline__ float4 load4(const float* p) { return *reinterpret_cast<const float4*>(p); }
+__device__ __forceinline__ float4 load4(const bf16* p) {
+  const uint2 w = *reinterpret_cast<const uint2*>(p);
+  return make_float4(__uint_as_float(w.x << 16), __uint_as_float(w.x & 0xffff0000u), __uint_as_float(w.y << 16),
+                     __uint_as_float(w.y & 0xffff0000u));
+}
+
 // A warp a row: kNb blocks of 16 values per lane. up: x = silu(x) * up first.
-template <int kNb, bool kGlu, int kTerms>
-__global__ void __launch_bounds__(256) quant_moe_fp4_kernel(const float* x, const float* up, int64_t ld, int rows,
+template <int kNb, bool kGlu, int kTerms, typename E>
+__global__ void __launch_bounds__(256) quant_moe_fp4_kernel(const E* x, const E* up, int64_t ld, int rows,
                                                              uint8_t* q, uint8_t* sf, float* g) {
   pdl_trigger();
   pdl_wait();
@@ -56,9 +65,9 @@ __global__ void __launch_bounds__(256) quant_moe_fp4_kernel(const float* x, cons
     am[b] = 0.f;
 #pragma unroll
     for (int j = 0; j < 4; j++) {
-      float4 a = reinterpret_cast<const float4*>(x + at)[j];
+      float4 a = load4(x + at + 4 * j);
       if constexpr (kGlu) {
-        const float4 u = reinterpret_cast<const float4*>(up + at)[j];
+        const float4 u = load4(up + at + 4 * j);
         a.x = a.x / (1.f + expf(-a.x)) * u.x, a.y = a.y / (1.f + expf(-a.y)) * u.y;
         a.z = a.z / (1.f + expf(-a.z)) * u.z, a.w = a.w / (1.f + expf(-a.w)) * u.w;
       }
@@ -111,70 +120,75 @@ struct Fp4MoeParams {
   const uint8_t* w;
   int64_t wstride;
   const uint8_t* const* wtab;  // (or null) the experts' placement
-  float* d;                   // [A][N]
+  void* d;                    // [A][N], fp32 or BF16
 };
 
-// CTA (row block x, tile y): 128 outputs of a tile's expert x up to 64 / kTerms tokens. Weights and activations move a chunk of
-// 256 values at a time (4 MMA steps) through rings of shared memory; 8 warps of 32 outputs x 32 rows. An output's
-// arithmetic (K in order) does not depend on the tile.
-template <int kTerms>
-__global__ void __launch_bounds__(kWarps * 32, 2) moe_fp4_kernel(Fp4MoeParams p) {
+// CTA (row block x, tile y): 256 outputs of a tile's expert x up to 128 / kTerms tokens, one CTA a SM: with 128 x 64
+// the weights and rows of a pass were read from L2 twice as often, and that set its time. 128 values of K at a time
+// (2 MMA steps) move through a ring of shared memory. An output's arithmetic (K in order) does not depend on the tile.
+template <int kTerms, typename E>
+__global__ void __launch_bounds__(kWarps * 32, 1) moe_fp4_kernel(Fp4MoeParams p) {
   extern __shared__ __align__(16) uint8_t smem[];
   pdl_trigger();
   pdl_wait();
   const int4 tl = p.tiles[blockIdx.y];
   if (tl.x < 0) return;
-  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, g = lane / 4, t = lane % 4;
   const int wn = warp % kWN, wm = warp / kWN;
-  const int m0 = tl.y, M = tl.z, row0 = blockIdx.x * kRows;
+  const int m0 = tl.y, M = tl.z, row0 = blockIdx.x * kRows, stages = p.chunks * kPerChunk;
   const uint8_t* W = (p.wtab ? p.wtab[tl.x] : p.w + tl.x * p.wstride) + int64_t(row0) * p.chunks * kU;
-  const uint32_t sbase = uint32_t(__cvta_generic_to_shared(smem)), aring = sbase + kAS * kWSlot;
+  const uint32_t sbase = uint32_t(__cvta_generic_to_shared(smem)), aring = sbase + 2 * kWSlot;
   // Staged row r: warp column r / 32, its n8 tile r % 32 / 8 (the first term's tiles, then the second's), token r % 8.
   constexpr int kToks = kTk / kTerms, kWT = kToks / kWM, kTN = kNT / kTerms;  // (a warp's tokens, their n8 tiles)
   auto src_row = [&](int r) {  // (tokens past M: copies of the last one, their outputs dropped)
     const int col = r / (kTk / kWM), at = r % (kTk / kWM), m = min(m0 + col * kWT + at % kWT, M - 1);
     return int64_t(p.map ? p.map[m] : m) * kTerms + at / kWT;
   };
+  static_assert(kACodes / 16 == kWarps * 32, "moe_fp4: a piece of the rows' codes a thread");
+  const int ar = tid / 4, ap = tid % 4;
+  const uint8_t* aq = p.q + src_row(ar) * (p.K / 2) + 16 * ap;
+  const uint8_t* as = tid < kTk ? p.sf + src_row(tid) * (p.K / 16) : nullptr;
   auto issue_w = [&](int c) {
     if (c >= p.chunks) return;
-    const uint32_t dst = sbase + (c % kAS) * kWSlot;
-    for (int i = threadIdx.x; i < kWSlot / 16; i += kWarps * 32) {
+    const uint32_t dst = sbase + (c % 2) * kWSlot;
+    for (int i = tid; i < kWSlot / 16; i += kWarps * 32) {
       const int grp = i / kU, piece = i % kU;  // (a group of 16 rows: kU pieces)
       cp_async16z(dst + 16 * i, W + (int64_t(grp) * p.chunks + c) * 16 * kU + 16 * piece, row0 + grp * 16 < p.N);
     }
   };
-  auto issue_a = [&](int c) {
-    if (c >= p.chunks) return;
-    const uint32_t dst = aring + (c % kAS) * kAStage;
-    for (int i = threadIdx.x; i < kTk * 8; i += kWarps * 32) {
-      const int r = i / 8, piece = i % 8;
-      cp_async16z(dst + r * 128 + 16 * (piece ^ (r & 7)), p.q + src_row(r) * (p.K / 2) + c * 128 + 16 * piece, true);
-    }
-    if (threadIdx.x < kTk)
-      cp_async16z(dst + kTk * 128 + threadIdx.x * 16, p.sf + src_row(threadIdx.x) * (p.K / 16) + c * 16, true);
+  auto issue_a = [&](int st) {
+    if (st >= stages) return;
+    const uint32_t dst = aring + (st % 2) * kAStage;
+    cp_async16z(dst + ar * 64 + 16 * (ap ^ ((ar >> 1) & 3)), aq + st * (kStageK / 2), true);
+    if (tid < kTk) cp_async16z(dst + kACodes + 16 * tid, as + st / kPerChunk * 16, true);
   };
   issue_w(0);
   issue_a(0);
   cp_commit();
-  issue_w(1);
-  issue_a(1);
-  cp_commit();
-  float acc[2][kTN][4];
+  float acc[kMT][kTN][4];
 #pragma unroll
-  for (int mt = 0; mt < 2; mt++)
+  for (int mt = 0; mt < kMT; mt++)
 #pragma unroll
     for (int nt = 0; nt < kTN; nt++) acc[mt][nt][0] = acc[mt][nt][1] = acc[mt][nt][2] = acc[mt][nt][3] = 0.f;
   float gw = 0.f;
-  for (int c = 0; c < p.chunks; c++) {
-    cp_wait<1>();  // (chunk c is in; c + 1 may be on its way)
+  for (int st = 0; st < stages; st++) {
+    const int c = st / kPerChunk, half = st % kPerChunk;
+    // The groups in order: the rows of stage st + 1, then (first half) the weights of chunk c + 1, needed a stage later.
+    if (half)
+      cp_wait<1>();
+    else
+      cp_wait<0>();
     __syncthreads();
-    issue_w(c + 2);
-    issue_a(c + 2);
+    issue_a(st + 1);
     cp_commit();
-    const uint8_t* wt = smem + (c % kAS) * kWSlot + 2 * wn * 16 * kU;
-    const uint32_t ast = aring + (c % kAS) * kAStage;
-    const uint8_t* asf = smem + kAS * kWSlot + (c % kAS) * kAStage + kTk * 128 + wm * (kTk / kWM) * 16;
-    if (c == 0) {  // the expert's scale, from the sign bits of a unit's 16 scales (gg_rearrange)
+    if (!half) {
+      issue_w(c + 1);
+      cp_commit();
+    }
+    const uint8_t* wt = smem + (c % 2) * kWSlot + wn * (kRows / kWN) * kU;
+    const uint32_t ast = aring + (st % 2) * kAStage;
+    const uint8_t* asf = smem + 2 * kWSlot + (st % 2) * kAStage + kACodes + wm * (kTk / kWM) * 16 + 8 * half;
+    if (st == 0) {  // the expert's scale, from the sign bits of a unit's 16 scales (gg_rearrange)
       uint32_t h = 0;
 #pragma unroll
       for (int i = 0; i < 4; i++)
@@ -182,18 +196,18 @@ __global__ void __launch_bounds__(kWarps * 32, 2) moe_fp4_kernel(Fp4MoeParams p)
       gw = __half2float(__ushort_as_half(uint16_t(h))) * 0x1p-12f;
     }
 #pragma unroll
-    for (int h = 0; h < 4; h++) {
-      uint32_t a[2][4], sa[2], sb[kNT];
+    for (int h = 0; h < kStageK / 64; h++) {
+      uint32_t a[kMT][4], sa[kMT], sb[kNT];
 #pragma unroll
-      for (int mt = 0; mt < 2; mt++) {
+      for (int mt = 0; mt < kMT; mt++) {
         const uint8_t* u = wt + mt * 16 * kU;
 #pragma unroll
         for (int j = 0; j < 4; j++) {  // row g + 8 (j % 2), the 32 values of sub-block 2 h + j / 2
-          const uint2 w = *reinterpret_cast<const uint2*>(u + (g + 8 * (j % 2)) * kU + 16 + 32 * h + 16 * (j / 2) + 8 * (t % 2));
+          const uint2 w = *reinterpret_cast<const uint2*>(u + (g + 8 * (j % 2)) * kU + 16 + 64 * half + 32 * h + 16 * (j / 2) + 8 * (t % 2));
           a[mt][j] = t < 2 ? (w.x & 0x0F0F0F0Fu) | ((w.y & 0x0F0F0F0Fu) << 4)
                            : ((w.x >> 4) & 0x0F0F0F0Fu) | (w.y & 0xF0F0F0F0u);
         }
-        sa[mt] = *reinterpret_cast<const uint32_t*>(u + (g + 8 * (t % 2)) * kU + 4 * h) & 0x7F7F7F7Fu;
+        sa[mt] = *reinterpret_cast<const uint32_t*>(u + (g + 8 * (t % 2)) * kU + 8 * half + 4 * h) & 0x7F7F7F7Fu;
       }
 #pragma unroll
       for (int nt = 0; nt < kNT; nt++) sb[nt] = *reinterpret_cast<const uint32_t*>(asf + (nt * 8 + g) * 16 + 4 * h);
@@ -201,42 +215,62 @@ __global__ void __launch_bounds__(kWarps * 32, 2) moe_fp4_kernel(Fp4MoeParams p)
       for (int np = 0; np < kNT / 2; np++) {
         uint32_t b[4];
         const int mi = lane / 8, r = wm * (kTk / kWM) + (2 * np + mi / 2) * 8 + lane % 8;
-        ldsm_x4(b, ast + r * 128 + 16 * ((2 * h + mi % 2) ^ (r & 7)));
+        ldsm_x4(b, ast + r * 64 + 16 * ((2 * h + mi % 2) ^ ((r >> 1) & 3)));
 #pragma unroll
         for (int i = 0; i < 2; i++)
 #pragma unroll
-          for (int mt = 0; mt < 2; mt++) mma_fp4_16864(acc[mt][(2 * np + i) % kTN], a[mt], b + 2 * i, sa[mt], sb[2 * np + i]);
+          for (int mt = 0; mt < kMT; mt++)
+            mma_fp4_16864(acc[mt][(2 * np + i) % kTN], a[mt], b + 2 * i, sa[mt], sb[2 * np + i]);
       }
     }
   }
   cp_wait<0>();
+  __syncthreads();
+  // The outputs through the ring's memory: a thread stores 16 bytes of a token's row.
+  E* out = reinterpret_cast<E*>(smem);
+  static_assert(kToks * kRows * sizeof(E) <= kSmem || sizeof(E) == 4, "moe_fp4: the outputs' tile");
+  constexpr int kPart = kToks * kRows * int(sizeof(E)) <= kSmem ? 1 : 2;  // (fp32, one term: half the tokens at a time)
 #pragma unroll
-  for (int nt = 0; nt < kTN; nt++) {
-    const int r = wm * kWT + nt * 8 + 2 * t;
+  for (int part = 0; part < kPart; part++) {
+    if (part) __syncthreads();
 #pragma unroll
-    for (int k = 0; k < 2; k++) {
-      const int m = m0 + r + k;
-      if (m >= M) continue;
-      const float s = gw * p.g[p.map ? p.map[m] : m];
+    for (int nt = 0; nt < kTN; nt++)
 #pragma unroll
-      for (int mt = 0; mt < 2; mt++)
+      for (int k = 0; k < 2; k++) {
+        const int r = wm * kWT + nt * 8 + 2 * t + k, m = m0 + r;
+        if (m >= M || r / (kToks / kPart) != part) continue;
+        const float s = gw * p.g[p.map ? p.map[m] : m];
+        E* o = out + (r % (kToks / kPart)) * kRows + wn * (kRows / kWN) + g;
 #pragma unroll
-        for (int j = 0; j < 2; j++) {
-          const int row = row0 + (2 * wn + mt) * 16 + g + 8 * j;
-          if (row < p.N) p.d[int64_t(m) * p.N + row] = acc[mt][nt][2 * j + k] * s;
-        }
+        for (int mt = 0; mt < kMT; mt++)
+#pragma unroll
+          for (int j = 0; j < 2; j++) {
+            const float v = acc[mt][nt][2 * j + k] * s;
+            if constexpr (sizeof(E) == 2)
+              o[mt * 16 + 8 * j] = __float2bfloat16(v);
+            else
+              o[mt * 16 + 8 * j] = v;
+          }
+      }
+    __syncthreads();
+    constexpr int kPer = 16 / sizeof(E), kPieces = kRows / kPer;
+    for (int i = tid; i < kToks / kPart * kPieces; i += kWarps * 32) {
+      const int r = i / kPieces, piece = i % kPieces, m = m0 + part * (kToks / kPart) + r;
+      if (m >= M || row0 + piece * kPer >= p.N) continue;
+      *reinterpret_cast<uint4*>(static_cast<E*>(p.d) + int64_t(m) * p.N + row0 + piece * kPer) =
+          *reinterpret_cast<const uint4*>(out + r * kRows + piece * kPer);
     }
   }
 }
 
-template <bool kGlu>
-void quant_rows(int terms, const float* x, const float* up, int64_t ld, int rows, int K, uint8_t* q, uint8_t* sf,
+template <bool kGlu, typename E>
+void quant_rows(int terms, const E* x, const E* up, int64_t ld, int rows, int K, uint8_t* q, uint8_t* sf,
                 float* g, cudaStream_t s) {
   if (rows == 0) return;
   Q27_CHECK((K == 512 || K == 2048) && ld % 4 == 0 && (terms == 1 || terms == 2), "quant_moe_fp4: K 512 or 2048");
   const dim3 grid(unsigned((rows + 7) / 8)), b(256);
-  auto* k = K == 512 ? (terms == 1 ? quant_moe_fp4_kernel<1, kGlu, 1> : quant_moe_fp4_kernel<1, kGlu, 2>)
-                     : (terms == 1 ? quant_moe_fp4_kernel<4, kGlu, 1> : quant_moe_fp4_kernel<4, kGlu, 2>);
+  auto* k = K == 512 ? (terms == 1 ? quant_moe_fp4_kernel<1, kGlu, 1, E> : quant_moe_fp4_kernel<1, kGlu, 2, E>)
+                     : (terms == 1 ? quant_moe_fp4_kernel<4, kGlu, 1, E> : quant_moe_fp4_kernel<4, kGlu, 2, E>);
   launch_pdl(k, grid, b, 0, s, x, up, ld, rows, q, sf, g);
   Q27_CUDA(cudaGetLastError());
 }
@@ -245,9 +279,13 @@ void quant_rows(int terms, const float* x, const float* up, int64_t ld, int rows
 
 void quant_moe_fp4(int terms, const float* x, int64_t ld, int rows, int K, uint8_t* q, uint8_t* sf, float* g,
                     cudaStream_t s) {
-  quant_rows<false>(terms, x, nullptr, ld, rows, K, q, sf, g, s);
+  quant_rows<false, float>(terms, x, nullptr, ld, rows, K, q, sf, g, s);
 }
 void silu_mul_quant_moe_fp4(int terms, const float* gate, const float* up, int64_t ld, int rows, int K, uint8_t* q,
+                             uint8_t* sf, float* g, cudaStream_t s) {
+  quant_rows<true>(terms, gate, up, ld, rows, K, q, sf, g, s);
+}
+void silu_mul_quant_moe_fp4(int terms, const bf16* gate, const bf16* up, int64_t ld, int rows, int K, uint8_t* q,
                              uint8_t* sf, float* g, cudaStream_t s) {
   quant_rows<true>(terms, gate, up, ld, rows, K, q, sf, g, s);
 }
@@ -257,22 +295,37 @@ int gg_moe_fp4_tiles(int terms, int A, int experts) {
   return (A + kTk / terms - 1) / (kTk / terms) + std::min(A, experts);
 }
 
-void gg_moe_grouped_fp4(int terms, int A, int experts, int N, int K, const uint8_t* q, const uint8_t* sf,
-                        const float* g, const int32_t* map, const int4* tiles, const uint8_t* w, float* d,
+namespace {
+template <typename E>
+void grouped_fp4(int terms, int A, int experts, int N, int K, const uint8_t* q, const uint8_t* sf,
+                        const float* g, const int32_t* map, const int4* tiles, const uint8_t* w, E* d,
                         cudaStream_t s, const uint8_t* const* tw) {
   if (A == 0) return;
   Q27_CHECK(N % 16 == 0 && K % 256 == 0 && (terms == 1 || terms == 2), "gg_moe_grouped_fp4: N a multiple of 16, K of 256");
   static const bool set = [] {
-    Q27_CUDA(cudaFuncSetAttribute(moe_fp4_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
-    Q27_CUDA(cudaFuncSetAttribute(moe_fp4_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+    Q27_CUDA(cudaFuncSetAttribute(moe_fp4_kernel<1, E>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
+    Q27_CUDA(cudaFuncSetAttribute(moe_fp4_kernel<2, E>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSmem));
     return true;
   }();
   (void)set;
   const Fp4MoeParams p{A, N, K, K / 256, q, sf, g, map, tiles, w, gg_tiled_bytes(GgType::kNVFP4, N, K), tw, d};
-  launch_pdl(terms == 1 ? moe_fp4_kernel<1> : moe_fp4_kernel<2>,
+  launch_pdl(terms == 1 ? moe_fp4_kernel<1, E> : moe_fp4_kernel<2, E>,
              dim3(unsigned((N + kRows - 1) / kRows), unsigned(gg_moe_fp4_tiles(terms, A, experts))), dim3(kWarps * 32),
              size_t(kSmem), s, p);
   Q27_CUDA(cudaGetLastError());
+}
+
+}  // namespace
+
+void gg_moe_grouped_fp4(int terms, int A, int experts, int N, int K, const uint8_t* q, const uint8_t* sf,
+                        const float* g, const int32_t* map, const int4* tiles, const uint8_t* w, float* d,
+                        cudaStream_t s, const uint8_t* const* tw) {
+  grouped_fp4(terms, A, experts, N, K, q, sf, g, map, tiles, w, d, s, tw);
+}
+void gg_moe_grouped_fp4(int terms, int A, int experts, int N, int K, const uint8_t* q, const uint8_t* sf,
+                        const float* g, const int32_t* map, const int4* tiles, const uint8_t* w, bf16* d,
+                        cudaStream_t s, const uint8_t* const* tw) {
+  grouped_fp4(terms, A, experts, N, K, q, sf, g, map, tiles, w, d, s, tw);
 }
 
 }  // namespace q27

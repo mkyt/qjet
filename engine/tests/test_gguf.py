@@ -203,7 +203,7 @@ def test_moe_grouped_fp4(N, K, terms):
     tiles = []
     for e in range(E):
         rows = np.flatnonzero(eids == e)
-        tiles += [(e, m, rows[-1] + 1, 0) for m in range(rows[0], rows[-1] + 1, 64 // terms)] if len(rows) else []
+        tiles += [(e, m, rows[-1] + 1, 0) for m in range(rows[0], rows[-1] + 1, 128 // terms)] if len(rows) else []
     n = lib().q27t_gg_moe_fp4_tiles(terms, A, E)
     assert len(tiles) <= n
     tiles += [(-1, 0, 0, 0)] * (n - len(tiles))

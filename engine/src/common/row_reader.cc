@@ -159,14 +159,17 @@ RowReader::RowReader(const std::string& path, int64_t offset, int64_t n_rows, in
   // Kernel AIO: with O_DIRECT, io_submit queues all of a call's reads at once from this thread, so a lookup does not
   // wait for threads to wake (on WSL2 that took a 16-row lookup from 0.2 to 0.7 ms).
   if (direct_ && !qjet_env("QJET_ROW_READ_THREADS")) {
-    aio_context_t ctx = 0;
-    if (syscall(SYS_io_setup, kAioDepth, &ctx) == 0) {
-      aio_ctx_ = uint64_t(ctx);
-      aio_buf_ = alloc_pages(size_t(kAioDepth) * 2 * kPage);
-      Q27_CHECK(aio_buf_, "row reader: out of memory");
-      bufs_.push_back(alloc_pages(2 * kPage));  // (the synchronous retry of a short read)
-      return;
+    for (int i = 0; i < kAioQueues; i++) {
+      aio_context_t ctx = 0;
+      if (syscall(SYS_io_setup, kAioDepth, &ctx) != 0) break;
+      AioQueue q;
+      q.ctx = uint64_t(ctx);
+      q.buf = alloc_pages(size_t(kAioDepth) * 2 * kPage);
+      Q27_CHECK(q.buf, "row reader: out of memory");
+      q.cbs.resize(size_t(kAioDepth) * sizeof(iocb));
+      aio_.push_back(std::move(q));
     }
+    if (!aio_.empty()) threads = int(aio_.size());
   }
 #endif
   for (int t = 0; t < threads; t++) {
@@ -193,8 +196,10 @@ RowReader::~RowReader() {
   for (auto& t : pool_) t.join();
   for (uint8_t* b : bufs_) free_pages(b);
 #ifndef _WIN32
-  if (aio_ctx_) syscall(SYS_io_destroy, aio_context_t(aio_ctx_));
-  if (aio_buf_) free_pages(aio_buf_);
+  for (AioQueue& q : aio_) {
+    syscall(SYS_io_destroy, aio_context_t(q.ctx));
+    free_pages(q.buf);
+  }
 #endif
 #ifdef _WIN32
 #ifdef QJET_HAVE_IORING
@@ -231,6 +236,9 @@ bool RowReader::read_span(intptr_t fd, int64_t page, int pages, uint8_t* buf, st
 }
 
 bool RowReader::run_jobs(int t, std::string& err) {
+#ifndef _WIN32
+  if (!aio_.empty()) run_aio(aio_[size_t(t)]);
+#endif
   uint8_t* buf = bufs_[size_t(t)];
   for (int j; (j = next_.fetch_add(1)) < int(jobs_.size());) {
     const Job& job = jobs_[size_t(j)];
@@ -296,20 +304,14 @@ bool RowReader::read(const int32_t* ids, int n, uint8_t* out, std::string& err) 
   failed_ = false;
   next_ = 0;
   left_ = int(jobs_.size());
-#ifndef _WIN32
-  if (aio_ctx_) {
-    const bool ok = read_aio(err);
-    account(n, t0);
-    return ok;
-  }
-#else
+#ifdef _WIN32
   if (async_ >= 0 && int(jobs_.size()) <= kAsyncMax) {
     const bool ok = read_async(err);
     account(n, t0);
     return ok;
   }
 #endif
-  if (jobs_.size() > 1 && !pool_.empty()) {
+  if (int(jobs_.size()) > (aio_.empty() ? 1 : kAioSplit) && !pool_.empty()) {
     {
       std::lock_guard<std::mutex> g(mu_);
       gen_++;
@@ -351,68 +353,75 @@ void RowReader::copy_rows(const Job& job, const uint8_t* buf) {
 }
 
 #ifndef _WIN32
-// Keeps up to kAioDepth reads queued; a short or failed read is done again with pread.
-bool RowReader::read_aio(std::string& err) {
-  const aio_context_t ctx = aio_context_t(aio_ctx_);
+// Takes jobs until none is left, up to kAioDepth reads queued; a short or failed read is done again with pread. After a
+// failure (failed_) the rest is left to run_jobs, which only counts it.
+void RowReader::run_aio(AioQueue& q) {
+  const aio_context_t ctx = aio_context_t(q.ctx);
   const int nj = int(jobs_.size());
-  aio_cbs_.resize(size_t(kAioDepth) * sizeof(iocb));
-  iocb* cbs = reinterpret_cast<iocb*>(aio_cbs_.data());
+  iocb* cbs = reinterpret_cast<iocb*>(q.cbs.data());
   std::vector<iocb*> ptrs;
   ptrs.reserve(kAioDepth);
-  std::vector<int>& free_slots = aio_free_;
-  free_slots.resize(kAioDepth);
-  for (int i = 0; i < kAioDepth; i++) free_slots[size_t(i)] = kAioDepth - 1 - i;
+  q.free.resize(kAioDepth);
+  for (int i = 0; i < kAioDepth; i++) q.free[size_t(i)] = kAioDepth - 1 - i;
+  auto fail = [&](const std::string& e) {
+    std::lock_guard<std::mutex> g(fail_mu_);
+    if (!failed_.exchange(true)) fail_msg_ = e;
+  };
   io_event ev[256];
-  int next = 0, inflight = 0;
-  while (next < nj || inflight > 0) {
+  int inflight = 0;
+  for (bool more = true; more || inflight > 0;) {
     ptrs.clear();
-    while (next < nj && !free_slots.empty()) {
-      const int slot = free_slots.back();
-      free_slots.pop_back();
-      const Job& job = jobs_[size_t(next)];
+    while (more && !q.free.empty()) {
+      const int j = failed_ ? nj : next_.fetch_add(1);
+      if (j >= nj) {
+        more = false;
+        break;
+      }
+      const int slot = q.free.back();
+      q.free.pop_back();
+      const Job& job = jobs_[size_t(j)];
       iocb& cb = cbs[slot];
       memset(&cb, 0, sizeof cb);
       cb.aio_fildes = uint32_t(fd_);
       cb.aio_lio_opcode = IOCB_CMD_PREAD;
-      cb.aio_buf = uint64_t(reinterpret_cast<uintptr_t>(aio_buf_ + size_t(slot) * 2 * kPage));
+      cb.aio_buf = uint64_t(reinterpret_cast<uintptr_t>(q.buf + size_t(slot) * 2 * kPage));
       cb.aio_nbytes = uint64_t(job.pages) * kPage;
       cb.aio_offset = job.page * kPage;
-      cb.aio_data = (uint64_t(next) << 16) | uint64_t(slot);
+      cb.aio_data = (uint64_t(j) << 16) | uint64_t(slot);
       ptrs.push_back(&cb);
-      next++;
     }
     for (size_t at = 0; at < ptrs.size();) {
       const long r = syscall(SYS_io_submit, ctx, long(ptrs.size() - at), ptrs.data() + at);
-      if (r <= 0) {
-        err = std::string("n-gram table: io_submit failed: ") + strerror(errno);
-        // (what was queued still completes into our buffers: wait for it before returning)
-        while (inflight > 0) {
-          const long g = syscall(SYS_io_getevents, ctx, 1L, 256L, ev, nullptr);
-          if (g > 0) inflight -= int(g);
-          else if (errno != EINTR) break;
-        }
-        return false;
+      if (r <= 0) {  // (what was queued still completes into our buffers: it is waited for below)
+        fail(std::string("n-gram table: io_submit failed: ") + strerror(errno));
+        left_.fetch_sub(int(ptrs.size() - at), std::memory_order_acq_rel);
+        break;
       }
       at += size_t(r), inflight += int(r);
     }
+    if (inflight == 0) continue;
     const long got = syscall(SYS_io_getevents, ctx, 1L, 256L, ev, nullptr);
     if (got < 0) {
       if (errno == EINTR) continue;
-      err = std::string("n-gram table: io_getevents failed: ") + strerror(errno);
-      return false;
+      fail(std::string("n-gram table: io_getevents failed: ") + strerror(errno));
+      left_.fetch_sub(inflight, std::memory_order_acq_rel);
+      return;
     }
     for (long i = 0; i < got; i++) {
       const int j = int(ev[i].data >> 16), slot = int(ev[i].data & 0xffff);
       const Job& job = jobs_[size_t(j)];
-      uint8_t* buf = aio_buf_ + size_t(slot) * 2 * kPage;
+      uint8_t* buf = q.buf + size_t(slot) * 2 * kPage;
       const int64_t want = std::min<int64_t>(int64_t(job.pages) * kPage, file_size_ - job.page * kPage);
-      if (ev[i].res < want && !read_span(fd_, job.page, job.pages, buf, err)) return false;
-      copy_rows(job, buf);
-      free_slots.push_back(slot);
+      std::string e;
+      if (ev[i].res < want && !read_span(fd_, job.page, job.pages, buf, e))
+        fail(e);
+      else
+        copy_rows(job, buf);
+      q.free.push_back(slot);
       inflight--;
+      left_.fetch_sub(1, std::memory_order_acq_rel);
     }
   }
-  return true;
 }
 #endif
 

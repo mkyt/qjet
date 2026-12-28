@@ -14,6 +14,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "linear.h"
@@ -1001,6 +1002,17 @@ class Qwen4Model {
   // tokens up to which the routed experts run as gg_moe_* (every token as a decode step would): a verify block's rows,
   // a batched verify's batch_rows_
   int moe_vec_max_ = kMoeVecMax;
+  // Passes of at least bulk_min_ tokens (QWEN4_BULK_MIN; 0: never): the BF16 residual and FP8 dense products of bulk.cu.
+  int bulk_min_ = 1024;
+  bool bulk_ = false, ey_bf16_ = false;  // (inside such a layer; the experts' outputs in BF16)
+  bf16* bulk_h_ = nullptr;
+  uint8_t* bulk_w_ = nullptr;  // the matrix of the product at hand as E4M3 rows
+  size_t bulk_w_bytes_ = 0;
+  std::unordered_map<const uint8_t*, const float*> bulk_scales_;  // by LinearGg::w
+  void bulk_init();
+  const float* bulk_weights(const LinearGg& l);
+  void bulk_mm(const LinearGg& l, const uint8_t* q, const float* qs, int T, float* d);
+  void bulk_pre(const Layer& L, bool attn, int T);
   int moe_fp4_terms_ = 2;  // QWEN4_MOE_FP4_TERMS: the terms of the activations of NVFP4 experts on FP4 tensor cores
   bool rowwise() const { return lanes_on_ || spec_; }  // (a verify: every row as a decode step's arithmetic)
   float *rlog_ = nullptr, *ew_ = nullptr, *shg_ = nullptr, *sh_ = nullptr,

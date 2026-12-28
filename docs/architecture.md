@@ -678,7 +678,24 @@ them like a GGUF's block type, on int8 tensor cores with 8-bit activations. Long
 (`gguf_fp4.cu`), which do twice the products per cycle. An NVFP4 activation alone costs accuracy (perplexity +2.5%), so
 each activation is split into two NVFP4 terms, the second holding what the first rounded off, and the products are
 summed: the accuracy of 8-bit activations, with prefill 15% faster than theirs at 16K tokens. The tiles are built per expert as for
-the other types, and the activations are read through the tile's row map instead of being gathered first.
+the other types, and the activations are read through the tile's row map instead of being gathered first. A tile is 256
+outputs by 64 tokens, one block per SM: its weights and rows move through a ring in shared memory, laid out so that the
+tensor cores' reads meet no bank conflicts, and its outputs leave as whole BF16 rows.
+
+**Long prompt passes** (`bulk.cu`, `QWEN4_BULK_MIN`). A Q8_0 product on int8 tensor cores converts and scales its sums
+every 32 values, and the residual of four streams is 32 KiB a token in FP32: with thousands of rows these, not the
+experts, set the time. Passes of 1,024 tokens or more therefore run everything else in other formats:
+
+- The dense products run on FP8 tensor cores with one scale per row, at about twice the int8 rate. The Q8_0 weights
+  stay the only copy: each matrix is converted right before its product (2 ms of a 4,096-token pass, 25 MB of scratch).
+- The residual is BF16 from the second layer on, and so are the experts' outputs and the recurrent layers' projections.
+  The combine of one sub-layer, the norm of the next one's read and its quantization are one kernel per token.
+- The sparse attention takes q and the softmax weights in FP8 too. With FP8 K and V in the cache the stored rows are the
+  operands as they are: half the products, no conversion, and four blocks fit on an SM instead of two.
+- The n-gram rows of the whole prompt are read ahead in order into a ring, by four kernel-AIO queues, so a pass finds
+  its rows in memory also when the SSD has never read them.
+
+The first layer, which adds the n-gram embedding, and the output keep the arithmetic of the shorter passes.
 
 **A 1M-token context: the KV cache in host RAM** (`QWEN4_KV_RAM_GIB`). The model's native context is 1,048,576
 tokens; its KV cache would take 12 GB. The KV pool is a set of CUDA virtual-memory arrays (a K, V, raw-key and

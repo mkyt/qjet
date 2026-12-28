@@ -126,6 +126,8 @@ void ple_exchange(const int32_t* rows, int n, int32_t* host_rows, unsigned* req,
 // ba rows ldb apart: beta logits (32) | alpha (32), tiled. g = softplus(alpha + dt) * a (a = -exp(A_log)).
 void gdn_conv_split(const float* qkv, int ld, float* state, const float* w, const float* ba, int ldb, const float* a,
                     const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s);
+void gdn_conv_split(const bf16* qkv, int ld, float* state, const float* w, const bf16* ba, int ldb, const float* a,
+                    const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s);
 // gdn_conv_split in one kernel per head (few tokens: the conv runs over the tokens one after another), the conv
 // state read from state and written to state_out (may be state); raw: null, or [T][kConvDim] the conv inputs.
 void gdn_prep(const float* qkv, int ld, const float* state, float* state_out, float* raw, const float* w,
@@ -250,6 +252,34 @@ void gather_q8_1(const int8_t* q, const float2* ds, const int32_t* map, int n, i
 // y[t][n] = sum_j w[t][j] * ey[slot[t * 8 + j]][n] + sh[t][n] * sigmoid(sg[t * sgld]) (slot null: ey[t * 8 + j]).
 void hc_combine_moe(float* h, const float* ey, const int32_t* slot, const float* w, const float* sh, const float* sg,
                     int sgld, const float* lo, int ld, int T, cudaStream_t s);
+
+// Bulk: the same steps for passes of many tokens (bulk.cu), the residual h [T][kHc][kHidden] in BF16 and the dense
+// products' inputs as E4M3 rows q with a scale each, qs [T] (gemm_fp8_scaled). bulk_read: h from fp32, and
+// rms_quant's values as a row of kHc * kHidden; bulk_combine(_moe): combine(_moe)_rms_quant (ey: the experts' outputs,
+// fp32 or BF16); bulk_act: act_quant; bulk_up_mix: hc_up_mix without the quantization of x; bulk_quant_x: x's rows
+// (and x in BF16 to xb unless null); bulk_h32: h in fp32.
+void bulk_read(const float* h32, bf16* h, int T, const float* w, float eps, float* rinv, uint8_t* q, float* qs,
+               cudaStream_t s);
+void bulk_combine(bf16* h, const float* y, const float* lo, int ld, int T, const float* w, float eps, float* rinv,
+                  uint8_t* q, float* qs, cudaStream_t s);
+void bulk_combine_moe(bf16* h, const void* ey, bool ey_bf16, const int32_t* slot, const float* ew, const float* sh,
+                      const float* sg, int sgld, const float* lo, int ld, int T, const float* w, float eps, float* rinv,
+                      uint8_t* q, float* qs, cudaStream_t s);
+void bulk_act(const float* lo, int ld, int T, uint8_t* q, float* qs, cudaStream_t s);
+void bulk_up_mix(const uint8_t* a, const float* as, const uint8_t* wt, const float* ws, const bf16* h, const float* rinv,
+                 const float* w, int T, float* x, cudaStream_t s);
+void bulk_quant_x(const float* x, int T, uint8_t* q, float* qs, bf16* xb, cudaStream_t s);
+void bulk_gdn_out_norm(const float* o, const float* z, int ldz, const float* w, int T, float eps, uint8_t* q, float* qs,
+                       cudaStream_t s);
+void bulk_gdn_out_norm(const float* o, const bf16* z, int ldz, const float* w, int T, float eps, uint8_t* q, float* qs,
+                       cudaStream_t s);
+void bulk_attn_out(const float* part, const float* qg, int ldg, int T, uint8_t* q, float* qs, cudaStream_t s);
+// qsa_attention for one sequence's many tokens, the output as E4M3 rows; with FP8 K / V, q and the softmax weights are
+// E4M3 as well.
+void bulk_attention(const float* q, const float* qg, int ldg, const uint8_t* kc, const uint8_t* vc, KvType kv,
+                    const int32_t* sel, const int32_t* nsel, const Rows& R, uint8_t* o, float* os, float* ws,
+                    cudaStream_t s);
+void bulk_h32(const bf16* h, int T, float* out, cudaStream_t s);
 
 // MTP: pack the kept rows into equal-width blocks. meta[z] = {rows, first cell, anchor, unused}.
 struct MtpLanes {

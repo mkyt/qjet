@@ -91,7 +91,8 @@ WEIGHTS=qwen4-nvfp4 docker compose up -d serve                                # 
 | | `qwen4-nvfp4` | `UD-Q4_K_XL` |
 | --- | ---: | ---: |
 | Weights in VRAM | **20.3 GiB** | 23.0 GiB |
-| Prefill of 16K / 32K tokens, in-process (tok/s) | **17,399 / 17,027** | 15,757 / 15,461 |
+| Prefill of 16K / 32K tokens, in-process (tok/s) | **27,004 / 26,434** | 21,436 / 21,097 |
+| The same with `PREFILL_CHUNK=8192` (3.2 GiB more VRAM) | **29,083 / 28,228** | 23,389 / 23,107 |
 | Time to first token, 19.5K / 73K-token prompt | **1.19 / 4.50 s** | 1.31 / 4.96 s |
 | Decode, one request: code / JSON / prose (tok/s, median of 3) | 616 / 732 / 475 | 593 / 713 / 432 |
 | Concurrent requests, total: 1 / 4 (tok/s) | 670 / 1,648 | 670 / 1,627 |

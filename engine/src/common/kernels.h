@@ -277,6 +277,8 @@ void gemm_fp8(int M, int N, int K, const uint8_t* a, const uint8_t* b, float alp
 // weights, dynamic "token" activations): D = (A . B^T) * (wscale[n] * ascale[m]) + beta * C.
 void gemm_fp8_scaled(int M, int N, int K, const uint8_t* a, const float* ascale, const uint8_t* b, const float* wscale,
                      const float* c, float beta, float* d, cudaStream_t s);
+void gemm_fp8_scaled(int M, int N, int K, const uint8_t* a, const float* ascale, const uint8_t* b, const float* wscale,
+                     bf16* d, cudaStream_t s);  // (no C, rounded to BF16)
 // NVFP4 with per-row activation scales (quant_fp4_rows): D = (A . B^T) * (alpha * ascale[m]) (+ D: accumulate), fp32.
 void gemm_fp4_rows(int M, int N, int K, const uint8_t* a, const uint8_t* a_sf, const float* ascale, const uint8_t* b,
                    const uint8_t* b_sf, float alpha, float* d, cudaStream_t s, bool accumulate = false);
@@ -396,6 +398,9 @@ __host__ __device__ constexpr int gg_source_bytes(GgType t) {
   return 0;
 }
 int64_t gg_tiled_bytes(GgType t, int64_t N, int64_t K);
+// gguf_fp8.cu: a tiled Q8_0 matrix [N][K] as E4M3 rows [N][K] times scale [N] (gemm_fp8_scaled's weights).
+void gg_q8_row_scales(const uint8_t* w, int N, int K, float* scale, cudaStream_t s);
+void gg_q8_to_fp8(const uint8_t* w, int N, int K, const float* scale, uint8_t* out, cudaStream_t s);
 // GGUF rows [rows][K] (src_row_bytes apart, on the device) into the tiled layout at dst (rows a multiple of 16:
 // rows r0.. of a larger matrix go to dst + gg_tiled_bytes(t, r0, K) for r0 a multiple of 16).
 void gg_tile(const uint8_t* src, GgType type, int rows, int K, int64_t src_row_bytes, uint8_t* dst, cudaStream_t s);
@@ -454,15 +459,21 @@ void gg_moe_grouped(GgType type, int A, int experts, int N, int K, const int8_t*
 // The same with kNVFP4 experts on NVFP4 activations (gguf_fp4.cu: FP4 tensor cores), for many tokens. quant_moe_fp4:
 // x [rows][K] (ld apart; K 512 or 2048) as codes q [rows][terms][K / 2] (in that file's nibble order), scales sf
 // [rows][terms][K / 16] and a scale per row g; terms: 1, or 2 (the second the quantization of what the first leaves:
-// about q8_1's accuracy). The tile table is for gg_moe_fp4_tile_rows(terms) rows, gg_moe_fp4_tiles entries. silu_mul_quant_moe_fp4: of silu(gate) * up. map: the activation row of each assignment row
-// (null: its own).
+// about q8_1's accuracy). silu_mul_quant_moe_fp4: of silu(gate) * up. The tile table is for gg_moe_fp4_tile_rows(terms)
+// rows, gg_moe_fp4_tiles entries. map: the activation row of each assignment row (null: its own). BF16 gate, up and d:
+// for the same passes, half the traffic of the outputs.
 void quant_moe_fp4(int terms, const float* x, int64_t ld, int rows, int K, uint8_t* q, uint8_t* sf, float* g, cudaStream_t s);
 void silu_mul_quant_moe_fp4(int terms, const float* gate, const float* up, int64_t ld, int rows, int K, uint8_t* q, uint8_t* sf,
+                             float* g, cudaStream_t s);
+void silu_mul_quant_moe_fp4(int terms, const bf16* gate, const bf16* up, int64_t ld, int rows, int K, uint8_t* q, uint8_t* sf,
                              float* g, cudaStream_t s);
 int gg_moe_fp4_tile_rows(int terms);
 int gg_moe_fp4_tiles(int terms, int A, int experts);
 void gg_moe_grouped_fp4(int terms, int A, int experts, int N, int K, const uint8_t* q, const uint8_t* sf, const float* g,
                         const int32_t* map, const int4* tiles, const uint8_t* w, float* d, cudaStream_t s,
+                        const uint8_t* const* tw = nullptr);
+void gg_moe_grouped_fp4(int terms, int A, int experts, int N, int K, const uint8_t* q, const uint8_t* sf, const float* g,
+                        const int32_t* map, const int4* tiles, const uint8_t* w, bf16* d, cudaStream_t s,
                         const uint8_t* const* tw = nullptr);
 // s * q - m as ggml dequantizes, rounded.
 void gg_dequant(GgType type, const uint8_t* src, int rows, int K, int64_t src_row_bytes, bf16* out, cudaStream_t s);

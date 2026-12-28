@@ -1051,7 +1051,8 @@ __global__ void gdn_conv_commit_kernel(const float* raw, int rs, int n, const fl
   }
 }
 
-__global__ void gdn_state_kernel(const float* qkv, int ld, float* state, int T) {
+template <typename E>
+__global__ void gdn_state_kernel(const E* qkv, int ld, float* state, int T) {
   pdl_trigger();
   pdl_wait();
   const int c = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1060,7 +1061,7 @@ __global__ void gdn_state_kernel(const float* qkv, int ld, float* state, int T) 
   float* st = state + c * H;
   for (int i = 0; i < H; i++) {
     const int j = T + i;
-    st[i] = j < H ? st[j] : qkv[int64_t(j - H) * ld + c];
+    st[i] = j < H ? st[j] : float(qkv[int64_t(j - H) * ld + c]);
   }
 }
 
@@ -1069,8 +1070,9 @@ __global__ void gdn_state_kernel(const float* qkv, int ld, float* state, int T) 
 // A thread keeps its channel's 3 past inputs in registers, so each input is read once (plus 3 at the tile start).
 // The conv state is not written (gdn_state_kernel after).
 constexpr int kConvTile = 16;
-__global__ void __launch_bounds__(256) gdn_conv_split_kernel(const float* qkv, int ld, const float* state,
-                                                             const float* w, const float* ba, int ldb, const float* a,
+template <typename E>
+__global__ void __launch_bounds__(256) gdn_conv_split_kernel(const E* qkv, int ld, const float* state,
+                                                             const float* w, const E* ba, int ldb, const float* a,
                                                              const float* dt, int T, float* q, float* k, float* v,
                                                              float* g, float* beta) {
   pdl_trigger();
@@ -1086,13 +1088,13 @@ __global__ void __launch_bounds__(256) gdn_conv_split_kernel(const float* qkv, i
 #pragma unroll
   for (int i = 0; i < H; i++) {
     const int tj = t0 - H + i;
-    hist[i] = tj >= 0 ? qkv[int64_t(tj) * ld + c] : state[c * H + H + tj];
+    hist[i] = tj >= 0 ? float(qkv[int64_t(tj) * ld + c]) : state[c * H + H + tj];
   }
 #pragma unroll
   for (int i = 0; i < M::kConvK; i++) wc[i] = w[c * M::kConvK + i];
   __shared__ float red[2][8];
   for (int t = t0; t < t1; t++) {
-    const float in = qkv[int64_t(t) * ld + c];
+    const float in = float(qkv[int64_t(t) * ld + c]);
     float acc = 0.f;
 #pragma unroll
     for (int i = 0; i < H; i++) acc += wc[i] * hist[i];
@@ -1119,11 +1121,11 @@ __global__ void __launch_bounds__(256) gdn_conv_split_kernel(const float* qkv, i
       q[(int64_t(t) * M::kKHeads + y) * M::kKDim + d] = n * rsqrtf(float(M::kKDim));
     if (y == 0 && j < M::kVHeads) {
       const int h = j, gh = (h % M::kKHeads) * (M::kVHeads / M::kKHeads) + h / M::kKHeads;
-      const float* bt = ba + int64_t(t) * ldb;
-      const float xa = bt[M::kVHeads + h] + dt[h];
+      const E* bt = ba + int64_t(t) * ldb;
+      const float xa = float(bt[M::kVHeads + h]) + dt[h];
       const float sp = xa > 20.f ? xa : log1pf(expf(xa));
       g[int64_t(t) * M::kVHeads + gh] = sp * a[h];
-      beta[int64_t(t) * M::kVHeads + gh] = sigmoidf(bt[h]);
+      beta[int64_t(t) * M::kVHeads + gh] = sigmoidf(float(bt[h]));
     }
   }
 }
@@ -1844,40 +1846,12 @@ __device__ __forceinline__ int scan128(int v, int* total) {
   return base + x - v;
 }
 
-// Block per (two neighbouring tokens a = 2 blockIdx.x and b = a + 1, KV head), 4 warps. The two tokens share the
-// tiles: rows 0..7 of the A operand are a's 8 query heads, rows 8..15 b's, and the cells are the union of the two
-// tokens' cells in ascending order (the selected groups of both, then the incomplete group), each token masking the
-// cells it did not select, so the K / V of a cell is read once for both. (PM-21: before, a block per token left rows
-// 8..15 zero; the pair takes 2 / 3 of the time. The tiles differ from a token alone's, so the online softmax sums in
-// another order: about 2e-4 relative to the former kernel's output.)
-// Warp w scores cells 8w..8w+7 with S = Q K^T, where the k positions of a lane are a permutation of the dims (q.k does
-// not depend on the order): lane (g, t) holds dims 64t + 4kk .. 64t + 4kk + 3 of k step kk, so its K operand is one
-// contiguous 128-byte slice of cell 8w + g's row, loaded from global memory into registers a tile ahead, and its Q
-// operands the same slices of head g's q of both tokens (registers for the whole loop). The row maxima / sums meet in
-// shared memory, P goes to shared memory as f16, and warp w accumulates dims 64w..64w+63 of P V. Partials as
-// qsa_attn_split_kernel's (one split).
 constexpr int kPairMax = 2 * M::kSelGroups + 1;  // union entries (groups)
 
-template <int KF, int VF>
-__global__ void __launch_bounds__(128, 3) qsa_attn_pair_kernel(const float* q, const uint8_t* kc, const uint8_t* vc,
-                                                               const int32_t* sel, const int32_t* nsel, int T,
-                                                               const int* posp, float* part, const int* pt) {
-  pdl_trigger();
-  pdl_wait();
-  constexpr int D = M::kHeadDim, rep = M::kHeads / M::kKvHeads, G = M::kGroup;
-  static_assert(rep == 8 && D == 256, "qsa_attn_pair_kernel: 8 query heads of 256 dims per KV head");
-  extern __shared__ __align__(16) uint8_t smem[];
-  __shared__ __align__(16) __half ps[16][kMmaTile + 8];
-  __shared__ float red_m[4][16], red_l[4][16];
-  __shared__ int32_t ug[kPairMax];  // group << 2 | (selected by a) | (selected by b) << 1
-  __shared__ int s_nu;
-  const int ta = 2 * blockIdx.x, kvh = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  const bool hb = ta + 1 < T;
-  const int g = lane / 4, tq = lane % 4, c2 = 2 * tq;
-  const int pa = *posp + ta, na = (pa + 1) / G, nb = hb ? (pa + 2) / G : -1;
-  const int la = nsel[ta], lb = hb ? nsel[ta + 1] : 0;
-  const int32_t* sa = sel + int64_t(ta) * M::kSelGroups;
-  const int32_t* sb = sa + M::kSelGroups;
+// The union of two tokens' sorted selections (sa, sb) and a's incomplete group na, in ug (kPairMax, shared memory), as
+// group << 2 | (selected by a) | (selected by b) << 1; returns its groups. A block of 128 threads; s_nu: shared.
+__device__ __forceinline__ int pair_union(const int32_t* sa, int la, const int32_t* sb, int lb, int na, int32_t* ug,
+                                          int32_t* s_nu) {
   // The union of the sorted selections: each element's place = its index + the other list's elements below it - the
   // common ones counted twice.
   auto lower = [](const int32_t* s, int n, int x) {
@@ -1924,17 +1898,56 @@ __global__ void __launch_bounds__(128, 3) qsa_attn_pair_kernel(const float* q, c
   if (threadIdx.x == 0) {
     int nu = la + lb - common;
     if (nu == 0 || (ug[nu - 1] >> 2) != na) ug[nu++] = na << 2;  // the incomplete group (b's may be a's last)
-    s_nu = nu;
+    *s_nu = nu;
   }
   __syncthreads();
-  const int nuc = s_nu * G;
-  // Which tokens take union cell ci, and its position.
-  auto member = [&](int ci, int& c) {
-    if (ci >= nuc) { c = pa; return 0; }
-    const int e = ug[ci / G], gr = e >> 2;
-    c = gr * G + ci % G;
-    return ((e & 1) || (gr == na && c <= pa) ? 1 : 0) | ((e & 2) || (gr == nb && c <= pa + 1) ? 2 : 0);
-  };
+  return *s_nu;
+}
+
+// Which tokens of the pair (at positions pa, pa + 1) take union cell ci (bits 0 and 1), and its position c.
+__device__ __forceinline__ int pair_member(const int32_t* ug, int nuc, int pa, int na, int nb, int ci, int& c) {
+  constexpr int G = M::kGroup;
+  if (ci >= nuc) { c = pa; return 0; }
+  const int e = ug[ci / G], gr = e >> 2;
+  c = gr * G + ci % G;
+  return ((e & 1) || (gr == na && c <= pa) ? 1 : 0) | ((e & 2) || (gr == nb && c <= pa + 1) ? 2 : 0);
+}
+
+// Block per (two neighbouring tokens a = 2 blockIdx.x and b = a + 1, KV head), 4 warps. The two tokens share the
+// tiles: rows 0..7 of the A operand are a's 8 query heads, rows 8..15 b's, and the cells are the union of the two
+// tokens' cells in ascending order (the selected groups of both, then the incomplete group), each token masking the
+// cells it did not select, so the K / V of a cell is read once for both. (PM-21: before, a block per token left rows
+// 8..15 zero; the pair takes 2 / 3 of the time. The tiles differ from a token alone's, so the online softmax sums in
+// another order: about 2e-4 relative to the former kernel's output.)
+// Warp w scores cells 8w..8w+7 with S = Q K^T, where the k positions of a lane are a permutation of the dims (q.k does
+// not depend on the order): lane (g, t) holds dims 64t + 4kk .. 64t + 4kk + 3 of k step kk, so its K operand is one
+// contiguous 128-byte slice of cell 8w + g's row, loaded from global memory into registers a tile ahead, and its Q
+// operands the same slices of head g's q of both tokens (registers for the whole loop). The row maxima / sums meet in
+// shared memory, P goes to shared memory as f16, and warp w accumulates dims 64w..64w+63 of P V. Partials as
+// qsa_attn_split_kernel's (one split).
+
+template <int KF, int VF>
+__global__ void __launch_bounds__(128, 3) qsa_attn_pair_kernel(const float* q, const uint8_t* kc, const uint8_t* vc,
+                                                               const int32_t* sel, const int32_t* nsel, int T,
+                                                               const int* posp, float* part, const int* pt) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int D = M::kHeadDim, rep = M::kHeads / M::kKvHeads, G = M::kGroup;
+  static_assert(rep == 8 && D == 256, "qsa_attn_pair_kernel: 8 query heads of 256 dims per KV head");
+  extern __shared__ __align__(16) uint8_t smem[];
+  __shared__ __align__(16) __half ps[16][kMmaTile + 8];
+  __shared__ float red_m[4][16], red_l[4][16];
+  __shared__ int32_t ug[kPairMax];  // group << 2 | (selected by a) | (selected by b) << 1
+  __shared__ int s_nu;
+  const int ta = 2 * blockIdx.x, kvh = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const bool hb = ta + 1 < T;
+  const int g = lane / 4, tq = lane % 4, c2 = 2 * tq;
+  const int pa = *posp + ta, na = (pa + 1) / G, nb = hb ? (pa + 2) / G : -1;
+  const int la = nsel[ta], lb = hb ? nsel[ta + 1] : 0;
+  const int32_t* sa = sel + int64_t(ta) * M::kSelGroups;
+  const int32_t* sb = sa + M::kSelGroups;
+  const int nuc = pair_union(sa, la, sb, lb, na, ug, &s_nu) * G;
+  auto member = [&](int ci, int& c) { return pair_member(ug, nuc, pa, na, nb, ci, c); };
   // V: f16 rows double-buffered by cp.async (kF16), else the stored rows double-buffered raw (kVRaw bytes from
   // kRawAt) and converted into one f16 buffer per tile.
   constexpr int kVB = kv_bytes<VF>(), kVPieces = kVB / 16, kRawAt = kMmaTile * kMmaRow * 2;
@@ -2080,6 +2093,149 @@ __global__ void __launch_bounds__(128, 3) qsa_attn_pair_kernel(const float* q, c
 #pragma unroll
     for (int j = 0; j < 8; j++)
       *reinterpret_cast<float2*>(pp + 2 + 64 * warp + 8 * j + c2) = make_float2(acc[j][2 * r], acc[j][2 * r + 1]);
+  }
+}
+
+// qsa_attn_pair_kernel for FP8 K / V with q and P in E4M3 too (m16n8k32): the stored rows are the operands, half the
+// MMAs, and four blocks fit on an SM (V in shared memory as stored) instead of two. For prompts' large passes ("bulk").
+// P is a cell's softmax weight relative to the running maximum, x 448; the sum that divides the output is that of the
+// rounded weights, so it stays a convex combination of the cells.
+// V: ldmatrix gives a lane two neighbouring bytes (dims 2g, 2g + 1) of 8 cells; the MMA takes 8 cells of one dim, so
+// its k position of cell c = 8b + j (b = 0..3) is 16 (b / 2) + 4 (j / 2) + 2 (b % 2) + j % 2, and P is stored in it.
+constexpr int kFp8Row = M::kHeadDim + 16;  // V rows in bytes (ldmatrix conflict-free)
+__global__ void __launch_bounds__(128, 4) qsa_attn_pair_fp8_kernel(const float* q, const uint8_t* kc, const uint8_t* vc,
+                                                                   const int32_t* sel, const int32_t* nsel, int T,
+                                                                   const int* posp, float* part, const int* pt) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int D = M::kHeadDim, rep = M::kHeads / M::kKvHeads, G = M::kGroup;
+  static_assert(rep == 8 && D == 256, "qsa_attn_pair_fp8_kernel: 8 query heads of 256 dims per KV head");
+  __shared__ __align__(16) uint8_t vs[2 * kMmaTile * kFp8Row];
+  __shared__ __align__(16) uint8_t ps[16][kMmaTile + 16];
+  __shared__ float red_m[4][16], red_l[4][16];
+  __shared__ int32_t ug[kPairMax], s_nu;
+  const int ta = 2 * blockIdx.x, kvh = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+  const bool hb = ta + 1 < T;
+  const int g = lane / 4, tq = lane % 4, c2 = 2 * tq;
+  const int pa = *posp + ta, na = (pa + 1) / G, nb = hb ? (pa + 2) / G : -1;
+  const int32_t* sa = sel + int64_t(ta) * M::kSelGroups;
+  const int nuc = pair_union(sa, nsel[ta], sa + M::kSelGroups, hb ? nsel[ta + 1] : 0, na, ug, &s_nu) * G;
+  auto member = [&](int ci, int& c) { return pair_member(ug, nuc, pa, na, nb, ci, c); };
+  const uint32_t vbase = uint32_t(__cvta_generic_to_shared(vs));
+  auto issue_v = [&](int tile) {
+#pragma unroll
+    for (int i = threadIdx.x; i < kMmaTile * (D / 16); i += 128) {
+      const int j = i / (D / 16), piece = i % (D / 16);
+      int c;
+      const int mb = member(tile * kMmaTile + j, c);
+      cp_async16z(vbase + uint32_t(((tile % 2) * kMmaTile + j) * kFp8Row + piece * 16),
+                  kv_at<kF8>(vc, pcell(pt, c), kvh) + piece * 16, mb != 0);
+    }
+    cp_commit();
+  };
+  uint4 kr[D / 64];  // dims 64 tq .. 64 tq + 63 of this lane's cell (the k step kk: 8 of them)
+  auto load_k = [&](int tile) {
+    int c;
+    const int mb = member(tile * kMmaTile + 8 * warp + g, c);
+    const uint4* src = reinterpret_cast<const uint4*>(kv_at<kF8>(kc, pcell(pt, c), kvh) + 64 * tq);
+#pragma unroll
+    for (int i = 0; i < D / 64; i++) kr[i] = mb ? __ldg(src + i) : make_uint4(0, 0, 0, 0);
+  };
+  const int tiles = (nuc + kMmaTile - 1) / kMmaTile;
+  issue_v(0);
+  load_k(0);
+  uint32_t qa[D / 32][4];  // rows g (a) and g + 8 (b)
+  {
+    const float4* qh =
+        reinterpret_cast<const float4*>(q + (int64_t(ta) * M::kHeads + kvh * rep + g) * D + 64 * tq);
+#pragma unroll
+    for (int kk = 0; kk < D / 32; kk++)
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        const float4 x = i % 2 && !hb ? make_float4(0.f, 0.f, 0.f, 0.f) : qh[i % 2 * (M::kHeads * D / 4) + 2 * kk + i / 2];
+        qa[kk][i] = fp8x2(x.x, x.y) | fp8x2(x.z, x.w) << 16;
+      }
+  }
+  const float scale = rsqrtf(float(D));
+  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};
+  float acc[8][4];
+#pragma unroll
+  for (int j = 0; j < 8; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
+  const int pw = 16 * (warp / 2) + 4 * tq + 2 * (warp % 2);  // k position of this lane's two cells
+  for (int tile = 0; tile < tiles; tile++) {
+    float sc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int kk = 0; kk < D / 32; kk++) {
+      const uint4 w4 = kr[kk / 2];
+      const uint32_t b[2] = {kk % 2 ? w4.z : w4.x, kk % 2 ? w4.w : w4.y};
+      mma_e4m3_16832(sc, qa[kk], b);
+    }
+    if (tile + 1 < tiles) {
+      load_k(tile + 1);
+      issue_v(tile + 1);
+    }
+    const int ci = tile * kMmaTile + 8 * warp + c2;
+    int c;
+    const int m0 = member(ci, c), m1 = member(ci + 1, c);
+    float s[2][2] = {{m0 & 1 ? sc[0] * scale : -INFINITY, m1 & 1 ? sc[1] * scale : -INFINITY},
+                     {m0 & 2 ? sc[2] * scale : -INFINITY, m1 & 2 ? sc[3] * scale : -INFINITY}};
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      float mx = fmaxf(s[r][0], s[r][1]);
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+      if (tq == 0) red_m[warp][g + 8 * r] = mx;
+    }
+    __syncthreads();  // (red_m; the previous tile's P read)
+    float corr[2];
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      const int row = g + 8 * r;
+      const float mn = fmaxf(m[r], fmaxf(fmaxf(red_m[0][row], red_m[1][row]), fmaxf(red_m[2][row], red_m[3][row])));
+      const float ms = mn == -INFINITY ? 0.f : mn;  // (no cell of this token yet)
+      corr[r] = expf(m[r] - ms);
+      const uint32_t p = fp8x2(448.f * expf(s[r][0] - ms), 448.f * expf(s[r][1] - ms));
+      const float2 pd = __half22float2(fp8x2_to_half2(p));
+      float sm = pd.x + pd.y;
+      sm += __shfl_xor_sync(0xffffffffu, sm, 1);
+      sm += __shfl_xor_sync(0xffffffffu, sm, 2);
+      if (tq == 0) red_l[warp][row] = sm;
+      *reinterpret_cast<uint16_t*>(&ps[row][pw]) = uint16_t(p);
+      m[r] = mn;
+    }
+#pragma unroll
+    for (int j = 0; j < 8; j++) acc[j][0] *= corr[0], acc[j][1] *= corr[0], acc[j][2] *= corr[1], acc[j][3] *= corr[1];
+    if (tile + 1 < tiles) cp_wait<1>(); else cp_wait<0>();
+    __syncthreads();  // (P, red_l; this tile's V in)
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      const int row = g + 8 * r;
+      l[r] = l[r] * corr[r] + (red_l[0][row] + red_l[1][row]) + (red_l[2][row] + red_l[3][row]);
+    }
+    const uint32_t a[4] = {*reinterpret_cast<const uint32_t*>(&ps[g][4 * tq]),
+                           *reinterpret_cast<const uint32_t*>(&ps[g + 8][4 * tq]),
+                           *reinterpret_cast<const uint32_t*>(&ps[g][16 + 4 * tq]),
+                           *reinterpret_cast<const uint32_t*>(&ps[g + 8][16 + 4 * tq])};
+#pragma unroll
+    for (int jp = 0; jp < 4; jp++) {
+      uint32_t r4[4];
+      ldsm_x4_trans(r4, vbase + uint32_t(((tile % 2) * kMmaTile + lane) * kFp8Row + 64 * warp + 16 * jp));
+      const uint32_t b0[2] = {__byte_perm(r4[0], r4[1], 0x6420), __byte_perm(r4[2], r4[3], 0x6420)};
+      const uint32_t b1[2] = {__byte_perm(r4[0], r4[1], 0x7531), __byte_perm(r4[2], r4[3], 0x7531)};
+      mma_e4m3_16832(acc[2 * jp], a, b0);
+      mma_e4m3_16832(acc[2 * jp + 1], a, b1);
+    }
+  }
+#pragma unroll
+  for (int r = 0; r < (hb ? 2 : 1); r++) {
+    float* pp = part + (int64_t(ta + r) * M::kHeads + kvh * rep + g) * (D + 2);
+    if (warp == 0 && tq == 0) pp[0] = m[r], pp[1] = l[r];
+#pragma unroll
+    for (int jp = 0; jp < 4; jp++) {
+      float2* o = reinterpret_cast<float2*>(pp + 2 + 64 * warp + 16 * jp + 2 * c2);
+      o[0] = make_float2(acc[2 * jp][2 * r], acc[2 * jp + 1][2 * r]);
+      o[1] = make_float2(acc[2 * jp][2 * r + 1], acc[2 * jp + 1][2 * r + 1]);
+    }
   }
 }
 
@@ -2658,14 +2814,26 @@ void gdn_conv_commit(const float* raw, int rs, int n, const float* in, float* ou
   Q27_CUDA(cudaGetLastError());
 }
 
+namespace {
+template <typename E>
+void conv_split(const E* qkv, int ld, float* state, const float* w, const E* ba, int ldb, const float* a,
+                const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s) {
+  if (T == 0) return;
+  launch_pdl(gdn_conv_split_kernel<E>, dim3((T + kConvTile - 1) / kConvTile, M::kKHeads + M::kVHeads / 2), dim3(256),
+             0, s, qkv, ld, state, w, ba, ldb, a, dt, T, q, k, v, g, beta);
+  Q27_CUDA(cudaGetLastError());
+  launch_pdl(gdn_state_kernel<E>, dim3(blocks(M::kConvDim, 256)), dim3(256), 0, s, qkv, ld, state, T);
+  Q27_CUDA(cudaGetLastError());
+}
+}  // namespace
+
 void gdn_conv_split(const float* qkv, int ld, float* state, const float* w, const float* ba, int ldb, const float* a,
                     const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s) {
-  if (T == 0) return;
-  launch_pdl(gdn_conv_split_kernel, dim3((T + kConvTile - 1) / kConvTile, M::kKHeads + M::kVHeads / 2), dim3(256), 0,
-             s, qkv, ld, state, w, ba, ldb, a, dt, T, q, k, v, g, beta);
-  Q27_CUDA(cudaGetLastError());
-  launch_pdl(gdn_state_kernel, dim3(blocks(M::kConvDim, 256)), dim3(256), 0, s, qkv, ld, state, T);
-  Q27_CUDA(cudaGetLastError());
+  conv_split(qkv, ld, state, w, ba, ldb, a, dt, T, q, k, v, g, beta, s);
+}
+void gdn_conv_split(const bf16* qkv, int ld, float* state, const float* w, const bf16* ba, int ldb, const float* a,
+                    const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s) {
+  conv_split(qkv, ld, state, w, ba, ldb, a, dt, T, q, k, v, g, beta, s);
 }
 
 void gdn_prep(const float* qkv, int ld, const float* state, float* state_out, float* raw, const float* w,
@@ -2828,6 +2996,33 @@ void qsa_select(const float* q, const void* pooled, IdxType it, const Rows& R, i
   idx_dispatch(it, [&](auto, auto PF) { qsa_select_t<PF>(q, pooled, R, L, sel, nsel, ws, s); });
 }
 
+namespace {
+// The partials of many tokens of one sequence, one split each. fp8: FP8 K / V by the E4M3 kernel.
+void qsa_attn_many(const float* q, const uint8_t* kc, const uint8_t* vc, KvType kv, const int32_t* sel,
+                   const int32_t* nsel, const Rows& R, bool fp8, float* ws, cudaStream_t s) {
+  Q27_CHECK(R.n == 1 && sel, "qsa_attention: many tokens require an index selection for a single sequence");
+  const int T = R.rows();
+  const dim3 grid((T + 1) / 2, M::kKvHeads);
+  if (fp8 && kv == KvType::FP8) {
+    launch_pdl(qsa_attn_pair_fp8_kernel, grid, dim3(128), 0, s, q, kc, vc, sel, nsel, T, R.pos[0], ws, R.pt[0]);
+  } else {
+    kv_dispatch(kv, [&](auto KF, auto VF) {
+      pair_smem_once<KF, VF>();
+      launch_pdl(qsa_attn_pair_kernel<KF, VF>, grid, dim3(128), kMmaSmem, s, q, kc, vc, sel, nsel, T, R.pos[0], ws,
+                 R.pt[0]);
+    });
+  }
+  Q27_CUDA(cudaGetLastError());
+}
+}  // namespace
+
+void bulk_attention(const float* q, const float* qg, int ldg, const uint8_t* kc, const uint8_t* vc, KvType kv,
+                    const int32_t* sel, const int32_t* nsel, const Rows& R, uint8_t* o, float* os, float* ws,
+                    cudaStream_t s) {
+  qsa_attn_many(q, kc, vc, kv, sel, nsel, R, true, ws, s);
+  bulk_attn_out(ws, qg, ldg, R.rows(), o, os, s);
+}
+
 void qsa_attention(const float* q, const float* qg, int ldg, const uint8_t* kc, const uint8_t* vc, KvType kv,
                    const int32_t* sel, const int32_t* nsel, const Rows& R, int8_t* qo, float2* ds, float* ws,
                    cudaStream_t s) {
@@ -2847,14 +3042,7 @@ void qsa_attention(const float* q, const float* qg, int ldg, const uint8_t* kc, 
       launch_pdl(kernel, dim3(T, M::kKvHeads, splits), dim3(256), 0, s, q, kc, vc, sel, nsel, R, splits, ws);
     });
   } else {
-    Q27_CHECK(R.n == 1 && sel, "qsa_attention: many tokens require an index selection for a single sequence");
-    const int* pos = R.pos[0];
-    const int* pt = R.pt[0];
-    kv_dispatch(kv, [&](auto KF, auto VF) {
-      pair_smem_once<KF, VF>();
-      launch_pdl(qsa_attn_pair_kernel<KF, VF>, dim3((T + 1) / 2, M::kKvHeads), dim3(128), kMmaSmem, s, q, kc, vc, sel,
-                 nsel, T, pos, ws, pt);
-    });
+    qsa_attn_many(q, kc, vc, kv, sel, nsel, R, false, ws, s);
   }
   Q27_CUDA(cudaGetLastError());
   launch_pdl(qsa_attn_combine_kernel, dim3(T, M::kHeads), dim3(M::kHeadDim), 0, s, ws, splits, qg, ldg, qo, ds);
