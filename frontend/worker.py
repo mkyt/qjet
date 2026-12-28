@@ -198,6 +198,7 @@ class Scheduler:
         self.im_start = cfg["im_start"]
         self.user = cfg.get("user")
         self.breaks = frozenset(cfg.get("breaks", ()))
+        self.ckpt_min_gap = max(0, int(os.environ.get("QJET_CKPT_MIN_GAP", "0")))
         self.waiting = collections.deque()
         self.alive = []          # admitted, unfinished
         self.by_id = {}
@@ -501,19 +502,28 @@ class Scheduler:
         starts = [i for i, t in enumerate(prompt) if t == self.im_start]
         if self.user is None:  # (NemoChonk: the mark opens a user message, the generation prompt is the end)
             b = next((i + 1 for i in range(len(prompt) - 1, starts[-1], -1) if prompt[i] in self.breaks), 0) if starts else 0
-            return sorted({*starts[:1], *starts[-1:], len(prompt), b, reusable} - {0})
-        at = set(starts[1:2] + starts[-2:])
-        if len(starts) >= 2 and starts[-2] + 1 < len(prompt) and prompt[starts[-2] + 1] == self.user:
-            # (positions are rounded down to 64 in the engine: the generation prompt's start can land past the end of
-            # the document and miss a follow-up question that differs only after it)
-            b = next((i + 1 for i in range(starts[-1] - 1, starts[-2], -1) if prompt[i] in self.breaks), 0)
-            g = starts[-1] // 64 * 64
-            if b and b // 64 * 64 < g:
-                if g - b // 64 * 64 <= 64:  # (one block apart: a chunk of 64 tokens would take the decode GEMMs)
-                    at.discard(starts[-1])
-                at.add(b)
-        if reusable > 0:
-            at.add(reusable)
+            at = {*starts[:1], *starts[-1:], len(prompt), b, reusable} - {0}
+            must = {*starts[:1], reusable} - {0}
+        else:
+            at = set(starts[1:2] + starts[-2:])
+            if len(starts) >= 2 and starts[-2] + 1 < len(prompt) and prompt[starts[-2] + 1] == self.user:
+                # (positions are rounded down to 64 in the engine: the generation prompt's start can land past the end of
+                # the document and miss a follow-up question that differs only after it)
+                b = next((i + 1 for i in range(starts[-1] - 1, starts[-2], -1) if prompt[i] in self.breaks), 0)
+                g = starts[-1] // 64 * 64
+                if b and b // 64 * 64 < g:
+                    if g - b // 64 * 64 <= 64:  # (one block apart: a chunk of 64 tokens would take the decode GEMMs)
+                        at.discard(starts[-1])
+                    at.add(b)
+            if reusable > 0:
+                at.add(reusable)
+            must = set(starts[1:2]) | ({reusable} if reusable > 0 else set())
+        if self.ckpt_min_gap > 0 and len(at) > 1:
+            kept = sorted(must | {max(at)})
+            for pos in sorted(at - set(kept), reverse=True):
+                if all(abs(pos - k) >= self.ckpt_min_gap for k in kept):
+                    kept.append(pos)
+            return sorted(kept)
         return sorted(at)
 
     # ------------------------------------------------------------ scheduling
@@ -526,7 +536,8 @@ class Scheduler:
         log(f"{self.engine_seqs} sequences at once (target {self.max_seqs}, KV admission {'on' if self.admit_kv else 'off'}, "
             f"min {self.min_tps:g} tok/s per request), decode share {self.share}, quantum {self.quantum * 1000:.0f} ms, "
             f"{'speculative decoding (' + str(self.engine.spec_block) + '-row blocks)' if self.spec else 'no speculative decoding'}, "
-            f"{'batched decode steps' if self.batch else 'decode in turns'}")
+            f"{'batched decode steps' if self.batch else 'decode in turns'}"
+            f"{f', ckpt_min_gap {self.ckpt_min_gap}' if self.ckpt_min_gap else ''}")
         self.warm()
         while True:
             self.poll(block=not self.alive and not self.waiting)
