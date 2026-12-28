@@ -723,6 +723,9 @@ Around the layers of a step:
 - **The verify's first layer is launched behind the draft too** (`QWEN4_SPEC_FRONT`). Which rows the verify has is known only
   once the host has read the draft's probabilities, so the embedding, the n-gram rows and layer 0 are computed for the
   anchor and all 7 drafts. By the time they end, the host has chosen the depth and launched the other layers for it.
+- **The drafter's small operations are fused** (`df_proj_conv_quant`, `df_conv_norm`). Its 5 layers read 50 MB each, 32 us, but
+  a layer was a chain of 20 kernels, each with about 2 us of latency. A convolution's coefficients, the convolution and
+  the quantization of its result are one kernel now, its second half and the next norm another: 12 kernels a layer.
 - **n-gram rows** come out of the OS page cache when they are there (`QWEN4_PLE_WARM_FREE_GIB`). The table's file is mapped and
   its pages entered into the page table while it is read at start-up, so a step's 128 rows are 128 copies with
   prefetches (7 us) and not 128 system calls (148 us). If the OS has taken pages back, the rows are read as before.

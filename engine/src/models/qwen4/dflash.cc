@@ -268,36 +268,33 @@ void Qwen4Model::df_ctx(int n) {
 // The block [anchor (from h_io_), mask x 7] at *pos_d_ .. through the drafter, the candidates and the walk -> df_out_.
 void Qwen4Model::df_draft_body(bool chained) {
   constexpr int B = DF::kBlock, ND = DF::kDraft, AQ = DF::kHeads * DF::kHeadDim;
-  float* ws = lin_ws_[0];
-  const size_t wsb = lin_ws_bytes_[0];
   if (!chained) Q27_CUDA(cudaMemcpyAsync(df_ids_, h_io_, 4, cudaMemcpyHostToDevice, s_));
   qw4::gg_rows(embed_type_, embed_, embed_row_bytes_, df_ids_, B, kD, df_x_, s_);
   const size_t ring_bytes = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim * df_ring_elem_bytes();
+  // (the small operations fused: ops.h; df_draft_lanes_body has them one by one)
+  auto prod = [&](const LinearGg& l, float* y) { mm(l, df_xq_, df_xds_, B, y, s_); };
+  qw4::df_rms_rows(df_x_, kD, B, kD, df_l_[0].in_norm, DF::kEps, df_hn_, s_);
   for (int l = 0; l < DF::kLayers; l++) {
     const DfLayer& L = df_l_[l];
     void *rk = static_cast<char*>(df_ring_k_) + l * ring_bytes, *rv = static_cast<char*>(df_ring_v_) + l * ring_bytes;
     // attention between the two halves of its convolution (coefficients from the normed input)
-    qw4::df_rms_rows(df_x_, kD, B, kD, L.in_norm, DF::kEps, df_hn_, s_);
-    qw4::linear_bf16w(df_hn_, kD, L.attn_kproj, B, DF::kCoef, kD, df_coef_, ws, wsb, s_);
-    qw4::df_conv(df_hn_, df_coef_, 0, L.attn_base, B, df_hc_, false, s_);
-    df_mm(L.qkv, df_hc_, kD, B, df_qkv_);
+    qw4::df_proj_conv_quant(df_hn_, L.attn_kproj, L.attn_base, B, df_coef_, df_xq_, df_xds_, s_);
+    prod(L.qkv, df_qkv_);
     qw4::df_qk(df_qkv_, DF::kQkv, DF::kHeads, AQ, AQ + DF::kKvHeads * DF::kHeadDim, L.q_norm, L.k_norm, pos_d_, 0, B,
                df_q_, rk, rv, s_, df_ring_type_);
-    qw4::df_attn(df_q_, rk, rv, pos_d_, B, df_ao_, df_ws_, s_, df_ring_type_);
-    df_mm(L.o, df_ao_, AQ, B, df_y_);
-    qw4::df_conv(df_y_, df_coef_, 1, L.attn_base, B, df_x_, true, s_);
-    // the MLP, likewise
-    qw4::df_rms_rows(df_x_, kD, B, kD, L.post_norm, DF::kEps, df_hn_, s_);
-    qw4::linear_bf16w(df_hn_, kD, L.mlp_kproj, B, DF::kCoef, kD, df_coef_, ws, wsb, s_);
-    qw4::df_conv(df_hn_, df_coef_, 0, L.mlp_base, B, df_hc_, false, s_);
-    df_mm(L.gate_up, df_hc_, kD, B, df_gu_);
-    qw4::df_silu_mul(df_gu_, B, df_act_, s_);
-    df_mm(L.down, df_act_, DF::kInter, B, df_y_);
-    qw4::df_conv(df_y_, df_coef_, 1, L.mlp_base, B, df_x_, true, s_);
+    qw4::df_attn(df_q_, rk, rv, pos_d_, B, nullptr, df_ws_, s_, df_ring_type_, 64, df_xq_, df_xds_);
+    prod(L.o, df_y_);
+    qw4::df_conv_norm(df_y_, df_coef_, L.attn_base, B, df_x_, L.post_norm, DF::kEps, 0, df_hn_, s_);
+    // the MLP, likewise (after the last layer: the final norm of rows 1..7)
+    const bool last = l + 1 == DF::kLayers;
+    qw4::df_proj_conv_quant(df_hn_, L.mlp_kproj, L.mlp_base, B, df_coef_, df_xq_, df_xds_, s_);
+    prod(L.gate_up, df_gu_);
+    silu_mul_quant_q8_1(df_gu_, df_gu_ + DF::kInter, 2 * DF::kInter, B, DF::kInter, df_xq_, df_xds_, s_);
+    prod(L.down, df_y_);
+    qw4::df_conv_norm(df_y_, df_coef_, L.mlp_base, B, df_x_, last ? df_norm_ : df_l_[l + 1].in_norm, DF::kEps, last, df_hn_, s_);
   }
-  // rows 1..7: the final norm, the lm_head's top-16, the selector's projection and walk
-  qw4::df_rms_rows(df_x_ + kD, kD, ND, kD, df_norm_, DF::kEps, df_hn_, s_);
-  quant(df_hn_, kD, ND, kD);
+  // the lm_head's top-16, the selector's projection and walk
+  qw4::df_proj_quant(df_hn_, df_hproj_, ND, df_hp_, xq_, xds_, s_);
   const LinearGg head = dv_head();
   // (logits: the walk is the same as on log-probs)
   const int lead = dv_lead();
@@ -308,7 +305,6 @@ void Qwen4Model::df_draft_body(bool chained) {
     mm(head, ND, logits_);
     qw4::df_top16(logits_, ND, head.out, df_cv_, df_ci_, df_ws_, s_);
   }
-  qw4::linear_bf16w(df_hn_, kD, df_hproj_, ND, DF::kSelRank, kD, df_hp_, ws, wsb, s_);
   qw4::df_select(df_cv_, df_ci_, df_hp_, df_pred_ - lead * DF::kSelRank, df_succ_ - lead * DF::kSelRank, df_ids_, df_lat_,
                  df_out_, s_, DF::kDraft, lead, df_conf_);
 }

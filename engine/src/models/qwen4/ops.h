@@ -391,6 +391,14 @@ void df_post(const int32_t* drafts, const float* conf, int32_t* host, cudaStream
 void df_chain(const int32_t* out, int pos, int32_t* anchor, int* pos_d, int32_t* host, cudaStream_t s);
 void df_conv(const float* h, const float* coef, int side, const float* base, int T, float* out, bool acc,
              cudaStream_t s, int blk = 0);
+// The same in fewer kernels, for one block (T <= 8 rows of 2048, packed). coef [T][kCoef] = h w^T, and q8_1 of df_conv's side 0:
+void df_proj_conv_quant(const float* h, const bf16* w, const float* base, int T, float* coef, int8_t* q, float2* ds,
+                        cudaStream_t s);
+// y [T][kSelRank] = h w^T, and q8_1 of h:
+void df_proj_quant(const float* h, const bf16* w, int T, float* y, int8_t* q, float2* ds, cudaStream_t s);
+// df_conv's side 1 of y added to x, then df_rms_rows of x's rows from `skip` on -> out (packed):
+void df_conv_norm(const float* y, const float* coef, const float* base, int T, float* x, const float* w, float eps, int skip,
+                  float* out, cudaStream_t s);
 // Rows x [T] (ld apart): heads 0..nq-1 RMSNorm + RoPE into q [T][nq][128]; the 2 key heads at koff RMSNorm + RoPE and
 // the values at voff into the ring cells of positions *pos_d + pos_add + t.
 enum class DfRingType : int { kF32 = 0, kF16 = 1 };
@@ -409,7 +417,8 @@ void df_qk_lanes(const float* x, int64_t ld, int nq, int koff, int voff, const f
 // Causal sliding-window attention of the T (<= 8) rows at positions *pos_d + t over the ring: out [T][16][128]
 // (ws: df_attn_ws_floats(splits), the key splits' partials).
 void df_attn(const float* q, const void* ring_k, const void* ring_v, const int* pos_d, int T, float* out, float* ws,
-             cudaStream_t s, DfRingType rt = DfRingType::kF32, int splits = 64);
+             cudaStream_t s, DfRingType rt = DfRingType::kF32, int splits = 64, int8_t* oq = nullptr,
+             float2* ods = nullptr);  // (oq, ods: the output as q8_1 [T][2048] there, not in out)
 void df_attn_lanes(const float* q, const DfLanes& L, int B, float* out, float* ws, cudaStream_t s,
                    DfRingType rt = DfRingType::kF32, int splits = 64);
 size_t df_attn_ws_floats(int splits = 64);
