@@ -67,7 +67,7 @@ void Qwen4Model::smp_set(const Sampling& smp) {
 // Launched after k rows of logits (a verify block, or a prompt's last row as row 0). The top-k lists (with penalties:
 // the top 64, penalized and sorted again, the first K of them used) in top_l_ / top_i_, the logprobs' raw lists behind
 // them (rows kMaxTopLogprobs apart).
-void Qwen4Model::sample_launch(int k, const int32_t* drafts, int D, int first_pos, bool screened) {
+void Qwen4Model::sample_launch(int k, const int32_t* drafts, int D, int first_pos, bool screened, bool posted) {
   constexpr int V = M::kVocab;
   float* logits = logits_ + size_t(lrow_) * V;  // (a lane of a batched step: its rows, its mask slot)
   const int32_t* chain = ids_d_ + lrow_;
@@ -95,8 +95,7 @@ void Qwen4Model::sample_launch(int k, const int32_t* drafts, int D, int first_po
     qw4::chain_logprobs(logits, V, li, ll, smp_.logprobs, spec_out_d_, lp_d_, s_);
     Q27_CUDA(cudaMemcpyAsync(lp_h_, lp_d_, sizeof(Logprobs), cudaMemcpyDeviceToHost, s_));
   }
-  Q27_CUDA(cudaMemcpyAsync(io_ti(), spec_out_d_, size_t(D + 2) * 4, cudaMemcpyDeviceToHost, s_));
-  if (screened) head_topk_reset(head_ws_, s_);
+  if (!posted) Q27_CUDA(cudaMemcpyAsync(io_ti(), spec_out_d_, size_t(D + 2) * 4, cudaMemcpyDeviceToHost, s_));
 }
 
 void Qwen4Model::sample_read(int m) {
@@ -201,12 +200,9 @@ void Qwen4Model::spec_draft_launch(bool adapt) {
   spec_probe_ = false;
   if (chained_) {  // (chain_launch drafted: its result is what is waited for)
     chained_ = false;
+    if (adapt) front_launch();
     ad_.zero = 0, spec_probe_ = adapt && adapt_on_, spec_dpos_ = pos_;
-    for (uint32_t n = 1; std::atomic_ref<int32_t>(chain_h_->seq).load(std::memory_order_acquire) != chain_n_; n++)
-      if (n % (1u << 16) == 0 && cudaStreamQuery(s_) != cudaErrorNotReady) {  // (done, or an error to report)
-        Q27_CUDA(cudaStreamSynchronize(s_));
-        break;
-      }
+    chain_wait(chain_h_->seq);
     h_io_[0] = spec_last_;
     memcpy(io_drafts(), chain_h_->drafts, sizeof chain_h_->drafts);
     memcpy(df_conf_h_, chain_h_->conf, sizeof chain_h_->conf);
@@ -242,19 +238,9 @@ void Qwen4Model::spec_draft_launch(bool adapt) {
   if (spec_ext_) memcpy(h_io_ + 1 + D, ext_tok_, size_t(spec_ext_) * 4);  // (verify_body copies them after the drafts)
 }
 
-// The lookup extension's rows for a step of D drafts (QWEN4_SPEC_EXTEND): S = hist_, then the anchor (spec_last_).
-// The rule (as the 27B engine's P3-41): it starts on a long match (kExtStartMatch) after a step that accepted all its
-// rows and goes on while the steps do and the lookup matches (kExtMinMatch); an extended step that took fewer
-// continuation tokens than about its rows' cost pauses it for 2, 4, .. 64 steps (ext_result).
-int Qwen4Model::ext_plan(int D) {
-  if (ext_max_ <= 0 || smp_.logprobs >= 0 || spec_last_ < 0) return 0;
-  if (ext_wait_ > 0) {
-    ext_wait_--;
-    return 0;
-  }
-  if (!ext_reach_) return 0;
-  const int E = std::min({ext_max_, ext_win_, kSpecMax - 1 - D, max_tokens_ - pos_ - 1 - D});
-  if (E <= 0) return 0;
+// The end of the earlier occurrence in S (ext_plan) that a lookup extension of the next step continues, -1: none now.
+int64_t Qwen4Model::ext_find() {
+  if (ext_max_ <= 0 || smp_.logprobs >= 0 || spec_last_ < 0 || ext_wait_ > 0 || !ext_reach_) return -1;
   constexpr int kKeys[2] = {kExtMinMatch, kExtStartMatch};
   constexpr uint32_t kMask = (1u << kExtTabBits) - 1;
   const int64_t L = int64_t(hist_.size());
@@ -285,7 +271,25 @@ int Qwen4Model::ext_plan(int D) {
     while (m < kExtMatchMax && p - m >= 0 && S(p - m) == S(L - m)) m++;
     if (m > bm) bm = m, best = p;
   }
-  if (bm < (ext_prev_ > 0 ? kExtMinMatch : kExtStartMatch)) return 0;
+  return bm < (ext_prev_ > 0 ? kExtMinMatch : kExtStartMatch) ? -1 : best;
+}
+
+// The lookup extension's rows for a step of D drafts (QWEN4_SPEC_EXTEND): S = hist_, then the anchor (spec_last_).
+// The rule (as the 27B engine's P3-41): it starts on a long match (kExtStartMatch) after a step that accepted all its
+// rows and goes on while the steps do and the lookup matches (kExtMinMatch); an extended step that took fewer
+// continuation tokens than about its rows' cost pauses it for 2, 4, .. 64 steps (ext_result).
+int Qwen4Model::ext_plan(int D) {
+  if (ext_max_ <= 0 || smp_.logprobs >= 0 || spec_last_ < 0) return 0;
+  if (ext_wait_ > 0) {
+    ext_wait_--;
+    return 0;
+  }
+  if (!ext_reach_) return 0;
+  const int E = std::min({ext_max_, ext_win_, kSpecMax - 1 - D, max_tokens_ - pos_ - 1 - D});
+  if (E <= 0) return 0;
+  const int64_t best = ext_find(), L = int64_t(hist_.size());
+  if (best < 0) return 0;
+  auto S = [&](int64_t i) { return i < L ? hist_[size_t(i)] : spec_last_; };
   // S[best + 1 ..] continues S[.. L]: past the drafts' D positions, the rows (at most S's end; stop before any
   // synthetic image token id >= kVocab, matching Glimmer's ext_plan).
   const int64_t c0 = best + 1 + D;
@@ -470,7 +474,7 @@ void Qwen4Model::spec_verify_launch() {
       graph_run(dgraphs_, k, [&] { df_ctx(k); }, s2_);
       Q27_CUDA(cudaEventRecord(ev_chain_, s2_));
     }
-    sample_launch(k, E ? ids_d_ + 1 : drafts, D + E, pos_ + 1, head_screen(k));
+    sample_launch(k, E ? ids_d_ + 1 : drafts, D + E, pos_ + 1, head_screen(k), chain_);
     if (chain_) chain_launch(k);
   } else {
     verify_launch(&spec_last_, k, 1, kind, 0, E);
@@ -514,16 +518,17 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
     spec_launch();
   }
   if (chain_)
-    Q27_CUDA(cudaEventSynchronize(ev_step_));
+    chain_wait(chain_h_->step);
   else
     Q27_CUDA(cudaStreamSynchronize(s_));
   const int D = spec_k_ - 1, E = spec_ext_, Dd = D - E;  // (Dd drafts, then E continuation rows)
   spec_k_ = 0;
   int m = 0;
   if (smp_dev()) {  // (the sampler's count and tokens)
-    m = io_ti()[0];
+    const int32_t* res = chain_ ? chain_h_->out : io_ti();
+    m = res[0];
     Q27_CHECK(m >= 1 && m <= D + 1, "spec_step: bad accept result");
-    memcpy(out, io_ti() + 1, size_t(m) * 4);
+    memcpy(out, res + 1, size_t(m) * 4);
   } else {
     int32_t ch[kSpecMax];
     memcpy(ch, io_drafts(), size_t(Dd) * 4);

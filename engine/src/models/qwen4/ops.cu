@@ -3537,11 +3537,16 @@ __global__ void df_post_kernel(const int32_t* drafts, const float* conf, int32_t
   o[2 * DF::kDraft] = o[2 * DF::kDraft] + 1;
 }
 
-__global__ void df_chain_kernel(const int32_t* out, int pos, int32_t* anchor, int* pos_d) {
+// host: a count of the results posted, then out itself.
+__global__ void df_chain_kernel(const int32_t* out, int pos, int32_t* anchor, int* pos_d, int32_t* host) {
   pdl_trigger();
   pdl_wait();
   const int m = out[0];
   *anchor = out[m], *pos_d = pos + m;
+  volatile int32_t* o = host;
+  for (int i = 0; i <= m; i++) o[1 + i] = out[i];
+  __threadfence_system();
+  o[0] = o[0] + 1;
 }
 
 __global__ void df_conv_kernel(const float* h, const float* coef, int side, const float* base, int T, float* out,
@@ -4119,8 +4124,8 @@ void df_post(const int32_t* drafts, const float* conf, int32_t* host, cudaStream
   Q27_CUDA(cudaGetLastError());
 }
 
-void df_chain(const int32_t* out, int pos, int32_t* anchor, int* pos_d, cudaStream_t s) {
-  launch_pdl(df_chain_kernel, dim3(1), dim3(1), 0, s, out, pos, anchor, pos_d);
+void df_chain(const int32_t* out, int pos, int32_t* anchor, int* pos_d, int32_t* host, cudaStream_t s) {
+  launch_pdl(df_chain_kernel, dim3(1), dim3(1), 0, s, out, pos, anchor, pos_d, host);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -4599,6 +4604,8 @@ __device__ __forceinline__ void spec_chain_accept_body(const float* tv, const in
 __global__ void spec_chain_accept_kernel(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts,
                                          int D, float temperature, float top_p, float min_p, uint64_t seed,
                                          int64_t pos0, int32_t* out) {
+  pdl_trigger();
+  pdl_wait();
   if (threadIdx.x != 0) return;
   spec_chain_accept_body(tv, ti, K, ld, drafts, D, temperature, top_p, min_p, seed, pos0, out);
 }
@@ -4618,7 +4625,8 @@ void spec_chain_accept(const float* tv, const int32_t* ti, int K, int ld, const 
                        float temperature, float top_p, float min_p, uint64_t seed, int64_t pos0, int32_t* out,
                        cudaStream_t s) {
   Q27_CHECK(K >= 1 && K <= 64 && ld >= K && D >= 0 && D < 32, "spec_chain_accept: K 1..64, D 0..31");
-  spec_chain_accept_kernel<<<1, 32, 0, s>>>(tv, ti, K, ld, drafts, D, temperature, top_p, min_p, seed, pos0, out);
+  launch_pdl(spec_chain_accept_kernel, dim3(1), dim3(32), 0, s, tv, ti, K, ld, drafts, D, temperature, top_p, min_p, seed,
+             pos0, out);
   Q27_CUDA(cudaGetLastError());
 }
 

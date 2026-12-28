@@ -603,14 +603,29 @@ class Qwen4Model {
   }();
   bool chain_ = false;    // the step in flight has the next one's draft behind it
   bool chained_ = false;  // the next step's draft is launched (its result in chain_h_)
+  // The front of the next verify (QWEN4_SPEC_FRONT): the embedding, the n-gram rows and layer 0 of the anchor and all the
+  // drafts, launched behind a chained draft, before the host has its result: the GPU works while the host chooses the
+  // depth and launches the rest for the first k rows (a row's values depend on no other row's). Copy 1 - par_ of layer
+  // 0's states and of the last ids is then after all the rows, so a step that keeps its k < kBlock rows commits them.
+  bool front_ = false;       // launched
+  bool front_long_ = false;  // the pending verify's front had more rows than the verify
+  int part_ = 0;             // run(): 0 all layers, 1 the front, 2 the rest
+  bool front_on_ = [] {
+    const char* e = getenv("QWEN4_SPEC_FRONT");
+    return !(e && *e && atoi(e) == 0);
+  }();
+  void front_launch();
+  void front_commit_body(int n);
   struct ChainOut {
     int32_t drafts[Qwen4DFlash2::kDraft];
     float conf[Qwen4DFlash2::kDraft];
     int32_t seq;  // the drafts posted (df_post)
+    int32_t step, out[1 + kSpecMax];  // the steps whose result was posted (df_chain), the last: count, tokens
   }* chain_h_ = nullptr;  // (pinned, mapped)
   int32_t* chain_d_ = nullptr;
   int32_t chain_n_ = 0;  // the drafts launched
-  cudaEvent_t ev_chain_ = nullptr, ev_step_ = nullptr;
+  cudaEvent_t ev_chain_ = nullptr;
+  void chain_wait(int32_t& count);
   void smp_set(const Sampling& smp);  // the spec_* sampling settings
   bool smp_dev() const {  // the step's tokens come from the device's sampler (else the host compares top-1)
     return spec_temp_ > 0.f || penalized() || smp_.biased || smp_.logprobs >= 0 || smp_.masked;
@@ -619,7 +634,8 @@ class Qwen4Model {
   // The sampler after k rows of logits in logits_ (bias, top-k lists, penalties, the accept of the D drafts at
   // `drafts`, counts, logprobs), results copied to io_ti() (count, tokens) and lp_h_; first_pos: the position of row
   // 0's token.
-  void sample_launch(int k, const int32_t* drafts, int D, int first_pos, bool screened = false);
+  void sample_launch(int k, const int32_t* drafts, int D, int first_pos, bool screened = false,
+                     bool posted = false);  // (posted: chain_launch, behind it, sends the result to the host)
   void sample_read(int m);  // the logprobs of the first m tokens of the step read, into lp_last_
   int32_t sample_next(const int32_t* ids, int n);  // runs ids, the next token by the sampling set
   // MTP: T rows (hidden streams hin [T][8192], tokens ids [T], cells from *mtp_pos_d_); row >= 0: then the head mixer,
@@ -785,6 +801,7 @@ class Qwen4Model {
   std::vector<uint64_t> ext_tab_[2];
   size_t ext_indexed_ = 0;            // hist_[0..ext_indexed_) indexed
   uint32_t ext_gen_ = 0;              // the indexing's generation (0: none yet)
+  int64_t ext_find();
   int ext_plan(int D);                // the next step's rows (ext_tok_) for D drafts
   void ext_result(int D, int E, int m);
   void ext_reset() {

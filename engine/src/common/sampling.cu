@@ -270,7 +270,8 @@ __global__ void __launch_bounds__(32) merge_sample_kernel(const Pick* cand, int 
 }
 
 __global__ void __launch_bounds__(32) merge_lists_kernel(const Pick* cand, int nseg, int k, float* vals,
-                                                         int32_t* ids, const int32_t* idmap) {
+                                                         int32_t* ids, const int32_t* idmap, uint32_t* clear,
+                                                         int nclear) {
   pdl_trigger();
   pdl_wait();
   const int row = blockIdx.x, lane = threadIdx.x;
@@ -278,6 +279,7 @@ __global__ void __launch_bounds__(32) merge_lists_kernel(const Pick* cand, int n
   __shared__ int si[kMaxK];
   merge_lists(cand + int64_t(row) * nseg * k, nseg, k, sv, si);
   for (int i = lane; i < k; i += 32) vals[row * k + i] = sv[i], ids[row * k + i] = idmap ? idmap[si[i]] : si[i];
+  for (int i = lane; i < nclear; i += 32) clear[row * nclear + i] = 0;
 }
 
 // Down the draft tree (single thread; k <= 64): at node n the target's token for the next position (greedy: the argmax;
@@ -628,7 +630,7 @@ void topk_rows(const float* logits, int T, int V, int k, float* vals, int32_t* i
   if (!g_cand) Q27_CUDA(cudaMalloc(&g_cand, sizeof(Pick) * kSampleMaxRows * 32 * kMaxLists * kMaxK));
   launch_pdl(topk_segments_kernel, dim3(nseg, T), dim3(32), 0, s, logits, V, k, g_cand);
   launch_pdl(merge_lists_kernel, dim3(T), dim3(32), 0, s, static_cast<const Pick*>(g_cand), nseg, k, vals, ids,
-             idmap);
+             idmap, static_cast<uint32_t*>(nullptr), 0);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -637,11 +639,11 @@ void* topk_lists() {
   return g_cand;
 }
 
-void topk_merge(int T, int nlists, int k, float* vals, int32_t* ids, cudaStream_t s) {
+void topk_merge(int T, int nlists, int k, float* vals, int32_t* ids, cudaStream_t s, uint32_t* clear, int nclear) {
   static_assert(kTopkMaxLists == 32 * kMaxLists);
   Q27_CHECK(k >= 1 && k <= kMaxK && nlists <= kTopkMaxLists && T <= kSampleMaxRows, "topk_merge: out of range");
   launch_pdl(merge_lists_kernel, dim3(T), dim3(32), 0, s, static_cast<const Pick*>(topk_lists()), nlists, k, vals, ids,
-             static_cast<const int32_t*>(nullptr));
+             static_cast<const int32_t*>(nullptr), clear, nclear);
   Q27_CUDA(cudaGetLastError());
 }
 

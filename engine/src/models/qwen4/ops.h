@@ -388,7 +388,7 @@ void df_rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, fl
 // WSL2 a stream synchronization returned ~35 us later).
 void df_post(const int32_t* drafts, const float* conf, int32_t* host, cudaStream_t s);
 // The next step's anchor and position from a step's sampler output (spec_chain_accept: count, tokens) at pos.
-void df_chain(const int32_t* out, int pos, int32_t* anchor, int* pos_d, cudaStream_t s);
+void df_chain(const int32_t* out, int pos, int32_t* anchor, int* pos_d, int32_t* host, cudaStream_t s);
 void df_conv(const float* h, const float* coef, int side, const float* base, int T, float* out, bool acc,
              cudaStream_t s, int blk = 0);
 // Rows x [T] (ld apart): heads 0..nq-1 RMSNorm + RoPE into q [T][nq][128]; the 2 key heads at koff RMSNorm + RoPE and

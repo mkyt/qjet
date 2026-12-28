@@ -15,9 +15,15 @@
 #endif
 #else
 #include <linux/aio_abi.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <unistd.h>
+#endif
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
 #endif
 
 #include <algorithm>
@@ -187,6 +193,12 @@ void RowReader::warm(int64_t reserve) {
   cache_fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
   if (cache_fd_ < 0) return;
   (void)::posix_fadvise(int(cache_fd_), 0, 0, POSIX_FADV_RANDOM);  // (a lookup's miss reads nothing by itself)
+#ifdef MADV_POPULATE_READ
+  if (void* m = ::mmap(nullptr, size_t(file_size_), PROT_READ, MAP_SHARED, int(cache_fd_), 0); m != MAP_FAILED) {
+    (void)::madvise(m, size_t(file_size_), MADV_RANDOM);
+    map_ = static_cast<const uint8_t*>(m);
+  }
+#endif
   warm_ = std::thread([this, reserve] {
     constexpr int64_t kStep = 16 << 20;
     const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
@@ -196,15 +208,75 @@ void RowReader::warm(int64_t reserve) {
     const int64_t room = int64_t(host_ram_cacheable()) - reserve;
     const int64_t end = offset_ + std::min(n_rows_ * row_bytes_, std::max<int64_t>(room, 0));
     const size_t swapped = host_swapped_out();
+    bool mapping = map_ != nullptr;
     for (int64_t at = offset_; at < end && !warm_quit_; at += kStep) {
       if (int64_t(host_ram_cacheable()) < reserve || host_swapped_out() > swapped + 256) break;  // (1 MiB)
-      if (::pread(fd, buf.data(), size_t(std::min(kStep, end - at)), at) <= 0) break;
+      const int64_t got = ::pread(fd, buf.data(), size_t(std::min(kStep, end - at)), at);
+      if (got <= 0) break;
       cached_ = true;
+#ifdef MADV_POPULATE_READ
+      if (mapping) {
+        const int64_t a = at / kPage * kPage;
+        mapping = ::madvise(const_cast<uint8_t*>(map_) + a, size_t(at + got - a), MADV_POPULATE_READ) == 0;
+        if (mapping) mapped_.store((at + got - offset_) / row_bytes_, std::memory_order_release);
+        if (got < std::min(kStep, end - at)) mapping = false;  // (a short read: the rows after it have a gap)
+      }
+#endif
     }
     ::close(fd);
   });
 #else
   (void)reserve;
+#endif
+}
+
+bool RowReader::read_mapped(const int32_t* ids, int n, uint8_t* out) {
+#ifndef _WIN32
+  const int64_t end = mapped_.load(std::memory_order_acquire);
+  if (end == 0) return false;
+  if (map_pause_ > 0) {
+    map_pause_--;
+    return false;
+  }
+  for (int i = 0; i < n; i++)
+    if (ids[i] >= end && ids[i] < n_rows_) return false;
+  const auto t0 = std::chrono::steady_clock::now();
+  const uint8_t* base = map_ + offset_;
+  const size_t rb = size_t(row_bytes_);
+  constexpr int kAhead = 12;  // (rows: the page walks and the lines of that many under way at once)
+  auto fetch = [&](int i) {
+#if defined(__x86_64__) || defined(_M_X64)
+    if (ids[i] < 0 || ids[i] >= n_rows_) return;
+    const char* r = reinterpret_cast<const char*>(base + size_t(ids[i]) * rb);
+    for (size_t b = 0; b < rb; b += 64) _mm_prefetch(r + b, _MM_HINT_T0);
+    _mm_prefetch(r + rb - 1, _MM_HINT_T0);
+#else
+    (void)i;
+#endif
+  };
+  for (int i = 0; i < std::min(n, kAhead); i++) fetch(i);
+  for (int i = 0; i < n; i++) {
+    if (i + kAhead < n) fetch(i + kAhead);
+    if (ids[i] < 0 || ids[i] >= n_rows_)
+      memset(out + size_t(i) * rb, 0, rb);
+    else
+      memcpy(out + size_t(i) * rb, base + size_t(ids[i]) * rb, rb);
+  }
+  rusage u{};
+  if (::getrusage(RUSAGE_THREAD, &u) == 0) {
+    if (map_faults_ >= 0 && u.ru_majflt > map_faults_)
+      map_pause_ = map_back_ = std::clamp(map_back_ * 2, 64, 1 << 16);
+    map_faults_ = u.ru_majflt;
+  }
+  std::lock_guard<std::mutex> g(stats_mu_);
+  const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+  stats_.calls++, stats_.rows += uint64_t(n), stats_.cached += uint64_t(n), stats_.us += us;
+  auto& h = hist_[n];
+  h.first++, h.second += us;
+  return true;
+#else
+  (void)ids, (void)n, (void)out;
+  return false;
 #endif
 }
 
@@ -263,6 +335,7 @@ RowReader::~RowReader() {
   for (intptr_t fd : fds_) close_table(fd);
 #else
   if (fd_ >= 0) close_table(fd_);
+  if (map_) ::munmap(const_cast<uint8_t*>(map_), size_t(file_size_));
   if (cache_fd_ >= 0) close_table(cache_fd_);
 #endif
 }

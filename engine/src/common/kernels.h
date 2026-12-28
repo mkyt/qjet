@@ -431,7 +431,7 @@ int gg_splits(int N, int K);
 // The top k (<= 64) of a Q8_0 head's logits for M <= 8 rows, from a copy of its codes' high 4 bits and the full codes of
 // the few ids that can be among them (head_screen.cu); the same picks and values as skinny_gg and topk_rows (for
 // a head that skinny_gg sums in one piece: gg_splits 1). scratch:
-// [M][N]; ws: head_screen_ws_bytes(), zeroed before each call (head_screen_make, then head_topk_reset after each).
+// [M][N]; ws: head_screen_ws_bytes(), zeros before each call (head_screen_make; each call leaves them so).
 // rough > 0: from the high 2 bits, only the ~rough ids of the best approximate logits a row in full: half the reading, and
 // the picks may miss one of the top k (their values are exact).
 struct HeadBits {
@@ -444,7 +444,6 @@ size_t head_screen_ws_bytes();
 void head_screen_make(const uint8_t* w, int N, int K, uint8_t* mem, void* ws, cudaStream_t s);
 void head_topk(const uint8_t* w, HeadBits b, int M, int N, int K, const int8_t* a, const float2* ds, int k,
                float* scratch, void* ws, float* vals, int32_t* ids, cudaStream_t s, int rough = 0);
-void head_topk_reset(void* ws, cudaStream_t s);
 // Routed experts for few tokens (MoE decode), the expert of assignment a (token a / topk) read from eids[a] on the
 // device: gate / up [E * I][K] (one type) -> hq [A][I] = q8_1(silu(gate . x) * (up . x)) (hds [A][I / 32]); down
 // [E * N][K] -> y [A][N] = down . hq[a]. K split over up to 8 warps of a CTA; I and N multiples of 256, K <= 4096.

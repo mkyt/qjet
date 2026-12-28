@@ -219,7 +219,6 @@ void Qwen4Model::df_alloc() {
   Q27_CUDA(cudaHostGetDevicePointer(&chain_d_, chain_h_, 0));
   host_allocs_.push_back(chain_h_);
   Q27_CUDA(cudaEventCreateWithFlags(&ev_chain_, cudaEventDisableTiming));
-  Q27_CUDA(cudaEventCreateWithFlags(&ev_step_, cudaEventDisableTiming));
   df_ws_ = dalloc_t<float>(
       std::max({size_t(nlanes_) * qw4::df_attn_ws_floats(df_splits_),
                 size_t(std::min(nlanes_, kDfWideLanes)) * qw4::df_attn_ws_floats(), qw4::df_top16_ws_floats(ND)}));
@@ -305,7 +304,6 @@ void Qwen4Model::df_draft_body(bool chained) {
   if (head_hi_.hi && gg_splits(head.out, kD) == 1) {  // (a window below ~43K ids: multiplied whole)
     head_topk(head.w, head_bits_from(head_hi_, -lead, kD), ND, head.out, kD, xq_, xds_, DF::kSelK, logits_, head_ws_, df_cv_,
               df_ci_, s_, kDvRough);
-    head_topk_reset(head_ws_, s_);
   } else {
     mm(head, ND, logits_);
     qw4::df_top16(logits_, ND, head.out, df_cv_, df_ci_, df_ws_, s_);
@@ -394,12 +392,20 @@ bool Qwen4Model::chain_ok(int k) {
          (!adapt_on_ || (conf_on_ && adapt_depth() > 0));
 }
 
+// The host's wait for the chain_n_-th count of chain_h_ (a kernel's write to mapped memory: no event, no copy).
+void Qwen4Model::chain_wait(int32_t& count) {
+  for (uint32_t n = 1; std::atomic_ref<int32_t>(count).load(std::memory_order_acquire) != chain_n_; n++)
+    if (n % (1u << 16) == 0 && cudaStreamQuery(s_) != cudaErrorNotReady) {  // (done, or an error to report)
+      Q27_CUDA(cudaStreamSynchronize(s_));
+      break;
+    }
+}
+
 // Behind sample_launch of a step of k rows (its drafter's rows launched before it, on s2_: ev_chain_).
 void Qwen4Model::chain_launch(int k) {
   chain_n_++;
-  Q27_CUDA(cudaEventRecord(ev_step_, s_));  // (the host waits for this: the step's result)
   Q27_CUDA(cudaStreamWaitEvent(s_, ev_chain_));
-  qw4::df_chain(spec_out_d_, pos_, df_ids_, pos_d_, s_);
+  qw4::df_chain(spec_out_d_, pos_, df_ids_, pos_d_, chain_d_ + offsetof(ChainOut, step) / 4, s_);
   dv_full_ = dv_wants_full();
   graph_run(dgraphs_, dv_full_ ? 100 : 300, [&] {
     df_draft_body(true);

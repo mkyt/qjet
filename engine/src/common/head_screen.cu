@@ -350,9 +350,7 @@ void head_topk(const uint8_t* w, HeadBits b, int M, int N, int K, const int8_t* 
   launch_pdl(rough ? screen_kernel<true> : screen_kernel<false>, dim3(C), dim3(kWarps * 32), m1, s, p);
   launch_pdl(rescore_kernel, dim3(C), dim3(kWarps * 32), m2, s, p);
   Q27_CUDA(cudaGetLastError());
-  topk_merge(M, C, k, vals, ids, s);
+  topk_merge(M, C, k, vals, ids, s, p.hist, kBins);  // (and the histogram back to zeros)
 }
-
-void head_topk_reset(void* ws, cudaStream_t s) { Q27_CUDA(cudaMemsetAsync(ws, 0, head_screen_ws_bytes(), s)); }
 
 }  // namespace q27

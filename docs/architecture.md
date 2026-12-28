@@ -717,9 +717,15 @@ Around the layers of a step:
   the window one contiguous matrix.
 - **The next draft is launched before the host reads the step** (`QWEN4_SPEC_CHAIN`). The sampler leaves the anchor token and
   the position on the GPU, where the draft takes them from; the commit of the recurrent states and the drafter's new context
-  rows run beside it on a second stream. The host needs the tokens only to choose the depth and to send the text.
-- **n-gram rows** come out of the OS page cache when they are there (`QWEN4_PLE_WARM_FREE_GIB`), without a thread or an
-  asynchronous read.
+  rows run beside it on a second stream. The host needs the tokens only to choose the depth and to send the text: a kernel
+  writes them to its memory with a count it polls, since a copy and an event between two kernels left the GPU idle for
+  about 30 us.
+- **The verify's first layer is launched behind the draft too** (`QWEN4_SPEC_FRONT`). Which rows the verify has is known only
+  once the host has read the draft's probabilities, so the embedding, the n-gram rows and layer 0 are computed for the
+  anchor and all 7 drafts. By the time they end, the host has chosen the depth and launched the other layers for it.
+- **n-gram rows** come out of the OS page cache when they are there (`QWEN4_PLE_WARM_FREE_GIB`). The table's file is mapped and
+  its pages entered into the page table while it is read at start-up, so a step's 128 rows are 128 copies with
+  prefetches (7 us) and not 128 system calls (148 us). If the OS has taken pages back, the rows are read as before.
 
 **Long prompt passes** (`bulk.cu`, `QWEN4_BULK_MIN`). A Q8_0 product on int8 tensor cores converts and scales its sums
 every 32 values, and the residual of four streams is 32 KiB a token in FP32: with thousands of rows these, not the

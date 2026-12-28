@@ -9,7 +9,8 @@
 // Linux: warm() reads the table into the OS's file cache on a thread of its own, as far as the available memory goes
 // (in place of other files' cache; it stops if the host swaps), and lookups then ask the file cache first
 // without ever waiting (RWF_NOWAIT). The pages stay the kernel's: any program that needs the memory gets it, and rows
-// no longer there come from the SSD again.
+// no longer there come from the SSD again. The table is also mapped, and the pages warm() has read are entered into the
+// page table as it goes: read_mapped then copies rows without a system call each (128 random rows: 15 us against 148).
 #pragma once
 
 #include <atomic>
@@ -43,6 +44,11 @@ class RowReader {
   // Copies rows ids[0..n) to out (packed, row_bytes apart); ids outside the table give zero bytes. Blocks until
   // done; the calling thread reads too. Returns false with the error in err when a read fails. Not reentrant.
   bool read(const int32_t* ids, int n, uint8_t* out, std::string& err);
+
+  // The same from the file cache's pages alone, when warm() has mapped every row asked for; else false, nothing
+  // guaranteed about out. (A page the kernel has taken back since is read from the SSD in place: after a call with such
+  // pages the next ones go back to read() for a while.)
+  bool read_mapped(const int32_t* ids, int n, uint8_t* out);
 
   // Starts filling the file cache with the table, leaving `reserve` bytes of RAM available (Linux with O_DIRECT; else nothing).
   void warm(int64_t reserve);
@@ -93,6 +99,10 @@ class RowReader {
   intptr_t cache_fd_ = -1;            // (Linux) a buffered descriptor, once warm() runs
   std::atomic<bool> cached_{false};   // part of the table is in the file cache
   std::atomic<bool> warm_quit_{false};
+  const uint8_t* map_ = nullptr;      // (Linux) the file mapped, read only
+  std::atomic<int64_t> mapped_{0};    // the rows [0, mapped_) have been in the page table
+  int map_pause_ = 0, map_back_ = 0;  // read_mapped: calls to refuse, the last such number
+  int64_t map_faults_ = -1;           // (the thread's major faults)
   std::thread warm_;
   int64_t offset_ = 0, n_rows_ = 0, file_size_ = 0;
   int row_bytes_ = 0;

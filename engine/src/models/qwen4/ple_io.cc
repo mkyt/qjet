@@ -29,6 +29,7 @@ void* host_mapped(size_t bytes, void** dev) {
 }
 
 constexpr int kPfRows = 4096;  // rows read ahead at a time
+constexpr int kMapRows = 1024;  // the most rows of a request copied from the mapped table
 
 int env_int(const char* name, int dflt) {
   const char* e = getenv(name);
@@ -195,7 +196,10 @@ void PleIo::answer(int n) {
     at = ring_base_ + size_t(consumed_);
     ahead = pf_at_ > consumed_ ? pf_at_ - size_t(consumed_) : 0;
   }
-  for (int i = 0; i < n; i++) {
+  // A step's rows, the table being in the file cache: copied from there (without the row cache, whose lookups cost as much).
+  const bool mapped = ahead == 0 && n <= kMapRows && reader_->read_mapped(rows_, n, stage_);
+  if (mapped) misses_ += uint64_t(n);
+  for (int i = 0; i < n && !mapped; i++) {
     const int32_t id = rows_[i];
     uint8_t* dst = stage_ + size_t(i) * row_bytes_;
     if (size_t(i) < ahead) {
