@@ -99,6 +99,8 @@ class Qwen4Model {
   // greedy walk -> drafts[7].
   bool has_dflash() const { return dflash_; }
   void dflash_draft(int32_t anchor, int32_t* drafts);
+  // (debug) the last DFlash 2 draft's candidates [7][16] and selector lattice [7][16][16], to host
+  void debug_draft_tables(int32_t* cand, float* lattice);
 
   // Speculative decoding in one call per step (spec.cc). spec_begin runs the prompt at pos() (as forward_topk) and
   // returns the first token; each spec_step drafts the D tokens after the last returned one with the drafter of
@@ -682,6 +684,12 @@ class Qwen4Model {
   } guess_;
   cudaStream_t s3_ = nullptr;
   cudaEvent_t ev_guess_ = nullptr;
+  // The next layer's first weights read into L2 beside the end of this one (stream s4_, QWEN4_L2_AHEAD).
+  static constexpr int kAheadRows = 8;  // (more: no gain, a batch of 16 rows or more 3% slower)
+  cudaStream_t s4_ = nullptr;
+  cudaEvent_t ev_ahead_ = nullptr;
+  bool ahead_open_ = false;
+  void weights_ahead(int i, int T);
   float* h2_ = nullptr;  // [kHD]: hc_down_fused's updated h
   float* ym_ = nullptr;  // one token's expert sum (gg_moe_down_sum)
   bool pre_done_ = false;  // the next layer's attention hc_pre already ran (fused into the MoE's update)
@@ -729,12 +737,19 @@ class Qwen4Model {
     float c[kSpecMax] = {};
     int next = 0, k = 0;  // the position of the token compared next with d[k]
   };
+  // The tokens after an earlier occurrence (m tokens long) of those that end at a step's anchor (ext_look)
+  struct Look {
+    int32_t tok[kSpecMax];
+    int n = 0, m = 0;     // (n 0: none)
+    int next = 0, k = 0;  // as AdaptRec's
+  };
   struct Adapt {
     float S[kSpecMax] = {};
     int zero = 0;  // D = 0 steps in a row
     float out = 0.f;  // a moving average of the tokens outside the draft vocabulary's window
     bool init = false;
     std::vector<AdaptRec> recs;
+    std::vector<Look> looks;
   };
   Adapt ad_;
   bool adapt_on_ = [] {
@@ -772,7 +787,7 @@ class Qwen4Model {
   static int conf_bin(float c);
   float conf_rate(float c) const;
   void conf_seen(float c, bool ok);
-  int conf_depth(const float* c, int dmax) const;
+  int conf_depth(const float* c, int dmax);  // (and spec_ext_ with its tokens)
   int adapt_depth();                         // the next step's D (the policy above)
   // a step's result (Dd drafts, m tokens) into ad_, its time into T(D) (D -1: not timed)
   void adapt_record(const int32_t* out, int m, double now, int D, int Dd);
@@ -781,7 +796,8 @@ class Qwen4Model {
   // earlier occurrence (3..kExtMatchMax tokens) of the tokens ending at the anchor, past the drafts' positions. It is
   // still a chain, so the accept stays position-keyed on the target's draws (lossless). Host-side: an n-gram index
   // over hist_ (direct-mapped: the latest end of a 3- and an 8-token key; a candidate is checked against hist_), and
-  // the rule of the 27B engine (ext_plan / ext_result). Not for masked steps, logprobs or batched lanes.
+  // the rule of the 27B engine (ext_plan / ext_result); where the depth is chosen after the draft (conf_on_), the rows
+  // are chosen with it (conf_depth). Not for masked steps, logprobs or batched lanes.
   static constexpr int kExtStartMatch = 8, kExtMinMatch = 3, kExtMatchMax = 16, kExtTabBits = 21;
   int ext_max_ = [] {
     const char* e = getenv("QWEN4_SPEC_EXTEND");
@@ -801,7 +817,15 @@ class Qwen4Model {
   std::vector<uint64_t> ext_tab_[2];
   size_t ext_indexed_ = 0;            // hist_[0..ext_indexed_) indexed
   uint32_t ext_gen_ = 0;              // the indexing's generation (0: none yet)
+  int64_t ext_match(int* m);          // the end in S of the latest earlier occurrence, its length (up to 16)
   int64_t ext_find();
+  // conf_depth's: the lookup of the step's anchor, and how often such a token was the output's when those before it
+  // were, by the length matched so far (decayed, kept across requests), for every lookup of a drafted step
+  Look look_;
+  static constexpr int kLookBins = 7;
+  float look_ok_[kLookBins] = {}, look_n_[kLookBins] = {};
+  static int look_bin(int m) { return m < 5 ? 0 : m < 8 ? 1 : m < 12 ? 2 : m < 16 ? 3 : m < 24 ? 4 : m < 32 ? 5 : 6; }
+  void ext_look();
   int ext_plan(int D);                // the next step's rows (ext_tok_) for D drafts
   void ext_result(int D, int E, int m);
   void ext_reset() {

@@ -387,8 +387,28 @@ __global__ void __launch_bounds__(128) l2_experts_kernel(const int32_t* ids, int
   if (sum == 0xDEADBEEFu) *never = sum;  // (keeps the loads)
 }
 
+// [w, w + bytes) into L2: a load at a time from every thread, of a grid that reaches every SM (fewer threads with more
+// loads on their way each are slower as a whole).
+constexpr int kAheadCtas = 200;
+__global__ void __launch_bounds__(128) l2_load_kernel(const uint8_t* w, int64_t bytes, unsigned* never) {
+  pdl_trigger();
+  pdl_wait();
+  unsigned sum = 0;
+#pragma unroll 1  // (unrolled, a thread has four loads on their way: a step 5% longer instead of 5% shorter)
+  for (int64_t i = 32 * int64_t(blockIdx.x * 128 + threadIdx.x); i < bytes; i += int64_t(gridDim.x) * 128 * 32) {
+    const unsigned v = __ldcg(reinterpret_cast<const unsigned*>(w + i));
+    sum |= v ^ (v >> 1);
+  }
+  if (sum == 0xDEADBEEFu) *never = sum;
+}
+
 constexpr size_t kPartN = 288;
 }  // namespace
+
+void l2_load(const void* w, int64_t bytes, unsigned* scratch, cudaStream_t s) {
+  launch_pdl(l2_load_kernel, dim3(kAheadCtas), dim3(128), 0, s, static_cast<const uint8_t*>(w), bytes, scratch);
+  Q27_CUDA(cudaGetLastError());
+}
 
 void l2_experts(const int32_t* ids, int n, const ExpertPlaces& x, const int* now, int layer, int top,
                 unsigned* scratch, cudaStream_t s) {

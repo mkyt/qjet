@@ -225,6 +225,12 @@ gate without an explicit decision, recorded below with its numbers.
   step starts at 8 continuation rows and doubles them only after a step that accepted all of them. A file rewrite
   x1.58 / x1.47 greedy / t=0.6 (7.4 -> 17.1 tokens per step; at most 16 rows in all it was x1.26), the other
   prompts within -1..+3%, the same tokens.
+  With a depth chosen by the draft's probabilities the rows past the drafts are chosen the same way now, and only where the
+  looked-up tokens agree with all 7 drafts: the first rule lost 2 to 3% on JSON, whose records share prefixes but not values.
+  Copying a file x1.28 against that rule, an edit x1.14, JSON +1.3%.
+- **Trees for Qwen4-35B-A3B: not built.** From the drafts recorded at every position of nine texts, a best-first tree of up to
+  8 rows would accept 0.1 to 0.2 tokens more a step: prose +4%, code and JSON 0, +1.5% on average with a tree's rows as cheap as
+  a chain's, and nothing if it makes a step 0.1 ms longer. Its GDN layers would need a state per branch.
 - **No MTP head.** In SGLang on the same GPU, MTP beat DFlash2 only on Japanese prose (+17%).
 - **The draft's sampling temperature stays 1.0.** Drawing the draft's walk at 0.7, 0.4 or argmax did not raise
   acceptance beyond noise (argmax lowered it).

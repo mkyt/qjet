@@ -416,4 +416,14 @@ void Qwen4Model::dflash_draft(int32_t anchor, int32_t* drafts) {
   memcpy(drafts, io_ti(), DF::kDraft * 4);
 }
 
+void Qwen4Model::debug_draft_tables(int32_t* cand, float* lattice) {
+  Q27_CHECK(dflash_, "debug_draft_tables: no DFlash 2 drafter loaded");
+  constexpr int K = DF::kSelK, n = DF::kDraft * K;
+  Q27_CUDA(cudaMemcpyAsync(cand, df_ci_, size_t(n) * 4, cudaMemcpyDeviceToHost, s_));
+  Q27_CUDA(cudaMemcpyAsync(lattice, df_lat_, size_t(n) * K * 4, cudaMemcpyDeviceToHost, s_));
+  Q27_CUDA(cudaStreamSynchronize(s_));
+  if (const int lead = dv_lead())  // (rows of the window: ids, as window_id)
+    for (int i = 0; i < n; i++) cand[i] += cand[i] < lead ? M::kVocab - lead : -lead;
+}
+
 }  // namespace q27

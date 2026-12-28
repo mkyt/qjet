@@ -97,6 +97,10 @@ int q27_dflash_draft(void* m, int anchor, int32_t* drafts) {
   return guard([&] { static_cast<Qwen4Model*>(m)->dflash_draft(anchor, drafts); });
 }
 
+int q27_debug_draft_tables(void* m, int32_t* cand, float* lattice) {
+  return guard([&] { static_cast<Qwen4Model*>(m)->debug_draft_tables(cand, lattice); });
+}
+
 namespace {
 
 VisionPixels rgb_pixels(const uint8_t* rgb, const float* norm) {

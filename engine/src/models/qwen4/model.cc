@@ -114,6 +114,8 @@ Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chun
   Q27_CUDA(cudaStreamCreateWithFlags(&sp_, cudaStreamNonBlocking));
   Q27_CUDA(cudaStreamCreateWithFlags(&ss_, cudaStreamNonBlocking));
   Q27_CUDA(cudaStreamCreateWithFlags(&s3_, cudaStreamNonBlocking));
+  Q27_CUDA(cudaStreamCreateWithFlags(&s4_, cudaStreamNonBlocking));
+  Q27_CUDA(cudaEventCreateWithFlags(&ev_ahead_, cudaEventDisableTiming));
   Q27_CUDA(cudaEventCreateWithFlags(&ev_guess_, cudaEventDisableTiming));
   Q27_CUDA(cudaEventCreateWithFlags(&ev_sfree_, cudaEventDisableTiming));
   Q27_CUDA(cudaEventCreateWithFlags(&ev_sready_, cudaEventDisableTiming));
@@ -212,8 +214,9 @@ Qwen4Model::~Qwen4Model() {
   if (s2_) cudaStreamDestroy(s2_);
   if (sp_) cudaStreamDestroy(sp_);
   if (ss_) cudaStreamDestroy(ss_);
-  if (s3_) cudaStreamDestroy(s3_);
-  for (cudaEvent_t e : {ev_guess_, ev_chain_})
+  for (cudaStream_t s : {s3_, s4_})
+    if (s) cudaStreamDestroy(s);
+  for (cudaEvent_t e : {ev_guess_, ev_ahead_, ev_chain_})
     if (e) cudaEventDestroy(e);
   for (cudaEvent_t e : {ev_sfree_, ev_sready_})
     if (e) cudaEventDestroy(e);
@@ -2345,8 +2348,29 @@ void Qwen4Model::guess_experts(int i, int T) {
   g.open = true;
 }
 
+// The first product of layer i's attention or GDN (22 us of a layer's 85, nearly all of it DRAM) into L2 while the
+// residual streams are read for it: kernels that leave DRAM idle. (Not the GDN's output product beside its recurrence,
+// where the experts are read, nor the streams' own weights beside the experts: both slower.)
+void Qwen4Model::weights_ahead(int i, int T) {
+  static const int min_t = [] {
+    const char* e = getenv("QWEN4_L2_AHEAD");
+    return e && *e ? atoi(e) : 2;
+  }();
+  const LinearGg& l = i % M::kAttnEvery == M::kAttnEvery - 1 ? layers_[i].qkv : layers_[i].qkvzba;
+  if (min_t <= 0 || T < min_t || T > kAheadRows || lanes_on_ || l.vtiled) return;
+  Q27_CUDA(cudaEventRecord(ev_ahead_, s_));
+  Q27_CUDA(cudaStreamWaitEvent(s4_, ev_ahead_, 0));
+  qw4::l2_load(l.w, gg_tiled_bytes(l.type, l.out, l.in), reinterpret_cast<unsigned*>(guess_.lo), s4_);
+  ahead_open_ = true;
+}
+
 // (a graph's capture needs every stream joined)
 void Qwen4Model::guess_join() {
+  if (ahead_open_) {
+    Q27_CUDA(cudaEventRecord(ev_ahead_, s4_));
+    Q27_CUDA(cudaStreamWaitEvent(s_, ev_ahead_, 0));
+    ahead_open_ = false;
+  }
   if (!guess_.open) return;
   Q27_CUDA(cudaEventRecord(ev_guess_, s3_));
   Q27_CUDA(cudaStreamWaitEvent(s_, ev_guess_, 0));
@@ -2383,6 +2407,7 @@ bool Qwen4Model::moe_quick_out(const float* y, const int32_t* slot, const float*
   const LinearGg& down = last ? out_down_ : layers_[layer + 1].hc_attn_down;
   const LinearGg& up = last ? out_up_ : layers_[layer + 1].hc_attn_up;
   if (!hc_quick(down, up, T)) return false;
+  if (!last) weights_ahead(layer + 1, T);
   qw4::HcRead r;
   r.mode = qw4::HcRead::kMoe, r.y = y, r.slot = slot, r.ew = ew;
   r.sh = sh_, r.sg = rlog_ + M::kExperts, r.sgld = rlog_ld_, r.y_sum = y_;
@@ -3248,7 +3273,8 @@ void Qwen4Model::front_commit_body(int n) {
 
 void Qwen4Model::front_launch() {
   // (chained: smp_dev, DFlash 2 only, room for the block; experts in host RAM count their rows by the step)
-  if (!front_on_ || ex_nram_ || ext_find() >= 0) return;
+  // An extended step has more rows than the front: none where one is likely (conf_depth).
+  if (!front_on_ || ex_nram_ || (look_.n > DF::kDraft && (ext_prev_ > 0 || (ext_reach_ && look_.m >= kExtStartMatch)))) return;
   graph_run(vgraphs_, -1 - par_, [&] {
     Q27_CUDA(cudaMemcpyAsync(ids_d_, df_ids_, 4, cudaMemcpyDeviceToDevice, s_));
     Q27_CUDA(cudaMemcpyAsync(ids_d_ + 1, df_out_, DF::kDraft * 4, cudaMemcpyDeviceToDevice, s_));

@@ -134,6 +134,7 @@ struct ExpertPlaces {
   int64_t bytes;  // of one matrix
 };
 // now: the layer the step has routed last (moe_route): from `layer` on the rest is not worth reading.
+void l2_load(const void* w, int64_t bytes, unsigned* scratch, cudaStream_t s);  // reads a weight into the L2 cache
 void l2_experts(const int32_t* ids, int n, const ExpertPlaces& x, const int* now, int layer, int top,
                 unsigned* scratch, cudaStream_t s);
 size_t hc_read_ws_bytes(int T);

@@ -200,14 +200,16 @@ void Qwen4Model::spec_draft_launch(bool adapt) {
   spec_probe_ = false;
   if (chained_) {  // (chain_launch drafted: its result is what is waited for)
     chained_ = false;
+    look_.n = 0;
+    if (adapt && adapt_on_) ext_look();
     if (adapt) front_launch();
     ad_.zero = 0, spec_probe_ = adapt && adapt_on_, spec_dpos_ = pos_;
     chain_wait(chain_h_->seq);
     h_io_[0] = spec_last_;
     memcpy(io_drafts(), chain_h_->drafts, sizeof chain_h_->drafts);
     memcpy(df_conf_h_, chain_h_->conf, sizeof chain_h_->conf);
-    spec_src_ = kDFlash, spec_dd_ = spec_probe_ ? conf_depth(df_conf_h_, D) : D;
-    spec_ext_ = adapt && spec_dd_ >= 1 ? ext_plan(spec_dd_) : 0;
+    spec_src_ = kDFlash, spec_ext_ = 0, spec_dd_ = spec_probe_ ? conf_depth(df_conf_h_, D) : D;
+    if (adapt && !spec_probe_ && spec_dd_ >= 1) spec_ext_ = ext_plan(spec_dd_);
     if (spec_ext_) memcpy(h_io_ + 1 + spec_dd_, ext_tok_, size_t(spec_ext_) * 4);
     return;
   }
@@ -226,21 +228,23 @@ void Qwen4Model::spec_draft_launch(bool adapt) {
   if (kind == kMtp) D = mtp_draft_launch(spec_last_, D);
   if (kind == kDFlash) dflash_draft_launch(spec_last_);
   const int32_t* drafts = kind == kMtp ? mtp_out_d_ : kind == kDFlash ? df_out_ : nullptr;
+  look_.n = spec_ext_ = 0;
+  const bool conf = spec_probe_ && conf_on_;
+  if (conf) ext_look();
   const int nc = spec_probe_ ? DF::kDraft : D;  // (the estimate compares all the drafts with the output)
   if (nc) Q27_CUDA(cudaMemcpyAsync(io_drafts(), drafts, size_t(nc) * 4, cudaMemcpyDeviceToHost, s_));
-  if (spec_probe_ && conf_on_) {
+  if (conf) {
     Q27_CUDA(cudaMemcpyAsync(df_conf_h_, df_conf_, DF::kDraft * sizeof(float), cudaMemcpyDeviceToHost, s_));
     Q27_CUDA(cudaStreamSynchronize(s_));
     D = conf_depth(df_conf_h_, D);
   }
   spec_src_ = kind, spec_dd_ = D;
-  spec_ext_ = adapt && D >= 1 && !smp_.masked ? ext_plan(D) : 0;  // (a single sequence's step: spec_launch)
+  if (!conf && adapt && D >= 1 && !smp_.masked) spec_ext_ = ext_plan(D);  // (a single sequence's step: spec_launch)
   if (spec_ext_) memcpy(h_io_ + 1 + D, ext_tok_, size_t(spec_ext_) * 4);  // (verify_body copies them after the drafts)
 }
 
-// The end of the earlier occurrence in S (ext_plan) that a lookup extension of the next step continues, -1: none now.
-int64_t Qwen4Model::ext_find() {
-  if (ext_max_ <= 0 || smp_.logprobs >= 0 || spec_last_ < 0 || ext_wait_ > 0 || !ext_reach_) return -1;
+int64_t Qwen4Model::ext_match(int* m_out) {
+  if (ext_max_ <= 0 || smp_.logprobs >= 0 || spec_last_ < 0) return -1;
   constexpr int kKeys[2] = {kExtMinMatch, kExtStartMatch};
   constexpr uint32_t kMask = (1u << kExtTabBits) - 1;
   const int64_t L = int64_t(hist_.size());
@@ -271,7 +275,31 @@ int64_t Qwen4Model::ext_find() {
     while (m < kExtMatchMax && p - m >= 0 && S(p - m) == S(L - m)) m++;
     if (m > bm) bm = m, best = p;
   }
-  return bm < (ext_prev_ > 0 ? kExtMinMatch : kExtStartMatch) ? -1 : best;
+  *m_out = bm;
+  return bm < kExtMinMatch ? -1 : best;
+}
+
+// The end of the earlier occurrence in S (ext_plan) that a lookup extension of the next step continues, -1: none now.
+int64_t Qwen4Model::ext_find() {
+  if (ext_wait_ > 0 || !ext_reach_) return -1;
+  int m = 0;
+  const int64_t p = ext_match(&m);
+  return m < (ext_prev_ > 0 ? kExtMinMatch : kExtStartMatch) ? -1 : p;
+}
+
+// look_: the tokens after the anchor (spec_last_) at its latest earlier occurrence.
+void Qwen4Model::ext_look() {
+  look_ = Look{};
+  const int64_t p = ext_match(&look_.m), L = int64_t(hist_.size());
+  if (p < 0) return;
+  const int n = int(std::min<int64_t>(kSpecMax - 1, L - p));
+  for (int i = 0; i < n; i++) {
+    const int64_t at = p + 1 + i;
+    const int32_t tok = at < L ? hist_[size_t(at)] : spec_last_;
+    if (tok < 0 || tok >= M::kVocab) break;  // (a synthetic image token id)
+    look_.tok[look_.n++] = tok;
+  }
+  look_.next = pos_ + 1;
 }
 
 // The lookup extension's rows for a step of D drafts (QWEN4_SPEC_EXTEND): S = hist_, then the anchor (spec_last_).
@@ -348,7 +376,9 @@ void Qwen4Model::conf_seen(float c, bool ok) {
   conf_ok_[b] = kKeep * conf_ok_[b] + (ok ? 1.f : 0.f), conf_n_[b] = kKeep * conf_n_[b] + 1.f;
 }
 
-int Qwen4Model::conf_depth(const float* c, int dmax) const {
+// The rows verified: the anchor, D drafts, and after all 7 the tokens of a lookup that agrees with every one of them,
+// as many as give the most tokens per expected time. Rows past the 8th cost more: the kernels for up to 8 rows end.
+int Qwen4Model::conf_depth(const float* c, int dmax) {
   const float ram = ex_nram_ ? adapt_tau_ * adapt_rho_ : 0.f;
   // (the draft is paid already: no draft verified saves only the rows)
   const float t0 = 2.f * kAdaptPriorT[1] - kAdaptPriorT[2];
@@ -360,6 +390,20 @@ int Qwen4Model::conf_depth(const float* c, int dmax) const {
     const float v = acc / (kAdaptPriorT[D] + adapt_off_ + ram * float(D + 1));
     if (v > best) best = v, bd = D;
   }
+  constexpr int ND = DF::kDraft;
+  spec_ext_ = 0;
+  if (dmax < ND || look_.n <= ND || front_ || !std::equal(look_.tok, look_.tok + ND, io_drafts())) return bd;
+  constexpr float kFirst = 0.65f, kRow = 0.22f, kPrior = 4.f;  // (ms; the steps the prior counts for)
+  constexpr float kPriorOk[kLookBins] = {0.55f, 0.75f, 0.85f, 0.9f, 0.93f, 0.96f, 0.98f};
+  const int emax = std::min({ext_max_, look_.n - ND, kSpecMax - 1 - ND, max_tokens_ - pos_ - 1 - ND});
+  for (int e = 1; e <= emax; e++) {
+    const int b = look_bin(look_.m + ND + e - 1);
+    reach *= (look_ok_[b] + kPrior * kPriorOk[b]) / (look_n_[b] + kPrior);
+    acc += reach;
+    const float v = acc / (kAdaptPriorT[ND] + kFirst + kRow * float(e) + adapt_off_ + ram * float(ND + e + 1));
+    if (v > best) best = v, bd = ND, spec_ext_ = e;
+  }
+  std::copy_n(look_.tok + ND, spec_ext_, ext_tok_);
   return bd;
 }
 
@@ -395,7 +439,21 @@ void Qwen4Model::adapt_record(const int32_t* out, int m, double now, int D, int 
     r.next = pos_ + 1, r.k = 0;
     if (ad_.recs.size() >= 8) ad_.recs.erase(ad_.recs.begin());
     ad_.recs.push_back(r);
+    if (look_.n) {
+      if (ad_.looks.size() >= 8) ad_.looks.erase(ad_.looks.begin());
+      ad_.looks.push_back(look_);
+    }
   }
+  std::erase_if(ad_.looks, [&](Look& r) {
+    for (int j = std::max(0, r.next - pos_ - 1); j < m; j++, r.next++, r.k++) {
+      if (r.next != pos_ + 1 + j || r.k == r.n) return true;  // (a gap, or its end)
+      const int b = look_bin(r.m + r.k);
+      const bool ok = out[j] == r.tok[r.k];
+      look_ok_[b] = 0.99f * look_ok_[b] + (ok ? 1.f : 0.f), look_n_[b] = 0.99f * look_n_[b] + 1.f;
+      if (!ok) return true;
+    }
+    return r.k == r.n;
+  });
   for (size_t i = 0; i < ad_.recs.size();) {
     AdaptRec& r = ad_.recs[i];
     bool done = false;

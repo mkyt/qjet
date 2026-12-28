@@ -723,6 +723,14 @@ Around the layers of a step:
 - **The verify's first layer is launched behind the draft too** (`QWEN4_SPEC_FRONT`). Which rows the verify has is known only
   once the host has read the draft's probabilities, so the embedding, the n-gram rows and layer 0 are computed for the
   anchor and all 7 drafts. By the time they end, the host has chosen the depth and launched the other layers for it.
+- **A layer's first weights are read into the L2 cache while the layer before it ends** (`QWEN4_L2_AHEAD`). The product that
+  opens a layer reads 27 MB, 17 of its 22 us, and the kernels before it (the residual streams' reads) leave DRAM mostly
+  idle. A small kernel beside them reads those weights, 5% of a drafted step. Its strength decides: 25,600 threads with
+  one load each on its way are best, and four loads each make the step 5% longer, since the kernels on the critical path
+  then wait for memory. (The compiler's unrolling of the loop did just that.)
+- **Copied text is verified only where it pays** (`QWEN4_SPEC_EXTEND`). When the tokens after the latest earlier occurrence of
+  the text's end agree with all 7 drafts, more of them follow the drafts, up to 32 rows. How many comes from the same
+  estimate as the depth: how often such tokens were right at that length of match, against the rows' cost.
 - **The drafter's small operations are fused** (`df_proj_conv_quant`, `df_conv_norm`). Its 5 layers read 50 MB each, 32 us, but
   a layer was a chain of 20 kernels, each with about 2 us of latency. A convolution's coefficients, the convolution and
   the quantization of its result are one kernel now, its second half and the next norm another: 12 kernels a layer.
