@@ -105,7 +105,45 @@ int plan() {
   return 0;
 }
 
-int main() { return slots() || checkpoints() || plan(); }
+int shared_branch_lru() {
+  static char mem[8];
+  PagePool pool;
+  pool.init(16);
+  StateSlots s;
+  s.init(3, [&](int n) -> void* { return mem + n; });
+  CheckpointList<Checkpoint> list;
+  auto save = [&](std::vector<int32_t> ids) {
+    Checkpoint c;
+    c.slot = list.take_slot(pool, s);
+    c.ids = std::move(ids);
+    list.add(c);
+    return c.slot;
+  };
+  // Shared root {1, 2}, agent A tip {1, 2, 3, 4}, unrelated older checkpoint {9, 9}.
+  save({1, 2});
+  save({9, 9});
+  save({1, 2, 3, 4});
+  // Agent A grows linearly ({1, 2, 3, 4, 5}): {1, 2} has only seen one continuation so it is not shared yet.
+  const int32_t a1[] = {1, 2, 3, 4, 5};
+  CHECK(list.longest(a1, 5)->pos() == 4);
+  const int32_t a2[] = {1, 2, 3, 4, 5, 6};
+  CHECK(list.longest(a2, 6)->pos() == 4);
+  // Agent B branches from {1, 2} with a distinct continuation {7, 8}: {1, 2} becomes a shared branch point.
+  const int32_t b1[] = {1, 2, 7, 8};
+  CHECK(list.longest(b1, 4)->pos() == 2);
+  // Touch {9, 9} so it is newer than {1, 2}, then hit & restore agent A's deeper tip: both tip and shared root {1, 2} refresh past {9, 9}.
+  const int32_t other[] = {9, 9, 10};
+  list.touch(*list.longest(other, 3));
+  list.touch(*list.longest(a2, 6));
+  // Saving a 4th checkpoint must evict {9, 9} (not the shared root {1, 2} or agent A's tip) and keep branch metadata aligned.
+  save({20, 21});
+  CHECK(!list.same({9, 9}, 2));
+  CHECK(list.same({1, 2}, 2) != nullptr);
+  CHECK(list.same({1, 2, 3, 4}, 4) != nullptr);
+  return 0;
+}
+
+int main() { return slots() || checkpoints() || plan() || shared_branch_lru(); }
 """
 
 

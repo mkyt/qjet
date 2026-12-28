@@ -341,3 +341,25 @@ def test_prefill_chunk_is_the_engines_and_shorter_beside_other_requests():
     sch.alive = [a, b]
     sch.prefill_turn(a)
     assert sch.engine.budget == 4096 and a.fed == 16384 + 4096
+
+
+def test_share_with_skips_started_leader_without_planned_cut():
+    sch = scheduler(FakeEngine(free=10_000))
+    sch.by_id, sch.history, sch.im_start, sch.user, sch.breaks = {}, [], -1, -2, set()
+    shared = list(range(1024))
+    # Leader already started prefill without planning a checkpoint at the shared boundary (1024).
+    leader = seq(1, 0, ids=shared + [10] * 128, started=True, fed=512)
+    leader.at = []
+    sch.alive = [leader]
+
+    # First follower skips the unplanned started leader and plans a checkpoint at 1024 itself.
+    sch.submit(2, {"ids": shared + [20] * 128, "max_new": 64, "temperature": 0.0, "top_k": 20, "top_p": 0.95})
+    f1 = sch.by_id[2]
+    assert f1.share_with is None
+    assert 1024 in f1.at
+
+    # Second follower attaches to the first follower (not started yet) and shares the planned cut at 1024.
+    sch.submit(3, {"ids": shared + [30] * 128, "max_new": 64, "temperature": 0.0, "top_k": 20, "top_p": 0.95})
+    f2 = sch.by_id[3]
+    assert f2.share_with is f1 and f2.share_len == 1024
+    assert 1024 in f1.at

@@ -155,11 +155,36 @@ class CheckpointList {
   void add(C c) {
     touch(c);
     list_.push_back(std::move(c));
+    branch_.emplace_back();
     stats.saved++;
   }
   void erase(iterator it) {
+    branch_.erase(branch_.begin() + (it - list_.begin()));
     list_.erase(it);
     stats.evicted++;
+  }
+
+  // Refreshes LRU recency on shared branch-point ancestors (prefixes matched by >=2 distinct continuations) so
+  // multi-agent system/repo roots are not evicted once active conversations progress deeper.
+  void touch_shared(const int32_t* ids, int n) {
+    constexpr int kBranchWindow = 256;
+    for (size_t i = 0; i < list_.size(); i++) {
+      C& c = list_[i];
+      const int p = c.pos();
+      if (p >= n || !std::equal(c.tokens().begin(), c.tokens().end(), ids)) continue;
+      Branch& b = branch_[i];
+      if (!b.shared) {
+        const int want = std::min(n - p, kBranchWindow);
+        const int cmp = std::min(int(b.cont.size()), want);
+        if (cmp > 0 && !std::equal(b.cont.begin(), b.cont.begin() + cmp, ids + p)) {
+          b.shared = true;
+          b.cont.clear();
+        } else if (want > int(b.cont.size())) {
+          b.cont.assign(ids + p, ids + p + want);
+        }
+      }
+      if (b.shared) touch(c);
+    }
   }
 
   // The checkpoint of exactly the tokens ids [n] and then more [nmore], which counts as used; null without one. ok(c):
@@ -183,6 +208,7 @@ class CheckpointList {
   // The longest checkpoint the prompt ids [n] starts with and goes on after (the last token always runs), or null.
   template <class F>
   C* longest(const int32_t* ids, int n, F ok) {
+    touch_shared(ids, n);
     C* best = nullptr;
     for (C& c : list_)
       if (c.pos() < n && ok(c) && (!best || c.pos() > best->pos()) &&
@@ -249,7 +275,12 @@ class CheckpointList {
   CacheStats stats;
 
  private:
+  struct Branch {
+    std::vector<int32_t> cont;  // first tokens seen past pos() while only one continuation has matched
+    bool shared = false;        // true once >=2 distinct continuations have matched this prefix
+  };
   std::vector<C> list_;
+  std::vector<Branch> branch_;
   uint64_t clock_ = 0;
 };
 

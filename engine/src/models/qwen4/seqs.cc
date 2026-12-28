@@ -462,6 +462,7 @@ int Qwen4Model::prefix_begin(const int32_t* ids, int n, const int32_t* at, int n
   mm_clear();  // (mm_set follows when the prompt has images)
   plan_.clear();
   if (h > 0 && h == size_t(pos_) && h < size_t(n) && std::equal(hist_.begin(), hist_.end(), ids)) {
+    ckpts_.touch_shared(ids, n);
     st.hits++, st.cached_tokens += int64_t(h);  // (the sequence held continues)
   } else {
     Ckpt* best = ckpts_.longest(ids, n);
