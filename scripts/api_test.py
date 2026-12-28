@@ -266,7 +266,8 @@ def cancel_tests(cl):
         return got["n"] < 20  # close the connection after 20 chunks
 
     cl.stream("/v1/chat/completions", {"messages": [{"role": "user", "content": "Write a very long story about a robot."}],
-                                       "max_tokens": 4000, "chat_template_kwargs": {"enable_thinking": False}}, on_event)
+                                       "max_tokens": 4000,  # (reasoning streamed, where a model reasons whatever is asked)
+                                       "chat_template_kwargs": {"enable_thinking": ALWAYS_THINKS}}, on_event)
     for _ in range(40):
         time.sleep(0.25)
         if metric('q27:requests_finished_total{reason="cancelled"}') > before and metric("q27:num_requests_running") == 0:
@@ -291,6 +292,54 @@ def cancel_tests(cl):
         if metric('q27:requests_finished_total{reason="cancelled"}') > before:
             break
     check("a closed non-streaming request is cancelled", metric('q27:requests_finished_total{reason="cancelled"}') > before)
+
+
+def budget_tests(cl):
+    """The thinking budget: the reasoning is that of a request without one, up to the budget."""
+    q = [{"role": "user", "content": "How many prime numbers are there between 100 and 150? Explain briefly."}]
+
+    def ask(**kw):
+        st, r = cl.post("/v1/chat/completions", {"messages": q, "max_tokens": 3000, "temperature": 0, "logprobs": True, **kw})
+        ch = r["choices"][0] if st == 200 else {"message": {}, "logprobs": {"content": []}}
+        return st, ch["message"], [e["token"] for e in (ch.get("logprobs") or {}).get("content") or []], r
+
+    _, free, free_toks, _ = ask()
+    thought = free.get("reasoning_content") or ""
+    n, END = 48, ("</think>", "<|eom|>", "[/THINK]")
+    st, m, toks, r = ask(thinking_token_budget=n)
+    end = next((i for i, t in enumerate(toks) if t in END), -1)
+    opens = max(0, end - n)  # (the ids that open the reasoning, of a model that writes them)
+    check("budget: the reasoning stops there, the answer follows",
+          st == 200 and end == n + opens and opens <= 5 and toks[:end] == free_toks[:end] and len(m.get("content") or "") > 20
+          and thought.startswith((m.get("reasoning_content") or "x").rstrip()), f"end at {end}; {json.dumps(r)[:300]}")
+    k = len(free_toks) - 20
+    st, m, toks, _ = ask(reasoning_budget_tokens=k)
+    check("budget: one the reasoning does not reach changes nothing", st == 200 and toks == free_toks,
+          f"{len(toks)} / {len(free_toks)} tokens")
+    st, m, toks, _ = ask(thinking_token_budget=0)
+    check("budget 0: an answer without reasoning", st == 200 and not (m.get("reasoning_content") or "").strip() and bool(m.get("content")))
+    st, m, _, _ = ask(thinking_token_budget=n, reasoning_budget_message=" ... Time is up.")
+    check("budget: the message ends the reasoning", st == 200 and (m.get("reasoning_content") or "").rstrip().endswith("Time is up."))
+    st, m, _, r = ask(thinking_token_budget=n, response_format={"type": "json_schema", "json_schema": {"name": "n", "schema": {
+        "type": "object", "properties": {"count": {"type": "integer"}}, "required": ["count"], "additionalProperties": False}}})
+    try:
+        good = isinstance(json.loads(m["content"])["count"], int)
+    except (KeyError, TypeError, ValueError):
+        good = False
+    check("budget: then a JSON schema", good, json.dumps(r)[:300])
+    st, m, _, r = ask(thinking_token_budget=n, tools=TOOLS, tool_choice="required")
+    check("budget: then a required call", st == 200 and len(m.get("tool_calls") or []) >= 1, json.dumps(r)[:300])
+    st, r = cl.post("/v1/messages", {"messages": q, "max_tokens": 3000, "temperature": 0,
+                                     "thinking": {"type": "enabled", "budget_tokens": n}})
+    text = {b["type"]: b.get("text") or b.get("thinking") for b in r.get("content", [])} if st == 200 else {}
+    check("budget: anthropic thinking.budget_tokens", bool(text.get("text")) and thought.startswith((text.get("thinking") or "x").rstrip()),
+          json.dumps(r)[:300])
+    with cf.ThreadPoolExecutor(3) as pool:  # (batched steps: the reasoning still stops at the budget, not at a step's end)
+        got = [f.result()[2] for f in [pool.submit(ask, thinking_token_budget=b) for b in (n, n + 7, n + 14)]]
+    ends = [next((i for i, t in enumerate(g) if t in END), -1) - opens for g in got]
+    check("budget: exact beside other requests", ends == [n, n + 7, n + 14], str(ends))
+    st, _, _, _ = ask(thinking_token_budget=-5)
+    check("budget: a negative one is refused", st == 400)
 
 
 def tool_choice_tests(cl):
@@ -556,7 +605,7 @@ def controls_tests(cl):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
-    ap.add_argument("--only", default="openai,anthropic,tool_choice,strict,structured,controls,concurrency,cancel")
+    ap.add_argument("--only", default="openai,anthropic,budget,tool_choice,strict,structured,controls,concurrency,cancel")
     args = ap.parse_args()
     cl = Client(args.base_url)
     st, models = cl.get("/v1/models")
@@ -565,7 +614,7 @@ def main():
     ALWAYS_THINKS = m["id"].startswith("nemochonk")
     check("/v1/models", st == 200 and m["id"] in ("qwen3.8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b", "nemochonk-nano-95b-a7b") and m["max_model_len"] > 0, f"{m['id']} {m['max_model_len']}")
     for part in args.only.split(","):
-        {"openai": openai_tests, "anthropic": anthropic_tests, "tool_choice": tool_choice_tests, "strict": strict_tool_tests,
+        {"openai": openai_tests, "anthropic": anthropic_tests, "budget": budget_tests, "tool_choice": tool_choice_tests, "strict": strict_tool_tests,
          "structured": structured_tests, "controls": controls_tests, "concurrency": concurrency_tests, "cancel": cancel_tests}[part](cl)
     print("PASS" if not FAILS else f"{len(FAILS)} FAILED: {FAILS}")
     sys.exit(1 if FAILS else 0)

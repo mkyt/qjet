@@ -94,11 +94,18 @@ class Seq:
         if self.force is not None and self.force[0] is None:
             self.out, self.force = list(self.force[1]), None
             self.eng_ids, self.unsent = self.prompt + self.out, list(self.out)
+        # Thinking budget: (the ids an output that reasons starts with, the token that ends the reasoning, the ids that
+        # close it, the reasoning tokens allowed). The engine runs up to stop_at output tokens, exactly there whatever
+        # the steps' drafts, and the reasoning still open then is closed (Scheduler.close_reasoning).
+        self.think, self.stop_at = req.get("think"), None
         # Structured output: the llguidance grammar, and the tokens after which it applies, one after the other (the end
         # of the reasoning, the start of a tool call; empty: from the start). matcher: made on arrival (Scheduler.submit); gm: the same once the grammar
         # applies (every output token after that goes through it, and the engine masks the logits by it).
         self.grammar, self.grammar_after = req.get("grammar"), list(req.get("grammar_after") or ())
         self.matcher = self.gm = None
+        if self.think is not None and self.think_end() == 0:  # (a budget of 0 in a prompt that opened the reasoning)
+            self.out = self.closing()
+            self.eng_ids, self.unsent = self.prompt + self.out, list(self.out)
         self.started = False     # prefix_begin done (the engine holds its state: running or parked)
         self.area = None         # parking area while parked
         self.phase = PREFILL
@@ -124,6 +131,26 @@ class Seq:
     @property
     def biased(self):
         return bool(self.bias) or self.min_tokens > 0
+
+    def think_end(self):
+        """The output length at which the reasoning's budget is used up, or None: no budget, or no open reasoning."""
+        if self.think is not None:
+            opens, end, _, budget = self.think
+            if self.out[:len(opens)] == opens[:len(self.out)] and end not in self.out:
+                return len(opens) + budget
+            self.think = None
+        return None
+
+    def closing(self):
+        """The ids that close the reasoning, and those a forced output continues with after its end. A grammar that
+        starts there applies from now on."""
+        _, end, close, _ = self.think
+        self.think, ids = None, list(close)
+        if self.force is not None and self.force[0] == end:
+            ids, self.force = ids + list(self.force[1]), None
+        if self.grammar_after and self.grammar_after[0] == end:
+            self.grammar_after = self.grammar_after[1:]
+        return ids
 
     def rest(self):
         return len(self.eng_ids) - (self.fed if self.started else self.est_cached)
@@ -747,7 +774,10 @@ class Scheduler:
         if len(rest) > chunk:
             s.fed += self.engine.prefill(rest, chunk, spec=self.spec)
         else:
-            left = s.max_new - len(s.out)
+            left, s.stop_at = s.max_new - len(s.out), None
+            end = s.think_end()
+            if end is not None and end - len(s.out) < left:
+                left, s.stop_at = max(1, end - len(s.out)), end
             if s.presence or s.frequency:
                 self.engine.penalty_init(s.out)  # (after a preemption the earlier output counts too)
             if s.biased:  # (min_tokens: output token j is at position len(prompt) + j)
@@ -911,6 +941,8 @@ class Scheduler:
             self.m["q27:grammar_restarts_total"] += 1
             self.restart(s)
             s.est_cached = len(s.prompt) - 1
+        elif s.stop_at is not None and len(s.out) >= s.stop_at:
+            self.close_reasoning(s)
         elif began and self.use_spec_api:
             self.engine.spec_set_masked(None if s is self.cur else s.area)
 
@@ -921,6 +953,22 @@ class Scheduler:
             self.send("tok", s.rid, forced + out)
         else:
             self.send("tok", s.rid, forced + out, [(0.0, [])] * len(forced) + list((logprobs or [])[:len(out)]))
+
+    def close_reasoning(self, s):
+        """The output is where the thinking budget ends, and the engine stopped there: a reasoning still open is closed,
+        and in any case s goes on from its own checkpoint, without that limit."""
+        if s.think_end() is None:
+            self.restart(s)
+            s.est_cached = len(s.eng_ids) - 1
+            return
+        masked, ids = s.gm is not None, s.closing()
+        if masked:
+            for t in ids:
+                s.gm.consume_token(t)
+        elif s.matcher is not None and not s.grammar_after:
+            s.gm = s.matcher
+        self.m["q27:thinking_budget_closed_total"] += 1
+        self.force_output(s, ids)
 
     def force_output(self, s, ids):
         """The output continues with ids (the forced start of a tool call after the reasoning, tool_choice): s's state

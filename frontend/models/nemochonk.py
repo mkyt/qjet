@@ -56,6 +56,9 @@ class NemoChonk(Model):
         text = None if thinking else nemochonk_chat.forced_call(*choice)
         return None if text is None else (None, encode(text))
 
+    def reasoning(self, token_id, encode):
+        return [token_id(nemochonk_chat.THINK)], token_id(nemochonk_chat.THINK_END)
+
     def grammar(self, spec, choice, tools, thinking, token_id, strict=(), single=False):
         """One grammar from the first token on, `[THINK]...[/THINK]` included, since the model chooses whether to reason. A
         forced call without thinking is force()'s."""

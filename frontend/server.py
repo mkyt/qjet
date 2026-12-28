@@ -930,6 +930,14 @@ class Server:
             images = (spans, srcs, videos)
         return ids + model.answer_start(thinking, self.tok.token_id, self.encode), images
 
+    def budget(self, body, thinking, anthropic=False):
+        """A request's thinking budget as a sampling entry (worker.Seq.think), or {}: no budget, or no reasoning."""
+        n, message = thinking_budget_of(body, anthropic)
+        if n is None or not thinking:
+            return {}
+        opens, end = self.model.reasoning(self.tok.token_id, self.encode)
+        return {"think": (list(opens), end, (self.encode(message) if message else []) + [end], n)}
+
     def force(self, choice, thinking):
         """The worker's forced output of a tool choice ((mode, name), chat.tool_choice_of), or None: the start of a
         call, at the start of the answer, or with thinking after the reasoning's end."""
@@ -1018,6 +1026,25 @@ def token_ids_of(ids, vocab, what):
 
 
 MAX_BIAS = 300  # (OpenAI's limit, kMaxBias)
+
+
+BUDGET_MESSAGE = ""
+BUDGET_KEYS = ("thinking_token_budget", "reasoning_budget_tokens", "thinking_budget_tokens")  # vLLM's, llama.cpp's two
+
+
+def thinking_budget_of(body, anthropic=False):
+    """(The most reasoning tokens a request allows or None, the text written before the reasoning is closed): vLLM's
+    thinking_token_budget or llama.cpp's names, -1 for no limit; the Messages API's thinking.budget_tokens."""
+    key, n = next(((k, body[k]) for k in BUDGET_KEYS if body.get(k) is not None), (None, None))
+    th = body.get("thinking")
+    if n is None and anthropic and isinstance(th, dict) and th.get("type") == "enabled":
+        key, n = "thinking.budget_tokens", th.get("budget_tokens")
+    if n is not None and (isinstance(n, bool) or not isinstance(n, int) or n < -1):
+        raise ApiError(400, f"{key}: an integer >= 0 is required (-1: no limit), got {n!r:.40}")
+    message = body.get("reasoning_budget_message")
+    if message is not None and not isinstance(message, str):
+        raise ApiError(400, "reasoning_budget_message: a string is required")
+    return (None if n == -1 else n), BUDGET_MESSAGE if message is None else message
 
 
 def token_controls_of(body, vocab, max_new):
@@ -1373,7 +1400,8 @@ class Handler(BaseHTTPRequestHandler):
         keep = (lambda: self._keepalive_comment()) if stream else None
         grammar = self.srv.constrain(lambda: structured.chat_format(body), choice, tools, thinking,
                                      given=body.get("tools"), single=body.get("parallel_tool_calls") is False)
-        sampling = dict(sampling_of(body, defaults=self.srv.defaults), logprobs=nlp, **token_controls_of(body, self.srv.vocab, min(max_new, left)))
+        sampling = dict(sampling_of(body, defaults=self.srv.defaults), logprobs=nlp, **token_controls_of(body, self.srv.vocab, min(max_new, left)),
+                        **self.srv.budget(body, thinking))
         gen = Generation(self.srv, ids, min(max_new, left), sampling,
                          stops_of(body.get("stop")), images, self.connection, keep, None if grammar else self.srv.force(choice, thinking),
                          grammar, marked=True)
@@ -1532,7 +1560,8 @@ class Handler(BaseHTTPRequestHandler):
         keep = (lambda: self._sse({"type": "ping"}, "ping")) if stream else None
         grammar = self.srv.constrain(lambda: structured.anthropic_format(body), choice, tools, thinking,
                                      given=body.get("tools"), single=single_call)
-        gen = Generation(self.srv, ids, min(body["max_tokens"], left), sampling_of(body, defaults=self.srv.defaults),
+        gen = Generation(self.srv, ids, min(body["max_tokens"], left),
+                         dict(sampling_of(body, defaults=self.srv.defaults), **self.srv.budget(body, thinking, True)),
                          stops_of(body.get("stop_sequences")), images, self.connection, keep, None if grammar else self.srv.force(choice, thinking),
                          grammar, marked=True)
         parser = self.srv.parser(thinking, tools if parse_tools else None)
@@ -1653,7 +1682,8 @@ class Handler(BaseHTTPRequestHandler):
         grammar = self.srv.constrain(lambda: structured.responses_format(body), choice, tools, thinking,
                                      given=body.get("tools"), single=body.get("parallel_tool_calls") is False)
         nlp = responses_logprobs_of(body)
-        gen = Generation(self.srv, ids, max_new, dict(sampling_of(body, defaults=self.srv.defaults), logprobs=nlp), (), images, self.connection,
+        gen = Generation(self.srv, ids, max_new, dict(sampling_of(body, defaults=self.srv.defaults), logprobs=nlp,
+                                                             **self.srv.budget(body, thinking)), (), images, self.connection,
                          (lambda: self._keepalive_comment()) if stream else None, None if grammar else self.srv.force(choice, thinking),
                          grammar, marked=True)
         parser = self.srv.parser(thinking, tools if parse_tools else None)

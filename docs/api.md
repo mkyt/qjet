@@ -39,6 +39,20 @@ to 300 entries; added to the logits before everything else) and vLLM's `min_toke
 many tokens) and `ignore_eos` (generate to `max_tokens`; the end-of-sequence tokens count but their text is left out).
 Accepted but without effect: `repetition_penalty`. `n > 1` is rejected.
 
+## Thinking budget
+
+A request can cap its reasoning; the answer follows from what was thought so far:
+
+- **Chat completions and Responses:** `thinking_token_budget` (vLLM's name) or llama.cpp's `reasoning_budget_tokens` /
+  `thinking_budget_tokens`. `-1`: no limit, `0`: an answer without reasoning.
+- **Messages:** `"thinking": {"type": "enabled", "budget_tokens": N}`, or the names above.
+- **Exact.** The reasoning is closed after N tokens, whatever the drafts of a step or the other requests; up to there it
+  is what the request would have written without a budget. A tool choice or an output format applies after it as usual.
+- `reasoning_budget_message` is written before the reasoning is closed (default: nothing). On 200 GSM8K questions with
+  100 tokens to think, a sentence asking to answer now made no difference (Qwen3.8-27B 94.0 / 94.5%, Qwen4-35B-A3B
+  95.0 / 94.5%).
+- `max_tokens` still covers both: leave room for the answer.
+
 ## Structured output
 
 The output follows a JSON schema, any JSON object, a regex, a choice or a grammar, by masking the

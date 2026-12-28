@@ -144,6 +144,11 @@ class Model:
             return None
         return (token_id(chat.THINK_END), encode("\n\n" + text)) if thinking else (None, encode(text))
 
+    def reasoning(self, token_id, encode):
+        """(The ids an output that reasons starts with, after the generation prompt; the token that ends the reasoning), for
+        the thinking budget."""
+        return [], token_id(chat.THINK_END)
+
     def grammar(self, spec, choice, tools, thinking, token_id, strict=(), single=False):
         """The grammar of a chat answer, (llguidance grammar, the tokens it comes after, one after the other, or None: from
         the first), or None. spec: the format asked for (structured.*_format) or None. While the model may call tools

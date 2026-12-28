@@ -55,6 +55,9 @@ class MuseGlimmer(Model):
         text = glimmer_chat.forced_call(*choice)
         return None if text is None else (token_id(EOM) if thinking else None, encode(text))
 
+    def reasoning(self, token_id, encode):
+        return encode(" to=self") + [token_id(MESSAGE)], token_id(EOM)
+
     def grammar(self, spec, choice, tools, thinking, token_id, strict=(), single=False):
         """The messages after the reasoning: the answer to the user, or tool calls. (A call has no token of its own that it
         starts with, so with strict tools the grammar holds the whole answer.)"""
