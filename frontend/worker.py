@@ -230,16 +230,23 @@ class Scheduler:
         # prompt and tools) that no checkpoint holds yet: the later one waits until the earlier one has run
         # past it (with a checkpoint planned there) instead of computing it again.
         p = array.array("i", s.prompt).tobytes()
+        unplanned = 0
         for o in list(self.alive) + list(self.waiting):
             n = lcp_bytes(p, array.array("i", o.eng_ids).tobytes())
             n = min(n, len(s.prompt) - 1) // 64 * 64
-            if n > max(s.reusable, s.share_len) + 256 and not (o.started and o.fed >= n):
-                s.share_with, s.share_len = o, n
+            if n <= max(s.reusable, s.share_len) + 256 or (o.started and o.fed >= n):
+                continue
+            if o.started and not any(a // 64 * 64 == n for a in o.at):
+                unplanned = max(unplanned, n)
+                continue
+            s.share_with, s.share_len = o, n
         if s.share_with is not None:
             o = s.share_with
             if not o.started:
                 o.at = sorted(set(o.at) | {s.share_len})
             s.reusable = s.share_len
+        elif unplanned > s.reusable:
+            s.reusable = unplanned
         s.at = self.checkpoints(s.prompt, s.reusable)
         # (stats: where the first message ends, the last message and the generation prompt start)
         starts = [i for i, t in enumerate(s.prompt) if t == self.im_start]
