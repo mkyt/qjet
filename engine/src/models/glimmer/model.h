@@ -97,9 +97,10 @@ class GlimmerModel {
   const Logprobs& logprobs(int lane = -1) const { return last_lp_[lane < 0 ? 0 : lane]; }
   void penalty_init(const int32_t* ids, int n);
   void bias_set(const int32_t* ids, const float* vals, int n, int eos_before);
+  static constexpr int kMaxGlimmerLanes = glimmer::kGlimmerMaxLanes;
   static constexpr int kMaskWords = (M::kVocab + 31) / 32;
   static constexpr int kSpecMax = 2 * kSpecBlock;  // a single sequence's verify rows at most (GLIMMER_SPEC_EXTEND)
-  static constexpr int kMaskRows = kMaxLanes * kSpecBlock;
+  int mask_rows_count() const { return opt_.max_seqs * kSpecBlock; }
   uint32_t* mask_rows() const { return mask_host_; }
 
   // Several sequences: the running sequence moves to a parking area (seq_park returns it; the engine then has no
@@ -151,7 +152,7 @@ class GlimmerModel {
   int max_lanes() const { return opt_.max_seqs; }
   void spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts);
   void spec_draft_lanes(const int32_t* lanes, int n, int32_t* chain);
-  int last_lane_block(int z) const { return z >= 0 && z < kMaxLanes ? lane_block_[z] : 0; }
+  int last_lane_block(int z) const { return z >= 0 && z < kMaxGlimmerLanes ? lane_block_[z] : 0; }
   void device_memory(int64_t* out) const;  // free now, total, free at the start, budget
 
  private:
@@ -194,6 +195,7 @@ class GlimmerModel {
   // A batched step's forward: lanes_kv_ set (the rows' lanes, groups, positions and tables), the decode kernels for
   // every row count (each row computed as in a step alone).
   glimmer::GKv lanes_kv_;
+  size_t lanes_sliding_off_ = 0;
   bool lanes_fwd_ = false;
   bool wide_fwd_ = false;  // a single sequence's verify of more than kGemvMaxRows rows (the decode kernels too)
   // Vision (vision.cc)
@@ -253,13 +255,15 @@ class GlimmerModel {
   glimmer::KvPlanes kv_planes() const;  // the running sequence's caches (a tree verify's commit)
   // A batched step's first part: the rows of each lane (masked lanes drafted only with drafted_masked), their pages,
   // the upload and the drafts (lplan_).
-  void lanes_prepare(const int32_t* lanes, int n, bool drafted_masked);
+  void lanes_prepare_host(const int32_t* lanes, int n, bool drafted_masked);
+  void lanes_draft_ops();
   const bf16* lane_ring(int a, bool v);  // the drafter's ring (K or V) of lane sequence a (-1: the running one)
   struct LanePlan {
     bool ready = false;  // (spec_draft_lanes prepared the step spec_step_lanes runs)
-    int n = 0;
-    int32_t lanes[kMaxLanes];
-    int D[kMaxLanes], T[kMaxLanes], first[kMaxLanes + 1];
+    int n = 0, nd = 0, stride = 0;
+    int running_changed = 0, running_last = -1;
+    int32_t lanes[kMaxGlimmerLanes];
+    int D[kMaxGlimmerLanes], T[kMaxGlimmerLanes], first[kMaxGlimmerLanes + 1], dl[kMaxGlimmerLanes];
   } lplan_;
   // GLIMMER_SPEC_EXTEND (the 27B engine's P3-41, Qwen4's PM-37): a single sequence's unmasked drafted step whose
   // last step accepted all its rows gets up to ext_max_ more verify rows after its drafts (kSpecMax rows in all): the
@@ -283,7 +287,7 @@ class GlimmerModel {
   int ext_plan(Seq& q, int D, int left);  // the step's continuation rows (ext_tok_) after D drafts
   static void ext_result(Seq& q, int D, int E, int m);
   int drafted_pos_ = -1;  // spec_draft drafted the running sequence's step at this position (-1: none)
-  void mlp_rows(int i, int r0, int T);  // the MLP of rows r0 .. r0 + T - 1 (T <= 64: the skinny kernels)
+  void mlp_rows(int i, int r0, int T, bool quantized = false);  // the MLP of rows r0 .. r0 + T - 1 (T <= 64: the skinny kernels)
 
   Options opt_;
   std::unique_ptr<SafeTensors> ckpt_;
@@ -326,10 +330,10 @@ class GlimmerModel {
   BiasList* bias_ = nullptr;    // [1 + areas]
   uint32_t* mask_host_ = nullptr;  // pinned [kMaskRows][kMaskWords]
   uint32_t* mask_dev_ = nullptr;
-  Logprobs *lp_ = nullptr, *lp_dev_ = nullptr;  // [kMaxLanes] (the sampler's result per lane)
+  Logprobs *lp_ = nullptr, *lp_dev_ = nullptr;  // [opt_.max_seqs] (the sampler's result per lane)
   float* lpv_ = nullptr;
   int32_t* lpi_ = nullptr;
-  Logprobs last_lp_[kMaxLanes] = {};
+  Logprobs last_lp_[kMaxGlimmerLanes] = {};
   uint64_t* skey_ = nullptr;    // the draw key
   int32_t* sampled_ = nullptr;
 
@@ -364,14 +368,14 @@ class GlimmerModel {
   static constexpr int kIoInts = 5 * kSpecMax;
   size_t ring_bytes_ = 0;        // the drafter's ring (K and V of every layer)
   int last_block_ = 1;
-  int lane_block_[kMaxLanes] = {};
+  int lane_block_[kMaxGlimmerLanes] = {};
   // Batched steps: what a step uploads (pinned host staging, one copy to the device), the page tables after it
-  // (lane z's global table at tables + z * max_pages_, the sliding ones from kMaxLanes * max_pages_ on).
+  // (lane z's global table at tables + z * stride, the sliding ones from n * stride on).
   struct LaneIo {
-    int32_t pos[kMaxLanes];                    // the lanes' positions (their anchors')
-    int32_t pos_end[kMaxLanes];                // after the step's rows (the logit bias's position)
-    int32_t dpos[kMaxLanes];                   // the drafted lanes' positions (in their order)
-    int32_t lfirst[kMaxLanes + 1];             // lane z's rows lfirst[z] .. lfirst[z + 1] - 1
+    int32_t pos[kMaxGlimmerLanes];             // the lanes' positions (their anchors')
+    int32_t pos_end[kMaxGlimmerLanes];         // after the step's rows (the logit bias's position)
+    int32_t dpos[kMaxGlimmerLanes];            // the drafted lanes' positions (in their order)
+    int32_t lfirst[kMaxGlimmerLanes + 1];      // lane z's rows lfirst[z] .. lfirst[z + 1] - 1
     int32_t rlane[glimmer::kGemvLaneRows];     // a row's lane
     int32_t lgroup[glimmer::kGemvLaneRows];    // the attention groups' first rows
     int32_t vids[glimmer::kGemvLaneRows];      // the verify rows' ids (the anchors; the drafts copied in after)
@@ -382,6 +386,10 @@ class GlimmerModel {
   size_t lio_bytes_ = 0;
   LaneIo* lio_host_ = nullptr;
   LaneIo* lio_dev_ = nullptr;
+  int32_t* lkept_host_ = nullptr;
+  cudaEvent_t lio_ev_ = nullptr;
+  bool lio_ev_pending_ = false;
+  bool lane_graphs_on_ = true;
   int32_t* ldraft_ = nullptr;    // device [kMaxLanes * 16]: the drafter's output (its blocks' rows)
   int32_t* ltok_ = nullptr;      // device [kMaxLanes * 16]: the target's tokens of the verify rows
   int32_t* lmap_ = nullptr;      // device [kMaxLanes * kLaneSlot]: the drafter's context row map (identity)

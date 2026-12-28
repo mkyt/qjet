@@ -390,7 +390,7 @@ __global__ void __launch_bounds__(kAThreads) attention_kernel(const float* q, co
 // normalized), m, l per (row of the pass, head, split); attention_combine merges the splits in order.
 constexpr int kDecSplits = 64;
 constexpr int kDPart = kD + 4;  // a partial: acc [kD], m, l (rows 16-byte aligned)
-constexpr int kDecPassRows = 32;  // rows per pass (the partials' workspace)
+constexpr int kDecPassRows = 64;  // rows per pass (the partials' workspace)
 constexpr int kDKPad = kD + 4;    // (key rows read as float4)
 template <int kQ>
 constexpr size_t dec_smem() {

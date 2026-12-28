@@ -72,9 +72,16 @@ void GlimmerModel::step_graph(const std::string& key, const std::function<void()
     return;
   }
   if (!g.exec) {
-    if (graphs_.size() > 64) {  // (many sampling settings: start over)
-      for (auto& [k, v] : graphs_)
-        if (v.exec && k != key) cudaGraphExecDestroy(v.exec), v.exec = nullptr;
+    if (graphs_.size() > 128) {  // (many shapes / sampling settings: reset cache cleanly)
+      sync();
+      for (auto it = graphs_.begin(); it != graphs_.end();) {
+        if (it->first == key) {
+          ++it;
+          continue;
+        }
+        if (it->second.exec) cudaGraphExecDestroy(it->second.exec);
+        it = graphs_.erase(it);
+      }
     }
     cudaGraph_t graph = nullptr;
     Q27_CUDA(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));

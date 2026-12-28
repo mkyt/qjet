@@ -33,7 +33,7 @@ GlimmerModel::Options options(const char* model_dir, int max_tokens, int prefill
   o.max_tokens = max_tokens > 0 ? max_tokens : 32768;
   o.prefill_chunk = prefill_chunk > 0 ? prefill_chunk : 2048;
   o.kv = KvType(kv_type);
-  o.max_seqs = std::clamp(int(env_double("MAX_SEQS", 1)), 1, kMaxLanes);
+  o.max_seqs = std::clamp(int(env_double("MAX_SEQS", 1)), 1, glimmer::kGlimmerMaxLanes);
   o.state_cache_gib = std::max(0.0, env_double("STATE_HOST_CACHE", 0));
   o.checkpoint_interval = std::max(64, int(env_double("CHECKPOINT_INTERVAL", 8192)) / 64 * 64);
   o.kv_pool_tokens = std::max(0, int(env_double("KV_POOL_TOKENS", 0)));
@@ -130,7 +130,7 @@ int q27_forward_sample(void* m, const int32_t* ids, int n, float temperature, in
 // Grammar masks (GlimmerModel::mask_rows): the pinned rows the host writes (row 0: q27_forward_sample's); words per
 // row, rows.
 void* q27_mask_rows(void* m, int* words, int* rows) {
-  *words = GlimmerModel::kMaskWords, *rows = GlimmerModel::kMaskRows;
+  *words = GlimmerModel::kMaskWords, *rows = G(m)->mask_rows_count();
   return G(m)->mask_rows();
 }
 

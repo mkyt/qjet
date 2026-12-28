@@ -28,8 +28,9 @@ void dequant_fp4_rows(const Fp4Rows& m, int r0, int n, bf16* out, cudaStream_t s
 // The same product without the BF16 copy (decode): out[t][r] (rows ldo floats apart) = global * x[t] . row r, x [T][K]
 // BF16, T <= kGemvMaxRows (a decode step), up to kGemvLaneRows for a batched step: the rows in chunks of 16, each
 // row's arithmetic the same whatever T (a weight row read from DRAM once).
+constexpr int kGlimmerMaxLanes = 32;
 constexpr int kGemvMaxRows = 16;
-constexpr int kGemvLaneRows = kMaxLanes * 16;
+constexpr int kGemvLaneRows = kGlimmerMaxLanes * 16;
 void gemv_fp4_bf16(const Fp4Rows& m, const bf16* x, int T, float* out, int ldo, cudaStream_t s);
 // The same on tensor cores (K a multiple of 128): an output's arithmetic does not depend on T or the row's place.
 void gemv_fp4_tc(const Fp4Rows& m, const bf16* x, int T, float* out, int ldo, cudaStream_t s);

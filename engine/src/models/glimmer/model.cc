@@ -34,8 +34,9 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   Q27_CHECK(int(kv) >= 0 && int(kv) <= int(KvType::FP8_NVFP4), "glimmer: KV type bf16, fp8, nvfp4 or fp8k_nvfp4v");
   gk_type_ = kv == KvType::FP8_NVFP4 ? KvType::FP8 : kv, gv_type_ = kv == KvType::FP8_NVFP4 ? KvType::NVFP4 : kv;
   Q27_CHECK(opt_.prefill_chunk >= 1 && opt_.max_tokens >= 1, "glimmer: bad sizes");
-  Q27_CHECK(opt_.max_seqs >= 1 && opt_.max_seqs <= kMaxLanes, "glimmer: MAX_SEQS 1..8");
-  Q27_CHECK(opt_.checkpoint_interval >= kPageTokens, "glimmer: CHECKPOINT_INTERVAL of 64 tokens at least");
+  Q27_CHECK(opt_.max_seqs >= 1 && opt_.max_seqs <= kMaxGlimmerLanes, "glimmer: MAX_SEQS 1..32");
+  Q27_CHECK(opt_.checkpoint_interval == 0 || opt_.checkpoint_interval >= kPageTokens,
+            "glimmer: CHECKPOINT_INTERVAL 0 (off) or 64 tokens at least");
   opt_.max_tokens = int(round_up(opt_.max_tokens, kPageTokens));
   configure();
   vram_ = opt_.plan_only ? budget_for(opt_.plan_free, opt_.plan_total) : make_budget();
@@ -54,10 +55,11 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   }
   size_t o_lmsf = 0;
   if (!opt_.draft_dir.empty()) {  // (its weights and buffers in this model's pools)
-    // (lanes: its batch rows, batch_row_budget(MAX_SEQS), take draft_lanes_ blocks of 16 at a time)
+    // (lanes: Draft runs draft_lanes_ blocks of 16 at a time, capped at Draft's kMaxLanes)
+    const int dlanes = std::min(opt_.max_seqs, kMaxLanes);
     draft_ = std::make_unique<Draft>(opt_.draft_dir, dev_weights_, act_, host_, std::max(opt_.prefill_chunk, kSpecBlock),
-                                     opt_.max_seqs);
-    draft_lanes_ = std::max(1, batch_row_budget(opt_.max_seqs) / kSpecBlock);
+                                     dlanes);
+    draft_lanes_ = std::max(1, batch_row_budget(dlanes) / kSpecBlock);
     o_lmsf = dev_weights_.add("lm_head block scales, swizzled (the drafter's candidates)",
                               size_t(sf_bytes(M::kVocab, M::kHidden / 16)));
   }
@@ -67,7 +69,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   areas_.resize(size_t(opt_.max_seqs - 1));
   const int A = 1 + int(areas_.size());
   max_pages_ = opt_.max_tokens / kPageTokens + 1;  // (+1: the speculative rows past the end, later)
-  const int C = opt_.prefill_chunk, R = std::max(C, opt_.max_seqs > 1 ? kGemvLaneRows : 64);
+  const int C = opt_.prefill_chunk, R = std::max(C, opt_.max_seqs > 1 ? opt_.max_seqs * kSpecBlock : 64);
   const int R128 = int(round_up(R, 128));
   spage_bytes_ = size_t(kPageTokens) * M::kKvHeads * kv_row_bytes(KvType::BF16);
   gkpage_bytes_ = size_t(kPageTokens) * M::kKvHeads * kv_row_bytes(gk_type_);
@@ -102,19 +104,22 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
                              opt_.state_cache_gib > 0 ? size_t(2 * M::kSwaLayers) * kWindowPages * spage_bytes_ : 16),
                o_planes = add("sliding planes", size_t(2 * M::kSwaLayers) * sizeof(char*)),
                o_pen = add("penalty counts", size_t(A) * M::kVocab * 4), o_bias = add("logit bias", A * sizeof(BiasList)),
-               o_mask = add("grammar masks", size_t(kMaskRows) * kMaskWords * 4), o_lp = add("logprobs", kMaxLanes * sizeof(Logprobs)),
+               o_mask = add("grammar masks", size_t(mask_rows_count()) * kMaskWords * 4),
+               o_lp = add("logprobs", size_t(opt_.max_seqs) * sizeof(Logprobs)),
                o_lpv = add("logprob scratch", kMaxTopLogprobs * 8), o_key = add("draw key", 8),
                o_smp = add("sampled", 4);
   size_t o_cap = 0, o_vids = 0, o_bids = 0, o_vkeys = 0, o_vtok = 0, o_rng = 0, o_tree = 0, o_src = 0;
   size_t o_lio = 0, o_ldraft = 0, o_ltok = 0, o_lmap = 0, o_lkept = 0, o_lrng = 0, o_ltrees = 0;
   if (opt_.max_seqs > 1) {  // batched steps
-    lio_bytes_ = sizeof(LaneIo) + size_t(2 * kMaxLanes) * max_pages_ * 4;
+    lio_bytes_ = sizeof(LaneIo) + size_t(2 * opt_.max_seqs) * max_pages_ * 4;
     o_lio = add("batched step upload (page tables, rows)", lio_bytes_);
-    o_ltok = add("batched step tokens", size_t(kGemvLaneRows) * 4);
+    o_ltok = add("batched step tokens", size_t(opt_.max_seqs) * kSpecBlock * 4);
     if (draft_) {
-      o_ldraft = add("batched drafts", size_t(kGemvLaneRows) * 4);
-      o_lmap = add("batched draft row map", size_t(kMaxLanes) * kLaneSlot * 4), o_lkept = add("rows kept", kMaxLanes * 4);
-      o_lrng = add("batched selector rng", kMaxLanes * 16), o_ltrees = add("batched draft trees", kMaxLanes * sizeof(SpecTree));
+      o_ldraft = add("batched drafts", size_t(opt_.max_seqs) * kSpecBlock * 4);
+      o_lmap = add("batched draft row map", size_t(opt_.max_seqs) * kLaneSlot * 4),
+      o_lkept = add("rows kept", size_t(opt_.max_seqs) * 4);
+      o_lrng = add("batched selector rng", size_t(opt_.max_seqs) * 16),
+      o_ltrees = add("batched draft trees", size_t(opt_.max_seqs) * sizeof(SpecTree));
     }
   }
   if (draft_) {
@@ -207,14 +212,17 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
     lio_dev_ = act_.at<LaneIo>(o_lio), ltok_ = act_.at<int32_t>(o_ltok);
     Q27_CUDA(cudaHostAlloc(&lio_host_, lio_bytes_, cudaHostAllocDefault));
     memset(lio_host_, 0, lio_bytes_);
+    Q27_CUDA(cudaHostAlloc(&lkept_host_, size_t(opt_.max_seqs) * 4, cudaHostAllocDefault));
+    memset(lkept_host_, 0, size_t(opt_.max_seqs) * 4);
+    Q27_CUDA(cudaEventCreateWithFlags(&lio_ev_, cudaEventDisableTiming));
     if (draft_) {
       ldraft_ = act_.at<int32_t>(o_ldraft), lmap_ = act_.at<int32_t>(o_lmap), lkept_ = act_.at<int32_t>(o_lkept);
       lrng_ = act_.at<uint64_t>(o_lrng), ltrees_ = act_.at<SpecTree>(o_ltrees);
-      std::vector<int32_t> ident(size_t(kMaxLanes) * kLaneSlot);
+      std::vector<int32_t> ident(size_t(opt_.max_seqs) * kLaneSlot);
       for (size_t i = 0; i < ident.size(); i++) ident[i] = int32_t(i % kLaneSlot);
       Q27_CUDA(cudaMemcpy(lmap_, ident.data(), ident.size() * 4, cudaMemcpyHostToDevice));
-      Q27_CUDA(cudaMemset(lrng_, 0, kMaxLanes * 16));
-      Q27_CUDA(cudaMemset(ltrees_, 0, kMaxLanes * sizeof(SpecTree)));
+      Q27_CUDA(cudaMemset(lrng_, 0, size_t(opt_.max_seqs) * 16));
+      Q27_CUDA(cudaMemset(ltrees_, 0, size_t(opt_.max_seqs) * sizeof(SpecTree)));
     }
   }
   if (draft_) {
@@ -241,9 +249,9 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   Q27_CUDA(cudaMemsetAsync(gpt_, 0, size_t(max_pages_) * 4 * 2, s_));
   Q27_CUDA(cudaMemsetAsync(pen_, 0, size_t(A) * M::kVocab * 4, s_));
   Q27_CUDA(cudaMemsetAsync(bias_, 0, A * sizeof(BiasList), s_));
-  Q27_CUDA(cudaHostAlloc(&mask_host_, size_t(kMaskRows) * kMaskWords * 4, cudaHostAllocDefault));
-  memset(mask_host_, 0xFF, size_t(kMaskRows) * kMaskWords * 4);
-  Q27_CUDA(cudaHostAlloc(&lp_, kMaxLanes * sizeof(Logprobs), cudaHostAllocDefault));
+  Q27_CUDA(cudaHostAlloc(&mask_host_, size_t(mask_rows_count()) * kMaskWords * 4, cudaHostAllocDefault));
+  memset(mask_host_, 0xFF, size_t(mask_rows_count()) * kMaskWords * 4);
+  Q27_CUDA(cudaHostAlloc(&lp_, size_t(opt_.max_seqs) * sizeof(Logprobs), cudaHostAllocDefault));
 
   kv_.commit();
   std::vector<char*> planes;
@@ -275,6 +283,8 @@ GlimmerModel::~GlimmerModel() {
   clear_graphs();
   if (io_) cudaFreeHost(io_);
   if (htree_) cudaFreeHost(htree_);
+  if (lio_ev_) cudaEventDestroy(lio_ev_);
+  if (lkept_host_) cudaFreeHost(lkept_host_);
   if (lio_host_) cudaFreeHost(lio_host_);
   if (mm_host_) cudaFreeHost(mm_host_);
 }
@@ -296,6 +306,8 @@ void GlimmerModel::configure() {
   if (tree_rows_ == 1) tree_rows_ = 0;
   const char* sg = getenv("GLIMMER_SPEC_GRAPH");
   graphs_on_ = !(sg && *sg == '0');
+  const char* lg = getenv("GLIMMER_LANE_GRAPH");
+  lane_graphs_on_ = graphs_on_ && !(lg && *lg == '0');
   clear_graphs();  // (captured with the settings above)
   const char* tc = getenv("GLIMMER_DEC_TC");  // (0: the decode attention on CUDA cores, the earlier numerics)
   set_dec_tc(!(tc && *tc == '0'));
@@ -322,7 +334,7 @@ GKv GlimmerModel::kv_of(int i) const {
   if (M::is_global(i)) kv.ktype = gk_type_, kv.vtype = gv_type_;  // (sliding: BF16)
   kv.pages = M::is_global(i) ? gpt_ : spt_;
   if (lanes_fwd_) {  // (a batched step: the lanes' tables in the upload)
-    kv.pages = lio_dev_->tables() + (M::is_global(i) ? 0 : size_t(kMaxLanes) * max_pages_);
+    kv.pages = lio_dev_->tables() + (M::is_global(i) ? 0 : lanes_sliding_off_);
     kv.rlane = lanes_kv_.rlane, kv.lfirst = lanes_kv_.lfirst, kv.lgroup = lanes_kv_.lgroup;
     kv.lane_stride = lanes_kv_.lane_stride, kv.ngroups = lanes_kv_.ngroups;
   }
@@ -375,7 +387,7 @@ bool GlimmerModel::attn(int i, int T, bool normed) {
   else
     attention(q_, gate, M::kQkvg, T, pos, global ? 0 : M::kWindow, kv, ob_, s_);
   w4a16(L.o, ob_, T, y_);
-  if (fuse_norm_ && !lanes_fwd_) {  // (a batched step quantizes the MLP input in slices of 64 rows)
+  if (fuse_norm_ && (!lanes_fwd_ || T <= 64)) {  // (batched >64 rows quantizes MLP input in 64-row slices)
     post_add_norm_quant(x_, y_, L.post_attn_norm, L.pre_ff_norm, T, L.gate.in_scale, aq_, asf_, s_);
     return true;
   }
@@ -383,9 +395,9 @@ bool GlimmerModel::attn(int i, int T, bool normed) {
   return false;
 }
 
-void GlimmerModel::mlp_rows(int i, int r0, int T) {
+void GlimmerModel::mlp_rows(int i, int r0, int T, bool quantized) {
   const auto& L = w_.layers[i];
-  norm_quant_fp4(x_ + size_t(r0) * M::kHidden, L.pre_ff_norm, T, L.gate.in_scale, aq_, asf_, s_);
+  if (!quantized) norm_quant_fp4(x_ + size_t(r0) * M::kHidden, L.pre_ff_norm, T, L.gate.in_scale, aq_, asf_, s_);
   const float ag = L.gate.alpha.alpha[0], au = L.up.alpha.alpha[0];
   skinny_fp4(T, 2 * M::kInter, M::kHidden, aq_, asf_, L.gate_up.w, L.gate_up.sf, L.gate_up.alpha, nullptr, 0.f, gu_,
              skinny_ws_, kSkinnyWsBytes, s_);
@@ -399,7 +411,7 @@ void GlimmerModel::mlp_rows(int i, int r0, int T) {
 bool GlimmerModel::mlp(int i, int T, bool quantized, const bf16* next_norm) {
   const auto& L = w_.layers[i];
   if (lanes_fwd_) {  // (a batched step: slices of 64 rows on the decode kernels, each row as in a step alone)
-    for (int r0 = 0; r0 < T; r0 += 64) mlp_rows(i, r0, std::min(64, T - r0));
+    for (int r0 = 0; r0 < T; r0 += 64) mlp_rows(i, r0, std::min(64, T - r0), quantized && r0 == 0);
     return post_ff(i, T, next_norm);
   }
   // (the NVFP4 activations are quantized from BF16-rounded values, as the BF16 activations of the vendor's engines)
