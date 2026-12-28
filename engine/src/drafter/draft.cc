@@ -64,7 +64,7 @@ void Draft::linear(DLinear& l, const std::vector<std::string>& parts, int K, boo
 
 Draft::Draft(const std::string& dir, Pool& weights, Pool& act, Pool& host, int max_ctx_rows, int lanes)
     : wpool_(weights), apool_(act), hpool_(host), lanes_(lanes) {
-  Q27_CHECK(lanes >= 1 && lanes <= kMaxLanes, "draft: 1..8 lanes");
+  Q27_CHECK(lanes >= 1 && lanes <= kMaxLanes, "draft: 1..16 lanes");
   ckpt_ = std::make_unique<SafeTensors>(dir);
   const Json& cfg = ckpt_->config();
   const Json& dc = cfg["dflash_config"];

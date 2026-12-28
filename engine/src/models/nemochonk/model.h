@@ -70,6 +70,7 @@ class NemoChonkModel {
   const Logprobs& logprobs(int lane = -1) const { return last_lp_[lane < 0 ? 0 : lane]; }
   void penalty_init(const int32_t* ids, int n);
   void bias_set(const int32_t* ids, const float* vals, int n, int eos_before);
+  static constexpr int kMaxLanes = nc::kMaxLanes;
   static constexpr int kMaskWords = (M::kVocab + 31) / 32;
   static constexpr int kMaskRows = kMaxLanes * kSpecBlock;
   struct ExpertStats {

@@ -219,7 +219,7 @@ void penalize_rows(float* tv, int32_t* ti, int ld, const LaneRows& lr, const Pen
 // logits ([rows of the lanes][V]) and of the raw sorted lists tv / ti (ld entries per row, >= the top entries); it is
 // the next node's token on the path, the last one ids[lr.first(z)] (the bonus). The result goes to out[2 z + par[z]].
 struct LogprobLanes {
-  int n[kMaxLanes] = {-1, -1, -1, -1, -1, -1, -1, -1};
+  int n[kMaxLanes] = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 };
 void spec_logprobs(const LaneRows& lr, const float* logits, int V, const float* tv, const int32_t* ti, int ld,
                    const LogprobLanes& ln, const SpecTree* trees, const int32_t* cpath, const int32_t* ncommit,

@@ -590,7 +590,7 @@ void mask_logits(float* logits, int V, const uint32_t* mask, int words, const La
 }
 
 void bias_logits(float* logits, int V, const BiasLanes& bl, const LaneRows& lr, cudaStream_t s) {
-  Q27_CHECK(lr.n >= 1 && lr.n <= kMaxLanes, "bias_logits: 1..8 lanes");
+  Q27_CHECK(lr.n >= 1 && lr.n <= kMaxLanes, "bias_logits: 1..16 lanes");
   launch_pdl(bias_logits_kernel, dim3(lr.total()), dim3(256), 0, s, logits, V, bl, lr);
   Q27_CUDA(cudaGetLastError());
 }
@@ -627,7 +627,7 @@ void spec_logprobs(const LaneRows& lr, const float* logits, int V, const float* 
                    const LogprobLanes& ln, const SpecTree* trees, const int32_t* cpath, const int32_t* ncommit,
                    const int32_t* ids, Logprobs* out, const int32_t* par, cudaStream_t s) {
   const int n = lr.n;
-  Q27_CHECK(n >= 1 && n <= kMaxLanes, "spec_logprobs: 1..8 lanes");
+  Q27_CHECK(n >= 1 && n <= kMaxLanes, "spec_logprobs: 1..16 lanes");
   for (int z = 0; z < n; z++) Q27_CHECK(ln.n[z] <= std::min(ld, kMaxTopLogprobs), "spec_logprobs: top entries out of range");
   launch_pdl(spec_logprobs_kernel, dim3(kSpecBlock, n), dim3(kThreads), 0, s, logits, V, tv, ti, ld, lr, ln, trees,
              cpath, ncommit, ids, out, par);
@@ -650,7 +650,7 @@ void spec_accept_lanes(int32_t* ids, int32_t* anchor, const float* tv, const int
                        const uint64_t* rng, int32_t* ncommit, int32_t* cpath, SpecOut* out, const int32_t* pos,
                        const int32_t* par, const int32_t* budget, cudaStream_t s) {
   const int n = al.lr.n;
-  Q27_CHECK(n >= 1 && n <= kMaxLanes, "spec_accept_lanes: 1..8 lanes");
+  Q27_CHECK(n >= 1 && n <= kMaxLanes, "spec_accept_lanes: 1..16 lanes");
   launch_pdl(spec_accept_lanes_kernel, dim3(n), dim3(32), 0, s, ids, anchor, tv, ti, ld, al, cand, trees, src, rng,
              ncommit, cpath, out, pos, par, budget);
   Q27_CUDA(cudaGetLastError());

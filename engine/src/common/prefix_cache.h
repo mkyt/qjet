@@ -84,6 +84,7 @@ class PagePool {
 struct Checkpoint {
   std::vector<int32_t> ids;    // the tokens [0, pos)
   std::vector<int32_t> pages;  // physical KV pages of [0, pos) (one reference each)
+  std::vector<int32_t> hp;     // host KV page indices (QJET_KV_RAM_GIB); when non-empty, pages is empty
   int slot = -1;               // host state slot
   bool ring = false;           // the draft's context ring is valid for [pos - 2048, pos)
   uint64_t last_use = 0;

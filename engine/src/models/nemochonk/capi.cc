@@ -50,7 +50,7 @@ void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int k
     Q27_CHECK(kv_type >= 0 && kv_type <= int(KvType::FP8_NVFP4), "unknown KV type");
     if (KvType(kv_type) != KvType::BF16) o.kv = KvType(kv_type);
     if (prefill_chunk > 0) o.prefill_chunk = prefill_chunk;
-    o.max_seqs = std::clamp(int(env_double("MAX_SEQS", 1)), 1, kMaxLanes);
+    o.max_seqs = std::clamp(int(env_double("MAX_SEQS", 1)), 1, nc::kMaxLanes);
     o.state_cache_gib = std::max(0.0, env_double("STATE_HOST_CACHE", 0));
     o.checkpoint_interval = std::max(64, int(env_double("CHECKPOINT_INTERVAL", 8192)) / 64 * 64);
     o.kv_pool_tokens = std::max(0, int(env_double("KV_POOL_TOKENS", 0)));

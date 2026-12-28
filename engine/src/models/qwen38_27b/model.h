@@ -199,7 +199,7 @@ class Model {
   // any other call first ends it (the lanes then hold their sequences as before, nothing pending). Chains only
   // (Q27_SPEC_PATHS 1); no lookup drafting.
   void spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts);
-  int max_lanes() const { return draft_ ? draft_->lanes() : 0; }
+  int max_lanes() const;
 
   // Images (P4-12). The prompt holds each image as a run of gh * gw ids >= kVocab (any values: the
   // frontend derives them from the image, so the prefix cache tells images apart) at positions
@@ -355,6 +355,17 @@ class Model {
   CheckpointList<Checkpoint> ckpts_;
   size_t ckpt_bytes_ = 0;            // ssm + conv + draft ring
   StateSlots ckpt_slots_;            // pinned [ckpt_bytes_] each
+  // QJET_KV_RAM_GIB: pinned host memory for evicted checkpoints' KV pages (allocated lazily in chunks of kKvhChunk).
+  static constexpr int kKvhChunk = 64;
+  std::vector<char*> kvh_chunks_;
+  std::vector<int32_t> kvh_free_;
+  size_t kvh_budget_ = 0, kvh_page_bytes_ = 0;
+  int64_t kvh_moved_ = 0, kvh_back_ = 0;
+  char* kvh_page(int32_t i) const { return kvh_chunks_[size_t(i / kKvhChunk)] + size_t(i % kKvhChunk) * kvh_page_bytes_; }
+  bool kvh_take(int n, std::vector<int32_t>& out);
+  void kvh_xfer(int32_t dev_p, char* host_p, bool to_host);
+  bool evict_ckpt(bool for_pages, uint64_t protect_use = 0);
+  int take_ckpt_slot();
   char* stage_ = nullptr;            // device copy of one checkpoint on its way to the host
   cudaEvent_t stage_ev_ = nullptr, stage_in_ev_ = nullptr;  // staging free again / filled
   cudaStream_t cs_ = nullptr;        // device -> host copies of checkpoints
