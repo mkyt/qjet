@@ -107,11 +107,11 @@ def test_grammar(matcher):
 
     marks = [SMALL[t] for t in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]")]
     spec = ("json", {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]})
-    g = structured.nemochonk_grammar(spec, marks, True, ["f"])
+    g = structured.nemochonk_grammar(spec, marks, True, [("f", None)])
     assert matcher(g, '{"a": 1}') and matcher(g, '[THINK]so\n{[/THINK]{"a": 1}')
     assert matcher(g, '[THINK]x[/THINK][TOOL_CALLS]f[ARGS]{"b": 2}')
     assert not matcher(g, "text") and not matcher(g, '[TOOL_CALLS]g[ARGS]{}') and not matcher(g, "[THINK]x")
-    g = structured.nemochonk_grammar(None, marks, True, ["f", "g"])  # (tool_choice required)
+    g = structured.nemochonk_grammar(None, marks, True, [("f", None), ("g", None)])  # (tool_choice required)
     assert matcher(g, '[THINK]x[/THINK][TOOL_CALLS]g[ARGS]{}[TOOL_CALLS]f[ARGS]{"x": [1]}') and not matcher(g, "{}")
     g = structured.nemochonk_grammar(("choice", ["yes", "no"]), marks, False, [])
     assert matcher(g, "yes") and not matcher(g, "[THINK]x[/THINK]yes")

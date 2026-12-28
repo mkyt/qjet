@@ -113,7 +113,7 @@ def test_required_grammar():
     srv.tok, srv.engine = Tok(), types.SimpleNamespace(cfg={"model_type": "muse_glimmer"})
     tools = TOOLS + [{"type": "function", "function": {"name": "a&b", "parameters": {"type": "object"}}}]
     g = srv.constrain(lambda: None, ("required", None), tools, True)
-    assert g["grammar_after"] == tok.token_to_id("<|eom|>") and srv.force(("required", None), True) is None
+    assert g["grammar_after"] == [tok.token_to_id("<|eom|>")] and srv.force(("required", None), True) is None
     assert srv.constrain(lambda: None, ("required", None), tools, False)["grammar_after"] is None
     assert srv.constrain(lambda: None, ("named", "a&b"), tools, True) is None
     g = g["grammar"]

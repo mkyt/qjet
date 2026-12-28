@@ -54,8 +54,22 @@ model may call a tool instead. A format that cannot be compiled is a 400. Gramma
 `tool_choice` forces a call in all three APIs: a named tool (OpenAI `{"type": "function", ...}`, Anthropic
 `{"type": "tool", "name": ...}`) gives one call of it, any tool (`required`, Anthropic `any`) at least one call. The
 server writes the start of the call into the answer (after the reasoning, with thinking on) and the model writes the
-arguments; they are not checked against the tool's schema. (Muse Glimmer and any tool: the output is held to a
-message to one of the tools instead, as in structured output.) Responses `allowed_tools` is taken as its `mode` alone.
+arguments. (Muse Glimmer and any tool: the output is held to a message to one of the tools instead, as in structured
+output.) Responses `allowed_tools` is taken as its `mode` alone.
+
+### Strict tools
+
+A tool with `strict: true` (OpenAI chat: in `function`; Responses and Anthropic: in the tool) has its calls held to its
+parameter schema, by the grammars of structured output: declared parameters only, the required ones always, in the
+schema's order, each with a value of its schema. The request's other tools may be called with any arguments, but only by
+their names. It works with every `tool_choice`; with `parallel_tool_calls: false` (Anthropic
+`disable_parallel_tool_use`) the answer ends after one call. Text and reasoning before a call are free and cost nothing:
+the grammar starts at the call (Muse Glimmer: at the end of the reasoning). Without `strict: true` the arguments are the
+model's own, as before.
+
+A top-level string parameter is written as plain text: its `enum`, `const` and `pattern` are enforced, its length and
+`format` are not, and a union of a string and other types takes any text. (NemoChonk Nano writes its arguments as one
+JSON object, so all of the schema applies.) A schema that cannot be compiled is a 400.
 
 ## Logprobs
 

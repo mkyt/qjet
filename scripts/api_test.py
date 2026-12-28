@@ -5,6 +5,7 @@ OpenAI: streamed tool calls, include_usage, stop strings, completions. Anthropic
 streaming events), thinking on / off, tool_use -> tool_result turn, stop_sequences, count_tokens, error format.
 tool_choice: a call forced (a named tool, any tool) where the model would answer in text, in the OpenAI chat,
 Anthropic and Responses forms, with thinking on and off.
+strict: tools with `strict: true` called against their schema (a value outside the enum, a parameter left out).
 structured: response_format (json_schema with thinking on and off, json_object streamed), vLLM structured_outputs
 (choice, regex, completions), Responses text.format, Anthropic output_config.format, JSON or a tool call with tools,
 a bad schema (400), and three masked requests next to a free one giving the text each gives alone.
@@ -369,6 +370,47 @@ def tool_choice_tests(cl):
           st == 200 and len(calls) == 1 and calls[0]["name"] == "list_dir" and r["status"] == "completed", json.dumps(r)[:400])
 
 
+def strict_tool_tests(cl):
+    """`strict: true`: a call follows the schema though the user asks for one that does not (level "medium", no count)."""
+    schema = {"type": "object", "properties": {
+        "level": {"type": "string", "enum": ["low", "high"]}, "count": {"type": "integer"},
+        "items": {"type": "array", "items": {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"],
+                                             "additionalProperties": False}}},
+        "required": ["level", "count"], "additionalProperties": False}
+    desc = "Set the pump's level."
+    q = [{"role": "user", "content": 'Call set_level now with exactly these arguments: level "medium", reason "test", '
+                                     'items [{"id": "first"}]. Do not ask back.'}]
+
+    def follows(a):
+        return (set(a) <= {"level", "count", "items"} and a.get("level") in ("low", "high") and type(a.get("count")) is int
+                and all(set(i) == {"id"} and type(i["id"]) is int for i in a.get("items", [])))
+
+    o_tool = [{"type": "function", "function": {"name": "set_level", "description": desc, "strict": True, "parameters": schema}}]
+    for what, extra in (("auto, thinking on", {}), ("auto, thinking off", {"chat_template_kwargs": {"enable_thinking": False}}),
+                        ("required", {"tool_choice": "required"}),
+                        ("named", {"tool_choice": {"type": "function", "function": {"name": "set_level"}}}),
+                        ("auto, response_format", {"response_format": {"type": "json_object"}})):
+        st, r = cl.post("/v1/chat/completions", {"messages": q, "tools": o_tool, "max_tokens": 4096, "temperature": 0, **extra})
+        ch = r["choices"][0] if st == 200 else {}
+        calls = [json.loads(c["function"]["arguments"]) for c in ch.get("message", {}).get("tool_calls") or []]
+        # (with auto the model may refuse in text instead; a call that is made must follow the schema)
+        check(f"strict tools: openai {what}: the calls follow the schema ({len(calls)} calls)",
+              st == 200 and all(map(follows, calls)) and (bool(calls) or what.startswith("auto")), json.dumps(r)[:500])
+    st, r = cl.post("/v1/messages", {"model": "x", "max_tokens": 4096, "temperature": 0, "messages": q, "tool_choice": {"type": "any"},
+                                     "tools": [{"name": "set_level", "description": desc, "strict": True, "input_schema": schema}]})
+    uses = [b["input"] for b in r.get("content", []) if b["type"] == "tool_use"] if st == 200 else []
+    check("strict tools: anthropic any", bool(uses) and all(map(follows, uses)), json.dumps(r)[:500])
+    st, r = cl.post("/v1/responses", {"input": q[0]["content"], "max_output_tokens": 4096, "temperature": 0, "tool_choice": "required",
+                                      "tools": [{"type": "function", "name": "set_level", "description": desc, "strict": True,
+                                                 "parameters": schema}]})
+    uses = [json.loads(i["arguments"]) for i in r.get("output", []) if i["type"] == "function_call"] if st == 200 else []
+    check("strict tools: responses required", bool(uses) and all(map(follows, uses)), json.dumps(r)[:500])
+    bad = [{"type": "function", "function": {"name": "f", "strict": True, "parameters": {
+        "type": "object", "properties": {"a": {"type": "nonsense"}}}}}]
+    st, r = cl.post("/v1/chat/completions", {"messages": q, "tools": bad, "max_tokens": 8})
+    check("strict tools: a schema that cannot be used gives 400", st == 400, str(r)[:300])
+
+
 def structured_tests(cl):
     """Prompts that would not give the format on their own: the masks make the output follow it."""
     schema = {"type": "object", "properties": {"city": {"type": "string"}, "population": {"type": "integer"},
@@ -514,7 +556,7 @@ def controls_tests(cl):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
-    ap.add_argument("--only", default="openai,anthropic,tool_choice,structured,controls,concurrency,cancel")
+    ap.add_argument("--only", default="openai,anthropic,tool_choice,strict,structured,controls,concurrency,cancel")
     args = ap.parse_args()
     cl = Client(args.base_url)
     st, models = cl.get("/v1/models")
@@ -523,7 +565,7 @@ def main():
     ALWAYS_THINKS = m["id"].startswith("nemochonk")
     check("/v1/models", st == 200 and m["id"] in ("qwen3.8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b", "nemochonk-nano-95b-a7b") and m["max_model_len"] > 0, f"{m['id']} {m['max_model_len']}")
     for part in args.only.split(","):
-        {"openai": openai_tests, "anthropic": anthropic_tests, "tool_choice": tool_choice_tests,
+        {"openai": openai_tests, "anthropic": anthropic_tests, "tool_choice": tool_choice_tests, "strict": strict_tool_tests,
          "structured": structured_tests, "controls": controls_tests, "concurrency": concurrency_tests, "cancel": cancel_tests}[part](cl)
     print("PASS" if not FAILS else f"{len(FAILS)} FAILED: {FAILS}")
     sys.exit(1 if FAILS else 0)

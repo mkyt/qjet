@@ -94,10 +94,10 @@ class Seq:
         if self.force is not None and self.force[0] is None:
             self.out, self.force = list(self.force[1]), None
             self.eng_ids, self.unsent = self.prompt + self.out, list(self.out)
-        # Structured output: the llguidance grammar, and the token after which it applies (the end of the
-        # reasoning; None: from the start). matcher: made on arrival (Scheduler.submit); gm: the same once the grammar
+        # Structured output: the llguidance grammar, and the tokens after which it applies, one after the other (the end
+        # of the reasoning, the start of a tool call; empty: from the start). matcher: made on arrival (Scheduler.submit); gm: the same once the grammar
         # applies (every output token after that goes through it, and the engine masks the logits by it).
-        self.grammar, self.grammar_after = req.get("grammar"), req.get("grammar_after")
+        self.grammar, self.grammar_after = req.get("grammar"), list(req.get("grammar_after") or ())
         self.matcher = self.gm = None
         self.started = False     # prefix_begin done (the engine holds its state: running or parked)
         self.area = None         # parking area while parked
@@ -223,7 +223,7 @@ class Scheduler:
             except ValueError as e:
                 self.send("error", rid, str(e), 400)
                 return
-            s.gm = s.matcher if s.grammar_after is None else None
+            s.gm = None if s.grammar_after else s.matcher
             self.m["q27:structured_requests_total"] += 1
         s.reusable = self.reusable(s.prompt)
         # Requests that arrive together (an agent and its sub-agents) often share a long prefix (the system
@@ -756,7 +756,7 @@ class Scheduler:
                          masked=s.gm is not None, biased=s.biased)
             # A step ends at the end of the reasoning when a forced output or a grammar follows it, so the engine holds
             # no tokens past it (sampled without the forced tokens, or the masks).
-            until = s.force[0] if s.force is not None else s.grammar_after if s.matcher is not None and s.gm is None \
+            until = s.force[0] if s.force is not None else s.grammar_after[-1] if s.matcher is not None and s.gm is None \
                 else None
             if s.gm is not None:
                 write_mask(self.engine, s.gm, 0)
@@ -893,8 +893,10 @@ class Scheduler:
             if s.force is not None and t == s.force[0]:
                 force = s.force[1]
                 break
-            if s.matcher is not None and s.gm is None and t == s.grammar_after:
-                s.gm, began = s.matcher, True
+            if s.matcher is not None and s.gm is None and t == s.grammar_after[0]:
+                s.grammar_after = s.grammar_after[1:]
+                if not s.grammar_after:
+                    s.gm, began = s.matcher, True
         if out:
             s.out += out
             self.m["q27:generation_tokens_total"] += len(out)

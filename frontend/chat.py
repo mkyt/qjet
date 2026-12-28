@@ -43,7 +43,7 @@ def new_id(prefix, n=24):
 # ---------------------------------------------------------------- tool calls (qwen3_coder XML)
 
 
-def _types(schema):
+def schema_types(schema):
     if not isinstance(schema, dict):
         return set()
     t = schema.get("type")
@@ -54,14 +54,14 @@ def _types(schema):
     out = set()
     for key in ("anyOf", "oneOf", "allOf"):
         for sub in schema.get(key) or []:
-            out |= _types(sub)
+            out |= schema_types(sub)
     return out
 
 
 def _convert(value, schema):
     """A parameter's text by its JSON schema: strings stay as they are, other types are parsed (JSON, then
     Python literals such as True / None, as vLLM's qwen3_coder parser does); unparsable text stays a string."""
-    types = _types(schema)
+    types = schema_types(schema)
     if types == {"string"}:
         return value
     v = value.strip()
@@ -83,28 +83,59 @@ def _convert(value, schema):
     return out
 
 
+def resolve_ref(schema, root):
+    """schema with a reference to root's definitions ("#/$defs/NAME") followed; as it is when it cannot be."""
+    for _ in range(8):
+        ref = schema.get("$ref") if isinstance(schema, dict) else None
+        if not isinstance(ref, str) or not ref.startswith("#/"):
+            break
+        to = root
+        for part in ref[2:].split("/"):
+            to = to.get(part.replace("~1", "/").replace("~0", "~")) if isinstance(to, dict) else None
+        if not isinstance(to, dict):
+            break
+        schema = to | {k: v for k, v in schema.items() if k != "$ref"}
+    return schema
+
+
 def tool_schemas(tools):
     """name -> {parameter: schema} of OpenAI-style tool definitions."""
     out = {}
     for t in tools or []:
         fn = t.get("function", t) if isinstance(t, dict) else {}
         if isinstance(fn, dict) and fn.get("name"):
-            out[fn["name"]] = ((fn.get("parameters") or {}).get("properties") or {})
+            root = fn.get("parameters") or {}
+            out[fn["name"]] = {k: resolve_ref(v, root) for k, v in (root.get("properties") or {}).items()}
     return out
 
 
+_FUNCTION = re.compile(r"<function=([^>\n]+)>")
+_PARAMETER = re.compile(r"\s*<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>(?=\s*(?:<parameter=|</function>))", re.S)
+_LAST_PARAMETER = re.compile(r"\s*<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", re.S)  # (text after its end)
+
+
 def parse_call_block(block, schemas):
-    """The calls of one `<tool_call>...</tool_call>` block: [{"name", "arguments" (dict)}]."""
-    calls = []
-    for m in re.finditer(r"<function=([^>\n]+)>(.*?)</function>", block, re.S):
-        name, body = m.group(1).strip(), m.group(2)
+    """The calls of one `<tool_call>...</tool_call>` block: [{"name", "arguments" (dict)}]. A value ends at a closing tag
+    that a parameter or the function's end follows, so it may hold such tags itself (an edit of a file with them)."""
+    calls, pos = [], 0
+    while f := _FUNCTION.search(block, pos):
+        name, pos, args = f.group(1).strip(), f.end(), {}
         props = schemas.get(name, {})
-        args = {}
-        for p in re.finditer(r"<parameter=([^>\n]+)>\n?(.*?)\n?</parameter>", body, re.S):
+        while True:
+            end, start = block.find("</function>", pos), block.find("<parameter=", pos)
+            if start < 0 or 0 <= end < start:
+                break
+            p = _PARAMETER.match(block, start) or _LAST_PARAMETER.match(block, start)
+            if p is None:
+                break
             pname = p.group(1).strip()
-            schema = props.get(pname)
-            args[pname] = _convert(p.group(2), schema) if schema is not None else _convert(p.group(2), {})
+            args[pname] = _convert(p.group(2), props.get(pname) or {})
+            pos = p.end()
+        end = block.find("</function>", pos)
+        if end < 0:
+            break
         calls.append({"name": name, "arguments": args})
+        pos = end + len("</function>")
     return calls
 
 

@@ -56,18 +56,21 @@ class NemoChonk(Model):
         text = None if thinking else nemochonk_chat.forced_call(*choice)
         return None if text is None else (None, encode(text))
 
-    def grammar(self, spec, choice, tools, thinking, token_id):
+    def grammar(self, spec, choice, tools, thinking, token_id, strict=(), single=False):
         """One grammar from the first token on, `[THINK]...[/THINK]` included, since the model chooses whether to reason. A
         forced call without thinking is force()'s."""
         import structured
-        from chat import tool_schemas
 
-        forced = choice[0] in ("required", "named")
-        if (spec is None and not forced) or (forced and not thinking):
-            return None
-        names = [choice[1]] if choice[0] == "named" else list(tool_schemas(tools)) if tools and choice[0] != "none" else []
+        mode, name = choice
+        forced = mode in ("required", "named")
         ids = [token_id(t) for t in (nemochonk_chat.THINK, nemochonk_chat.THINK_END, nemochonk_chat.CALL, nemochonk_chat.ARGS)]
-        return structured.nemochonk_grammar(None if forced else spec, ids, thinking, names), None
+        listed = structured.tool_list(tools, strict, name) if tools and mode != "none" else []
+        held = any(schema for _, schema in listed)
+        if spec is None and not forced:  # (text is free: the grammar starts at the first call)
+            return (structured.nemochonk_calls_grammar(ids, listed, single), [ids[2]]) if held else None
+        if forced and not thinking and not held:
+            return None
+        return structured.nemochonk_grammar(None if forced else spec, ids, thinking, listed), None
 
     # ------------------------------------------------------------ images
 

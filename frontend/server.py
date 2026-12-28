@@ -935,16 +935,17 @@ class Server:
         call, at the start of the answer, or with thinking after the reasoning's end."""
         return self.model.force(choice, thinking, self.tok.token_id, lambda text: self.encode(text))
 
-    def constrain(self, fmt, choice, tools, thinking, raw=False):
+    def constrain(self, fmt, choice, tools, thinking, raw=False, given=None, single=False):
         """The worker's grammar of an output format ((what, value), structured.*_format; None: free text), or None. It
         applies after the reasoning; while the model may call tools (tool_choice auto) it may call them instead. raw:
-        the completions API's text (no chat format around it)."""
+        the completions API's text (no chat format around it). given: the request's own tools, whose `strict: true` holds
+        their calls to the schema (single: one call at most)."""
         try:
             spec = fmt()
             if raw:
                 g = None if spec is None else (structured.grammar(spec), None)
             else:
-                g = self.model.grammar(spec, choice, tools, thinking, self.tok.token_id)
+                g = self.model.grammar(spec, choice, tools, thinking, self.tok.token_id, structured.strict_names(given), single)
         except ValueError as e:
             raise ApiError(400, str(e)) from None
         return g and {"grammar": g[0], "grammar_after": g[1]}
@@ -1370,10 +1371,11 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(400, "max_tokens must be positive")
         stream = bool(body.get("stream"))
         keep = (lambda: self._keepalive_comment()) if stream else None
-        grammar = self.srv.constrain(lambda: structured.chat_format(body), choice, tools, thinking)
+        grammar = self.srv.constrain(lambda: structured.chat_format(body), choice, tools, thinking,
+                                     given=body.get("tools"), single=body.get("parallel_tool_calls") is False)
         sampling = dict(sampling_of(body, defaults=self.srv.defaults), logprobs=nlp, **token_controls_of(body, self.srv.vocab, min(max_new, left)))
         gen = Generation(self.srv, ids, min(max_new, left), sampling,
-                         stops_of(body.get("stop")), images, self.connection, keep, self.srv.force(choice, thinking),
+                         stops_of(body.get("stop")), images, self.connection, keep, None if grammar else self.srv.force(choice, thinking),
                          grammar, marked=True)
         parser = self.srv.parser(thinking, tools if parse_tools else None)
         rid, created, model = f"chatcmpl-{gen.rid[4:]}", int(time.time()), self._model(body)
@@ -1528,9 +1530,10 @@ class Handler(BaseHTTPRequestHandler):
         single_call = bool(tc.get("disable_parallel_tool_use")) or choice[0] == "named"
         stream = bool(body.get("stream"))
         keep = (lambda: self._sse({"type": "ping"}, "ping")) if stream else None
-        grammar = self.srv.constrain(lambda: structured.anthropic_format(body), choice, tools, thinking)
+        grammar = self.srv.constrain(lambda: structured.anthropic_format(body), choice, tools, thinking,
+                                     given=body.get("tools"), single=single_call)
         gen = Generation(self.srv, ids, min(body["max_tokens"], left), sampling_of(body, defaults=self.srv.defaults),
-                         stops_of(body.get("stop_sequences")), images, self.connection, keep, self.srv.force(choice, thinking),
+                         stops_of(body.get("stop_sequences")), images, self.connection, keep, None if grammar else self.srv.force(choice, thinking),
                          grammar, marked=True)
         parser = self.srv.parser(thinking, tools if parse_tools else None)
         mid, model = f"msg_{gen.rid[4:]}", self._model(body)
@@ -1647,10 +1650,11 @@ class Handler(BaseHTTPRequestHandler):
         choice = tool_choice_of(body.get("tool_choice"), tools)
         parse_tools = bool(tools) and choice[0] != "none"
         stream = bool(body.get("stream"))
-        grammar = self.srv.constrain(lambda: structured.responses_format(body), choice, tools, thinking)
+        grammar = self.srv.constrain(lambda: structured.responses_format(body), choice, tools, thinking,
+                                     given=body.get("tools"), single=body.get("parallel_tool_calls") is False)
         nlp = responses_logprobs_of(body)
         gen = Generation(self.srv, ids, max_new, dict(sampling_of(body, defaults=self.srv.defaults), logprobs=nlp), (), images, self.connection,
-                         (lambda: self._keepalive_comment()) if stream else None, self.srv.force(choice, thinking),
+                         (lambda: self._keepalive_comment()) if stream else None, None if grammar else self.srv.force(choice, thinking),
                          grammar, marked=True)
         parser = self.srv.parser(thinking, tools if parse_tools else None)
         resp = {"id": f"resp_{gen.rid[4:]}", "object": "response", "created_at": int(time.time()), "status": "in_progress",

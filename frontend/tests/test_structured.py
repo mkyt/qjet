@@ -106,7 +106,7 @@ def test_server_constrain():
     assert srv.constrain(fmt, ("required", None), [{}], True) is None  # (a forced call has no format)
     assert srv.constrain(fmt, ("named", "f"), [{}], False) is None
     g = srv.constrain(fmt, ("auto", None), None, True)
-    assert g["grammar_after"] == 99 and "<[500]>" not in g["grammar"]
+    assert g["grammar_after"] == [99] and "<[500]>" not in g["grammar"]
     g = srv.constrain(fmt, ("auto", None), [{}], False)
     assert g["grammar_after"] is None and "<[500]>" in g["grammar"]
     assert "<[500]>" not in srv.constrain(fmt, ("none", None), [{}], False)["grammar"]
@@ -189,7 +189,7 @@ def seq(after):
     q = worker.Seq("r", {"ids": [1, 2, 3], "max_new": 100, "temperature": 1.0, "top_k": 20, "top_p": 0.95,
                          "grammar": "g", "grammar_after": after}, 0.0)
     q.matcher = Matcher()
-    q.gm = q.matcher if after is None else None
+    q.gm = q.matcher if not after else None
     q.started, q.fed, q.phase = True, 3, worker.DECODE
     return q
 
@@ -208,7 +208,7 @@ def test_grammar_from_the_start():
 
 def test_grammar_after_the_reasoning():
     sch = scheduler()
-    q = seq(THINK)
+    q = seq([THINK])
     sch.alive, sch.cur = [q], q
     sch.emit(q, [60, 61])  # (the reasoning is not matched)
     assert q.gm is None and q.matcher.toks == []
@@ -219,7 +219,7 @@ def test_grammar_after_the_reasoning():
 
 def test_grammar_after_the_reasoning_parked():
     sch = scheduler()
-    q = seq(THINK)
+    q = seq([THINK])
     q.area = 3
     sch.emit(q, [THINK])
     assert sch.engine.calls == [("spec_set_masked", 3)]
@@ -227,7 +227,7 @@ def test_grammar_after_the_reasoning_parked():
 
 def test_step_past_the_reasoning_outside_the_grammar_restarts():
     sch = scheduler()
-    q = seq(THINK)
+    q = seq([THINK])
     sch.alive, sch.cur = [q], q
     sch.emit(q, [62, THINK, 10, 70, 11])  # (70 is outside: the engine holds 70, 11 and runs again without them)
     assert toks(sch)[-1] == [62, THINK, 10] and q.out == [62, THINK, 10] and q.eng_ids == [1, 2, 3, 62, THINK, 10]
@@ -237,7 +237,7 @@ def test_step_past_the_reasoning_outside_the_grammar_restarts():
 
 def test_eos_before_the_grammar_accepts_restarts():
     sch = scheduler()
-    q = seq(THINK)
+    q = seq([THINK])
     sch.alive, sch.cur = [q], q
     sch.emit(q, [THINK, EOS])  # (nothing in the grammar yet: EOS is not allowed)
     assert q.out == [THINK] and q.phase == worker.PREFILL and getattr(q, "dead", False) is False
@@ -256,3 +256,18 @@ def test_write_masks():
     m.log = []
     worker.write_masks(eng, m, [5, 10, EOS, 11, 12, 13, 14, 15], 0, {EOS})  # (an EOS is not consumed)
     assert m.log == [("mask", 1), ("consume", 10), ("mask", 2), ("rollback", 1)]
+
+
+def test_grammar_after_the_reasoning_and_the_start_of_a_call():
+    """Strict tools with tool_choice auto: the text between the two marks is free, and a <tool_call> within the reasoning
+    does not start the grammar."""
+    sch, call = scheduler(), 98
+    q = seq([THINK, call])
+    sch.alive, sch.cur = [q], q
+    sch.emit(q, [60, call, 61])
+    sch.emit(q, [THINK, 70, 71])
+    assert q.gm is None and q.grammar_after == [call] and sch.engine.calls == []
+    sch.emit(q, [72, call])
+    assert q.gm is q.matcher and sch.engine.calls == [("spec_set_masked", None)]
+    sch.emit(q, [10, 11])
+    assert q.matcher.toks == [10, 11]

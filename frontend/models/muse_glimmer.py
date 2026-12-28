@@ -55,17 +55,25 @@ class MuseGlimmer(Model):
         text = glimmer_chat.forced_call(*choice)
         return None if text is None else (token_id(EOM) if thinking else None, encode(text))
 
-    def grammar(self, spec, choice, tools, thinking, token_id):
-        """The messages after the reasoning: the answer to the user, or tool calls."""
+    def grammar(self, spec, choice, tools, thinking, token_id, strict=(), single=False):
+        """The messages after the reasoning: the answer to the user, or tool calls. (A call has no token of its own that it
+        starts with, so with strict tools the grammar holds the whole answer.)"""
         import structured
         from chat import tool_schemas
 
-        if choice[0] == "named" or (spec is None and choice[0] != "required"):
+        mode, name = choice
+        listed = structured.tool_list(tools, strict, name) if tools and mode != "none" and (name in strict if name else strict) \
+            else None
+        if not listed and (mode == "named" or (spec is None and mode != "required")):
             return None
         ids = [token_id(t) for t in (START, MESSAGE, EOM)]
-        g = (structured.glimmer_calls_grammar(ids, list(tool_schemas(tools))) if choice[0] == "required" else
-             structured.grammar(spec, glimmer=(ids, bool(tools) and choice[0] == "auto")))
-        return g, ids[2] if thinking else None
+        if listed and (spec is None or mode != "auto"):
+            g = structured.glimmer_strict_grammar(ids, listed, single or mode == "named", may_answer=mode == "auto")
+        elif mode == "required":
+            g = structured.glimmer_calls_grammar(ids, list(tool_schemas(tools)))
+        else:
+            g = structured.grammar(spec, glimmer=(ids, bool(tools) and mode == "auto"), tools=listed, single=single)
+        return g, [ids[2]] if thinking else None
 
     # ------------------------------------------------------------ images and videos
 

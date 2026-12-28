@@ -144,16 +144,24 @@ class Model:
             return None
         return (token_id(chat.THINK_END), encode("\n\n" + text)) if thinking else (None, encode(text))
 
-    def grammar(self, spec, choice, tools, thinking, token_id):
-        """The grammar of a chat answer, (llguidance grammar, the token it comes after or None: from the first), or None.
-        spec: the format asked for (structured.*_format) or None. While the model may call tools (tool_choice auto) it
-        may do that instead; a forced call has no format. ValueError: the format cannot be used."""
+    def grammar(self, spec, choice, tools, thinking, token_id, strict=(), single=False):
+        """The grammar of a chat answer, (llguidance grammar, the tokens it comes after, one after the other, or None: from
+        the first), or None. spec: the format asked for (structured.*_format) or None. While the model may call tools
+        (tool_choice auto) it may do that instead; a forced call has no format. strict: the names of the tools whose calls
+        must follow their schema (single: one call at most); a forced call of one of them is the grammar's, not force()'s.
+        ValueError: the format or a schema cannot be used."""
         import structured
 
-        if spec is None or choice[0] in ("required", "named"):
-            return None
-        calls = (token_id("<tool_call>"), token_id("</tool_call>")) if tools and choice[0] == "auto" else None
-        return structured.grammar(spec, lead_ws=thinking, calls=calls), token_id(chat.THINK_END) if thinking else None
+        mode, name = choice
+        after = [token_id(chat.THINK_END)] if thinking else []
+        marks = (token_id(chat.TOOL_START), token_id(chat.TOOL_END)) if tools and mode != "none" else None
+        listed = structured.tool_list(tools, strict, name) if marks and (name in strict if name else strict) else None
+        if mode in ("required", "named"):
+            return listed and (structured.qwen_calls_grammar(marks, listed, single or mode == "named", lead_ws=thinking),
+                               after or None)
+        if spec is None:  # (text is free: the grammar starts at the first call)
+            return listed and (structured.qwen_calls_grammar(marks, listed, single, opened=True), after + [marks[0]])
+        return structured.grammar(spec, lead_ws=thinking, calls=marks, tools=listed, single=single), after or None
 
     # ------------------------------------------------------------ images and videos
 

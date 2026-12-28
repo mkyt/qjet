@@ -209,3 +209,15 @@ def test_compose_passes_the_documented_settings():
     outside = {"HOST", "PORT", "SERVE_TAG", "QJET_DEVICE_FREE_BYTES", "HF_HOME", "OPEN_UI"}
     assert names > outside
     assert not {n for n in names - outside if not re.search(rf"^\s+{n}: ", compose, re.M)}
+
+
+def test_a_value_may_hold_the_call_formats_tags():
+    tools = [{"type": "function", "function": {"name": "write", "parameters": {"type": "object", "properties": {
+        "text": {"type": "string"}, "n": {"type": "integer"}}}}}]
+    text = "<function=f>\n<parameter> </parameter> x\n</function>\nend"
+    out = f"<tool_call>\n<function=write>\n<parameter=text>\n{text}\n</parameter>\n<parameter=n>\n2\n</parameter>\n</function>\n</tool_call>"
+    assert parse_output(out, False, tools)[2] == [{"name": "write", "arguments": {"text": text, "n": 2}}]
+    two = "<tool_call><function=write><parameter=n>1</parameter></function><function=write></function></tool_call>"
+    assert parse_output(two, False, tools)[2] == [{"name": "write", "arguments": {"n": 1}}, {"name": "write", "arguments": {}}]
+    cut = "<tool_call>\n<function=write>\n<parameter=text>\nab"
+    assert parse_output(cut, False, tools)[2] == []
