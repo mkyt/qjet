@@ -50,6 +50,7 @@ struct SpecTree {
   int8_t ext_at;
   int8_t ext_n;
   int8_t ext_len;
+  int8_t walk;  // 1: one sampled walk, each node's child drawn from q (a chain); 0: chosen nodes, or several walks
 };
 constexpr int8_t kOpPeek = 1, kOpPop = 2, kOpPush = 4;
 
@@ -156,6 +157,11 @@ struct SpecOut {
 // proposal); the drafts are drawn with the same E over the drafter's candidates, so they agree with the target's draw
 // as often as the two distributions allow.
 // rng[0] = seed, rng[1] = the sequence index of the step's anchor (advanced by the tokens committed).
+// A seed with bit 63 set (kUnkeyed: a request without a seed) need not give the same tokens with another drafter or
+// batch: the Qwen3.8-27B engine's speculative steps then test the draws of a sampled draft walk by rejection sampling
+// (spec_accept), which accepts more of them. Everything else is drawn by the race. The other engines key every request.
+constexpr uint64_t kUnkeyed = 1ull << 63;
+__host__ __device__ __forceinline__ bool seed_keyed(uint64_t seed) { return !(seed & kUnkeyed); }
 __host__ __device__ __forceinline__ uint64_t mix64(uint64_t z) {
   z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
   z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
@@ -164,6 +170,13 @@ __host__ __device__ __forceinline__ uint64_t mix64(uint64_t z) {
 // The key of the draw at sequence index pos (salt: an independent stream, e.g. a draft tree's extra walks).
 __host__ __device__ __forceinline__ uint64_t sample_key(uint64_t seed, int64_t pos, uint32_t salt = 0) {
   return mix64(seed + (uint64_t(pos) * 8 + salt + 1) * 0x9E3779B97F4A7C15ull);
+}
+// Rejection sampling's salts (the draft walks take 0 .. kTreePaths - 1): its residual draw and its accept test, a
+// uniform in [0, 1) for the token at sequence index pos.
+constexpr uint32_t kSaltAccept = 6, kSaltResidual = 7;
+static_assert(kTreePaths <= int(kSaltAccept));
+__host__ __device__ __forceinline__ float accept_uniform(uint64_t seed, int64_t pos) {
+  return float(sample_key(seed, pos, kSaltAccept) >> 40) * (1.f / 16777216.f);
 }
 #ifdef __CUDACC__
 // E ~ Exp(1) of token tok under key (24 random bits; the smallest of the 2^24 values, which would round to 0 and win
@@ -191,8 +204,8 @@ __device__ __forceinline__ int32_t race_pick(const float* p, int n, const int32_
 void topk_rows(const float* logits, int T, int V, int k, float* vals, int32_t* ids, cudaStream_t s,
                const int32_t* idmap = nullptr);
 // Accept step over the verified draft tree (choice.tree; rows = nodes) with the target's sorted top-k
-// lists per row (k = 1 when greedy): greedy follows the target's argmax down the tree; sampling runs
-// recursive rejection sampling over each node's draws (i.i.d. from the node's q: lossless). The accepted
+// lists per row (k = 1 when greedy): follows the target's own token (greedy: the argmax, sampling: the position-keyed
+// draw, or rejection sampling without a seed, see kUnkeyed) down the tree while a node drafted it. The accepted
 // tokens and the bonus token go to out, the accepted path's rows (root first) to cpath and their
 // count to *ncommit, the bonus becomes the next anchor (ids[0], block_ids[0]), and the committed
 // tokens are appended to hist at *pos (lookup drafting). par (optional): the result goes to out[*par].

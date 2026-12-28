@@ -314,17 +314,22 @@ from an anchor and verifies all 8 rows in one forward of the target.
   state and writes nothing. It saves the small per-token inputs of the recurrence (k, v, beta, g; a few KB per
   token and layer), and the next step's GDN kernel first replays the accepted tokens onto the state, in the same
   kernel and before its PDL wait. One state slot per request is enough.
-- **Position-keyed sampling.** A sampled token is a race keyed by the request's seed and the token's position in the
-  sequence: each candidate of the row (after temperature, penalties, top-k, min-p and top-p) gets an exponential
-  variate from a hash of (seed, position, token id), and the largest probability / variate wins, which is an exact
-  draw from the row's distribution. A draft token is accepted when it equals the target's own draw at its position,
-  so the output has the target's distribution exactly (chi-square tests in `scripts/spec_sampling_test.py`) and, for
-  a seed, is the same tokens as plain decoding, whatever the drafter, the draft depth, the batch or a preemption
-  ([decisions.md](decisions.md#sampling)), as long as every row is computed as a decode row: chains (with the
-  `deterministic` setting, or `Q27_SPEC_TREE=0`). With greedy decoding, chains and plain decoding give identical tokens
-  (`scripts/bench_spec.py --check-greedy`), with the default settings since v0.6.2 (the skinny GEMMs' split above).
-  The default best-first tree of a request decoding alone sums its attention in another order (its path's keys are
-  not contiguous), so its tokens can differ from plain decoding's after a while; the distribution is the same.
+- **Position-keyed sampling, and rejection sampling without a seed.** A sampled token is a race keyed by the request's
+  seed and the token's position in the sequence: each candidate of the row (after temperature, penalties, top-k, min-p
+  and top-p) gets an exponential variate from a hash of (seed, position, token id), and the largest probability /
+  variate wins, which is an exact draw from the row's distribution. A draft token is accepted when it equals the
+  target's own draw at its position, so the output has the target's distribution exactly (chi-square tests in
+  `scripts/spec_sampling_test.py`) and, for a seed, is the same tokens as plain decoding, whatever the drafter, the
+  draft depth, the batch or a preemption ([decisions.md](decisions.md#sampling)), as long as every row is computed as
+  a decode row: chains (with the `deterministic` setting, or `Q27_SPEC_TREE=0`). With greedy decoding, chains and
+  plain decoding give identical tokens (`scripts/bench_spec.py --check-greedy`), with the default settings since
+  v0.6.2 (the skinny GEMMs' split above). The default best-first tree of a request decoding alone sums its attention
+  in another order (its path's keys are not contiguous), so its tokens can differ from plain decoding's after a while;
+  the distribution is the same. A request without a seed has nothing to reproduce, so its chains are verified by
+  rejection sampling: a draft token x drawn from the draft's distribution q is accepted with probability min(1, p(x) /
+  q(x)), else the token is drawn from max(p - q, 0). The distribution is again exactly the target's, and more drafts
+  are accepted. Trees, the lookup extension and the `deterministic` setting keep the race, as do the other models'
+  engines.
 - **Penalties on the device.** Presence and frequency penalties count each sequence's output tokens in a
   vocabulary-sized array on the device (1 MiB per sequence), updated by the accept step itself, so pipelined
   steps need no host round trip. A verify row also counts the draft tokens on its own path, so every row sees the
@@ -631,7 +636,8 @@ and computes plainly.
   cores, are then not compared).
 - **Speculative sampling** (`scripts/spec_sampling_test.py`): for each of many seeds, speculative and plain decoding
   must give the same tokens, and the first token's frequencies over the seeds must match draws from the row's own
-  probabilities (chi-square test).
+  probabilities (chi-square test). `--unkeyed` tests requests without a seed: the frequencies of the second and third
+  tokens, speculative against plain.
 - **Quality options** (weights, KV cache type, attention numerics) are judged on the BF16 original's distributions
   (golden), GSM8K, BFCL, needle retrieval, a Japanese set and images ([benchmarks.md](models/qwen3.8-27b.md#quality)).
 

@@ -21,7 +21,6 @@ import argparse
 import datetime
 import json
 import pathlib
-import random
 import statistics
 import sys
 import time
@@ -61,7 +60,7 @@ def run_spec(eng, ids, max_tokens, temperature, top_k, top_p, seed, **more):
     t0 = time.perf_counter()
     if more.get("presence") or more.get("frequency"):
         eng.penalty_init([])
-    out = [eng.spec_begin(ids, temperature, top_k, top_p, seed=seed, uniform=random.Random(seed).random(), **more)]
+    out = [eng.spec_begin(ids, temperature, top_k, top_p, seed=seed, **more)]
     t_first = time.perf_counter()
     steps = 0
     while len(out) < max_tokens and out[-1] not in EOS:
@@ -102,6 +101,8 @@ def main():
     ap.add_argument("--profile", action="store_true", help="per-op GPU time of the steps (Q27_PROFILE=1)")
     ap.add_argument("--ab", nargs="+", metavar="CFG", help="A/B of Q27_* switches (greedy, ms per step)")
     ap.add_argument("--rounds", type=int, default=3)
+    ap.add_argument("--keyed", action="store_true",
+                    help="sampled runs with a seed (position-keyed acceptance); default: as a request without one")
     ap.add_argument("--kv-fp8", action="store_true", help="FP8 KV cache")
     ap.add_argument("--kv-dtype", choices=["bf16", "fp8", "nvfp4", "fp8k_nvfp4v"], default=None,
                     help="KV cache dtype; overrides --kv-fp8 when supplied")
@@ -115,7 +116,7 @@ def main():
 
     from transformers import AutoTokenizer
 
-    from q27lib import Engine
+    from q27lib import UNKEYED, Engine
     from qwen27b.weights import DFLASH2, DSPINE, TARGET, engine_target, snapshot
 
     def draft_dir(d):
@@ -194,7 +195,8 @@ def main():
             eng.reset()
             if args.profile:
                 eng.profile_dump()  # drop the prompt
-            out, steps, ttft, dt = run_spec(eng, ids, args.max_tokens, args.temperature, args.top_k, args.top_p, rep,
+            out, steps, ttft, dt = run_spec(eng, ids, args.max_tokens, args.temperature, args.top_k, args.top_p,
+                                            rep if args.keyed else UNKEYED | rep,
                                             min_p=args.min_p, presence=args.presence, frequency=args.frequency,
                                             logprobs=args.logprobs)
             if args.profile:

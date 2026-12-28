@@ -248,22 +248,24 @@ gate without an explicit decision, recorded below with its numbers.
   preemption, and still exactly the target's distribution. (Since the best-first trees, this holds with chains, the
   `deterministic` setting: a tree's rows round differently from decode rows, see "Best-first verify trees".) The server derives the 63-bit key from the request's
   `seed` (a random one without).
-- **Cost: 2 to 6% of the accepted tokens.** Rejection sampling accepts a sampled draft token x with probability
-  min(1, p(x) / q(x)), the most any rule can; a fixed target draw accepts an independently drawn draft only with
-  probability p(x). The 27B's DSpine and DFlash2 walks draw their first path with the target's key over the
-  drafter's own candidates, so the two draws agree whenever the distributions do. DSpine, sampled, 30 runs of 512
-  tokens per prompt: 4.85 tokens per step against 4.93 with rejection sampling (code 5.14 / 5.19, JSON 10.04 / 9.85,
-  prose 3.13 / 3.21; standard errors 0.03 to 0.14), the same step time; two rejection-sampling builds differed by
-  as much (4.87 / 4.93), so this was first taken for noise. On the reasoning prompt of `scripts/bench_concurrent.py`
-  (DFlash2, eight requests of 4,096 tokens, three sets of seeds, 2026-12-28) it is not: v0.7.0, v0.9.0
-  and v0.10.0 give the same 3.94 to 4.09 tokens per step, v0.13.1 and `ac7333c` the same 3.71 to 3.84, 4 to 7% fewer
-  in every set, at the same step time. Qwen4's drafts are greedy, where both rules accept with probability p(x): its speed did
-  not change.
-- **No rejection sampling for requests without a seed.** Keeping it for them (a seed bit switching the 27B accept
-  step) was built and tested, and gained nothing measurable on the short prompts above (not tested on the reasoning
-  prompt): one accept rule, every request reproducible from its
-  key. Nor are Qwen4's DFlash 2 drafts sampled with the target's key: acceptance moved by 0 to +1.2%, since even
-  greedy requests accept only 2.35 tokens per step there.
+- **Cost of the keyed draws: 2 to 7% of the accepted tokens.** Rejection sampling accepts a sampled draft token x with
+  probability min(1, p(x) / q(x)), the most any rule can; a fixed target draw accepts an independently drawn draft
+  only with probability p(x). The 27B's DSpine and DFlash2 walks draw their first path with the target's key over the
+  drafter's own candidates, so the two draws agree whenever the distributions do. On short prompts the difference was
+  within the noise (DSpine, 30 runs of 512 tokens per prompt: 4.85 tokens per step against 4.93). On the reasoning
+  prompt of `scripts/bench_concurrent.py` (eight requests of 4,096 tokens) it is not: 4 to 7% fewer tokens per step in
+  every set of seeds, at the same step time. Qwen4's drafts are greedy, where both rules accept with probability p(x):
+  its speed did not change.
+- **Requests without a seed use rejection sampling** (Qwen3.8-27B, 2026-12-28). They have nothing to reproduce, so bit
+  63 of their key switches the accept step: a draft token drawn from q is accepted with probability min(1, p(x) /
+  q(x)), else the token comes from max(p - q, 0). The same distribution (chi-square tests of the first three tokens,
+  1,000 runs per prompt, with DFlash2, with DSpine and with penalties and min-p), more accepted drafts. Reasoning
+  prompt, keyed against seedless, tok/s in sum: eight requests 1,306 against 1,384 with DFlash2 and 1,293 against
+  1,359 with DSpine, four requests 879 against 916 and 846 against 911 (sets of 3 or 4 runs). This was left out when the
+  keyed draws came (2026-12), since the short prompts did not show it. It covers the chains of batched steps and of DFlash2; best-first trees (DSpine, one
+  request) and lookup extensions choose their nodes instead of drawing them, so they follow the target's draw as
+  before, and `deterministic` keys every request. Qwen4's DFlash 2 drafts are not sampled with the target's key:
+  acceptance moved by 0 to +1.2%, since even greedy requests accept only 2.35 tokens per step there.
 - **Trees need `QJET_ATTN_TC=0` for identical tokens.** Tree verification runs its attention on CUDA cores, decode on
   tensor cores; the logits differ in the last bits and now and then a draw too (the same as greedy).
 

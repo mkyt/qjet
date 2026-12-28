@@ -261,7 +261,9 @@ prefix of its draft that is worth its time, judged from the draft's own confiden
 (`Q27_SPEC_CUT`), which made four and eight requests 2.5% and 2.7% faster here; DFlash2 is about 3% faster with four
 requests, and the two are level with eight. These two sums are 3–5% below those of v0.7.0 at the same time per step: since
 v0.11.0 a seed gives the same tokens whatever the draft and the batch, which accepts 4–7% fewer tokens per step on this
-prompt ([decisions.md](../decisions.md#sampling)). With one request this prompt is a single fixed-seed text, so its rate moves
+prompt ([decisions.md](../decisions.md#sampling)). The benchmark sends a seed with every request; requests without one
+are accepted by rejection sampling, and in a run of the same prompt gave 1,384 (DFlash2) and 1,359 tok/s (DSpine) with
+eight requests, 5–6% more than the seeded runs beside them. With one request this prompt is a single fixed-seed text, so its rate moves
 with any change of the numerics that changes the text: over eight seeds one request runs within about ±7% of the
 mean. The per-request rows pay off when the requests differ or produce predictable text: in-process,
 greedy (`scripts/batch_test.py bench --temperature 0`), against 8 rows each, four and eight mixed requests (code, JSON,

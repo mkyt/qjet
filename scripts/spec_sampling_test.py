@@ -7,11 +7,16 @@ tokens of the N plain runs are compared with N draws on the host from the engine
 raw top-20 logprobs with the temperature, top-k, min-p and top-p applied) by a chi-square test of homogeneity
 (categories with small counts merged): a biased sampler shows up as a tiny p-value.
 
+--unkeyed: the speculative runs without a seed (q27lib.UNKEYED: the 27B engine accepts by recursive rejection sampling,
+docs/decisions.md "Sampling"), with seeds of their own, so plain and speculative tokens differ; tokens 2 and 3 (given
+the most frequent first tokens, and overall) are compared between the two modes by the same chi-square test instead.
+
 --min-p, --presence and --frequency test those settings too (the penalties count the earlier output, also on the draft
 path within a step). Q27_SPEC_PATHS > 1, Q27_SPEC_TREE: draft trees.
 
     docker compose --profile dev run --rm dev python scripts/spec_sampling_test.py --n 500
     docker compose --profile dev run --rm dev python scripts/spec_sampling_test.py --n 500 --min-p 0.05 --presence 1.5 --frequency 0.5
+    docker compose --profile dev run --rm dev python scripts/spec_sampling_test.py --n 2000 --gen 3 --unkeyed
 """
 
 import argparse
@@ -72,6 +77,7 @@ def main():
     ap.add_argument("--out", default="")
     ap.add_argument("--draft", default="dflash2", choices=["dflash2", "dspine"])
     ap.add_argument("--gen", type=int, default=24, help="tokens per run")
+    ap.add_argument("--unkeyed", action="store_true", help="speculative runs without a seed (rejection sampling)")
     args = ap.parse_args()
     assert args.top_k <= 20, "the host reference needs the row's top-20 logprobs"
     # Tree verification (Q27_SPEC_PATHS > 1; best-first trees, the default with DSpine unless Q27_DETERMINISTIC=1) sums
@@ -84,7 +90,7 @@ def main():
     import numpy as np
     from transformers import AutoTokenizer
 
-    from q27lib import Engine
+    from q27lib import UNKEYED, Engine
     from qwen27b.weights import DFLASH2, DSPINE, TARGET, snapshot
 
     tok = AutoTokenizer.from_pretrained(snapshot(*TARGET))
@@ -110,7 +116,8 @@ def main():
             plain.append(a)
             eng.reset()
             eng.penalty_init([])
-            b = [eng.spec_begin(ids, *smp, seed=seed, **more, ignore_eos=True)]
+            b = [eng.spec_begin(ids, *smp, seed=UNKEYED | (seed + (1 << 40)) if args.unkeyed else seed, **more,
+                                ignore_eos=True)]
             while len(b) < args.gen:
                 b += eng.spec_step()
                 steps += 1
@@ -118,9 +125,10 @@ def main():
             if (s + 1) % 100 == 0:
                 print(f"{name}: {s + 1}/{args.n} ({time.perf_counter() - t0:.0f} s)", flush=True)
         differ = [(s, next(i for i, (x, y) in enumerate(zip(p, q)) if x != y))
-                  for s, (p, q) in enumerate(zip(plain, spec)) if p != q]
+                  for s, (p, q) in enumerate(zip(plain, spec)) if p != q and not args.unkeyed]
         report["differ"].append({"prompt": name, "runs": args.n, "differ": differ})
-        print(f"--- {name}: {args.n - len(differ)}/{args.n} runs identical (plain == spec, {args.gen} tokens); "
+        print(f"--- {name}: " + ("" if args.unkeyed else
+              f"{args.n - len(differ)}/{args.n} runs identical (plain == spec, {args.gen} tokens); ") +
               f"{args.n * (args.gen - 1) / max(steps, 1):.2f} tokens per spec step"
               + (f"; differ (seed index, position): {differ[:10]}" if differ else ""))
         # the first tokens against host draws from the row's distribution (the sampler's cuts on the raw top 20)
@@ -134,6 +142,15 @@ def main():
         host = np.random.default_rng(1).choice([t for t, _ in row][:args.top_k], size=args.n, p=p / p.sum())
         tests = [("token 1 vs the host's draws", collections.Counter(x[0] for x in plain),
                   collections.Counter(int(x) for x in host))]
+        if args.unkeyed:  # (spec: rejection sampling, independent seeds) the later tokens against plain decoding's
+            for t1, cnt in collections.Counter(p[0] for p in plain).most_common(3):
+                a = collections.Counter(p[1] for p in plain if p[0] == t1)
+                b = collections.Counter(q[1] for q in spec if q[0] == t1)
+                if min(sum(a.values()), sum(b.values())) >= 200:
+                    tests.append((f"token 2 | token 1 = {tok.decode([t1])!r} ({cnt})", a, b))
+            for i in (1, 2):
+                tests.append((f"token {i + 1}", collections.Counter(p[i] for p in plain),
+                              collections.Counter(q[i] for q in spec)))
         for label, a, b in tests:
             stat, dof, pv = chi2_homogeneity(a, b)
             print(f"{label:45s} chi2 {stat:8.2f}  dof {dof:3d}  p {pv:.3f}")

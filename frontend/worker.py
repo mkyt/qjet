@@ -74,9 +74,12 @@ class Seq:
         # out) and ignore_eos (they are ordinary tokens): the engine's logit bias (Engine.bias_set) and its steps.
         self.bias = {int(k): float(v) for k, v in (req.get("logit_bias") or {}).items()}
         self.min_tokens, self.ignore_eos = req.get("min_tokens", 0), bool(req.get("ignore_eos"))
-        # The engine draws the token at sequence index i by (seed, i): one seed for the whole request, so its tokens do
-        # not depend on preemptions, forced outputs, speculative steps or the other requests running with it.
-        self.seed = random.Random(req.get("seed")).getrandbits(63)
+        # The engine draws the token at sequence index i by (seed, i): one key for the whole request, so with a seed its
+        # tokens do not depend on preemptions, forced outputs, speculative steps or the other requests running with it.
+        # Without one the key has bit 63 set (engine spec.h kUnkeyed): the 27B engine's speculative steps then accept
+        # by rejection sampling, which accepts more sampled drafts but makes the tokens depend on the drafts.
+        seed = req.get("seed")
+        self.seed = random.Random(seed).getrandbits(63) | (0 if seed is not None else 1 << 63)
         # (spans [(start, gh, gw)], [source per span], [(encoded video, plan)]) or None: server.py Images.prepare
         self.images = req.get("images")
         self.decoding = {}       # image index -> Future of its pixels (imageproc.rgb), ("video", k) -> of the

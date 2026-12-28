@@ -61,7 +61,8 @@ turns meet.
 
 With four and eight requests QJet's sums are 3–5% below those published here for v0.7.0, at the same time per step: since
 v0.11.0 a seed gives the same tokens whatever the draft and the batch, which accepts 4–7% fewer tokens per step on this
-reasoning prompt ([decisions.md](decisions.md#sampling)). The single request at C=1 is one text, so its rate also moves with the text.
+reasoning prompt ([decisions.md](decisions.md#sampling)). The benchmark's requests carry seeds; without them QJet's sums
+are 4–8% higher (1,384 with DFlash2 and eight requests), since it then uses rejection sampling. The single request at C=1 is one text, so its rate also moves with the text.
 
 ## Prefill and each engine's settings
 

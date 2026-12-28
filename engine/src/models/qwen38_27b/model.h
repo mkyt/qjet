@@ -621,6 +621,7 @@ class Model {
   Lookup lookup_{};           // Q27_LOOKUP (default off), Q27_LOOKUP_MIN, Q27_LOOKUP_AGREE
   int64_t stat_steps_ = 0, stat_lookup_ = 0, stat_tokens_ = 0;
   int spec_paths_ = 1;        // Q27_SPEC_PATHS: draft walks merged into the verify tree (1: chain)
+  bool determ_ = false;       // Q27_DETERMINISTIC: plain decoding's tokens bit for bit (chains; every request keyed)
   int tree_rows_ = 0;         // Q27_SPEC_TREE: rows of a best-first verify tree (0: off), SpecSampling::tree
   int ext_rows_ = 0;          // Q27_SPEC_EXTEND: rows of the lookup extension (0: off), SpecSampling::extend
   // Adaptive verify width (Q27_SPEC_ADAPT*): a single sequence's block between adapt_low_ and the draft's block.

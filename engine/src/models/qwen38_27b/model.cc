@@ -457,13 +457,14 @@ void Model::configure() {
   const bool tree_tc = opt_.kv_type != KvType::BF16;
   tree_rows_ = env_int("Q27_SPEC_TREE", draft_ && draft_->dspine() && tree_tc ? 16 : 0);
   tree_rows_ = tree_rows_ >= 2 ? std::min(tree_rows_, kBestFirstMax) : 0;
-  if (env_int("Q27_DETERMINISTIC", 0) != 0) tree_rows_ = 0, spec_paths_ = 1;
+  determ_ = env_int("Q27_DETERMINISTIC", 0) != 0;
+  if (determ_) tree_rows_ = 0, spec_paths_ = 1;
   if (draft_ && draft_->dspine()) lookup_.on = 0;  // (the selector's lookup chains are DFlash2's 7 rows)
   // Lookup extension (P3-41): up to Q27_SPEC_EXTEND rows (default 16) of the prompt-lookup continuation of the draft's
   // deepest path appended below it while copying pays (a file rewritten: x1.4 DSpine, x2.2 DFlash2; else +-0). Its
   // steps verify as trees: FP8 / NVFP4 KV, not with Q27_DETERMINISTIC or Q27_LOOKUP.
   ext_rows_ = std::clamp(env_int("Q27_SPEC_EXTEND", 16), 0, kTreeMax - 2);
-  if (!tree_tc || env_int("Q27_DETERMINISTIC", 0) != 0 || lookup_.on) ext_rows_ = 0;
+  if (!tree_tc || determ_ || lookup_.on) ext_rows_ = 0;
   // Adaptive verify width: on by default when the draft's block is longer than 8 (DSpine). A sequence verifies
   // Q27_SPEC_ADAPT_LOW rows while the moving average of its tokens per step is below Q27_SPEC_ADAPT_DOWN, the full block
   // again once it reaches Q27_SPEC_ADAPT_UP (16 rows cost about 1.1 ms more per step than 8).
@@ -1689,6 +1690,7 @@ void Model::spec_flush() {
 
 int32_t Model::spec_begin(const int32_t* ids, int n, const SpecSampling& smp, uint64_t seed, int max_new) {
   Q27_CHECK(draft_, "spec_begin: no draft model loaded");
+  if (determ_) seed &= ~kUnkeyed;  // (plain decoding's tokens, seed or not)
   spec_flush();
   cap_ = cap_buf_;
   int32_t first = 0;

@@ -284,6 +284,10 @@ __global__ void __launch_bounds__(32) merge_lists_kernel(const Pick* cand, int n
 // sampling: the position-keyed draw from the sampler's distribution over the row's top-k list, spec.h's race_pick);
 // a child that drafted it is accepted and the walk goes on, else the token is the bonus. The output is the target's
 // own draws whatever was drafted (lossless, and the same tokens as plain steps with the seed).
+// An unkeyed seed (spec.h kUnkeyed: a request without one), at the nodes of a sampled walk (SpecTree::walk; the lookup
+// extension's nodes are chosen, not drawn): rejection sampling instead. The node's draw x from its q is accepted with
+// probability min(1, p(x) / q(x)), else the token is drawn from max(p - q, 0) and is the bonus. The output follows p
+// too, and more drafts are accepted than two draws with one key agree.
 // The body of the accept step (thread 0). The top-k lists of the rows are ld entries apart (k <= ld used).
 __device__ __forceinline__ void spec_accept_body(int32_t* ids, int32_t* block_ids, const float* tv, const int32_t* ti,
                                                  int k, int ld, const DraftChoice& ch, const SpecSampling& smp,
@@ -299,15 +303,37 @@ __device__ __forceinline__ void spec_accept_body(int32_t* ids, int32_t* block_id
   // So does reaching the token budget (the caller's max_tokens): the sequence never holds tokens past it.
   auto stop = [&](int t) { return t == smp.stop[0] || t == smp.stop[1] || t == smp.stop[2]; };
   const int limit = budget ? max(1, *budget) : kSpecDepth;  // tokens this step may output
-  const bool sampled = smp.temperature > 0.f;
+  const bool sampled = smp.temperature > 0.f, reject = sampled && tr->walk && !seed_keyed(rng[0]);
+  const int drawn = tr->ext_at >= 0 ? tr->n - tr->ext_n : tr->n;  // (the nodes from here on: the extension's)
   const int L = *pos;  // (the anchor's sequence index)
   float p[kMaxK];
   for (;;) {
     int t = ti[n * ld];
     if (sampled) {
+      const int32_t* id = ti + n * ld;
+      const int pos_t = L + tr->depth[n] + 1;
       float mass;
       const int m = target_dist(tv + n * ld, k, smp.temperature, smp.top_p, smp.min_p, p, mass);
-      t = race_pick(p, m, ti + n * ld, sample_key(rng[0], L + tr->depth[n] + 1));
+      const int c = reject && tr->ndraws[n] ? tr->draws[n][0] : drawn;
+      if (c < drawn) {
+        float px = 0.f;
+        for (int i = 0; i < m; i++)
+          if (id[i] == tr->tok[c]) px = p[i] / mass;
+        if (accept_uniform(rng[0], pos_t) * tr->q[n][tr->cidx[c]] < px) {
+          t = tr->tok[c];
+        } else {
+          float tot = 0.f, r[kMaxK];
+          for (int i = 0; i < m; i++) {
+            float q = 0.f;
+            for (int j = 0; j < kSpecSelK; j++)
+              if (ch.cand[tr->depth[n] * kSpecSelK + j] == id[i]) q = tr->q[n][j];
+            tot += r[i] = id[i] == tr->tok[c] ? 0.f : fmaxf(p[i] / mass - q, 0.f);
+          }
+          t = race_pick(tot > 0.f ? r : p, m, id, sample_key(rng[0], pos_t, kSaltResidual));
+        }
+      } else {
+        t = race_pick(p, m, id, sample_key(rng[0], pos_t));
+      }
     }
     int next = -1;
     for (int j = 0; j < tr->ndraws[n]; j++)

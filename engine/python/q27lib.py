@@ -18,6 +18,7 @@ _DEFAULT_DIR = (os.path.join(os.path.dirname(__file__), "../build") if os.name =
 
 
 _WARNED = set()
+UNKEYED = 1 << 63  # a seed bit: the request has no seed (engine spec.h kUnkeyed; forward_sample)
 
 
 def env(name, default=None):
@@ -426,7 +427,8 @@ class Engine:
                        frequency=0.0, logprobs=-1, masked=False, biased=False):
         """Runs ids and returns the sampled next token (temperature <= 0: greedy). seed: the request's; the token at
         sequence index i is drawn by (seed, i), so the same seed gives the same tokens as spec_begin / spec_step
-        (any drafter, depth or batch) and as earlier calls with it. presence / frequency:
+        (any drafter, depth or batch) and as earlier calls with it; a seed with bit 63 set (UNKEYED | s, a request
+        without a seed) lets the 27B engine's speculative steps accept by rejection sampling. presence / frequency:
         OpenAI's penalties by the sequence's output counts (penalty_init). logprobs >= 0: the token's logprobs
         with that many top entries are kept for logprobs(). masked: only the tokens row 0 of the grammar masks
         allows (mask_row). biased: the sequence's logit bias (bias_set) is added to the logits first."""

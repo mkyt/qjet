@@ -828,7 +828,8 @@ __global__ void __launch_bounds__(256) select_kernel(const float* cand_v, const 
   }
   // Draft tree (warp 0): smp.paths walks through the lattice merged into a trie; lane 0 keeps the trie.
   // Sampling: walk k draws position e from softmax(score / T) by the position-keyed race (walk 0 with the
-  // target's key: spec.h); the accept step follows the target's own draws, so any proposal is lossless. Greedy:
+  // target's key: spec.h); the accept step follows the target's own draws, so any proposal is lossless (or, without a
+  // seed, tests a chain's draws against q by rejection sampling). Greedy:
   // the paths are the smp.paths best of a beam search (one path: the argmax walk).
   SpecTree* tr = choice.tree;
   const int K = max(1, min(smp.paths, kTreePaths));
@@ -1088,6 +1089,7 @@ __global__ void __launch_bounds__(256) select_kernel(const float* cand_v, const 
     }
     for (int t = 1; t < nrows; t++) ids_out[t] = tr->tok[t];
     tr->ext_at = -1, tr->ext_n = 0, tr->ext_len = 0;  // (spec_extend's pass sets them)
+    tr->walk = !best_first && K == 1 && smp.temperature > 0.f;
     *choice.src = 0;
     if (lk.on) *lk.best = 0;  // (lookup chains are not merged into the tree yet)
   }
