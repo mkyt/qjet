@@ -8,6 +8,7 @@ from qwen27b.quant import unpack_e2m1
 from test_elementwise import unswizzle
 
 dev = "cuda"
+CHUNK = 16384  # rows of the operands and reference products made at a time
 
 
 def rel_err(a, b):
@@ -15,11 +16,26 @@ def rel_err(a, b):
 
 
 def fp4_operand(rows, K, scale):
-    """Random NVFP4 operand (codes, row-major e4m3 scales) and its dequantized fp32 value."""
-    codes = torch.randint(0, 256, (rows, K // 2), dtype=torch.uint8)
-    sf = (torch.rand(rows, K // 16) * 2 + 0.25).to(torch.float8_e4m3fn)
-    deq = unpack_e2m1(codes) * sf.float().repeat_interleave(16, -1) * scale
+    """Random NVFP4 operand (codes, row-major e4m3 scales) and its dequantized fp32 value. (Made on the GPU, by blocks:
+    a whole lm_head takes the CPU seconds and 20 GB of temporaries.)"""
+    codes = torch.randint(0, 256, (rows, K // 2), dtype=torch.uint8, device=dev)
+    sf = (torch.rand(rows, K // 16, device=dev) * 2 + 0.25).to(torch.float8_e4m3fn)
+    deq = torch.empty(rows, K, device=dev)
+    for i in range(0, rows, CHUNK):
+        deq[i:i + CHUNK] = unpack_e2m1(codes[i:i + CHUNK]) * sf[i:i + CHUNK].float().repeat_interleave(16, -1) * scale
     return codes, sf, deq
+
+
+def fp8_operand(rows, K):
+    """Random e4m3 operand."""
+    return torch.cat([(torch.randn(min(CHUNK, rows - i), K, device=dev) * 30).to(torch.float8_e4m3fn)
+                      for i in range(0, rows, CHUNK)])
+
+
+def ref_prod(a, b):
+    """a @ b.T in fp64, by blocks of b's rows."""
+    a = a.to(dev).double()
+    return torch.cat([(a @ b[i:i + CHUNK].to(dev).double().T).cpu() for i in range(0, b.shape[0], CHUNK)], 1)
 
 
 @pytest.mark.parametrize("M", [1, 5, 128, 300, 2048])
@@ -35,7 +51,7 @@ def test_gemm_fp4(M, N, K):
         swz.append(buf)
     a, b = a.to(dev), b.to(dev)
     alpha = 0.37
-    prod = alpha * (adq.double() @ bdq.double().T)
+    prod = alpha * ref_prod(adq, bdq)
     c = torch.randn(M, N, device=dev)
     d = c.clone()
     call("q27t_gemm_fp4", M, N, K, a, swz[0], b, swz[1], alpha, d, 1.0, d)  # residual in place
@@ -114,11 +130,11 @@ def test_gemm_fp4_glu(M, I, K):
 @pytest.mark.parametrize("N,K", [(10240, 5120), (5120, 6144), (1024, 5120)])
 def test_gemm_fp8(M, N, K):
     """E4M3 GEMM: residual in place, plain, C apart from D."""
-    a = (torch.randn(M, K) * 30).to(torch.float8_e4m3fn)
-    b = (torch.randn(N, K) * 30).to(torch.float8_e4m3fn)
+    a = fp8_operand(M, K)
+    b = fp8_operand(N, K)
     a8, b8 = a.view(torch.uint8).to(dev), b.view(torch.uint8).to(dev)
     alpha = 0.011
-    prod = alpha * (a.double() @ b.double().T)
+    prod = alpha * ref_prod(a, b)
     c = torch.randn(M, N, device=dev) * 1000
     d = c.clone()
     call("q27t_gemm_fp8", M, N, K, a8, b8, alpha, d, 1.0, d)  # residual in place
@@ -136,7 +152,7 @@ def test_gemm_bf16(M, N, K):
     """The BF16 GEMM (draft context, vision): any N, K multiple of 8 (TMA edges), the residual in place."""
     a = torch.randn(M, K, device=dev).bfloat16()
     w = torch.randn(N, K, device=dev).bfloat16()
-    prod = 0.5 * (a.double() @ w.double().T)
+    prod = 0.5 * ref_prod(a, w).to(dev)
     c = torch.randn(M, N, device=dev)
     d = c.clone()
     call("q27t_gemm_bf16_ex", M, N, K, a, w, 0.5, d, 1.0, d)
@@ -152,10 +168,10 @@ def test_gemm_fp8_scaled(M, N, K):
     """FP8 with per-row activation and per-column weight scales: plain, residual in place, C apart from D."""
     if N * M > 300 * 248320:
         pytest.skip("(the lm_head shape only up to 300 rows)")
-    a = (torch.randn(M, K) * 30).to(torch.float8_e4m3fn)
-    b = (torch.randn(N, K) * 30).to(torch.float8_e4m3fn)
+    a = fp8_operand(M, K)
+    b = fp8_operand(N, K)
     asc, wsc = torch.rand(M) * 0.02 + 1e-3, torch.rand(N) * 1e-3 + 1e-5
-    prod = (a.double() @ b.double().T) * wsc.double()[None, :] * asc.double()[:, None]
+    prod = ref_prod(a, b) * wsc.double()[None, :] * asc.double()[:, None]
     a8, b8 = a.view(torch.uint8).to(dev), b.view(torch.uint8).to(dev)
     asd, wsd = asc.to(dev), wsc.to(dev)
     d = torch.empty(M, N, device=dev)

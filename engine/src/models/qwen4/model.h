@@ -75,7 +75,7 @@ class Qwen4Model {
   // than 16 rows still computes every row as a decode step would: gemv linears, gg_moe_* experts, split attention)
   static constexpr int kSpecMax = 32;
   void verify(const int32_t* ids, int k, int topk, int32_t* out_ids, float* out_logp);
-  void commit(int n);
+  void commit(int n, bool ahead = false);
   int pending() const { return pending_; }
 
   // MTP drafting (the nextn block: one sparse attention + MoE layer over [embedding of the next token | the main
@@ -466,6 +466,7 @@ class Qwen4Model {
   // sk > 0: the rows' sorted top-sk logits into top_l_ / top_i_ (the sampler's lists) instead of the top-k log-probs;
   // sk = kNoTop: the logits only (sample_launch follows).
   static constexpr int kNoTop = 65;
+  static constexpr int kNoHead = 64;  // the head's inputs only (sample_launch's head_topk follows)
   void verify_body(int k, int topk, int src, int sk = 0);  // (verify_ext_: see QWEN4_SPEC_EXTEND)
   // Lanes (lanes.cc)
   struct Lane {
@@ -588,6 +589,26 @@ class Qwen4Model {
   // sequence's step (spec_launch), its depth from adapt_depth (QWEN4_SPEC_ADAPT).
   void spec_draft_launch(bool adapt = false);
   void spec_verify_launch();  // the verify (and the sampler) of the drafted step
+  // QWEN4_SPEC_CHAIN: the next step's DFlash 2 draft launched behind this step's sampler, before the host has read its
+  // result: the anchor and the position come from the sampler's output on the device, the drafter's rows of all the
+  // verified tokens go into its ring beside the sampler (those past the accepted ones are overwritten before they are
+  // read), and the recurrent states are committed beside the draft.
+  bool chain_ok(int k);
+  void chain_launch(int k);
+  bool chain_on_ = [] {
+    const char* e = getenv("QWEN4_SPEC_CHAIN");
+    return !(e && *e && atoi(e) == 0);
+  }();
+  bool chain_ = false;    // the step in flight has the next one's draft behind it
+  bool chained_ = false;  // the next step's draft is launched (its result in chain_h_)
+  struct ChainOut {
+    int32_t drafts[Qwen4DFlash2::kDraft];
+    float conf[Qwen4DFlash2::kDraft];
+    int32_t seq;  // the drafts posted (df_post)
+  }* chain_h_ = nullptr;  // (pinned, mapped)
+  int32_t* chain_d_ = nullptr;
+  int32_t chain_n_ = 0;  // the drafts launched
+  cudaEvent_t ev_chain_ = nullptr, ev_step_ = nullptr;
   void smp_set(const Sampling& smp);  // the spec_* sampling settings
   bool smp_dev() const {  // the step's tokens come from the device's sampler (else the host compares top-1)
     return spec_temp_ > 0.f || penalized() || smp_.biased || smp_.logprobs >= 0 || smp_.masked;
@@ -596,7 +617,7 @@ class Qwen4Model {
   // The sampler after k rows of logits in logits_ (bias, top-k lists, penalties, the accept of the D drafts at
   // `drafts`, counts, logprobs), results copied to io_ti() (count, tokens) and lp_h_; first_pos: the position of row
   // 0's token.
-  void sample_launch(int k, const int32_t* drafts, int D, int first_pos);
+  void sample_launch(int k, const int32_t* drafts, int D, int first_pos, bool screened = false);
   void sample_read(int m);  // the logprobs of the first m tokens of the step read, into lp_last_
   int32_t sample_next(const int32_t* ids, int n);  // runs ids, the next token by the sampling set
   // MTP: T rows (hidden streams hin [T][8192], tokens ids [T], cells from *mtp_pos_d_); row >= 0: then the head mixer,
@@ -605,9 +626,11 @@ class Qwen4Model {
   bool mtp_draft_lanes(int depth, bool expose);
   void mtp_flush(int32_t next);  // fills the kept rows (eager), `next` the token after the last one
   void mtp_draft_body(int T, int D);
-  void commit_body(int n);
+  void commit_body(int n, bool pos = true);
   // Runs body once eagerly, then (the next call with the key) captured into a CUDA graph of m and replayed.
-  void graph_run(std::map<int64_t, cudaGraphExec_t>& m, int64_t key, const std::function<void()>& body);
+  // (st: the stream a captured body is launched on; the first, eager run is on s_)
+  void graph_run(std::map<int64_t, cudaGraphExec_t>& m, int64_t key, const std::function<void()>& body,
+                 cudaStream_t st = nullptr);
   void drop_pending();  // an uncommitted verify block is dropped (pos_d_ back to pos_)
   bool graphs_off() const;
   float* conv_st(int gi, int c) { return conv_all_[c] + size_t(gi) * kConvSt; }
@@ -620,12 +643,33 @@ class Qwen4Model {
   void hc_pre_fused(const Layer& L, bool attn, const float* y, const float* sh = nullptr, const float* sg = nullptr);
   // Few tokens (T < 256): the update of the sub-layer before and the read in 2..3 kernels (hc.cu).
   bool hc_quick(const LinearGg& down, const LinearGg& up, int T) const;
-  void hc_quick_read(const LinearGg& down, const LinearGg& up, const float* norm, int T, qw4::HcRead r = {});
+  // guess: also the read of this layer's FFN, for guess_experts
+  void hc_quick_read(const LinearGg& down, const LinearGg& up, const float* norm, int T, qw4::HcRead r = {},
+                     int guess = -1);
+  // A guess of layer i's experts, made while its attention or GDN runs (stream s3_, QWEN4_MOE_GUESS): the FFN's read of
+  // the residual without that sub-layer's update, and the router on it. The guessed experts' weights go to L2 while DRAM
+  // has little else to do. Nothing computed depends on the guess.
+  static constexpr int kGuessRows = 8;
+  bool guess_on(int i, int T) const;
+  void guess_experts(int i, int T);
+  void guess_join();
+  struct Guess {
+    float *x = nullptr, *lo = nullptr, *logits = nullptr, *w = nullptr, *lin_ws = nullptr;
+    int8_t* q = nullptr;
+    float2* ds = nullptr;
+    int32_t* ids = nullptr;
+    int* now = nullptr;  // the layer routed last
+    void* ws = nullptr;
+    bool open = false;
+  } guess_;
+  cudaStream_t s3_ = nullptr;
+  cudaEvent_t ev_guess_ = nullptr;
   float* h2_ = nullptr;  // [kHD]: hc_down_fused's updated h
   float* ym_ = nullptr;  // one token's expert sum (gg_moe_down_sum)
   bool pre_done_ = false;  // the next layer's attention hc_pre already ran (fused into the MoE's update)
   void up_mix(const LinearGg& up, const float* norm, int T);
-  void ple_fetch(int T);
+  void ple_fetch(const Layer& L, int T);
+  bool ple_early(int T) const { return rowwise() && T <= vrows_; }  // (the key and value beside the layer before)
   void ple(const Layer& L, int T);
   void gdn(int i, int T);
   void qsa(const Layer& L, State& S, const int* pos, int T, const qw4::Rows* batch = nullptr);
@@ -837,7 +881,7 @@ class Qwen4Model {
   void df_ctx(int n);
   void df_ctx_proj(int n, cudaStream_t st = nullptr);
   void df_ctx_store(int r0, int n);         // the context of n kept rows (positions *pos_d_ - n ..)
-  void df_draft_body();
+  void df_draft_body(bool chained = false);
   int df_draft_lanes_body(int nd);    // (lanes.cc's batched step: every lane's block)
   // Vision
   struct MmSpan {
@@ -879,6 +923,14 @@ class Qwen4Model {
   int64_t embed_row_bytes_ = 0;
   int embed_type_ = 0;
   const float* out_norm_ = nullptr;
+  // QWEN4_HEAD_SCREEN: the sampler's top k of up to 8 rows through the head's high bits (kernels.h, head_topk).
+  uint8_t* head_hi_ = nullptr;
+  void* head_ws_ = nullptr;
+  uint8_t* vocab_hi_ = nullptr;  // (the draft vocabulary's, for DFlash 2's candidates)
+  void* vocab_ws_ = nullptr;
+  bool head_screen(int k) const {
+    return head_hi_ && k <= 8 && !lm_head_.lora && !lanes_on_ && !smp_.biased && !smp_.masked && smp_.logprobs < 0;
+  }
   LinearGg out_down_, out_up_, lm_head_;
   std::unique_ptr<LoraSet> lora_;  // (QJET_LORA; null: no adapters)
   Pool lora_pool_{"lora"};
@@ -1060,6 +1112,7 @@ class Qwen4Model {
   std::vector<int> sh_toff_;
   // PLE
   int32_t* prow_ = nullptr;
+  float *pkn_ = nullptr, *pvalv_ = nullptr, *ple_ws_ = nullptr;  // [vrows_]: ple_early's normed keys and values
   float *pemb_ = nullptr, *pval_ = nullptr, *pscore_ = nullptr, *pquery_ = nullptr;
   float *pkeys_ = nullptr, *pkey_ = nullptr;  // the normed gated values: a pass's; a verify's [vrows_], kept for its commit
   // Prefill GEMMs of fp32 activations on tensor cores (the PLE projections, the router): x as BF16

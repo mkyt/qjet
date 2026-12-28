@@ -1312,6 +1312,181 @@ __global__ void gdn_out_norm_kernel(const float* o, const float* z, int ldz, con
   q8_1_warp(x * inv * w[d] * sigmoidf(z[int64_t(t) * ldz + h * M::kVDim + d]), q + i, ds + i / 32);
 }
 
+// gdn_prep, gdn_recurrent_to and gdn_out_norm of up to 8 tokens in one kernel, the same operations in the same order
+// (the outputs are identical): a CTA a value head, which works on its own channels of the projection only. The state,
+// the conv's weights and its history are loaded before the wait, and a token's q, k and v never leave the chip. The
+// small grid leaves most SMs to the output projection, whose weights load meanwhile.
+constexpr int kStepT = 8, kStepWarps = 16;
+__global__ void __launch_bounds__(kStepWarps * 32) gdn_step_kernel(GdnStep p) {
+  constexpr int K = M::kKDim, V = M::kVDim, H = M::kConvK - 1, C = 2 * K + V, kR = K / 8, kCh = 32;
+  static_assert(K == 128 && V == 128);
+  __shared__ float in[H + kStepT][C];                                // the conv's inputs, its history first
+  __shared__ float4 wc[C];
+  __shared__ __align__(16) float sq[kStepT][K], sk[kStepT][K], sv[kStepT][V];      // sv: v, then the output
+  __shared__ float pk[8][V], pq[8][V], red[kStepT][8], sdelta[V], decay[kStepT], beta[kStepT];
+  const int j = threadIdx.x, warp = j / 32, lane = j % 32, T = p.T;
+  const int gh = blockIdx.x, kh = gh / (M::kVHeads / M::kKHeads), hv = kh + gh % (M::kVHeads / M::kKHeads) * M::kKHeads;
+  auto channel = [&](int i) { return i < 2 * K ? (i / K * M::kKHeads + kh) * K + i % K : 2 * M::kKHeads * K + hv * V + i - 2 * K; };
+  const int r = warp % 8, c0 = warp / 8 * 2 * kCh + lane;  // this thread: rows 16 r .. of the columns c0, c0 + 32
+  float S[2][kR];
+  const int64_t base = int64_t(gh) * K * V;
+#pragma unroll
+  for (int e = 0; e < 2; e++)
+#pragma unroll
+    for (int i = 0; i < kR; i++) S[e][i] = p.st_in[base + (r * kR + i) * V + c0 + e * kCh];
+  if (j < C) {
+    const int c = channel(j);
+    wc[j] = *reinterpret_cast<const float4*>(p.w + c * M::kConvK);
+#pragma unroll
+    for (int i = 0; i < H; i++) in[i][j] = p.conv_in[c * H + i];
+  }
+  const float a = p.a[hv], dt = p.dt[hv];
+  float wn[2];
+#pragma unroll
+  for (int e = 0; e < 2; e++) wn[e] = p.norm[(warp + e * kStepWarps) % 4 * 32 + lane];
+  pdl_trigger();
+  pdl_wait();
+  if (j < C) {
+    const int c = channel(j);
+    float x[kStepT];
+#pragma unroll
+    for (int t = 0; t < kStepT; t++) x[t] = t < T ? p.x[int64_t(t) * p.ld + c] : 0.f;
+#pragma unroll
+    for (int t = 0; t < kStepT; t++) in[H + t][j] = x[t];
+  } else if (j - C < T) {
+    const int t = j - C;
+    const float* bt = p.x + int64_t(t) * p.ld + M::kConvDim + M::kVHeads * V;
+    const float bv = bt[hv], xa = bt[M::kVHeads + hv] + dt;
+    const float sp = xa > 20.f ? xa : log1pf(expf(xa));
+    const float g = sp * a, be = sigmoidf(bv);
+    decay[t] = expf(g), beta[t] = be;
+    p.g[int64_t(t) * M::kVHeads + gh] = g, p.beta[int64_t(t) * M::kVHeads + gh] = be;
+  }
+  float z[2] = {};  // (this warp's blocks of 32 outputs: block 4 t + b)
+#pragma unroll
+  for (int e = 0; e < 2; e++)
+    if (const int n = warp + e * kStepWarps; n < 4 * T)
+      z[e] = p.x[int64_t(n / 4) * p.ld + M::kConvDim + hv * V + n % 4 * 32 + lane];
+  __syncthreads();
+  // conv + SiLU; q and k normalized
+  constexpr int kItems = kStepT * C / (kStepWarps * 32);
+  const bool first = gh % (M::kVHeads / M::kKHeads) == 0;  // (writes what the key head's value heads share)
+  float x[kItems];
+#pragma unroll
+  for (int m = 0; m < kItems; m++) {
+    const int n = m * kStepWarps * 32 + j, t = n / C, i = n % C;
+    if (t >= T) continue;
+    const float hist[H] = {in[t][i], in[t + 1][i], in[t + 2][i]};
+    const float4 w4 = wc[i];
+    const float w[M::kConvK] = {w4.x, w4.y, w4.z, w4.w};
+    const float now = in[t + H][i];
+    if (p.raw && (first || i >= 2 * K)) p.raw[int64_t(t) * M::kConvDim + channel(i)] = now;
+    float acc = 0.f;
+#pragma unroll
+    for (int u = 0; u < H; u++) acc += w[u] * hist[u];
+    acc += w[H] * now;
+    x[m] = siluf(acc);
+    if (i >= 2 * K) {
+      sv[t][i - 2 * K] = x[m];
+      p.v[(int64_t(t) * M::kVHeads + gh) * V + i - 2 * K] = x[m];
+    } else {
+      const float s = warp_sum(x[m] * x[m]);
+      if (lane == 0) red[t][i / 32] = s;
+    }
+  }
+  if (j < C && (first || j >= 2 * K)) {
+    const int c = channel(j);
+#pragma unroll
+    for (int i = 0; i < H; i++) p.conv_out[c * H + i] = in[T + i][j];
+  }
+  __syncthreads();
+#pragma unroll
+  for (int m = 0; m < kItems; m++) {
+    const int n = m * kStepWarps * 32 + j, t = n / C, i = n % C;
+    if (t >= T || i >= 2 * K) continue;
+    const float* rr = red[t] + i / K * 4;
+    const float ss = rr[0] + rr[1] + rr[2] + rr[3];
+    const float y = x[m] * rsqrtf(ss + 1e-6f);
+    if (i >= K) {
+      sk[t][i - K] = y;
+      if (first) p.k[(int64_t(t) * M::kKHeads + kh) * K + i - K] = y;
+    } else {
+      sq[t][i] = y * rsqrtf(float(K));
+    }
+  }
+  __syncthreads();
+  // the delta rule (gdn_recurrent_steps)
+  for (int t = 0; t < T; t++) {
+    const float dc = decay[t];
+    float ak[2] = {}, aq[2] = {}, kr[kR];
+#pragma unroll
+    for (int b = 0; b < kR / 4; b++) {
+      const float4 k4 = reinterpret_cast<const float4*>(sk[t] + r * kR)[b], q4 = reinterpret_cast<const float4*>(sq[t] + r * kR)[b];
+      const float kv[4] = {k4.x, k4.y, k4.z, k4.w}, qv[4] = {q4.x, q4.y, q4.z, q4.w};
+#pragma unroll
+      for (int u = 0; u < 4; u++) {
+        kr[4 * b + u] = kv[u];
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+          S[e][4 * b + u] *= dc;
+          ak[e] += S[e][4 * b + u] * kv[u];
+          aq[e] += S[e][4 * b + u] * qv[u];
+        }
+      }
+    }
+#pragma unroll
+    for (int e = 0; e < 2; e++) pk[r][c0 + e * kCh] = ak[e], pq[r][c0 + e * kCh] = aq[e];
+    __syncthreads();
+    if (r == 0) {
+      float kq = 0.f;
+#pragma unroll
+      for (int i = 0; i < K / 32; i++) kq += sk[t][lane + 32 * i] * sq[t][lane + 32 * i];
+      for (int o = 16; o > 0; o >>= 1) kq += __shfl_xor_sync(0xffffffffu, kq, o);
+#pragma unroll
+      for (int e = 0; e < 2; e++) {
+        const int c = c0 + e * kCh;
+        float kv = 0.f, qv = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; i++) kv += pk[i][c], qv += pq[i][c];
+        const float d = (sv[t][c] - kv) * beta[t];
+        sdelta[c] = d, sv[t][c] = qv + d * kq;
+      }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int e = 0; e < 2; e++) {
+      const float d = sdelta[c0 + e * kCh];
+#pragma unroll
+      for (int i = 0; i < kR; i++) S[e][i] += kr[i] * d;
+    }
+  }
+#pragma unroll
+  for (int e = 0; e < 2; e++)
+#pragma unroll
+    for (int i = 0; i < kR; i++) p.st_out[base + (r * kR + i) * V + c0 + e * kCh] = S[e][i];
+  // gdn_out_norm
+#pragma unroll
+  for (int e = 0; e < 2; e++) {
+    const int n = warp + e * kStepWarps;
+    if (n >= 4 * T) continue;
+    x[e] = sv[n / 4][n % 4 * 32 + lane];
+    const float s = warp_sum(x[e] * x[e]);
+    if (lane == 0) red[n / 4][n % 4] = s;
+  }
+  __syncthreads();
+#pragma unroll
+  for (int e = 0; e < 2; e++) {
+    const int n = warp + e * kStepWarps, t = n / 4;
+    if (n >= 4 * T) continue;
+    float s = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; i++) s += red[t][i];
+    const float inv = rsqrtf(s / V + p.eps);
+    const int64_t i = int64_t(t) * M::kVHeads * V + hv * V + n % 4 * 32 + lane;
+    q8_1_warp(x[e] * inv * wn[e] * sigmoidf(z[e]), p.q + i, p.ds + i / 32);
+  }
+}
+
 // ---------------------------------------------------------------- sparse attention
 
 __device__ __forceinline__ float rope_inv(int i) {
@@ -2403,15 +2578,23 @@ __global__ void qsa_attn_combine_kernel(const float* part, int splits, const flo
   constexpr int D = M::kHeadDim;
   const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
   const float* pp = part + (int64_t(t) * M::kHeads + h) * splits * (D + 2);
-  float mx = -INFINITY;
-  for (int sp = 0; sp < splits; sp++) mx = fmaxf(mx, pp[sp * (D + 2)]);
-  float l = 0.f, acc = 0.f;
-  for (int sp = 0; sp < splits; sp++) {
+  float pm[kAttnSplits], pl[kAttnSplits], pa[kAttnSplits];  // (all the loads on their way at once)
+#pragma unroll
+  for (int sp = 0; sp < kAttnSplits; sp++) {
     const float* q = pp + sp * (D + 2);
-    if (q[1] == 0.f) continue;
-    const float f = expf(q[0] - mx);
-    l += q[1] * f;
-    acc += q[2 + d] * f;
+    const bool in = sp < splits;
+    pm[sp] = in ? q[0] : -INFINITY, pl[sp] = in ? q[1] : 0.f, pa[sp] = in ? q[2 + d] : 0.f;
+  }
+  float mx = -INFINITY;
+#pragma unroll
+  for (int sp = 0; sp < kAttnSplits; sp++) mx = fmaxf(mx, pm[sp]);
+  float l = 0.f, acc = 0.f;
+#pragma unroll
+  for (int sp = 0; sp < kAttnSplits; sp++) {
+    if (pl[sp] == 0.f) continue;
+    const float f = expf(pm[sp] - mx);
+    l += pl[sp] * f;
+    acc += pa[sp] * f;
   }
   const int64_t i = (int64_t(t) * M::kHeads + h) * D + d;
   q8_1_warp(acc / l * sigmoidf(qg[int64_t(t) * ldg + h * 2 * D + D + d]), qo + i, ds + i / 32);
@@ -2421,7 +2604,7 @@ __global__ void qsa_attn_combine_kernel(const float* part, int splits, const flo
 
 // Warp per token: lane l holds experts l + 32 j. Softmax, then 8 rounds of a warp argmax (ties: the lower index).
 __global__ void moe_route_kernel(const float* logits, int ld, int T, int32_t* ids, float* w, const int32_t* perm,
-                                 uint32_t* counts) {
+                                 uint32_t* counts, int* now, int layer) {
   constexpr int J = M::kExperts / 32;
   __shared__ int sp[M::kExperts];  // (perm, read before the wait: it does not change within a step)
   if (perm)
@@ -2431,6 +2614,7 @@ __global__ void moe_route_kernel(const float* logits, int ld, int T, int32_t* id
   if (perm) __syncthreads();
   const int t = blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32, lane = threadIdx.x % 32;
   if (t >= T) return;
+  if (now && t == 0 && lane == 0) *now = layer;
   float v[J];
   float mx = -INFINITY;
 #pragma unroll
@@ -3003,6 +3187,13 @@ void gdn_prep(const float* qkv, int ld, const float* state, float* state_out, fl
   Q27_CUDA(cudaGetLastError());
 }
 
+bool gdn_step(const GdnStep& p, cudaStream_t s) {
+  if (p.T < 1 || p.T > kStepT) return false;
+  launch_pdl(gdn_step_kernel, dim3(M::kVHeads), dim3(kStepWarps * 32), 0, s, p);
+  Q27_CUDA(cudaGetLastError());
+  return true;
+}
+
 void gdn_prep_lanes(const float* qkv, int ld, const GdnLanes& L, float* raw, const float* w, const float* ba, int ldb,
                     const float* a, const float* dt, float* q, float* k, float* v, float* g, float* beta,
                     cudaStream_t s) {
@@ -3276,9 +3467,9 @@ void moe_count(const int32_t* eids, int A, uint32_t* counts, unsigned long long*
 }
 
 void moe_route(const float* logits, int ld, int T, int32_t* ids, float* w, cudaStream_t s, const int32_t* perm,
-               uint32_t* counts) {
+               uint32_t* counts, int* now, int layer) {
   if (T == 0) return;
-  launch_pdl(moe_route_kernel, dim3(blocks(T, 4)), dim3(128), 0, s, logits, ld, T, ids, w, perm, counts);
+  launch_pdl(moe_route_kernel, dim3(blocks(T, 4)), dim3(128), 0, s, logits, ld, T, ids, w, perm, counts, now, layer);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -3333,6 +3524,22 @@ size_t top1_logsoftmax_ws_bytes(int rows) { return size_t(rows) * kTop1Blocks * 
 namespace {
 
 using DF = Qwen4DFlash2;
+
+__global__ void df_post_kernel(const int32_t* drafts, const float* conf, int32_t* host) {
+  pdl_trigger();
+  pdl_wait();
+  volatile int32_t* o = host;
+  for (int i = 0; i < DF::kDraft; i++) o[i] = drafts[i], o[DF::kDraft + i] = __float_as_int(conf[i]);
+  __threadfence_system();
+  o[2 * DF::kDraft] = o[2 * DF::kDraft] + 1;
+}
+
+__global__ void df_chain_kernel(const int32_t* out, int pos, int32_t* anchor, int* pos_d) {
+  pdl_trigger();
+  pdl_wait();
+  const int m = out[0];
+  *anchor = out[m], *pos_d = pos + m;
+}
 
 __global__ void df_conv_kernel(const float* h, const float* coef, int side, const float* base, int T, float* out,
                                bool acc, int blk) {
@@ -3483,6 +3690,30 @@ __global__ void __launch_bounds__(DF::kBlock * 32) df_attn_kernel(const float* q
   if (lane == 0) o[DF::kHeadDim] = m, o[DF::kHeadDim + 1] = l;
 }
 
+// The splits' sums of a dim (acc) weighted by exp(m - the largest m); L: the weights' sum. The exponentials once a
+// block (thread i the split i's), so a thread's loop is only sums.
+__device__ __forceinline__ float df_combine(float* sm, const float* sl, const float (&acc)[kDfSplits], int splits,
+                                            float& L) {
+  __syncthreads();
+  const int d = threadIdx.x;
+  float m[kDfSplits], M = -INFINITY;
+#pragma unroll
+  for (int sp = 0; sp < kDfSplits; sp++) m[sp] = sp < splits ? sm[sp] : -INFINITY;
+#pragma unroll
+  for (int sp = 0; sp < kDfSplits; sp++) M = fmaxf(M, m[sp]);
+  __syncthreads();
+  if (d < kDfSplits) sm[d] = d < splits ? expf(sm[d] - M) : 0.f;  // (a split without keys: 0)
+  __syncthreads();
+  L = 0.f;
+  float A = 0.f;
+#pragma unroll
+  for (int sp = 0; sp < kDfSplits; sp++) {
+    const float r = sm[sp], l = sp < splits ? sl[sp] : 0.f;
+    L += l * r, A += acc[sp] * r;
+  }
+  return A;
+}
+
 // Block (row t, head h), thread d: the splits' partials combined (their (m, l) through shared memory first).
 __global__ void __launch_bounds__(DF::kHeadDim) df_attn_combine_kernel(const float* part, int T, int splits,
                                                                        float* out) {
@@ -3492,16 +3723,11 @@ __global__ void __launch_bounds__(DF::kHeadDim) df_attn_combine_kernel(const flo
   __shared__ float sm[kDfSplits], sl[kDfSplits];
   auto at = [&](int sp) { return part + ((int64_t(sp) * T + t) * DF::kHeads + h) * kDfPart; };
   if (d < splits) sm[d] = at(d)[DF::kHeadDim], sl[d] = at(d)[DF::kHeadDim + 1];
-  __syncthreads();
-  float M = -INFINITY;
-  for (int sp = 0; sp < splits; sp++) M = fmaxf(M, sm[sp]);
-  float L = 0.f, A = 0.f;
-  for (int sp = 0; sp < splits; sp++) {
-    const float m = sm[sp];
-    if (m == -INFINITY) continue;
-    const float r = expf(m - M);
-    L += sl[sp] * r, A += at(sp)[d] * r;
-  }
+  float acc[kDfSplits];  // (all the loads on their way at once)
+#pragma unroll
+  for (int sp = 0; sp < kDfSplits; sp++) acc[sp] = sp < splits ? at(sp)[d] : 0.f;
+  float L;
+  const float A = df_combine(sm, sl, acc, splits, L);
   out[(int64_t(t) * DF::kHeads + h) * DF::kHeadDim + d] = A / L;
 }
 
@@ -3680,16 +3906,11 @@ __global__ void __launch_bounds__(DF::kHeadDim) df_attn_combine_lanes_kernel(con
   const float* pz = part + z * part_stride;
   auto at = [&](int sp) { return pz + ((int64_t(sp) * B + t) * DF::kHeads + h) * kDfPart; };
   if (d < splits) sm[d] = at(d)[DF::kHeadDim], sl[d] = at(d)[DF::kHeadDim + 1];
-  __syncthreads();
-  float M = -INFINITY;
-  for (int sp = 0; sp < splits; sp++) M = fmaxf(M, sm[sp]);
-  float L = 0.f, A = 0.f;
-  for (int sp = 0; sp < splits; sp++) {
-    const float m = sm[sp];
-    if (m == -INFINITY) continue;
-    const float r = expf(m - M);
-    L += sl[sp] * r, A += at(sp)[d] * r;
-  }
+  float acc[kDfSplits];  // (all the loads on their way at once)
+#pragma unroll
+  for (int sp = 0; sp < kDfSplits; sp++) acc[sp] = sp < splits ? at(sp)[d] : 0.f;
+  float L;
+  const float A = df_combine(sm, sl, acc, splits, L);
   const int64_t r = int64_t(z) * B + t;
   out[(r * DF::kHeads + h) * DF::kHeadDim + d] = A / L;
 }
@@ -3892,6 +4113,16 @@ __global__ void df_walk_kernel(const float* lattice, const int32_t* cand_i, int3
 }
 
 }  // namespace
+
+void df_post(const int32_t* drafts, const float* conf, int32_t* host, cudaStream_t s) {
+  launch_pdl(df_post_kernel, dim3(1), dim3(1), 0, s, drafts, conf, host);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void df_chain(const int32_t* out, int pos, int32_t* anchor, int* pos_d, cudaStream_t s) {
+  launch_pdl(df_chain_kernel, dim3(1), dim3(1), 0, s, out, pos, anchor, pos_d);
+  Q27_CUDA(cudaGetLastError());
+}
 
 void df_conv(const float* h, const float* coef, int side, const float* base, int T, float* out, bool acc,
              cudaStream_t s, int blk) {

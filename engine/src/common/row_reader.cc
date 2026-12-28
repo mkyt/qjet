@@ -16,6 +16,7 @@
 #else
 #include <linux/aio_abi.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 #endif
 
@@ -29,6 +30,7 @@
 #include "check.h"
 #include "common.h"
 #include "fs.h"
+#include "memory.h"
 
 namespace q27 {
 namespace {
@@ -111,7 +113,7 @@ void free_pages(uint8_t* p) { std::free(p); }
 }  // namespace
 
 RowReader::RowReader(const std::string& path, int64_t offset, int64_t n_rows, int row_bytes, int threads)
-    : offset_(offset), n_rows_(n_rows), row_bytes_(row_bytes) {
+    : path_(path), offset_(offset), n_rows_(n_rows), row_bytes_(row_bytes) {
   Q27_CHECK(row_bytes > 0 && row_bytes <= kPage && offset >= 0 && n_rows > 0, "row reader: bad table geometry");
   if (const char* e = qjet_env("QJET_ROW_READ_THREADS")) threads = atoi(e);
   threads = std::clamp(threads, 1, 256);
@@ -179,11 +181,58 @@ RowReader::RowReader(const std::string& path, int64_t offset, int64_t n_rows, in
   for (int t = 0; t + 1 < threads; t++) pool_.emplace_back([this, t] { worker(t); });
 }
 
+void RowReader::warm(int64_t reserve) {
+#ifndef _WIN32
+  if (!direct_ || warm_.joinable()) return;
+  cache_fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+  if (cache_fd_ < 0) return;
+  (void)::posix_fadvise(int(cache_fd_), 0, 0, POSIX_FADV_RANDOM);  // (a lookup's miss reads nothing by itself)
+  warm_ = std::thread([this, reserve] {
+    constexpr int64_t kStep = 16 << 20;
+    const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    std::vector<uint8_t> buf(kStep);
+    const int64_t end = offset_ + n_rows_ * row_bytes_;
+    for (int64_t at = offset_; at < end && !warm_quit_; at += kStep) {
+      if (int64_t(host_ram_free()) < reserve + 2 * kStep) break;
+      if (::pread(fd, buf.data(), size_t(std::min(kStep, end - at)), at) <= 0) break;
+      cached_ = true;
+    }
+    ::close(fd);
+  });
+#else
+  (void)reserve;
+#endif
+}
+
+void RowReader::read_cached() {
+#ifndef _WIN32
+  size_t left = 0;
+  uint64_t rows = 0;
+  for (const Job& job : jobs_) {
+    bool all = true;
+    for (int i = job.first; i < job.first + job.n && all; i++) {
+      const int k = order_[size_t(i)];
+      iovec v{out_ + size_t(k) * row_bytes_, size_t(row_bytes_)};
+      all = ::preadv2(int(cache_fd_), &v, 1, offset_ + int64_t(ids_[k]) * row_bytes_, RWF_NOWAIT) == row_bytes_;
+    }
+    if (all) rows += uint64_t(job.n);
+    else jobs_[left++] = job;
+  }
+  jobs_.resize(left);
+  std::lock_guard<std::mutex> g(stats_mu_);
+  stats_.cached += rows;
+#endif
+}
+
 RowReader::~RowReader() {
+  warm_quit_ = true;
+  if (warm_.joinable()) warm_.join();
   if (qjet_env("QJET_ROW_READ_STATS")) {
     const Stats st = stats();
-    fprintf(stderr, "[row_reader] %llu calls, %.1f rows / call, %.2f reads / call, %.1f us / call\n",
+    fprintf(stderr, "[row_reader] %llu calls, %.1f rows / call (%.1f from the file cache), %.2f reads / call, %.1f us / call\n",
             (unsigned long long)st.calls, double(st.rows) / std::max<uint64_t>(st.calls, 1),
+            double(st.cached) / std::max<uint64_t>(st.calls, 1),
             double(st.reads) / std::max<uint64_t>(st.calls, 1), st.us / std::max<uint64_t>(st.calls, 1));
     for (const auto& [n, h] : hist_) fprintf(stderr, "[row_reader]   n %d: %llu calls, %.1f us / call\n", n,
                                             (unsigned long long)h.first, h.second / std::max<uint64_t>(h.first, 1));
@@ -211,6 +260,7 @@ RowReader::~RowReader() {
   for (intptr_t fd : fds_) close_table(fd);
 #else
   if (fd_ >= 0) close_table(fd_);
+  if (cache_fd_ >= 0) close_table(cache_fd_);
 #endif
 }
 
@@ -301,6 +351,13 @@ bool RowReader::read(const int32_t* ids, int n, uint8_t* out, std::string& err) 
     }
   }
   ids_ = ids, out_ = out;
+  if (cached_.load(std::memory_order_relaxed)) {
+    read_cached();
+    if (jobs_.empty()) {
+      account(n, t0);
+      return true;
+    }
+  }
   failed_ = false;
   next_ = 0;
   left_ = int(jobs_.size());

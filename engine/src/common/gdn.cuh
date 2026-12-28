@@ -62,6 +62,24 @@ __global__ void __launch_bounds__(256) gdn_recurrent_to_kernel(const float* q, c
                               st_in + z * stride, st_out + z * stride, o);
 }
 
+// The same without an output by few blocks, each taking one piece after another: work beside other kernels.
+template <class M>
+__global__ void __launch_bounds__(256) gdn_recurrent_few_kernel(const float* k, const float* v, const float* g,
+                                                                const float* beta, int T, int64_t in_stride,
+                                                                const float* st_in, float* st_out, int64_t stride,
+                                                                int layers) {
+  constexpr int kY = M::kVDim / kCols, kPieces = M::kVHeads * kY;
+  pdl_trigger();
+  pdl_wait();
+  for (int p = blockIdx.x; p < layers * kPieces; p += gridDim.x) {
+    const int64_t z = p / kPieces, tk = z * in_stride;
+    __syncthreads();
+    gdn_recurrent_body<M, false>(p % kPieces / kY, p % kY * kCols, nullptr, k + tk * M::kKHeads * M::kKDim,
+                                 v + tk * M::kVHeads * M::kVDim, g + tk * M::kVHeads, beta + tk * M::kVHeads, T,
+                                 st_in + z * stride, st_out + z * stride, nullptr);
+  }
+}
+
 // Prefill prep in one pass: block (token, y) of 256 threads. y < 16: key head y, threads 0-127 its q
 // channels and 128-255 its k channels: causal conv + SiLU, then the l2norm in registers (the same sums
 // in the same order as the former separate conv and l2norm kernels: identical results); block y = 0 also
@@ -1323,11 +1341,14 @@ void gdn_recurrent(const float* q, const float* k, const float* v, const float* 
 template <class M>
 void gdn_recurrent_to(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
                       int64_t in_stride, const float* st_in, float* st_out, int64_t stride, int layers, float* o,
-                      cudaStream_t s) {
+                      cudaStream_t s, int few) {
   if (T == 0 || layers == 0) return;
   Q27_CHECK(!o || layers == 1, "gdn_recurrent_to: the output of one layer only");
   const dim3 grid(M::kVHeads, M::kVDim / kCols, layers);
-  if (o)
+  if (few && !o)
+    launch_pdl(gdn_recurrent_few_kernel<M>, dim3(unsigned(few)), dim3(256), 0, s, k, v, g, beta, T, in_stride, st_in,
+               st_out, stride, layers);
+  else if (o)
     launch_pdl(gdn_recurrent_to_kernel<M, true>, grid, dim3(256), 0, s, q, k, v, g, beta, T, in_stride, st_in, st_out,
                stride, o);
   else

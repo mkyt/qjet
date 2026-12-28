@@ -126,8 +126,19 @@ struct HcRead {
   int8_t* q = nullptr;
   float2* ds = nullptr;
 };
+// The matrices (gate, up, down: from w, or the experts' table) of the experts in each token's first `top` ids (ids
+// [n], 8 a token) read into the L2 cache. scratch: a word it never writes in practice.
+struct ExpertPlaces {
+  const uint8_t* w[3];
+  const uint8_t* const* tab[3];
+  int64_t bytes;  // of one matrix
+};
+// now: the layer the step has routed last (moe_route): from `layer` on the rest is not worth reading.
+void l2_experts(const int32_t* ids, int n, const ExpertPlaces& x, const int* now, int layer, int top,
+                unsigned* scratch, cudaStream_t s);
 size_t hc_read_ws_bytes(int T);
-void hc_read(const HcRead& r, int T, void* ws, cudaStream_t s);
+// also: a second read of the same updated residual (its w, down, up, outputs and scratch; T <= 64), which only r stores.
+void hc_read(const HcRead& r, int T, void* ws, cudaStream_t s, const HcRead* also = nullptr, void* also_ws = nullptr);
 void hc_repeat(const float* x, int T, float* h, cudaStream_t s);
 // a[t][i] = silu(lo[t][i] / kHc) for i < kHcRank (lo rows ld apart): the up projection's input.
 void hc_act(const float* lo, int ld, int T, float* a, cudaStream_t s);
@@ -180,6 +191,19 @@ void gdn_conv_split(FMat qkv, int ld, float* state, const float* w, FMat ba, int
 void gdn_prep(const float* qkv, int ld, const float* state, float* state_out, float* raw, const float* w,
               const float* ba, int ldb, const float* a, const float* dt, int T, float* q, float* k, float* v, float* g,
               float* beta, cudaStream_t s);
+// gdn_prep, the delta rule from st_in into st_out and gdn_out_norm in one kernel; false: more tokens than it takes.
+struct GdnStep {
+  const float* x;  // [T][ld]: q | k | v | z | beta | alpha
+  int ld, T;
+  const float *conv_in, *st_in;
+  float *conv_out, *st_out;  // (not the inputs' memory)
+  float *raw, *k, *v, *g, *beta;  // for the commit's replay
+  const float *w, *a, *dt, *norm;
+  float eps;
+  int8_t* q;
+  float2* ds;
+};
+bool gdn_step(const GdnStep& p, cudaStream_t s);
 // A batched verify's lanes, each on rows r0 .. r0 + k of the step and on its own states: gdn_prep and the delta rule
 // (gdn_recurrent_lanes, qwen4/gdn.cu; the output o only, the states not written) of every lane in one launch, with
 // the arithmetic of one launch per lane.
@@ -284,7 +308,8 @@ void qsa_page_hits(const int32_t* sel, const int32_t* nsel, int T, int* counts, 
 // perm (or null): ids[] = perm[expert] (the experts renumbered; the softmax and the top-k in the original order).
 // counts (or null): counts[ids[]] += 1 (the adaptive placement's routing counts, without a kernel of their own).
 void moe_route(const float* logits, int ld, int T, int32_t* ids, float* w, cudaStream_t s,
-               const int32_t* perm = nullptr, uint32_t* counts = nullptr);
+               const int32_t* perm = nullptr, uint32_t* counts = nullptr,
+               int* now = nullptr, int layer = 0);
 // Routing statistics (QWEN4_ROUTE_STATS): counts [kExperts] += the A assignments eids [A]; uni[0] += the distinct
 // experts among them, uni[1] += 1.
 void moe_count(const int32_t* eids, int A, uint32_t* counts, unsigned long long* uni, cudaStream_t s);
@@ -359,6 +384,11 @@ void df_rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, fl
 // The 2-tap dynamic convolution: v[n] = c0 h[n] + c1 h[n - 1] (no second term on a block's first row), c_tap[d] =
 // base[side][tap][d] + coef[n][side][tap][d / 16]; out = v (acc: out += v). Blocks of blk rows (a batched step's
 // trimmed blocks; else DF::kBlock).
+// A DFlash 2 draft and its confidences to mapped host memory, then its last word counted up: the host polls that (under
+// WSL2 a stream synchronization returned ~35 us later).
+void df_post(const int32_t* drafts, const float* conf, int32_t* host, cudaStream_t s);
+// The next step's anchor and position from a step's sampler output (spec_chain_accept: count, tokens) at pos.
+void df_chain(const int32_t* out, int pos, int32_t* anchor, int* pos_d, cudaStream_t s);
 void df_conv(const float* h, const float* coef, int side, const float* base, int T, float* out, bool acc,
              cudaStream_t s, int blk = 0);
 // Rows x [T] (ld apart): heads 0..nq-1 RMSNorm + RoPE into q [T][nq][128]; the 2 key heads at koff RMSNorm + RoPE and

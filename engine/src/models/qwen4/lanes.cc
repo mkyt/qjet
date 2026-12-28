@@ -22,7 +22,7 @@ namespace q27 {
 template <class Mt>
 void gdn_recurrent_to(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
                       int64_t in_stride, const float* st_in, float* st_out, int64_t stride, int layers, float* o,
-                      cudaStream_t s);
+                      cudaStream_t s, int few = 0);
 
 namespace {
 using M = Qwen4_35B_A3B;

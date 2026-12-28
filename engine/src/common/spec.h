@@ -203,6 +203,11 @@ __device__ __forceinline__ int32_t race_pick(const float* p, int n, const int32_
 // idmap (optional): the ids written are idmap[column] (a restricted vocabulary).
 void topk_rows(const float* logits, int T, int V, int k, float* vals, int32_t* ids, cudaStream_t s,
                const int32_t* idmap = nullptr);
+// Its second half for a kernel that finds the lists itself: topk_lists() takes [T][nlists][k] (value, id) pairs, each
+// list sorted (the free places {-inf, INT_MAX} at its end), nlists <= kTopkMaxLists.
+constexpr int kTopkMaxLists = 256;
+void* topk_lists();
+void topk_merge(int T, int nlists, int k, float* vals, int32_t* ids, cudaStream_t s);
 // Accept step over the verified draft tree (choice.tree; rows = nodes) with the target's sorted top-k
 // lists per row (k = 1 when greedy): follows the target's own token (greedy: the argmax, sampling: the position-keyed
 // draw, or rejection sampling without a seed, see kUnkeyed) down the tree while a node drafted it. The accepted

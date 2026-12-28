@@ -5,6 +5,11 @@
 // answers one 4 KiB read in about 0.1 ms but serves hundreds at once: Linux queues them with kernel AIO; Windows
 // queues small lookups with IoRing (overlapped reads on a completion port where IoRing is missing) and reads large
 // ones from a pool of threads. Rows that share a page are read once.
+//
+// Linux: warm() reads the table into the OS's file cache on a thread of its own, as far as memory that nothing uses
+// goes (free, not merely available: nothing is evicted or swapped for it), and lookups then ask the file cache first
+// without ever waiting (RWF_NOWAIT). The pages stay the kernel's: any program that needs the memory gets it, and rows
+// no longer there come from the SSD again.
 #pragma once
 
 #include <atomic>
@@ -24,7 +29,7 @@ class RowReader {
   static constexpr int64_t kPage = 4096;
 
   struct Stats {
-    uint64_t calls = 0, rows = 0, reads = 0, bytes = 0;
+    uint64_t calls = 0, rows = 0, cached = 0, reads = 0, bytes = 0;
     double us = 0;  // time inside read()
   };
 
@@ -38,6 +43,9 @@ class RowReader {
   // Copies rows ids[0..n) to out (packed, row_bytes apart); ids outside the table give zero bytes. Blocks until
   // done; the calling thread reads too. Returns false with the error in err when a read fails. Not reentrant.
   bool read(const int32_t* ids, int n, uint8_t* out, std::string& err);
+
+  // Starts filling the file cache with the table, leaving `reserve` bytes of RAM free (Linux with O_DIRECT; else nothing).
+  void warm(int64_t reserve);
 
   bool direct() const { return direct_; }  // reads bypass the page cache
   bool aio() const { return !aio_.empty(); }  // Linux kernel AIO (else a pool of threads)
@@ -69,6 +77,7 @@ class RowReader {
   static constexpr int kAsyncMax = 512;  // Windows: lookups of up to this many reads go out at once
   bool read_async(std::string& err);
   bool run_jobs(int t, std::string& err);  // thread t (the caller: the last) takes jobs until none is left
+  void read_cached();  // the jobs whose rows are in the file cache done and removed
   bool read_span(intptr_t fd, int64_t page, int pages, uint8_t* buf, std::string& err);
 
   intptr_t fd_ = -1;
@@ -80,6 +89,11 @@ class RowReader {
   uint8_t* async_buf_ = nullptr;
   std::vector<uint8_t> async_ov_;  // (OVERLAPPED a job)
   bool direct_ = false;
+  std::string path_;
+  intptr_t cache_fd_ = -1;            // (Linux) a buffered descriptor, once warm() runs
+  std::atomic<bool> cached_{false};   // part of the table is in the file cache
+  std::atomic<bool> warm_quit_{false};
+  std::thread warm_;
   int64_t offset_ = 0, n_rows_ = 0, file_size_ = 0;
   int row_bytes_ = 0;
   std::vector<AioQueue> aio_;

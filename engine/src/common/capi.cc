@@ -369,6 +369,17 @@ int q27t_lora(int kind, int T, int K, int N, int rb, int first, int r, const bf1
     lora_apply({a, b, K, N, rb, first, r}, {LoraAct::Kind(kind), x, sf, ds, row_scale, scale, row2}, T, out, ldout, ws, ts());
   });
 }
+// head_topk after making its copy of the high bits (hi: head_screen_bytes, ws: 16 KiB); the histogram is reset after.
+int q27t_head_topk(const uint8_t* w, uint8_t* hi, int M, int N, int K, const int8_t* a, const float2* ds, int k,
+                   float* scratch, void* ws, float* vals, int32_t* ids) {
+  return kernel([&] {
+    head_screen_make(w, N, K, hi, ws, ts());
+    for (int i = 0; i < 2; i++) {  // (twice: the reset between)
+      head_topk(w, hi, M, N, K, a, ds, k, scratch, ws, vals, ids, ts());
+      head_topk_reset(ws, ts());
+    }
+  });
+}
 int q27t_topk_rows(const float* logits, int T, int V, int k, float* vals, int32_t* ids) {
   return kernel([&] { topk_rows(logits, T, V, k, vals, ids, ts()); });
 }

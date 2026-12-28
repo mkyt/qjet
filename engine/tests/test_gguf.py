@@ -295,3 +295,26 @@ def test_q8_to_i8b():
     assert torch.equal(got, s)
     want = (x.view(N, K // block, block) / s[:, :, None]).nan_to_num(0).clamp(max=127)
     assert (out.cpu().view(N, K // block, block).float() - want).abs().max() <= 0.501
+
+
+@pytest.mark.parametrize("scale", [0.02, 3.0])  # (3: logits far outside the histogram's range)
+@pytest.mark.parametrize("N", [45072, 65536])
+def test_head_topk(N, scale):
+    """The top k through the codes' high 4 bits: the same ids and values as the whole product's, ties included."""
+    K = 2048
+    raw = random_rows("Q8_0", N, K, 5)
+    raw[N // 2:N // 2 + 64] = raw[:64]  # (equal rows: ties go to the lower id)
+    w = tiled("Q8_0", raw, N, K)
+    g = torch.Generator(dev).manual_seed(3)
+    x = torch.randn(8, K, device=dev, generator=g) * scale
+    x[1] = 0.0  # (every logit 0)
+    q, ds = q8_1(x)
+    hi = torch.empty(N * (K // 256) * 144, dtype=torch.uint8, device=dev)
+    ws = torch.empty(16384, dtype=torch.uint8, device=dev)
+    for M, k in ((1, 1), (1, 20), (3, 16), (8, 64), (8, 20)):
+        full = run("Q8_0", w, q[:M], ds[:M], N, K)
+        v0, i0 = torch.empty(M, k, device=dev), torch.empty(M, k, dtype=torch.int32, device=dev)
+        v1, i1 = torch.empty_like(v0), torch.empty_like(i0)
+        call("q27t_topk_rows", full, M, N, k, v0, i0)
+        call("q27t_head_topk", w, hi, M, N, K, q, ds, k, torch.empty(M, N, device=dev), ws, v1, i1)
+        assert torch.equal(i0, i1) and torch.equal(v0, v1), (M, k)

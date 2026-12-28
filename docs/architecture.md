@@ -702,6 +702,18 @@ The depth of a DFlash 2 step is chosen after its draft: the drafter's own probab
 often drafts of that probability were accepted so far, gives the expected tokens of each depth, and the depth with
 the most tokens per millisecond is verified (`QWEN4_SPEC_CONF`).
 
+Around the layers of a step:
+
+- **LM head** (`head_screen.cu`). Sampling needs the 20 largest of 248K logits, not all of them. A copy of the head's high
+  4 bits (half the bytes to read) gives every logit with a known error; the ids whose upper bound (8 standard deviations)
+  reaches the 20th largest lower bound, some hundreds, are then computed in full, with the bits the whole product has. The
+  drafter's candidates come from the same kernels.
+- **The next draft is launched before the host reads the step** (`QWEN4_SPEC_CHAIN`). The sampler leaves the anchor token and
+  the position on the GPU, where the draft takes them from; the commit of the recurrent states and the drafter's new context
+  rows run beside it on a second stream. The host needs the tokens only to choose the depth and to send the text.
+- **n-gram rows** come out of the OS page cache when they are there (`QWEN4_PLE_WARM_FREE_GIB`), without a thread or an
+  asynchronous read.
+
 **Long prompt passes** (`bulk.cu`, `QWEN4_BULK_MIN`). A Q8_0 product on int8 tensor cores converts and scales its sums
 every 32 values, and the residual of four streams is 32 KiB a token in FP32: with thousands of rows these, not the
 experts, set the time. Passes of 1,024 tokens or more therefore run everything else in other formats:

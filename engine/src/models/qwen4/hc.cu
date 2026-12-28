@@ -47,6 +47,12 @@ struct P {
   int8_t* aq;     // [T][256], scales as [T][8], and rinv [T][4]: what hc_sum leaves for hc_up
   float *as, *rinv;
 };
+// One read, or a second one of the same updated residual beside it (its own weights; it does not store the residual):
+// the kernels' grids have both.
+struct P2 {
+  P p[2];
+  int g;  // blocks of kTok tokens a read
+};
 
 // n values of the update y of token t from i0 on.
 template <int n>
@@ -121,12 +127,13 @@ __device__ __forceinline__ void step_s8(const uint8_t* ua, const uint8_t* ub, co
 
 // Grid (64 rows, a part of K, kTok tokens); a warp: 16 rows. The weights are on their way before the wait.
 constexpr int kDnWarps = 4;
-__global__ void __launch_bounds__(kDnWarps * 32) hc_down_kernel(P p) {
+__global__ void __launch_bounds__(kDnWarps * 32) hc_down_kernel(P2 pp) {
+  const P& p = pp.p[blockIdx.z / pp.g];
   __shared__ __align__(16) uint8_t ws[kDnWarps * 16 * kU];
   __shared__ __align__(16) int8_t act[kTok * kActRow];
   __shared__ float as[8 * kTok];
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, c = lane % 4;
-  const int group = blockIdx.x * kDnWarps + warp, j = blockIdx.y, t0 = blockIdx.z * kTok, N = p.r.N;
+  const int group = blockIdx.x * kDnWarps + warp, j = blockIdx.y, t0 = blockIdx.z % pp.g * kTok, N = p.r.N;
   const bool live = group * 16 < min(N, kRowsUsed);
   if (live) {
     const uint8_t* src = p.r.down + (int64_t(group) * kParts + j) * (16 * kU);
@@ -221,7 +228,8 @@ __device__ __forceinline__ float sum_parts(const P& p, int tl, int row, const fl
 
 // A CTA a token: lo, and silu(lo / 4) as int8 for hc_up.
 constexpr int kSumThreads = kRowsUsed + 16;
-__global__ void __launch_bounds__(kSumThreads) hc_sum_kernel(P p) {
+__global__ void __launch_bounds__(kSumThreads) hc_sum_kernel(P2 pp) {
+  const P& p = pp.p[blockIdx.y];
   pdl_trigger();
   pdl_wait();
   const int tl = blockIdx.x, row = threadIdx.x, lane = row % 32;
@@ -240,13 +248,15 @@ __global__ void __launch_bounds__(kSumThreads) hc_sum_kernel(P p) {
 // Grid (32 of the hidden values, kTok tokens); a warp: 16 rows of one stream's gates, then one token's 32 outputs.
 constexpr int kUpWarps = 8;
 template <bool kSum>
-__global__ void __launch_bounds__(kUpWarps * 32) hc_up_kernel(P p) {
+__global__ void __launch_bounds__(kUpWarps * 32) hc_up_kernel(P2 pp) {
+  const int which = blockIdx.y / pp.g;
+  const P& p = pp.p[which];
   __shared__ __align__(16) uint8_t ws[kUpWarps * 16 * kU];
   __shared__ __align__(16) int8_t act[kTok * kActRow];
   __shared__ float as[8 * kTok];
   __shared__ float gt[kTok][M::kHc][32];
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, c = lane % 4;
-  const int n0 = blockIdx.x * 32, t0 = blockIdx.y * kTok, k = warp / 2, half = warp % 2;
+  const int n0 = blockIdx.x * 32, t0 = blockIdx.y % pp.g * kTok, k = warp / 2, half = warp % 2;
   {
     const uint8_t* src = p.r.up + int64_t(k * kD + n0 + 16 * half) * kU;
     const uint32_t dst = uint32_t(__cvta_generic_to_shared(ws)) + warp * 16 * kU;
@@ -275,9 +285,6 @@ __global__ void __launch_bounds__(kUpWarps * 32) hc_up_kernel(P p) {
 #pragma unroll
       for (int s = 0; s < M::kHc; s++) inv[s] = p.rinv[tl * M::kHc + s];
     }
-    if (p.r.mode != HcRead::kNone)
-#pragma unroll
-      for (int s = 0; s < M::kHc; s++) p.r.h[(t * M::kHc + s) * kD + n0 + lane] = v[s];
   }
   if (kSum) {  // (blocks of 32 rows of the tokens, a warp each)
     constexpr int kB = (kRowsUsed + 31) / 32;
@@ -315,6 +322,9 @@ __global__ void __launch_bounds__(kUpWarps * 32) hc_up_kernel(P p) {
   }
   __syncthreads();
   if (!mine) return;
+  if (p.r.mode != HcRead::kNone && which == 0)  // (this late: the second read's blocks have loaded theirs)
+#pragma unroll
+    for (int s = 0; s < M::kHc; s++) p.r.h[(t * M::kHc + s) * kD + n0 + lane] = v[s];
   float x = 0.f;
 #pragma unroll
   for (int s = 0; s < M::kHc; s++) x += v[s] * inv[s] * w[s] * sigmoidf(gt[warp][s][lane]);
@@ -332,40 +342,96 @@ __global__ void __launch_bounds__(kUpWarps * 32) hc_up_kernel(P p) {
   }
 }
 
+// The experts of each token's first `top` ids, each once, into L2: a word of every 32-byte sector, with loads
+// (prefetch.global.L2 is mostly dropped); all the gates and ups, then the downs. A thread keeps kLoads loads on their
+// way: with the grid the share of DRAM this takes from the kernels beside it.
+constexpr int kLoads = 8, kLoadCtas = 128;
+__global__ void __launch_bounds__(128) l2_experts_kernel(const int32_t* ids, int n, ExpertPlaces x, const int* now, int layer,
+                                                       int top, unsigned* never) {
+  __shared__ uint32_t bits[M::kExperts / 32];
+  __shared__ uint8_t list[128];
+  pdl_trigger();
+  pdl_wait();
+  if (threadIdx.x < M::kExperts / 32) bits[threadIdx.x] = 0;
+  __syncthreads();
+  if (threadIdx.x < n && threadIdx.x % M::kExpertsUsed < top) {
+    const uint32_t e = uint32_t(ids[threadIdx.x]);
+    if (e < uint32_t(M::kExperts)) atomicOr(bits + e / 32, 1u << (e % 32));
+  }
+  __syncthreads();
+  int D = 0;
+  for (int j = 0; j < M::kExperts / 32; j++) {
+    if (threadIdx.x < 32 && bits[j] >> threadIdx.x & 1)
+      list[D + __popc(bits[j] & ((1u << threadIdx.x) - 1))] = uint8_t(32 * j + threadIdx.x);
+    D += __popc(bits[j]);
+  }
+  __syncthreads();
+  const int per = int(x.bytes / 32), total = 3 * per * D, step = gridDim.x * 128;
+  unsigned sum = 0;
+  for (int i = blockIdx.x * 128 + threadIdx.x; i < total; i += step * kLoads) {
+    if (__ldcg(now) >= layer) break;
+    unsigned v[kLoads];
+#pragma unroll
+    for (int k = 0; k < kLoads; k++) {
+      const int a = i + k * step;
+      v[k] = 0;
+      if (a >= total) continue;
+      const int f = a / per, m = f < 2 * D ? f % 2 : 2, e = list[f < 2 * D ? f / 2 : f - 2 * D];
+      const uint8_t* w = x.tab[m] ? x.tab[m][e] : x.w[m] + e * x.bytes;
+      v[k] = __ldcg(reinterpret_cast<const unsigned*>(w + 32 * int64_t(a % per)));
+    }
+#pragma unroll
+    for (int k = 0; k < kLoads; k++) sum |= v[k] ^ (v[k] >> 1);
+  }
+  if (sum == 0xDEADBEEFu) *never = sum;  // (keeps the loads)
+}
+
 constexpr size_t kPartN = 288;
 }  // namespace
+
+void l2_experts(const int32_t* ids, int n, const ExpertPlaces& x, const int* now, int layer, int top,
+                unsigned* scratch, cudaStream_t s) {
+  Q27_CHECK(n <= 128, "l2_experts: ids");
+  launch_pdl(l2_experts_kernel, dim3(kLoadCtas), dim3(128), 0, s, ids, n, x, now, layer, top, scratch);
+  Q27_CUDA(cudaGetLastError());
+}
 
 size_t hc_read_ws_bytes(int T) {
   return size_t(std::min(T, kMaxTokens)) * (kParts * kPartN * 4 + kParts * 4 + 16 + kRank + 32 + 16);
 }
 
-void hc_read(const HcRead& r, int T, void* ws, cudaStream_t s) {
+void hc_read(const HcRead& r, int T, void* ws, cudaStream_t s, const HcRead* also, void* also_ws) {
   Q27_CHECK(r.N <= int(kPartN) && r.N >= kRank && r.N % 16 == 0, "hc_read: down's rows");
-  P p{r};
+  Q27_CHECK(!also || (T <= kMaxTokens && also->N == r.N), "hc_read: the second read");
+  P2 pp{{P{r}, P{also ? *also : r}}, 1};
   static const int sum_min = [] {
     const char* e = getenv("QWEN4_HC_SUM_MIN");
     return e && *e ? atoi(e) : 2;
   }();
   if (r.mode == HcRead::kMoe && T >= sum_min && r.y_sum) {
     launch_pdl(hc_moe_sum_kernel, dim3(kD / 1024, unsigned(T)), dim3(256), 0, s, r, r.y_sum);
-    p.r.mode = HcRead::kDense, p.r.y = r.y_sum;
+    for (P& p : pp.p) p.r.mode = HcRead::kDense, p.r.y = r.y_sum;
   }
+  const unsigned reads = also ? 2 : 1;
   for (int t0 = 0; t0 < T; t0 += kMaxTokens) {
     const int n = std::min(T - t0, kMaxTokens);
-    p.t0 = t0, p.T = n;
-    p.part = static_cast<float*>(ws);
-    p.ss = p.part + size_t(n) * kParts * r.N;
-    p.c = p.ss + size_t(n) * kParts;
-    p.rinv = p.c + size_t(n) * 4;
-    p.as = p.rinv + size_t(n) * 4;
-    p.aq = reinterpret_cast<int8_t*>(p.as + size_t(n) * 8);
-    const unsigned g = unsigned((n + kTok - 1) / kTok);
-    launch_pdl(hc_down_kernel, dim3(unsigned(std::min(r.N, kRowsUsed) + 63) / 64, kParts, g), dim3(kDnWarps * 32), 0, s, p);
+    for (P& p : pp.p) {
+      p.t0 = t0, p.T = n;
+      p.part = static_cast<float*>(&p == pp.p ? ws : also_ws);
+      p.ss = p.part + size_t(n) * kParts * r.N;
+      p.c = p.ss + size_t(n) * kParts;
+      p.rinv = p.c + size_t(n) * 4;
+      p.as = p.rinv + size_t(n) * 4;
+      p.aq = reinterpret_cast<int8_t*>(p.as + size_t(n) * 8);
+    }
+    pp.g = (n + kTok - 1) / kTok;
+    const unsigned g = unsigned(pp.g) * reads;
+    launch_pdl(hc_down_kernel, dim3(unsigned(std::min(r.N, kRowsUsed) + 63) / 64, kParts, g), dim3(kDnWarps * 32), 0, s, pp);
     if (n > kSumTokens) {
-      launch_pdl(hc_sum_kernel, dim3(unsigned(n)), dim3(kSumThreads), 0, s, p);
-      launch_pdl(hc_up_kernel<false>, dim3(kD / 32, g), dim3(kUpWarps * 32), 0, s, p);
+      launch_pdl(hc_sum_kernel, dim3(unsigned(n), reads), dim3(kSumThreads), 0, s, pp);
+      launch_pdl(hc_up_kernel<false>, dim3(kD / 32, g), dim3(kUpWarps * 32), 0, s, pp);
     } else {
-      launch_pdl(hc_up_kernel<true>, dim3(kD / 32, g), dim3(kUpWarps * 32), 0, s, p);
+      launch_pdl(hc_up_kernel<true>, dim3(kD / 32, g), dim3(kUpWarps * 32), 0, s, pp);
     }
   }
   Q27_CUDA(cudaGetLastError());

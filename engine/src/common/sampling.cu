@@ -632,6 +632,19 @@ void topk_rows(const float* logits, int T, int V, int k, float* vals, int32_t* i
   Q27_CUDA(cudaGetLastError());
 }
 
+void* topk_lists() {
+  if (!g_cand) Q27_CUDA(cudaMalloc(&g_cand, sizeof(Pick) * kSampleMaxRows * 32 * kMaxLists * kMaxK));
+  return g_cand;
+}
+
+void topk_merge(int T, int nlists, int k, float* vals, int32_t* ids, cudaStream_t s) {
+  static_assert(kTopkMaxLists == 32 * kMaxLists);
+  Q27_CHECK(k >= 1 && k <= kMaxK && nlists <= kTopkMaxLists && T <= kSampleMaxRows, "topk_merge: out of range");
+  launch_pdl(merge_lists_kernel, dim3(T), dim3(32), 0, s, static_cast<const Pick*>(topk_lists()), nlists, k, vals, ids,
+             static_cast<const int32_t*>(nullptr));
+  Q27_CUDA(cudaGetLastError());
+}
+
 void spec_accept(int32_t* ids, int32_t* block_ids, const float* tv, const int32_t* ti, int k, int ld,
                  DraftChoice choice, SpecSampling smp, const uint64_t* rng, int32_t* ncommit, int32_t* cpath,
                  SpecOut* out, int32_t* hist, const int32_t* pos, cudaStream_t s, const int32_t* par,

@@ -311,6 +311,34 @@ size_t host_ram_available() {
 #endif
 }
 
+size_t host_ram_free() {
+#ifdef _WIN32
+  return 0;
+#else
+  size_t kb = 0;
+  if (FILE* f = fopen("/proc/meminfo", "r")) {
+    char line[256];
+    while (fgets(line, sizeof(line), f))
+      if (sscanf(line, "MemFree: %zu kB", &kb) == 1) break;
+    fclose(f);
+  }
+  auto number = [](const char* path) {  // ("max", no file: 0)
+    unsigned long long v = 0;
+    if (FILE* f = fopen(path, "r")) {
+      if (fscanf(f, "%llu", &v) != 1) v = 0;
+      fclose(f);
+    }
+    return size_t(v);
+  };
+  size_t free = kb * 1024;
+  if (const size_t max = number("/sys/fs/cgroup/memory.max")) {
+    const size_t used = number("/sys/fs/cgroup/memory.current");
+    free = std::min(free, max > used ? max - used : 0);
+  }
+  return free;
+#endif
+}
+
 static size_t ram_reserve() {
   const char* e = qjet_env("QJET_RAM_RESERVE_GIB");
   return size_t((e && *e ? atof(e) : 2.0) * kGiB);

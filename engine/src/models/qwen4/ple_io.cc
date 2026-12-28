@@ -66,6 +66,8 @@ PleIo::PleIo(const std::string& path, int64_t offset, int64_t n_rows, int row_by
     ring_ids_.assign(size_t(lookahead_ + kPfRows), -1);
     host_bytes_ += ring_ids_.size() * (size_t(row_bytes) + 4);
   }
+  // QWEN4_PLE_WARM_FREE_GIB: the table goes to the file cache in the background while this much RAM stays free (-1: never)
+  if (const int keep = env_int("QWEN4_PLE_WARM_FREE_GIB", 4); keep >= 0) reader_->warm(int64_t(keep) << 30);
   thread_ = std::thread([this] { serve(); });
 }
 

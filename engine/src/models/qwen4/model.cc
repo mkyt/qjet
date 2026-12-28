@@ -26,7 +26,7 @@ namespace q27 {
 template <class Mt>
 void gdn_recurrent_to(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
                       int64_t in_stride, const float* st_in, float* st_out, int64_t stride, int layers, float* o,
-                      cudaStream_t s);
+                      cudaStream_t s, int few = 0);
 template <class Mt>
 size_t gdn_chunk_ws_bytes(int T);
 template <class Mt>
@@ -113,6 +113,8 @@ Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chun
   Q27_CUDA(cudaEventCreateWithFlags(&ev_join_, cudaEventDisableTiming));
   Q27_CUDA(cudaStreamCreateWithFlags(&sp_, cudaStreamNonBlocking));
   Q27_CUDA(cudaStreamCreateWithFlags(&ss_, cudaStreamNonBlocking));
+  Q27_CUDA(cudaStreamCreateWithFlags(&s3_, cudaStreamNonBlocking));
+  Q27_CUDA(cudaEventCreateWithFlags(&ev_guess_, cudaEventDisableTiming));
   Q27_CUDA(cudaEventCreateWithFlags(&ev_sfree_, cudaEventDisableTiming));
   Q27_CUDA(cudaEventCreateWithFlags(&ev_sready_, cudaEventDisableTiming));
   Q27_CUDA(cudaEventCreateWithFlags(&ev_pfork_, cudaEventDisableTiming));
@@ -210,6 +212,9 @@ Qwen4Model::~Qwen4Model() {
   if (s2_) cudaStreamDestroy(s2_);
   if (sp_) cudaStreamDestroy(sp_);
   if (ss_) cudaStreamDestroy(ss_);
+  if (s3_) cudaStreamDestroy(s3_);
+  for (cudaEvent_t e : {ev_guess_, ev_chain_, ev_step_})
+    if (e) cudaEventDestroy(e);
   for (cudaEvent_t e : {ev_sfree_, ev_sready_})
     if (e) cudaEventDestroy(e);
   if (s_) cudaStreamDestroy(s_);
@@ -475,6 +480,12 @@ void Qwen4Model::load(const std::string& model_path, const std::string& table_pa
   load_linear(f, "output_hc_up.weight", out_up_);
   load_linear(f, "output.weight", lm_head_);
   Q27_CHECK(lm_head_.out == M::kVocab && out_down_.out == M::kHcRank, "output: unexpected shapes");
+  const char* hs = getenv("QWEN4_HEAD_SCREEN");
+  if (lm_head_.type == GgType::kQ8_0 && gg_splits(M::kVocab, kD) == 1 && (!hs || !*hs || atoi(hs))) {
+    head_hi_ = static_cast<uint8_t*>(dalloc(head_screen_bytes(M::kVocab, kD)));
+    head_ws_ = dalloc(head_screen_ws_bytes());
+    head_screen_make(lm_head_.w, M::kVocab, kD, head_hi_, head_ws_, s_);
+  }
   {
     const TensorInfo& info = f.info("token_embd.weight");
     Q27_CHECK(info.shape.size() == 2 && info.shape[0] == M::kVocab && info.shape[1] == kD &&
@@ -1819,6 +1830,12 @@ void Qwen4Model::alloc_buffers() {
   ym_ = dalloc_t<float>(kD);
   shq_ = dalloc_t<int8_t>(size_t(batch_rows_) * M::kSharedInter);
   shds_ = dalloc_t<float2>(size_t(batch_rows_) * M::kSharedInter / 32);
+  guess_.x = dalloc_t<float>(size_t(kGuessRows) * kD), guess_.q = dalloc_t<int8_t>(size_t(kGuessRows) * kD);
+  guess_.ds = dalloc_t<float2>(size_t(kGuessRows) * kD / 32), guess_.lo = dalloc_t<float>(size_t(kGuessRows) * M::kHcDownPad);
+  guess_.logits = dalloc_t<float>(size_t(kGuessRows) * kRouterPad), guess_.w = dalloc_t<float>(64);
+  guess_.now = dalloc_t<int>(1);
+  guess_.ids = dalloc_t<int32_t>(64), guess_.ws = dalloc_t<uint8_t>(qw4::hc_read_ws_bytes(kGuessRows));
+  guess_.lin_ws = static_cast<float*>(dalloc(lin_ws_bytes_[0]));
   etiles_ = dalloc_t<int4>(std::max({gg_moe_tiles(int(A), M::kExperts),
                                      gg_moe_fp4_tiles(moe_fp4_terms_, int(A), M::kExperts),
                                      gg_moe_tiles16(batch_rows_ * M::kExpertsUsed, M::kExperts),
@@ -1842,6 +1859,8 @@ void Qwen4Model::alloc_buffers() {
   xbf_ = dalloc_t<bf16>(size_t(C) * kD);
   pkey_ = dalloc_t<float>(size_t(vrows_) * kHD);  // (a verify's: its commit reads them)
   pscore_ = dalloc_t<float>(size_t(C) * M::kHc);
+  pkn_ = dalloc_t<float>(size_t(vrows_) * kHD), pvalv_ = dalloc_t<float>(size_t(vrows_) * kD);
+  ple_ws_ = static_cast<float*>(dalloc(lin_ws_bytes_[0]));
 
   logits_ = dalloc_t<float>(size_t(batch_rows_) * M::kVocab);
   top_i_ = dalloc_t<int32_t>(size_t(batch_rows_) * 64);
@@ -2288,6 +2307,40 @@ void Qwen4Model::hc_pre(const Layer& L, bool attn, int T, bool normed) {
   up_mix(up, norm, T);  // (xq_: x_, the sub-layer's input)
 }
 
+bool Qwen4Model::guess_on(int i, int T) const {
+  static const int min_t = [] {
+    const char* e = getenv("QWEN4_MOE_GUESS");
+    return e && *e ? atoi(e) : 4;
+  }();
+  const Layer& L = layers_[i];
+  return min_t > 0 && T >= min_t && T <= kGuessRows && !lanes_on_ && !ex_nram_ && L.gate_e.type == GgType::kNVFP4 &&
+         hc_quick(L.hc_ffn_down, L.hc_ffn_up, T);
+}
+
+// The router on the FFN's read made beside the attention's (hc_quick_read), and its experts.
+void Qwen4Model::guess_experts(int i, int T) {
+  const Layer& L = layers_[i];
+  Guess& g = guess_;
+  Q27_CUDA(cudaEventRecord(ev_guess_, s_));
+  Q27_CUDA(cudaStreamWaitEvent(s3_, ev_guess_, 0));
+  qw4::linear_bf16w(g.x, kD, L.router, T, kRouter, kD, g.logits, g.lin_ws, lin_ws_bytes_[0], s3_, rowwise());
+  qw4::moe_route(g.logits, kRouter, T, g.ids, g.w, s3_, ex_perm_d_.empty() ? nullptr : ex_perm_d_[size_t(i)], nullptr);
+  qw4::ExpertPlaces x{{L.gate_e.w, L.up_e.w, L.down_e.w}, {}, int64_t(gg_tiled_bytes(L.gate_e.type, M::kExpertInter, kD))};
+  if (L.etab)
+    for (int m = 0; m < 3; m++) x.tab[m] = L.etab + m * M::kExperts;
+  qw4::l2_experts(g.ids, T * M::kExpertsUsed, x, g.now, i, T >= 8 ? 3 : 4,
+                  reinterpret_cast<unsigned*>(g.lo), s3_);
+  g.open = true;
+}
+
+// (a graph's capture needs every stream joined)
+void Qwen4Model::guess_join() {
+  if (!guess_.open) return;
+  Q27_CUDA(cudaEventRecord(ev_guess_, s3_));
+  Q27_CUDA(cudaStreamWaitEvent(s_, ev_guess_, 0));
+  guess_.open = false;
+}
+
 bool Qwen4Model::hc_quick(const LinearGg& down, const LinearGg& up, int T) const {
   static const bool on = [] {
     const char* e = getenv("QWEN4_HC_QUICK");
@@ -2298,11 +2351,18 @@ bool Qwen4Model::hc_quick(const LinearGg& down, const LinearGg& up, int T) const
          qw4::hc_read_ws_bytes(T) <= skinny_ws_bytes_;
 }
 
-void Qwen4Model::hc_quick_read(const LinearGg& down, const LinearGg& up, const float* norm, int T, qw4::HcRead r) {
+void Qwen4Model::hc_quick_read(const LinearGg& down, const LinearGg& up, const float* norm, int T, qw4::HcRead r,
+                               int guess) {
   r.h = h_, r.lo = lo_, r.lo_ld = M::kHcDownPad, r.w = norm, r.eps = M::kEps;
   r.down = down.w, r.up = up.w, r.N = down.out, r.lo_out = lo_;
   r.x = x_, r.q = xq_, r.ds = xds_;
-  qw4::hc_read(r, T, skinny_ws_, s_);
+  if (guess < 0 || !guess_on(guess, T)) return qw4::hc_read(r, T, skinny_ws_, s_);
+  const Layer& L = layers_[guess];
+  qw4::HcRead g = r;
+  g.down = L.hc_ffn_down.w, g.up = L.hc_ffn_up.w, g.w = L.hc_ffn_norm, g.lo_out = guess_.lo;
+  g.x = guess_.x, g.q = guess_.q, g.ds = guess_.ds;
+  qw4::hc_read(r, T, skinny_ws_, s_, &g, guess_.ws);
+  guess_experts(guess, T);
 }
 
 bool Qwen4Model::moe_quick_out(const float* y, const int32_t* slot, const float* ew, int T, int layer) {
@@ -2314,7 +2374,7 @@ bool Qwen4Model::moe_quick_out(const float* y, const int32_t* slot, const float*
   qw4::HcRead r;
   r.mode = qw4::HcRead::kMoe, r.y = y, r.slot = slot, r.ew = ew;
   r.sh = sh_, r.sg = rlog_ + M::kExperts, r.sgld = rlog_ld_, r.y_sum = y_;
-  hc_quick_read(down, up, last ? out_norm_ : layers_[layer + 1].hc_attn_norm, T, r);
+  hc_quick_read(down, up, last ? out_norm_ : layers_[layer + 1].hc_attn_norm, T, r, last ? -1 : layer + 1);
   return pre_done_ = true;
 }
 
@@ -2354,15 +2414,10 @@ void Qwen4Model::up_mix(const LinearGg& up, const float* norm, int T) {
 // The PLE rows (from the n-gram table in host memory, over PCIe) on the side stream from the start of the forward.
 // QWEN4_PLE_IO=ssd: on a stream of their own (sp_), since a host node reads them from the file and s2_'s other work
 // (layer 0's shared expert) must not wait behind it.
-void Qwen4Model::ple_fetch(int T) {
-  cudaStream_t sp = s2_;
-  if (ple_io_) {
-    sp = sp_;
-    Q27_CUDA(cudaEventRecord(ev_pfork_, s_));
-    Q27_CUDA(cudaStreamWaitEvent(sp, ev_pfork_, 0));
-  } else {
-    fork();
-  }
+void Qwen4Model::ple_fetch(const Layer& L, int T) {
+  const cudaStream_t sp = sp_;
+  Q27_CUDA(cudaEventRecord(ev_pfork_, s_));
+  Q27_CUDA(cudaStreamWaitEvent(sp, ev_pfork_, 0));
   if (lanes_on_) {  // (each lane from its own last two ids; the updated ones are not kept: commit replays them)
     qw4::PleRowsLanes pl{};
     int max_k = 0;
@@ -2386,9 +2441,14 @@ void Qwen4Model::ple_fetch(int T) {
   if (ple_io_) {  // (the rows from the file: ple_exchange waits for PleIo's thread; graphs keep it)
     qw4::ple_exchange(prow_, n, ple_io_->rows_dev(), ple_io_->ctl_dev(), ple_io_->ctl_dev() + 32, ple_seq_d_, sp);
     qw4::gg_rows(table_type_, table_, table_row_bytes_, iota_d_, n, M::kPleHeadDim, pemb_, sp);
-    return;
+  } else {
+    qw4::gg_rows(table_type_, table_, table_row_bytes_, prow_, n, M::kPleHeadDim, pemb_, sp);
   }
-  qw4::gg_rows(table_type_, table_, table_row_bytes_, prow_, n, M::kPleHeadDim, pemb_, sp);
+  if (!ple_early(T)) return;
+  // the rows' projections need nothing of the model's state: beside layer 0
+  qw4::linear_bf16w(pemb_, kD, L.ple_key, T, kHD, kD, pkey_, ple_ws_, lin_ws_bytes_[0], sp, true);
+  qw4::linear_bf16w(pemb_, kD, L.ple_value, T, kD, kD, pvalv_, ple_ws_, lin_ws_bytes_[0], sp, true);
+  qw4::rms_rows(pkey_, kD, T * M::kHc, kD, L.ple_nk, M::kHc, M::kEps, pkn_, sp);
 }
 
 // QWEN4_PLE_IO=ssd: the prompt about to run, for reading its rows ahead (the two tokens before it from hist_).
@@ -2400,15 +2460,13 @@ void Qwen4Model::ple_hint(const int32_t* ids, int n) {
 }
 
 void Qwen4Model::ple(const Layer& L, int T) {
-  if (ple_io_) {  // (ple_fetch)
-    Q27_CUDA(cudaEventRecord(ev_pjoin_, sp_));
-    Q27_CUDA(cudaStreamWaitEvent(s_, ev_pjoin_, 0));
-  } else {
-    join();  // (ple_fetch)
-  }
+  Q27_CUDA(cudaEventRecord(ev_pjoin_, sp_));  // (ple_fetch)
+  Q27_CUDA(cudaStreamWaitEvent(s_, ev_pjoin_, 0));
+  const bool early = ple_early(T);
   float* pkey = rowwise() ? pkey_ : pkeys_;
   // (a batched verify: gemv, every row as a single step's)
-  if (T > kTcRows && !rowwise()) {  // (prefill: x as BF16 on tensor cores)
+  if (early) {
+  } else if (T > kTcRows && !rowwise()) {  // (prefill: x as BF16 on tensor cores)
     qw4::to_bf16(pemb_, kD, T, kD, xbf_, s_);
     gemm_bf16(T, kHD, kD, xbf_, L.ple_key, 1.f, nullptr, 0.f, pkey, s_);
     gemm_bf16(T, kD, kD, xbf_, L.ple_value, 1.f, nullptr, 0.f, pval_, s_);
@@ -2416,13 +2474,13 @@ void Qwen4Model::ple(const Layer& L, int T) {
     qw4::linear_bf16w(pemb_, kD, L.ple_key, T, kHD, kD, pkey, lin_ws_[0], lin_ws_bytes_[0], s_, rowwise());
     qw4::linear_bf16w(pemb_, kD, L.ple_value, T, kD, kD, pval_, lin_ws_[0], lin_ws_bytes_[0], s_, rowwise());
   }
-  float* keyn = xn_;
+  float* keyn = early ? pkn_ : xn_;
   float* query = pquery_;
-  qw4::rms_rows(pkey, kD, T * M::kHc, kD, L.ple_nk, M::kHc, M::kEps, keyn, s_);
+  if (!early) qw4::rms_rows(pkey, kD, T * M::kHc, kD, L.ple_nk, M::kHc, M::kEps, keyn, s_);
   qw4::rms_rows(h_, kD, T * M::kHc, kD, L.ple_nq, M::kHc, M::kEps, query, s_);
   qw4::ple_score(keyn, query, T, pscore_, s_);
   float* gated = gate8_;
-  qw4::ple_gate(pval_, pscore_, T, gated, s_);
+  qw4::ple_gate(early ? pvalv_ : pval_, pscore_, T, gated, s_);
   float* normed = pkey;  // (a verify's commit reads it)
   qw4::rms_rows(gated, kD, T * M::kHc, kD, L.ple_nc, M::kHc, M::kEps, normed, s_);
   if (lanes_on_) {
@@ -2496,6 +2554,18 @@ void Qwen4Model::gdn(int i, int T) {
       qw4::gdn_recurrent_lanes(q, vk_[0] + ko, vv_[0] + vo, vg_[0] + go, vb_[0] + go, gl, go_, s_, lanes_in_place_);
     }
   } else if (spec_) {
+    static const bool step = [] {
+      const char* e = getenv("QWEN4_GDN_STEP");
+      return !(e && *e) || atoi(e) != 0;
+    }();
+    const size_t V = size_t(vrows_), g0 = gi * V * M::kVHeads;
+    qw4::GdnStep p{qkvz_, kGdnIn, T, conv_st(gi, c), ssm_st(gi, c), conv_st(gi, 1 - c), ssm_st(gi, 1 - c),
+                   vraw_ + gi * V * M::kConvDim, vk_[0] + gi * V * M::kKHeads * M::kKDim, vv_[0] + g0 * M::kVDim,
+                   vg_[0] + g0, vb_[0] + g0, L.conv_w, L.ssm_a, L.dt, L.ssm_norm, M::kEps, xq_, xds_};
+    if (step && qw4::gdn_step(p, s_)) {
+      mm(L.ssm_out, T, y_);
+      return;
+    }
     keep(0, T);
   } else if (T <= 4) {
     qw4::gdn_prep(qkvz_, kGdnIn, conv_st(gi, c), conv_st(gi, c), nullptr, L.conv_w, qkvz_ + kQkvz, kGdnIn, L.ssm_a,
@@ -2616,7 +2686,7 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
   const bool count = ex_cnt_ && ex_nram_ && layer >= 0 && L.etab && T <= moe_vec_max_;
   qw4::moe_route(rlog_, rlog_ld_, T, eids_, ew_, s_,
                  !ex_perm_d_.empty() && layer >= 0 && layer < M::kLayers ? ex_perm_d_[size_t(layer)] : nullptr,
-                 count ? ex_cnt_ + size_t(layer) * M::kExperts : nullptr);
+                 count ? ex_cnt_ + size_t(layer) * M::kExperts : nullptr, layer >= 0 ? guess_.now : nullptr, layer);
   if (rstat_ && layer >= 0) {
     const int pre = T > moe_vec_max_ ? 1 : 0;
     qw4::moe_count(eids_, T * E, rstat_ + (size_t(pre) * M::kLayers + layer) * M::kExperts,
@@ -2804,7 +2874,7 @@ void Qwen4Model::run(int T) {
   qw4::gg_rows(embed_type_, embed_, embed_row_bytes_, ids_d_, T, kD, x_, s_);
   if (mm_chunk_) qw4::mm_rows(mm_, mm_ids_d_, T, M::kVocab, kD, x_, s_);
   qw4::hc_repeat(x_, T, h_, s_);
-  ple_fetch(T);
+  ple_fetch(layers_[M::kPleLayer], T);
   auto next_attn = [](int i) {
     while (i < M::kLayers && !M::is_attn(i)) i++;
     return i;
@@ -2852,7 +2922,7 @@ void Qwen4Model::run(int T) {
       continue;
     }
     if (!pre_done_) {
-      if (!normed && hc_quick(L.hc_attn_down, L.hc_attn_up, T)) hc_quick_read(L.hc_attn_down, L.hc_attn_up, L.hc_attn_norm, T);
+      if (!normed && hc_quick(L.hc_attn_down, L.hc_attn_up, T)) hc_quick_read(L.hc_attn_down, L.hc_attn_up, L.hc_attn_norm, T, {}, i);
       else hc_pre(L, true, T, normed);
     }
     pre_done_ = false;
@@ -2877,7 +2947,11 @@ void Qwen4Model::run(int T) {
     moe(L, T, i);  // (combined into h_, and rms_quant with next_norm_)
     normed = next_norm_ != nullptr;
     if (i == stop_) {
-      if (i < M::kPleLayer) join();
+      if (i < M::kPleLayer) {
+        Q27_CUDA(cudaEventRecord(ev_pjoin_, sp_));
+        Q27_CUDA(cudaStreamWaitEvent(s_, ev_pjoin_, 0));
+      }
+      guess_join();
       qw4::add_pos(pos_d_, T, s_);
       return;
     }
@@ -2892,6 +2966,7 @@ void Qwen4Model::run(int T) {
                    xds_ + size_t(r0) * kD / 32, s_);
   }
   pre_done_ = false;
+  guess_join();
   if (lanes_on_) {
     qw4::AddPosLanes ap{};
     if (vdesc_d_) {
@@ -3015,7 +3090,8 @@ int Qwen4Model::prefill(const int32_t* ids, int n, int budget) {
   return done;
 }
 
-void Qwen4Model::graph_run(std::map<int64_t, cudaGraphExec_t>& m, int64_t key, const std::function<void()>& body) {
+void Qwen4Model::graph_run(std::map<int64_t, cudaGraphExec_t>& m, int64_t key, const std::function<void()>& body,
+                           cudaStream_t st) {
   if (graphs_off()) return body();
   key += gtag_;  // (a bound lane's pointers)
   auto it = m.find(key);
@@ -3033,7 +3109,7 @@ void Qwen4Model::graph_run(std::map<int64_t, cudaGraphExec_t>& m, int64_t key, c
     Q27_CUDA(cudaGraphInstantiate(&it->second, g, 0));
     Q27_CUDA(cudaGraphDestroy(g));
   }
-  Q27_CUDA(cudaGraphLaunch(it->second, s_));
+  Q27_CUDA(cudaGraphLaunch(it->second, st ? st : s_));
 }
 
 // ---------------------------------------------------------------- speculative verify
@@ -3042,6 +3118,7 @@ void Qwen4Model::drop_pending() {
   flush_conv_commit();
   flush_ssm_commit();
   lanes_drafted_ = false;  // (any other call drops the lanes spec_draft_lanes drafted)
+  chained_ = false;  // (a draft launched ahead of its step: only the K / V ring past the sequence was written)
   if (!pending_) return;
   if (spec_k_ && smp_dev() && penalized())  // (its counted tokens: the step runs again as it would have)
     qw4::chain_count(counts_d_, spec_out_d_, -1, s_);
@@ -3074,6 +3151,7 @@ void Qwen4Model::verify_body(int k, int topk, int src, int sk) {
   moe_vec_max_ = mv;
   spec_ = false;
   if (mtp_) Q27_CUDA(cudaMemcpyAsync(mtp_hv_, h_, size_t(k) * kHD * 4, cudaMemcpyDeviceToDevice, s_));
+  if (sk == kNoHead) return;
   mm(lm_head_, k, logits_);
   if (sk == kNoTop) return;  // (the sampler's kernels follow: sample_launch)
   if (sk > 0)
@@ -3120,17 +3198,18 @@ void Qwen4Model::verify(const int32_t* ids, int k, int topk, int32_t* out_ids, f
 
 // Copy 1 - par_ <- copy par_ after the first n verified tokens (their kept GDN inputs, conv inputs, PLE ids and
 // normed rows); the position from io_cpos().
-void Qwen4Model::commit_body(int n) {
+void Qwen4Model::commit_body(int n, bool pos) {
   const int c = par_;
   const int GL = M::kGdnLayers, V = vrows_;
-  Q27_CUDA(cudaMemcpyAsync(pos_d_, io_cpos(), sizeof(int), cudaMemcpyHostToDevice, s_));
+  if (pos)
+    Q27_CUDA(cudaMemcpyAsync(pos_d_, io_cpos(), sizeof(int), cudaMemcpyHostToDevice, s_));
   qw4::gdn_conv_commit(vraw_, V, n, conv_all_[c], conv_all_[1 - c], GL, s_);
   gdn_recurrent_to<M>(nullptr, vk_[0], vv_[0], vg_[0], vb_[0], n, V, ssm_all_[c], ssm_all_[1 - c],
-                      int64_t(kSsmSt), GL, nullptr, s_);
+                      int64_t(kSsmSt), GL, nullptr, s_, pos ? 0 : device_sms());  // (beside a draft: few blocks)
   qw4::ple_commit(ids_d_, n, ple_prev_[c], ple_prev_[1 - c], pkey_, ple_hist_[c], ple_hist_[1 - c], s_);
 }
 
-void Qwen4Model::commit(int n) {
+void Qwen4Model::commit(int n, bool ahead) {
   Q27_CHECK(pending_ > 0 && n >= 0 && n <= pending_, "commit: n 0..k of the last verify");
   const int k = pending_;
   if (n == 0) {
@@ -3142,6 +3221,16 @@ void Qwen4Model::commit(int n) {
   hist_.push_back(h_io_[0]);
   const int32_t* rest = pend_src_ == 0 ? h_io_ + 1 : io_drafts();
   hist_.insert(hist_.end(), rest, rest + n - 1);
+  if (ahead) {  // (chain_launch: the position and the drafter's rows are in, the next draft runs)
+    if (n < k) {
+      graph_run(cgraphs_, (int64_t(1) << 20) + n * 2 + par_, [&] { commit_body(n, false); }, s2_);
+      Q27_CUDA(cudaEventRecord(ev_chain_, s2_));
+      Q27_CUDA(cudaStreamWaitEvent(s_, ev_chain_));
+    }
+    par_ ^= 1;
+    pos_ += n;
+    return;
+  }
   if (n < k) {
     *io_cpos() = pos_ + n;
     graph_run(cgraphs_, n * 2 + par_, [&] { commit_body(n); });

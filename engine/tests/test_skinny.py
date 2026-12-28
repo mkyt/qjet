@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from q27lib import call, lib
-from test_gemm import fp4_operand, rel_err
+from test_gemm import fp4_operand, fp8_operand, ref_prod, rel_err
 
 from qwen27b.quant import quant_act_nvfp4, unpack_e2m1
 
@@ -36,7 +36,7 @@ def test_skinny_fp4(M, N, K):
     c = torch.randn(M, N, device=dev)
     d = c.clone()
     alpha = 0.37
-    ref = alpha * (adq.double() @ bdq.double().T)
+    ref = alpha * ref_prod(adq, bdq)
     for _ in range(2):  # the second call checks that the split-K counters were reset
         d.copy_(c)
         call("q27t_skinny_fp4", M, N, K, a.to(dev), asw, b.to(dev), bsw, alpha, d, 1.0, d, ws, WS)
@@ -48,15 +48,15 @@ def test_skinny_fp4(M, N, K):
 @pytest.mark.parametrize("M", [1, 3, 8, 16, 31, 64])
 @pytest.mark.parametrize("N,K", SHAPES_FP8)
 def test_skinny_fp8(M, N, K):
-    a = (torch.randn(M, K) * 30).to(torch.float8_e4m3fn)
-    b = (torch.randn(N, K) * 30).to(torch.float8_e4m3fn)
+    a = fp8_operand(M, K)
+    b = fp8_operand(N, K)
     ws = torch.zeros(WS, dtype=torch.uint8, device=dev)
     c = torch.randn(M, N, device=dev) * 1000
     d = c.clone()
     alpha = 0.011
     call("q27t_skinny_fp8", M, N, K, a.view(torch.uint8).to(dev), b.view(torch.uint8).to(dev), alpha, d, 1.0, d,
          ws, WS)
-    assert rel_err(d.cpu().double(), alpha * (a.double() @ b.double().T) + c.cpu().double()) < 1e-5
+    assert rel_err(d.cpu().double(), alpha * ref_prod(a, b) + c.cpu().double()) < 1e-5
 
 
 @pytest.mark.parametrize("fmt", ["fp4", "fp8", "bf16"])
@@ -73,8 +73,8 @@ def test_rows_independent_of_m(fmt):
         asw, bsw = swizzled(asf, 64, K // 16), swizzled(bsf, N, K // 16)
         a, b = a.to(dev), b.to(dev)
     elif fmt == "fp8":
-        a = (torch.randn(64, K) * 30).to(torch.float8_e4m3fn).view(torch.uint8).to(dev)
-        b = (torch.randn(N, K) * 30).to(torch.float8_e4m3fn).view(torch.uint8).to(dev)
+        a = fp8_operand(64, K).view(torch.uint8).to(dev)
+        b = fp8_operand(N, K).view(torch.uint8).to(dev)
     else:
         a = torch.randn(64, K, device=dev).to(torch.bfloat16)
         b = (torch.randn(N, K, device=dev) * 0.02).to(torch.bfloat16)
@@ -105,8 +105,8 @@ def test_rows_independent_of_m_residual(fmt):
         asw, bsw = swizzled(asf, 64, K // 16), swizzled(bsf, N, K // 16)
         a, b = a.to(dev), b.to(dev)
     else:
-        a = (torch.randn(64, K) * 30).to(torch.float8_e4m3fn).view(torch.uint8).to(dev)
-        b = (torch.randn(N, K) * 30).to(torch.float8_e4m3fn).view(torch.uint8).to(dev)
+        a = fp8_operand(64, K).view(torch.uint8).to(dev)
+        b = fp8_operand(N, K).view(torch.uint8).to(dev)
     c = torch.randn(64, N, device=dev) * 100
     outs = {}
     for M in (2, 8, 9, 16, 29, 32, 41, 64):
@@ -128,7 +128,7 @@ def test_shared_workspace():
         a, asf, adq = fp4_operand(3, K, 1.0)
         b, bsf, bdq = fp4_operand(N, K, 1.0)
         cases.append((N, K, a.to(dev), swizzled(asf, 3, K // 16), b.to(dev), swizzled(bsf, N, K // 16),
-                      adq.double() @ bdq.double().T))
+                      ref_prod(adq, bdq)))
     for _ in range(3):
         for N, K, a, asw, b, bsw, ref in cases:
             d = torch.empty(3, N, device=dev)
@@ -187,11 +187,11 @@ def test_bench(capsys):
 def test_skinny_fp8_scaled(M, N, K):
     """Per-row activation and per-channel weight scales with a residual (the target's per-channel FP8 layers), and
     the many-row GEMM's values up to the order of the fp32 sums."""
-    a = (torch.randn(M, K) * 30).to(torch.float8_e4m3fn)
-    b = (torch.randn(N, K) * 30).to(torch.float8_e4m3fn)
+    a = fp8_operand(M, K)
+    b = fp8_operand(N, K)
     asc, wsc = (torch.rand(M) * 0.02 + 1e-3).to(dev), (torch.rand(N) * 1e-3 + 1e-5).to(dev)
     ws = torch.zeros(WS, dtype=torch.uint8, device=dev)
-    prod = (a.double() @ b.double().T) * wsc.cpu().double()[None, :] * asc.cpu().double()[:, None]
+    prod = ref_prod(a, b) * wsc.cpu().double()[None, :] * asc.cpu().double()[:, None]
     c = torch.randn(M, N, device=dev) * prod.abs().mean().item()
     a8, b8 = a.view(torch.uint8).to(dev), b.view(torch.uint8).to(dev)
     for _ in range(2):  # (the split-K counters are reset)
@@ -219,7 +219,7 @@ def test_skinny_fp4_a4x2(M, N, K):
     w, wsf, wdq = fp4_operand(N, K, 1.0)
     d = torch.empty(M, N, device=dev)
     call("q27t_skinny_fp4_a4x2", M, N, K, q, qsf, w.to(dev), swizzled(wsf, N, K // 16), 0.37, d)
-    assert rel_err(d.double(), 0.37 * (x @ wdq.to(dev).double().T)) < 1e-5
+    assert rel_err(d.double(), 0.37 * ref_prod(x, wdq).to(dev)) < 1e-5
 
 
 @pytest.mark.parametrize("M", [1, 8, 16, 24, 32, 40, 48, 56, 64])
@@ -312,7 +312,7 @@ def test_skinny_fp4_x2_rows_independent_of_t(N, K, residual):
         return d.cpu()
 
     full = run(64, 128)
-    ref = 0.37 * ((d0.double() + d1.double()) @ bdq.double().T) + (c.cpu().double() if residual else 0)
+    ref = 0.37 * ref_prod(d0.double() + d1.double(), bdq) + (c.cpu().double() if residual else 0)
     assert rel_err(full.double(), ref) < 1e-5
     assert torch.equal(run(64, 128), full)  # (the split-K counters reset)
     assert torch.equal(run(64, 256), full)

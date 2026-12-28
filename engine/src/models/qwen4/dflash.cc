@@ -200,6 +200,11 @@ void Qwen4Model::load_dflash(const std::string& dir) {
   std::fill(std::begin(df_tap_), std::end(df_tap_), -1);
   for (int i = 0; i < DF::kTargets; i++) df_tap_[DF::kTargetLayers[i] + 1] = i;
   f.drop_cache_all();
+  if (head_hi_ && vocab_lm_.out && gg_splits(vocab_lm_.out, kD) == 1) {
+    vocab_hi_ = static_cast<uint8_t*>(dalloc(head_screen_bytes(vocab_lm_.out, kD)));
+    vocab_ws_ = dalloc(head_screen_ws_bytes());
+    head_screen_make(vocab_lm_.w, vocab_lm_.out, kD, vocab_hi_, vocab_ws_, s_);
+  }
   dflash_ = true;
   static const char* kRingNames[] = {"fp32", "fp16"};
   log("qwen4: DFlash 2 drafter loaded from %s (ring %s, splits %d%s)", dir.c_str(),
@@ -242,6 +247,12 @@ void Qwen4Model::df_alloc() {
   df_conf_ = dalloc_t<float>(DF::kDraft);
   Q27_CUDA(cudaHostAlloc(&df_conf_h_, DF::kDraft * sizeof(float), cudaHostAllocDefault));
   host_allocs_.push_back(df_conf_h_);
+  Q27_CUDA(cudaHostAlloc(&chain_h_, sizeof(ChainOut), cudaHostAllocMapped));
+  *chain_h_ = ChainOut{};
+  Q27_CUDA(cudaHostGetDevicePointer(&chain_d_, chain_h_, 0));
+  host_allocs_.push_back(chain_h_);
+  Q27_CUDA(cudaEventCreateWithFlags(&ev_chain_, cudaEventDisableTiming));
+  Q27_CUDA(cudaEventCreateWithFlags(&ev_step_, cudaEventDisableTiming));
   df_ws_ = dalloc_t<float>(
       std::max({size_t(nlanes_) * qw4::df_attn_ws_floats(df_splits_),
                 size_t(std::min(nlanes_, kDfWideLanes)) * qw4::df_attn_ws_floats(), qw4::df_top16_ws_floats(ND)}));
@@ -289,11 +300,11 @@ void Qwen4Model::df_ctx(int n) {
 }
 
 // The block [anchor (from h_io_), mask x 7] at *pos_d_ .. through the drafter, the candidates and the walk -> df_out_.
-void Qwen4Model::df_draft_body() {
+void Qwen4Model::df_draft_body(bool chained) {
   constexpr int B = DF::kBlock, ND = DF::kDraft, AQ = DF::kHeads * DF::kHeadDim;
   float* ws = lin_ws_[0];
   const size_t wsb = lin_ws_bytes_[0];
-  Q27_CUDA(cudaMemcpyAsync(df_ids_, h_io_, 4, cudaMemcpyHostToDevice, s_));
+  if (!chained) Q27_CUDA(cudaMemcpyAsync(df_ids_, h_io_, 4, cudaMemcpyHostToDevice, s_));
   qw4::gg_rows(embed_type_, embed_, embed_row_bytes_, df_ids_, B, kD, df_x_, s_);
   const size_t ring_bytes = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim * df_ring_elem_bytes();
   for (int l = 0; l < DF::kLayers; l++) {
@@ -322,8 +333,16 @@ void Qwen4Model::df_draft_body() {
   qw4::df_rms_rows(df_x_ + kD, kD, ND, kD, df_norm_, DF::kEps, df_hn_, s_);
   quant(df_hn_, kD, ND, kD);
   const LinearGg& head = vocab_lm_.out ? vocab_lm_ : lm_head_;
-  mm(head, ND, logits_);
-  qw4::df_top16(logits_, ND, head.out, df_cv_, df_ci_, df_ws_, s_);  // (logits: the walk is the same as on log-probs)
+  // (logits: the walk is the same as on log-probs)
+  const bool full = head.out == M::kVocab;
+  if (const uint8_t* hi = full ? head_hi_ : vocab_hi_; hi && !head.lora) {
+    void* hist = full ? head_ws_ : vocab_ws_;
+    head_topk(head.w, hi, ND, head.out, kD, xq_, xds_, DF::kSelK, logits_, hist, df_cv_, df_ci_, s_);
+    head_topk_reset(hist, s_);
+  } else {
+    mm(head, ND, logits_);
+    qw4::df_top16(logits_, ND, head.out, df_cv_, df_ci_, df_ws_, s_);
+  }
   qw4::linear_bf16w(df_hn_, kD, df_hproj_, ND, DF::kSelRank, kD, df_hp_, ws, wsb, s_);
   qw4::df_select(df_cv_, df_ci_, df_hp_, df_pred_, df_succ_, df_ids_, df_lat_, df_out_, s_, DF::kDraft,
                  vocab_lm_.out ? vocab_ids_d_ : nullptr, df_pred_inv_d_, df_pred_fallback_, df_conf_);
@@ -398,6 +417,24 @@ void Qwen4Model::dflash_draft_launch(int32_t anchor) {
   drop_pending();
   h_io_[0] = anchor;
   graph_run(dgraphs_, 0, [&] { df_draft_body(); });
+}
+
+bool Qwen4Model::chain_ok(int k) {
+  return chain_on_ && dflash_ && spec_kind_ == kDFlash && !mtp_ && !ex_nram_ && !lanes_on_ &&
+         smp_dev() && !smp_.masked && spec_left_ > k && pos_ + k + DF::kBlock <= max_tokens_ &&
+         (!adapt_on_ || (conf_on_ && adapt_depth() > 0));
+}
+
+// Behind sample_launch of a step of k rows (its drafter's rows launched before it, on s2_: ev_chain_).
+void Qwen4Model::chain_launch(int k) {
+  chain_n_++;
+  Q27_CUDA(cudaEventRecord(ev_step_, s_));  // (the host waits for this: the step's result)
+  Q27_CUDA(cudaStreamWaitEvent(s_, ev_chain_));
+  qw4::df_chain(spec_out_d_, pos_, df_ids_, pos_d_, s_);
+  graph_run(dgraphs_, 100, [&] {
+    df_draft_body(true);
+    qw4::df_post(df_out_, df_conf_, chain_d_, s_);
+  });
 }
 
 void Qwen4Model::dflash_draft(int32_t anchor, int32_t* drafts) {

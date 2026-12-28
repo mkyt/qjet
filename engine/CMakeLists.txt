@@ -47,6 +47,7 @@ add_library(qjet_common OBJECT
   src/common/gguf.cu
   src/common/gguf_fp4.cu
   src/common/gguf_tile.cu
+  src/common/head_screen.cu
   src/common/gguf_i8b.cu
   src/common/lora.cc
   src/common/lora.cu

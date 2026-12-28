@@ -1,6 +1,7 @@
 // Speculative decoding steps of Qwen4 (Qwen4Model::spec_begin / spec_step): draft, verify and commit in one call per
 // step, one host sync per step, the next step launched before the call returns.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -66,7 +67,7 @@ void Qwen4Model::smp_set(const Sampling& smp) {
 // Launched after k rows of logits (a verify block, or a prompt's last row as row 0). The top-k lists (with penalties:
 // the top 64, penalized and sorted again, the first K of them used) in top_l_ / top_i_, the logprobs' raw lists behind
 // them (rows kMaxTopLogprobs apart).
-void Qwen4Model::sample_launch(int k, const int32_t* drafts, int D, int first_pos) {
+void Qwen4Model::sample_launch(int k, const int32_t* drafts, int D, int first_pos, bool screened) {
   constexpr int V = M::kVocab;
   float* logits = logits_ + size_t(lrow_) * V;  // (a lane of a batched step: its rows, its mask slot)
   const int32_t* chain = ids_d_ + lrow_;
@@ -78,14 +79,12 @@ void Qwen4Model::sample_launch(int k, const int32_t* drafts, int D, int first_po
     mask_logits(logits, V, md, kMaskWords, LaneRows::one(k), 1u, s_);
   }
   const int K = spec_temp_ > 0.f ? spec_topk_ : 1;
-  int ld = K;
-  if (penalized()) {
-    ld = 64;
-    topk_rows(logits, k, V, 64, top_l_, top_i_, s_);
-    qw4::penalize_chain(top_l_, top_i_, k, counts_d_, chain, smp_.presence, smp_.frequency, s_);
-  } else {
-    topk_rows(logits, k, V, K, top_l_, top_i_, s_);
-  }
+  const int ld = penalized() ? 64 : K;
+  if (screened)
+    head_topk(lm_head_.w, head_hi_, k, V, M::kHidden, xq_, xds_, ld, logits, head_ws_, top_l_, top_i_, s_);
+  else
+    topk_rows(logits, k, V, ld, top_l_, top_i_, s_);
+  if (penalized()) qw4::penalize_chain(top_l_, top_i_, k, counts_d_, chain, smp_.presence, smp_.frequency, s_);
   int32_t* li = top_i_ + kSpecMax * 64;
   float* ll = top_l_ + kSpecMax * 64;
   if (smp_.logprobs >= 0) logsoftmax_topk(logits, k, V, kMaxTopLogprobs, li, ll, s_);
@@ -97,6 +96,7 @@ void Qwen4Model::sample_launch(int k, const int32_t* drafts, int D, int first_po
     Q27_CUDA(cudaMemcpyAsync(lp_h_, lp_d_, sizeof(Logprobs), cudaMemcpyDeviceToHost, s_));
   }
   Q27_CUDA(cudaMemcpyAsync(io_ti(), spec_out_d_, size_t(D + 2) * 4, cudaMemcpyDeviceToHost, s_));
+  if (screened) head_topk_reset(head_ws_, s_);
 }
 
 void Qwen4Model::sample_read(int m) {
@@ -119,8 +119,8 @@ int32_t Qwen4Model::sample_next(const int32_t* ids, int n) {
     return first;
   }
   if (n == 1) {
-    verify_launch(ids, 1, 1, 0, kNoTop);
-    sample_launch(1, nullptr, 0, pos_ + 1);
+    verify_launch(ids, 1, 1, 0, head_screen(1) ? kNoHead : kNoTop);
+    sample_launch(1, nullptr, 0, pos_ + 1, head_screen(1));
     Q27_CUDA(cudaStreamSynchronize(s_));
     commit(1);
   } else {
@@ -197,6 +197,22 @@ void Qwen4Model::spec_draft_launch(bool adapt) {
   if (kind == kDFlash && pos_ + DF::kBlock > max_tokens_) kind = kNoDraft;
   if (D < 1) kind = kNoDraft;
   spec_probe_ = false;
+  if (chained_) {  // (chain_launch drafted: its result is what is waited for)
+    chained_ = false;
+    ad_.zero = 0, spec_probe_ = adapt && adapt_on_, spec_dpos_ = pos_;
+    for (uint32_t n = 1; std::atomic_ref<int32_t>(chain_h_->seq).load(std::memory_order_acquire) != chain_n_; n++)
+      if (n % (1u << 16) == 0 && cudaStreamQuery(s_) != cudaErrorNotReady) {  // (done, or an error to report)
+        Q27_CUDA(cudaStreamSynchronize(s_));
+        break;
+      }
+    h_io_[0] = spec_last_;
+    memcpy(io_drafts(), chain_h_->drafts, sizeof chain_h_->drafts);
+    memcpy(df_conf_h_, chain_h_->conf, sizeof chain_h_->conf);
+    spec_src_ = kDFlash, spec_dd_ = spec_probe_ ? conf_depth(df_conf_h_, D) : D;
+    spec_ext_ = adapt && spec_dd_ >= 1 ? ext_plan(spec_dd_) : 0;
+    if (spec_ext_) memcpy(h_io_ + 1 + spec_dd_, ext_tok_, size_t(spec_ext_) * 4);
+    return;
+  }
   if (adapt && adapt_on_ && kind == kDFlash && !smp_.masked) {
     const int a = adapt_depth();
     if (a == 0 && ++ad_.zero % kAdaptProbe != 0) kind = kNoDraft;  // (a probe: drafted, none verified)
@@ -299,7 +315,7 @@ void Qwen4Model::ext_result(int D, int E, int m) {
 
 // The prior step times (ms, RTX 5090, 400 W, a short context): D = 0 a plain step, else the draft and a verify
 // of D + 1 rows. Only their shape matters (the measured steps replace them).
-static constexpr float kAdaptPriorT[8] = {3.17f, 3.89f, 4.34f, 4.49f, 5.03f, 5.16f, 5.50f, 5.54f};
+static constexpr float kAdaptPriorT[8] = {2.95f, 3.76f, 4.21f, 4.22f, 4.75f, 4.82f, 5.24f, 5.34f};
 static constexpr float kAdaptPriorS[7] = {0.6f, 0.45f, 0.35f, 0.3f, 0.25f, 0.2f, 0.15f};
 static constexpr float kAdaptAlpha = 0.1f;  // the moving average of [L > j] (per drafted step)
 // The MTP's: a pass per draft, so T(D) has another shape, and S[j] is the share of the drafts j accepted among those
@@ -441,9 +457,19 @@ void Qwen4Model::spec_verify_launch() {
   spec_dd_ = -1;
   const int32_t* drafts = kind == kMtp ? mtp_out_d_ : kind == kDFlash ? df_out_ : nullptr;
   const int E = spec_ext_, k = D + 1 + E;  // (E: a lookup extension's rows after the drafts)
+  chain_ = false;
   if (smp_dev()) {
-    verify_launch(&spec_last_, k, 1, kind, kNoTop, E);  // (src = kind: 0 the host's token, 1 / 2 the drafter's)
-    sample_launch(k, E ? ids_d_ + 1 : drafts, D + E, pos_ + 1);
+    // (src = kind: 0 the host's token, 1 / 2 the drafter's)
+    verify_launch(&spec_last_, k, 1, kind, head_screen(k) ? kNoHead : kNoTop, E);
+    chain_ = chain_ok(k);
+    if (chain_) {
+      Q27_CUDA(cudaEventRecord(ev_chain_, s_));
+      Q27_CUDA(cudaStreamWaitEvent(s2_, ev_chain_));
+      graph_run(dgraphs_, k, [&] { df_ctx(k); }, s2_);
+      Q27_CUDA(cudaEventRecord(ev_chain_, s2_));
+    }
+    sample_launch(k, E ? ids_d_ + 1 : drafts, D + E, pos_ + 1, head_screen(k));
+    if (chain_) chain_launch(k);
   } else {
     verify_launch(&spec_last_, k, 1, kind, 0, E);
   }
@@ -485,7 +511,10 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
     if (pos_ >= max_tokens_) throw KvFull("qwen4: the sequence would exceed max_tokens");
     spec_launch();
   }
-  Q27_CUDA(cudaStreamSynchronize(s_));
+  if (chain_)
+    Q27_CUDA(cudaEventSynchronize(ev_step_));
+  else
+    Q27_CUDA(cudaStreamSynchronize(s_));
   const int D = spec_k_ - 1, E = spec_ext_, Dd = D - E;  // (Dd drafts, then E continuation rows)
   spec_k_ = 0;
   int m = 0;
@@ -522,7 +551,9 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
   if (adapt) adapt_record(out, m, now, E ? -1 : D, Dd);  // (an extended step's time: not a T(D))
   if (E) memcpy(io_drafts() + Dd, ext_tok_, size_t(E) * 4);  // (after adapt_record: a probe's drafts; for commit)
   spec_ext_ = 0;
-  commit(m);
+  chained_ = chain_ && m == raw_m;
+  chain_ = false;
+  commit(m, chained_);
   sample_read(m);
   last_block_ = D + 1;
   spec_last_ = out[m - 1];
@@ -540,6 +571,7 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
     launch_ahead();
     if (adapt && spec_k_) adapt_last_sync_ = now;
   }
+  chained_ = false;
   if (deferred) {
     ex_adapt(0);
     if (pd && ex_step_nram_ >= 0) adapt_cost(adapt_px_, adapt_pd_, ex_step_nram_);
