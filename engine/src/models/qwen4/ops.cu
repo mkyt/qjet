@@ -2754,11 +2754,14 @@ __global__ void hc_combine_moe_kernel(float* h, const float* ey, const int32_t* 
 
 }  // namespace
 
-__global__ void map_ids_kernel(int32_t* ids, int n, const int32_t* table) {
+// Row i of a vocabulary window: the last `lead` ids (the special tokens'), then the ids from 0.
+__device__ __forceinline__ int32_t window_id(int32_t i, int lead) { return i < lead ? M::kVocab - lead + i : i - lead; }
+
+__global__ void window_ids_kernel(int32_t* ids, int n, int lead) {
   pdl_trigger();
   pdl_wait();
   const int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) ids[i] = table[ids[i]];
+  if (i < n) ids[i] = window_id(ids[i], lead);
 }
 
 __global__ void add_pos_kernel(int* pos, int T) {
@@ -3494,8 +3497,8 @@ void hc_combine_moe(float* h, const float* ey, const int32_t* slot, const float*
   Q27_CUDA(cudaGetLastError());
 }
 
-void map_ids(int32_t* ids, int n, const int32_t* table, cudaStream_t s) {
-  launch_pdl(map_ids_kernel, dim3(blocks(n, 128)), dim3(128), 0, s, ids, n, table);
+void window_ids(int32_t* ids, int n, int lead, cudaStream_t s) {
+  launch_pdl(window_ids_kernel, dim3(blocks(n, 128)), dim3(128), 0, s, ids, n, lead);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -4041,12 +4044,12 @@ __device__ __forceinline__ void bf16x8(const bf16* p, float* v) {
 }
 
 // Block e: lattice[e][p][c] = unary[e][c] + sum_r pred[prev(e, p)][r] hp[e][r] succ[cand[e][c]][r], prev(0, .) the
-// anchor (p = 0 only), prev(e, p) = cand[e - 1][p]. When pred_inv != nullptr, cand_i holds draft-vocab indices
-// indexing compact succ_cb and pred_cb directly; for e == 0, pred_inv maps *anchor into pred_cb or pred_fallback.
+// anchor (p = 0 only), prev(e, p) = cand[e - 1][p]. lead > 0: cand_i holds rows of a vocabulary window (window_id),
+// which are the codebooks' too; the anchor is a token id, `lead` rows further.
 __global__ void __launch_bounds__(256) df_lattice_kernel(const float* cand_v, const int32_t* cand_i, const float* hp,
                                                          const bf16* pred_cb, const bf16* succ_cb,
                                                          const int32_t* anchor, float* lattice,
-                                                         const int32_t* pred_inv, const bf16* pred_fallback) {
+                                                         int lead) {
   pdl_trigger();
   pdl_wait();
   constexpr int K = DF::kSelK, R = DF::kSelRank;
@@ -4059,10 +4062,7 @@ __global__ void __launch_bounds__(256) df_lattice_kernel(const float* cand_v, co
     bf16x8(succ_cb + int64_t(cand_i[e * K + c]) * R + r8, &s_succ[c][r8]);
     if (c < np) {
       if (e == 0) {
-        const int32_t anc = *anchor;
-        const int32_t sub = pred_inv ? pred_inv[anc] : anc;
-        const bf16* row = sub >= 0 ? (pred_cb + int64_t(sub) * R) : (pred_fallback + int64_t(anc) * R);
-        bf16x8(row + r8, &s_pred[c][r8]);
+        bf16x8(pred_cb + int64_t(*anchor + lead) * R + r8, &s_pred[c][r8]);
       } else {
         bf16x8(pred_cb + int64_t(cand_i[(e - 1) * K + c]) * R + r8, &s_pred[c][r8]);
       }
@@ -4085,7 +4085,7 @@ __global__ void __launch_bounds__(256) df_lattice_kernel(const float* cand_v, co
 // index).
 // conf (or null): the choices' shares of the softmax over their row's candidates.
 __global__ void df_walk_kernel(const float* lattice, const int32_t* cand_i, int32_t* out, int nd,
-                               const int32_t* vocab_ids, float* conf) {
+                               int lead, float* conf) {
   pdl_trigger();
   pdl_wait();
   constexpr int K = DF::kSelK;
@@ -4103,7 +4103,7 @@ __global__ void df_walk_kernel(const float* lattice, const int32_t* cand_i, int3
     prev = idx;
     if (lane == 0) {
       const int32_t id = cand_i[e * K + idx];
-      out[e] = vocab_ids ? vocab_ids[id] : id;
+      out[e] = lead ? window_id(id, lead) : id;
     }
     if (conf) {
       const float z = warp_sum(expf(own - v));
@@ -4221,12 +4221,12 @@ void df_silu_mul(const float* gu, int T, float* out, cudaStream_t s) {
 }
 
 void df_select(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb, const bf16* succ_cb,
-               const int32_t* anchor, float* lattice, int32_t* out, cudaStream_t s, int nd, const int32_t* vocab_ids,
-               const int32_t* pred_inv, const bf16* pred_fallback, float* conf) {
+               const int32_t* anchor, float* lattice, int32_t* out, cudaStream_t s, int nd, int lead,
+               float* conf) {
   launch_pdl(df_lattice_kernel, dim3(nd), dim3(256), 0, s, cand_v, cand_i, hp, pred_cb, succ_cb, anchor,
-             lattice, pred_inv, pred_fallback);
+             lattice, lead);
   Q27_CUDA(cudaGetLastError());
-  launch_pdl(df_walk_kernel, dim3(1), dim3(32), 0, s, lattice, cand_i, out, nd, vocab_ids, conf);
+  launch_pdl(df_walk_kernel, dim3(1), dim3(32), 0, s, lattice, cand_i, out, nd, lead, conf);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -4267,8 +4267,7 @@ void df_lanes_rows(const int32_t* lids, int B, const int32_t* drafts, int nd, co
 __global__ void __launch_bounds__(256) df_lattice_lanes_kernel(const float* cand_v, const int32_t* cand_i,
                                                                const float* hp, const bf16* pred_cb,
                                                                const bf16* succ_cb, const int32_t* ids, int B, int nd,
-                                                               float* lattice, const int32_t* pred_inv,
-                                                               const bf16* pred_fallback) {
+                                                               float* lattice, int lead) {
   pdl_trigger();
   pdl_wait();
   constexpr int K = DF::kSelK, R = DF::kSelRank;
@@ -4287,10 +4286,7 @@ __global__ void __launch_bounds__(256) df_lattice_lanes_kernel(const float* cand
     bf16x8(succ_cb + int64_t(ci[e * K + c]) * R + r8, &s_succ[c][r8]);
     if (c < np) {
       if (e == 0) {
-        const int32_t anc = *anchor;
-        const int32_t sub = pred_inv ? pred_inv[anc] : anc;
-        const bf16* row = sub >= 0 ? (pred_cb + int64_t(sub) * R) : (pred_fallback + int64_t(anc) * R);
-        bf16x8(row + r8, &s_pred[c][r8]);
+        bf16x8(pred_cb + int64_t(*anchor + lead) * R + r8, &s_pred[c][r8]);
       } else {
         bf16x8(pred_cb + int64_t(ci[(e - 1) * K + c]) * R + r8, &s_pred[c][r8]);
       }
@@ -4310,7 +4306,7 @@ __global__ void __launch_bounds__(256) df_lattice_lanes_kernel(const float* cand
 }
 
 __global__ void df_walk_lanes_kernel(const float* lattice, const int32_t* cand_i, int32_t* out, int nd,
-                                     const int32_t* vocab_ids) {
+                                     int lead) {
   pdl_trigger();
   pdl_wait();
   constexpr int K = DF::kSelK;
@@ -4332,19 +4328,19 @@ __global__ void df_walk_lanes_kernel(const float* lattice, const int32_t* cand_i
     prev = idx;
     if (lane == 0) {
       const int32_t id = ci[e * K + prev];
-      o[e] = vocab_ids ? vocab_ids[id] : id;
+      o[e] = lead ? window_id(id, lead) : id;
     }
   }
 }
 
 void df_select_lanes(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb,
                      const bf16* succ_cb, const int32_t* ids, int B, int n, int nd, float* lattice, int32_t* out,
-                     cudaStream_t s, const int32_t* vocab_ids, const int32_t* pred_inv, const bf16* pred_fallback) {
+                     cudaStream_t s, int lead) {
   if (n <= 0 || nd <= 0) return;
   launch_pdl(df_lattice_lanes_kernel, dim3(nd, n), dim3(256), 0, s, cand_v, cand_i, hp, pred_cb, succ_cb, ids, B, nd,
-             lattice, pred_inv, pred_fallback);
+             lattice, lead);
   Q27_CUDA(cudaGetLastError());
-  launch_pdl(df_walk_lanes_kernel, dim3(n), dim3(32), 0, s, lattice, cand_i, out, nd, vocab_ids);
+  launch_pdl(df_walk_lanes_kernel, dim3(n), dim3(32), 0, s, lattice, cand_i, out, nd, lead);
   Q27_CUDA(cudaGetLastError());
 }
 

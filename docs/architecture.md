@@ -708,6 +708,12 @@ Around the layers of a step:
   4 bits (half the bytes to read) gives every logit with a known error; the ids whose upper bound (8 standard deviations)
   reaches the 20th largest lower bound, some hundreds, are then computed in full, with the bits the whole product has. The
   drafter's candidates come from the same kernels.
+- **The drafter's vocabulary** (`QWEN4_MTP_VOCAB`). A token the drafter cannot propose ends the accepted run, and the whole
+  head costs 0.1 ms a step more than a part of it. The tokenizer's first 98,304 ids hold nearly all tokens of English and code;
+  other languages have half of theirs behind them. So a request drafts from a window of the head, those ids and the special
+  tokens, and changes to the whole vocabulary when about 1% of its recent tokens lie outside. The window is read in place:
+  the head's last 512 rows, the special tokens among them, are stored once more in front of its first row, which makes
+  the window one contiguous matrix.
 - **The next draft is launched before the host reads the step** (`QWEN4_SPEC_CHAIN`). The sampler leaves the anchor token and
   the position on the GPU, where the draft takes them from; the commit of the recurrent states and the drafter's new context
   rows run beside it on a second stream. The host needs the tokens only to choose the depth and to send the text.

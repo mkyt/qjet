@@ -114,7 +114,8 @@ bool Qwen4Model::mtp_draft_lanes(int depth, bool expose) {
   });
   if (!ready) return false;
   mtp_observe_ = auto_mtp_ && capacity > 1;
-  std::vector<int> key = {-3, n, depth, width, select_all, expose};
+  dv_full_lanes();
+  std::vector<int> key = {-3, n, depth, width, select_all, expose, dv_full_};
   for (int z = 0; z < n; ++z) {
     mtp_meta_h_[z] = metadata[z];
     if (!mdesc_d_) key.push_back(lanes_[z].area);
@@ -310,7 +311,8 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n, bool expose) {
   }
   const int nd = std::clamp(max_d, 1, DF::kDraft);
   // With dfdesc_d_, DFlash 2 draft graphs are area- and per-lane-D-invariant: one graph per (n, nd).
-  std::vector<int> key = {-2, n, nd};
+  dv_full_lanes();
+  std::vector<int> key = {-2, n, nd, dv_full_};
   if (dfdesc_d_) {
     DfDraftDesc& dd = *dfdesc_h_;
     dd = {};
@@ -674,6 +676,7 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
     pos_ = pos_new;
     sample_read(m);
     last_block_ = l.k;
+    dv_seen(o, m);
     spec_last_ = o[m - 1];
     if (spec_left_ != INT_MAX) spec_left_ -= m;
     if (eos) spec_left_ = 0;

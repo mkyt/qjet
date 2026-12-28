@@ -134,7 +134,7 @@ Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chun
   }
   if (!draft_paths.empty()) {
     dtag(kPoolWeights, "draft model");
-    load_draft_vocab();
+    draft_vocab_env();
   }
   for (const std::string& d : draft_paths) {
     dtag(kPoolWeights, "draft model");
@@ -231,14 +231,14 @@ void* Qwen4Model::dalloc(size_t bytes) {
 
 // ---------------------------------------------------------------- loading
 
-void Qwen4Model::load_linear(const SafeTensors& f, const std::string& name, LinearGg& l, int pad_rows) {
-  load_linear_cat(f, {name}, l, pad_rows);
+void Qwen4Model::load_linear(const SafeTensors& f, const std::string& name, LinearGg& l, int pad_rows, int lead) {
+  load_linear_cat(f, {name}, l, pad_rows, lead);
 }
 
 // The tensors' rows one after the other in one tiled matrix (the same block type and columns; the rows of all but
 // the last a multiple of 16), padded with zero rows to pad_rows.
 void Qwen4Model::load_linear_cat(const SafeTensors& f, const std::vector<std::string>& names, LinearGg& l,
-                                 int pad_rows) {
+                                 int pad_rows, int lead) {
   int64_t total = 0, cols = 0;
   for (size_t j = 0; j < names.size(); j++) {
     const TensorInfo& info = f.info(names[j]);
@@ -254,7 +254,9 @@ void Qwen4Model::load_linear_cat(const SafeTensors& f, const std::vector<std::st
   Q27_CHECK(alloc_rows >= total && alloc_rows % 16 == 0 && cols % 256 == 0 && alloc_rows <= INT32_MAX,
             names[0] + ": rows a multiple of 16, columns of 256");
   l.out = int(alloc_rows), l.in = int(cols);
-  uint8_t* dst = static_cast<uint8_t*>(dalloc(size_t(gg_tiled_bytes(l.type, alloc_rows, cols))));
+  Q27_CHECK(lead % 16 == 0 && lead <= alloc_rows, names[0] + ": lead");
+  const size_t front = lead ? size_t(gg_tiled_bytes(l.type, lead, cols)) : 0;
+  uint8_t* dst = static_cast<uint8_t*>(dalloc(front + size_t(gg_tiled_bytes(l.type, alloc_rows, cols)))) + front;
   l.w = dst;
   int64_t at = 0;
   for (size_t j = 0; j < names.size(); j++) {
@@ -265,6 +267,9 @@ void Qwen4Model::load_linear_cat(const SafeTensors& f, const std::vector<std::st
     tile_rows(f, names[j], rows, cols, info.row_bytes, l.type, room, dst + gg_tiled_bytes(l.type, at, cols));
     at += room;
   }
+  if (lead)
+    Q27_CUDA(cudaMemcpyAsync(dst - front, dst + gg_tiled_bytes(l.type, alloc_rows - lead, cols), front,
+                             cudaMemcpyDeviceToDevice, s_));
 }
 
 // rows of the tensor `name` (rb bytes each) tiled into dst, then zero rows up to alloc_rows (a multiple of 16).
@@ -478,13 +483,14 @@ void Qwen4Model::load(const std::string& model_path, const std::string& table_pa
   out_norm_ = load_f32(f, "output_hc_norm.weight", kHD);
   load_linear(f, "output_hc_down.weight", out_down_);
   load_linear(f, "output_hc_up.weight", out_up_);
-  load_linear(f, "output.weight", lm_head_);
+  load_linear(f, "output.weight", lm_head_, 0, kDvLead);
   Q27_CHECK(lm_head_.out == M::kVocab && out_down_.out == M::kHcRank, "output: unexpected shapes");
   const char* hs = getenv("QWEN4_HEAD_SCREEN");
   if (lm_head_.type == GgType::kQ8_0 && gg_splits(M::kVocab, kD) == 1 && (!hs || !*hs || atoi(hs))) {
-    head_hi_ = static_cast<uint8_t*>(dalloc(head_screen_bytes(M::kVocab, kD)));
+    uint8_t* hi = static_cast<uint8_t*>(dalloc(head_screen_bytes(kDvLead + M::kVocab, kD)));
     head_ws_ = dalloc(head_screen_ws_bytes());
-    head_screen_make(lm_head_.w, M::kVocab, kD, head_hi_, head_ws_, s_);
+    head_screen_make(lm_head_.w - gg_tiled_bytes(lm_head_.type, kDvLead, kD), kDvLead + M::kVocab, kD, hi, head_ws_, s_);
+    head_hi_ = hi + head_screen_bytes(kDvLead, kD);
   }
   {
     const TensorInfo& info = f.info("token_embd.weight");
@@ -623,39 +629,45 @@ void Qwen4Model::load_mtp(const std::string& path) {
   log("qwen4: MTP block loaded from %s", file.c_str());
 }
 
-void Qwen4Model::load_draft_vocab() {
-  // The draft vocabulary (QWEN4_MTP_VOCAB: a file of token ids, one per line, '#' comments; unset / "none": the
-  // full lm_head): its rows of the main lm_head, so that a draft step reads a fraction of the 248K rows.
-  const std::string vf = env_path("QWEN4_MTP_VOCAB");
-  if (!vf.empty() && vf != "none") {
-    std::ifstream in(fs_path(vf));
-    Q27_CHECK(in.good(), vf + ": cannot read the draft vocabulary");
-    std::vector<int32_t> ids;
-    for (std::string line; std::getline(in, line);) {
-      const size_t at = line.find_first_not_of(" \t\r");
-      if (at == std::string::npos || line[at] == '#') continue;
-      const long v = std::stol(line.substr(at));
-      Q27_CHECK(v >= 0 && v < M::kVocab, vf + ": token id out of range");
-      ids.push_back(int32_t(v));
-    }
-    std::sort(ids.begin(), ids.end());
-    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
-    Q27_CHECK(!ids.empty(), vf + ": no token ids");
-    while (ids.size() % 16) ids.push_back(ids.back());  // (a repeated row maps to the same id)
-    const std::unique_ptr<SafeTensors> file = qw4::is_release(model_file_) ? qw4::open_release(model_file_, false)
-                                                                           : std::make_unique<SafeTensors>(model_file_);
-    const SafeTensors& fm = *file;
-    const TensorInfo& info = fm.info("output.weight");
-    const int64_t rb = info.row_bytes, n = int64_t(ids.size());
-    std::vector<uint8_t> rows(size_t(n * rb));
-    for (int64_t i = 0; i < n; i++) fm.read_range("output.weight", ids[i] * rb, rb, rows.data() + i * rb);
-    tile_host(rows.data(), n, kD, rb, GgType(info.ggml), vocab_lm_);
-    fm.drop_cache_all();
-    vocab_ids_h_ = ids;
-    vocab_ids_d_ = dalloc_t<int32_t>(ids.size());
-    Q27_CUDA(cudaMemcpy(vocab_ids_d_, ids.data(), ids.size() * 4, cudaMemcpyHostToDevice));
-    log("qwen4: draft vocabulary of %d tokens (%s)", int(n), vf.c_str());
+void Qwen4Model::draft_vocab_env() {
+  // QWEN4_MTP_VOCAB: unset / "auto" the window while it covers the output, "none" always the whole vocabulary, a
+  // number: always the first that many ids (and the special tokens)
+  const char* e = getenv("QWEN4_MTP_VOCAB");
+  const std::string v = e ? e : "";
+  if (v.empty() || v == "auto") return;
+  if (v == "none") {
+    dv_win_ = 0;
+    return;
   }
+  char* end = nullptr;
+  const long n = std::strtol(v.c_str(), &end, 10);
+  if (*end) {
+    log("qwen4: QWEN4_MTP_VOCAB=%s: files of token ids are no longer used; the draft vocabulary is chosen by the output",
+        v.c_str());
+    return;
+  }
+  Q27_CHECK(n >= 4096 && n <= M::kVocab - kDvLead && n % 128 == 0,
+            "QWEN4_MTP_VOCAB: auto, none or a number of ids (a multiple of 128, 4096..247808)");
+  dv_win_ = int(n), dv_fixed_ = true;
+}
+
+LinearGg Qwen4Model::dv_head() const {
+  LinearGg h = lm_head_;
+  h.lora = {};  // (the drafters were trained with the model's own head)
+  if (!dv_full_) h.w -= gg_tiled_bytes(h.type, kDvLead, kD), h.out = kDvLead + dv_win_;
+  return h;
+}
+
+void Qwen4Model::dv_full_lanes() {
+  dv_full_ = false;
+  each_lane([&](int, int, int) { dv_full_ = dv_full_ || dv_wants_full(); });
+}
+
+void Qwen4Model::dv_seen(const int32_t* t, int n) {
+  if (!dv_win_) return;
+  for (int i = 0; i < n; i++)
+    ad_.out += kDvAlpha * ((t[i] >= dv_win_ && t[i] < M::kVocab - kDvLead ? 1.f : 0.f) - ad_.out);
+  ad_.out = std::min(ad_.out, kDvCap);  // (back in the window after ~120 tokens inside it)
 }
 
 // Layer i's tensors blk.<i>.* (i = kLayers: the MTP block, a sparse attention layer with the MoE).
@@ -3272,7 +3284,7 @@ void Qwen4Model::mtp_run(const float* hin, const int32_t* ids, int T, int row, c
   qw4::act_quant(lo_, M::kHcRank, T, xq_, xds_, s_);
   mm(mtp_head_up_, T, gate8_);
   qw4::mix_quant(h_, rinv_, mtp_head_norm_, gate8_, T, x_, xq_, xds_, s_);
-  const LinearGg& head = vocab_lm_.out ? vocab_lm_ : lm_head_;
+  const LinearGg head = dv_head();
   if (batch) {
     // The MoE scratch is free. Compact only the final real row of each
     // lane for the vocabulary projection and advance its private position.
@@ -3280,12 +3292,12 @@ void Qwen4Model::mtp_run(const float* hin, const int32_t* ids, int T, int row, c
     qw4::mtp_pick(mtp_meta_d_, n, batch->kmax(), mtp_pos_d_, h_, xq_, xds_, mtp_hprev_, exq_, exds_, s_);
     mm(head, exq_, exds_, n, logits_);
     qw4::argmax_rows(logits_, n, head.out, top_i_, lin_ws_[0], s_);
-    if (vocab_lm_.out) qw4::map_ids(top_i_, n, vocab_ids_d_, s_);
+    if (dv_lead()) qw4::window_ids(top_i_, n, kDvLead, s_);
     return;
   }
   mm(head, xq_ + size_t(row) * kD, xds_ + size_t(row) * kD / 32, 1, logits_);
   qw4::top1_logsoftmax(logits_, head.out, top_i_, top_l_, attn_ws_, s_);
-  if (vocab_lm_.out) qw4::map_ids(top_i_, 1, vocab_ids_d_, s_);
+  if (dv_lead()) qw4::window_ids(top_i_, 1, kDvLead, s_);
 }
 
 void Qwen4Model::mtp_flush(int32_t next) {
@@ -3337,7 +3349,8 @@ int Qwen4Model::mtp_draft_launch(int32_t next, int D) {
   ensure_pages(mtp_cell_ + T + D);
   h_io_[0] = next;
   *io_pos() = mtp_cell_;
-  graph_run(mgraphs_, T * 64 + D, [&] { mtp_draft_body(T, D); });
+  dv_full_ = dv_wants_full();
+  graph_run(mgraphs_, (T * 64 + D) * 2 + dv_full_, [&] { mtp_draft_body(T, D); });
   mtp_rows_ = 0;
   return D;
 }

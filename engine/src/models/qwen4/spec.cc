@@ -160,6 +160,8 @@ int32_t Qwen4Model::spec_begin(const int32_t* ids, int n, const Sampling& smp, i
   mtp_keep_ = spec_kind_ == kMtp;
   smp_set(smp);
   const int32_t first = sample_next(ids, n);
+  dv_seen(ids + std::max(0, n - 256), std::min(n, 256));
+  dv_seen(&first, 1);
   spec_last_ = first;
   spec_left_ = max_new > 0 ? max_new - 1 : INT_MAX;
   if (!smp_.ignore_eos && is_eos(first)) spec_left_ = 0;
@@ -556,6 +558,7 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
   commit(m, chained_);
   sample_read(m);
   last_block_ = D + 1;
+  dv_seen(out, m);
   spec_last_ = out[m - 1];
   if (spec_left_ != INT_MAX) spec_left_ -= m;
   if (eos) spec_left_ = 0;

@@ -93,8 +93,6 @@ def library_path(model_dir=None):
 LIB_PATH = None  # the library loaded (lib())
 # Draft vocabulary of the DFlash2 candidates (tools/draft_vocab.py); Q27_DRAFT_VOCAB=none: the full vocabulary.
 DRAFT_VOCAB = os.path.join(os.path.dirname(__file__), "../../bench/draft-vocab/vocab-128k.txt")
-# Draft vocabulary of the Qwen4 MTP drafts (QWEN4_MTP_VOCAB).
-MTP_VOCAB = os.path.join(os.path.dirname(__file__), "../../bench/draft-vocab/vocab-64k.txt")
 
 P, I, I64, F, SZ = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_float, ctypes.c_size_t
 SIGNATURES = {
@@ -335,8 +333,6 @@ class Engine:
             os.environ["Q27_DRAFT_VOCAB"] = os.path.abspath(DRAFT_VOCAB)
         if os.environ.get("Q27_DRAFT_VOCAB") == "none":
             os.environ["Q27_DRAFT_VOCAB"] = ""
-        if draft and "QWEN4_MTP_VOCAB" not in os.environ and os.path.exists(MTP_VOCAB):
-            os.environ["QWEN4_MTP_VOCAB"] = os.path.abspath(MTP_VOCAB)
         kv = self.KV_TYPES[kv_dtype] if kv_dtype else int(bool(kv_fp8))
         if not hasattr(lib(model_dir), fn):  # (Qwen4: no memory plan)
             raise RuntimeError(f"{fn}: not in {LIB_PATH}")

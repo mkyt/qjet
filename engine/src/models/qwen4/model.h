@@ -428,7 +428,7 @@ class Qwen4Model {
   void graphs_drop();  // every captured graph (the next steps capture again; after a device synchronize)
   void load_mtp(const std::string& path);
   void load_dflash(const std::string& dir);
-  void load_draft_vocab();
+  void draft_vocab_env();
   void load_vision(const std::string& model_gguf);  // (vision.cc; VISION off: nothing)
   void mm_clear();  // no images (reset, prefix_begin)
   // forward's chunk ids at pos_ -> ids_d_ (image rows: kImagePad) and, when the chunk has image rows, mm_ids_d_ (their
@@ -440,8 +440,10 @@ class Qwen4Model {
   T* dalloc_t(size_t n) {
     return static_cast<T*>(dalloc(n * sizeof(T)));
   }
-  void load_linear(const SafeTensors& f, const std::string& name, LinearGg& l, int pad_rows = 0);
-  void load_linear_cat(const SafeTensors& f, const std::vector<std::string>& names, LinearGg& l, int pad_rows = 0);
+  // (lead: the last `lead` rows once more, right before the first one)
+  void load_linear(const SafeTensors& f, const std::string& name, LinearGg& l, int pad_rows = 0, int lead = 0);
+  void load_linear_cat(const SafeTensors& f, const std::vector<std::string>& names, LinearGg& l, int pad_rows = 0,
+                       int lead = 0);
   void tile_rows(const SafeTensors& f, const std::string& name, int64_t rows, int64_t cols, int64_t rb, GgType type,
                  int64_t alloc_rows, uint8_t* dst);
   const bf16* load_router(const SafeTensors& f, const std::vector<std::string>& names);
@@ -714,6 +716,7 @@ class Qwen4Model {
   struct Adapt {
     float S[kSpecMax] = {};
     int zero = 0;  // D = 0 steps in a row
+    float out = 0.f;  // a moving average of the tokens outside the draft vocabulary's window
     bool init = false;
     std::vector<AdaptRec> recs;
   };
@@ -819,9 +822,21 @@ class Qwen4Model {
   State mtp_st_;
   LinearGg mtp_we_, mtp_wh_;  // eh_proj's two column halves [2048][2048]: the embedding's, the hidden streams'
   LinearGg mtp_head_down_, mtp_head_up_;
-  LinearGg vocab_lm_;              // the draft vocabulary's rows of the lm_head (QWEN4_MTP_VOCAB; out 0: the full lm_head)
-  int32_t* vocab_ids_d_ = nullptr;  // [vocab_lm_.out]: the token id of each row
-  std::vector<int32_t> vocab_ids_h_;
+  // The draft vocabulary: the ids the drafters choose from, a window of the lm_head (and of DFlash 2's codebooks) or
+  // all of it. The ids of common English and code words come first in the tokenizer, those of other languages after
+  // them, and the special tokens last: those kDvLead rows are in memory once more before row 0, so that the window is
+  // one contiguous matrix, the leading kDvLead + dv_win_ rows, read in place. A sequence drafts from the window while
+  // it hardly outputs an id outside (Adapt::out), else from the whole vocabulary (QWEN4_MTP_VOCAB).
+  static constexpr int kDvLead = 512, kDvWindow = 98304;
+  static constexpr float kDvAlpha = 0.01f, kDvOut = 0.0125f, kDvCap = 0.04f;
+  int dv_win_ = kDvWindow;  // the window's ids without the lead (0: always the whole vocabulary)
+  bool dv_fixed_ = false;   // (the window whatever the output)
+  bool dv_full_ = true;     // the draft being launched takes the whole vocabulary
+  bool dv_wants_full() const { return !dv_win_ || (!dv_fixed_ && ad_.out > kDvOut); }
+  void dv_full_lanes();     // (one draft for every lane: the whole vocabulary if a lane wants it)
+  int dv_lead() const { return dv_full_ ? 0 : kDvLead; }
+  LinearGg dv_head() const;               // the rows of the lm_head to draft from
+  void dv_seen(const int32_t* t, int n);  // tokens of the sequence, into Adapt::out
   std::string model_file_;
   const float *mtp_enorm_ = nullptr, *mtp_hnorm_ = nullptr, *mtp_head_norm_ = nullptr;
   float* mtp_hin_ = nullptr;     // [max(chunk_, kSpecMax)][8192]: the kept rows' main hidden streams
@@ -835,7 +850,7 @@ class Qwen4Model {
   int* mtp_pos_d_ = nullptr;
   int mtp_cell_ = 0, mtp_rows_ = 0;  // the kept rows: first cell, count
   int mtp_draft_rows_ = 0;  // the rows the last MTP draft took (drop_pending keeps them again for the step's redo)
-  std::map<int64_t, cudaGraphExec_t> mgraphs_;  // draft graphs by (rows, D)
+  std::map<int64_t, cudaGraphExec_t> mgraphs_;  // draft graphs by (rows, D, dv_full_)
   // DFlash 2
   using DF = Qwen4DFlash2;
   struct DfLayer {
@@ -855,9 +870,7 @@ class Qwen4Model {
   DfLayer df_l_[DF::kLayers];
   LinearGg df_fc_, df_ctx_kv_;          // Q8_0: [2048][10240], [5 x 512][2048] (the layers' k | v)
   const bf16* df_hproj_ = nullptr;      // [256][2048]
-  const bf16 *df_pred_ = nullptr, *df_succ_ = nullptr;  // codebooks (compacted to draft vocab when loaded)
-  const bf16* df_pred_fallback_ = nullptr;              // pinned UVA full predecessor codebook for rare non-64K anchors
-  const int32_t* df_pred_inv_d_ = nullptr;              // [kVocab]: full token id -> draft-vocab index (or -1)
+  const bf16 *df_pred_ = nullptr, *df_succ_ = nullptr;  // the codebooks' row 0, kDvLead rows before it as the lm_head's
   const float *df_hnorm_ = nullptr, *df_norm_ = nullptr;
   int df_tap_[M::kLayers + 1] = {};  // layer i's attention input is context feature df_tap_[i] (-1: none)
   int df_rows_ = 0;                  // rows of the context buffers: max(kSpecMax, min(chunk_, kWindow))
@@ -875,7 +888,8 @@ class Qwen4Model {
   int32_t *df_ci_ = nullptr, *df_out_ = nullptr;
   float *df_conf_ = nullptr, *df_conf_h_ = nullptr;  // the drafts' shares of their candidates (device, pinned)
   float* df_ws_ = nullptr;  // the attention's key splits, the top-16's chunks
-  std::map<int64_t, cudaGraphExec_t> dgraphs_;  // the context writes of commit(n) by n (key n), the draft (key 0)
+  std::map<int64_t, cudaGraphExec_t> dgraphs_;  // the context writes of commit(n) by n (key n), the draft (key 0;
+                                                // its variants: dflash.cc)
   void df_alloc();
   void df_tap(int i, int T);  // in run(): layer i's attention input as a context feature (the last df_rows_ rows)
   void df_ctx(int n);
@@ -926,8 +940,6 @@ class Qwen4Model {
   // QWEN4_HEAD_SCREEN: the sampler's top k of up to 8 rows through the head's high bits (kernels.h, head_topk).
   uint8_t* head_hi_ = nullptr;
   void* head_ws_ = nullptr;
-  uint8_t* vocab_hi_ = nullptr;  // (the draft vocabulary's, for DFlash 2's candidates)
-  void* vocab_ws_ = nullptr;
   bool head_screen(int k) const {
     return head_hi_ && k <= 8 && !lm_head_.lora && !lanes_on_ && !smp_.biased && !smp_.masked && smp_.logprobs < 0;
   }
