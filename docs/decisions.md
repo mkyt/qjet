@@ -273,6 +273,11 @@ gate without an explicit decision, recorded below with its numbers.
   checkpoints. A linear scan over a few dozen checkpoints replaces the tree.
 - **Checkpoints in host memory only.** Restoring from pinned host memory takes 4 to 6 ms, small next to any
   prefill, so there is no GPU tier: the VRAM goes to the KV pool.
+- **P6-30: on disk only when the engine stops.** The host copy makes a disk tier pointless while the engine runs, so the
+  file serves restarts and idle unloads, where a 150K-token conversation otherwise costs 11 to 22 s of prefill. Writing it
+  during the run as well would survive a crash, at gigabytes of SSD writes per conversation. Entries are read when a
+  prompt needs them rather than at the start: reading the whole file would delay every start for conversations that may
+  never go on. Off by default, because the prompts' text ends up on the disk.
 - **States kept in FP32.** A BF16 state halves the checkpoint (and SGLang measured no quality loss), but FP32 keeps
   a resumed request bit-identical to an uncached one, which makes the cache testable exactly.
 - **P4-6: where checkpoints are taken.** Prefill chunks are cut at the checkpoint positions the caller gives

@@ -52,6 +52,7 @@ services:
       - ./config:/config                         # the settings file, config/qjet.toml (docs/configuration.md)
     gpus: all
     container_name: qjet
+    stop_grace_period: 40s  # (QJET_CACHE_DISK_GIB: up to 20 s of writing)
     ports:
       # The address on the host; the server in the container always listens on 8000 (HOST=0.0.0.0: the network, and
       # /admin has no authentication).
@@ -98,6 +99,8 @@ services:
       QWEN4_KV_RAM_GIB: ${QWEN4_KV_RAM_GIB:-}            # Qwen4-35B-A3B: GiB of pinned host RAM the KV pool goes on into past the VRAM (0, default; with MAX_TOKENS up to 1048576)
       QWEN4_KV_STAGE_MIB: ${QWEN4_KV_STAGE_MIB:-}        # with QWEN4_KV_RAM_GIB: MiB of VRAM prefill stages host KV pages through (unset: one sequence's worth)
       QJET_KV_RAM_GIB: ${QJET_KV_RAM_GIB:-}              # Qwen4-35B-A3B: GiB of pinned host RAM for prefix-cache checkpoints' KV pages instead of dropping them (0, default)
+      QJET_CACHE_DISK_GIB: ${QJET_CACHE_DISK_GIB:-}      # prefix cache on disk: GiB written when the engine stops, for the next one (0, default: off)
+      QJET_CACHE_DISK_DIR: ${QJET_CACHE_DISK_DIR:-}      # its folder in the container (unset: /config/prefix-cache)
       QJET_RAM_RESERVE_GIB: ${QJET_RAM_RESERVE_GIB:-}    # host RAM kept available: no start if pinned memory would leave less (2, default)
       QJET_ROW_READ_THREADS: ${QJET_ROW_READ_THREADS:-}  # QWEN4_PLE_IO=ssd: read rows with this many threads instead of kernel AIO / IoRing (unset)
       QJET_ROW_READ_STATS: ${QJET_ROW_READ_STATS:-}      # 1: print the on-demand table reads at exit

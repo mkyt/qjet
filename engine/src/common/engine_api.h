@@ -153,6 +153,13 @@ QJET_REQUIRED(int, q27_cache_grow, (void* m, int n, int* added))
 // checkpoints hold (free after evicting them), pool pages, pages of a parking area, slots allocated; then Qwen4's
 // (q27lib.py cache_stats). A library writes the first ones it has.
 QJET_REQUIRED(int, q27_cache_stats, (void* m, int64_t* out))
+// The prefix cache on disk (disk_cache.h): opens the file `path` (UTF-8; it need not exist), whose checkpoints
+// q27_prefix_begin then finds as well; *entries: how many. The caller keeps a file per weights and settings: only the
+// sizes are checked. gib: the most a save writes; 0 or less: no disk cache.
+QJET_REQUIRED(int, q27_cache_disk, (void* m, const char* path, float gib, int* entries))
+// Writes the checkpoints to it, the most recently used first, for about `seconds`; *entries: how many the file has
+// then. Nothing without q27_cache_disk or without a new checkpoint. The running sequence is not one: q27_checkpoint.
+QJET_REQUIRED(int, q27_cache_disk_save, (void* m, float seconds, int* entries))
 
 // ---------------------------------------------------------------- memory
 

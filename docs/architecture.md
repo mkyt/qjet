@@ -415,6 +415,15 @@ convolution, the draft's context ring: 189.9 MiB).
 - **Exactness**: the state is kept in FP32 and the boundaries follow the GDN chunks, so a request resumed from a
   checkpoint produces exactly the tokens it would produce without the cache (`scripts/prefix_cache_test.py`).
 
+- **On disk** (`QJET_CACHE_DISK_GIB`, off by default; `common/disk_cache.h`): an engine that stops writes its
+  checkpoints to one file, states and KV pages each once, with an index at the end, beside the old file and then renamed
+  over it. The next engine reads the index when it starts and an entry only when a prompt starts with it (and it has at
+  least 1,024 tokens more than any checkpoint in memory); the entry then is an ordinary checkpoint. Entries of the old
+  file that were not used are copied over while there is room. Pages are told apart by a hash of their bytes, so a
+  conversation read back and written again shares its pages with the old entries. The engine checks sizes; that the
+  weights and settings are the same is in the file's name (`frontend/diskcache.py`: a digest of the library, the weight
+  files' names, sizes and times, and the engines' variables). `scripts/cache_disk_test.py` checks it with each model.
+
 An agent's turn after a 20K-token conversation reaches its first token in about 0.2 s: everything but the new tool
 output and user message comes from the cache.
 

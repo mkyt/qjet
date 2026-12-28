@@ -10,6 +10,7 @@
 #include "draft.h"
 #include "kernels.h"
 #include "memory.h"
+#include "disk_cache.h"
 #include "prefix_cache.h"
 #include "qwen38_27b.h"
 #include "safetensors.h"
@@ -154,6 +155,9 @@ class Model {
   // Allocates up to n more pinned state slots of the prefix cache (they are not allocated at startup); returns how
   // many it allocated (0: all are). A checkpoint that finds no free slot allocates one itself.
   int cache_grow(int n) { return ckpt_slots_.grow(n); }
+  // The prefix cache on disk (q27_cache_disk, q27_cache_disk_save): both return the checkpoints in the file.
+  int cache_disk(const std::string& path, double gib);
+  int cache_disk_save(double seconds);
   // Memory (stats UI): one line per pool ("pool\t<name>\t<host 0|1>\t<bytes>") followed by its reservations
   // ("item\t<name>\t<what>\t<bytes>"), and "slots\t<state cache slots>\t<bytes of a checkpoint>". Fixed after
   // the constructor. device_memory: out[4] = free now, total (cudaMemGetInfo), free at the start, budget.
@@ -369,6 +373,7 @@ class Model {
   CheckpointList<Checkpoint> ckpts_;
   size_t ckpt_bytes_ = 0;            // ssm + conv + draft ring
   StateSlots ckpt_slots_;            // pinned [ckpt_bytes_] each
+  std::unique_ptr<DiskCache> disk_;  // (null: no prefix cache on disk)
   char* stage_ = nullptr;            // device copy of one checkpoint on its way to the host
   cudaEvent_t stage_ev_ = nullptr, stage_in_ev_ = nullptr;  // staging free again / filled
   cudaStream_t cs_ = nullptr;        // device -> host copies of checkpoints

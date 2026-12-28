@@ -21,6 +21,7 @@
 #include "mtp_width.h"
 #include "ple_io.h"
 #include "ops.h"
+#include "disk_cache.h"
 #include "prefix_cache.h"
 #include "qwen4.h"
 #include "vision.h"
@@ -206,6 +207,9 @@ class Qwen4Model {
   void seq_suspend(int a);
   void checkpoint();
   int cache_grow(int n) { return ckpt_slots_.grow(n); }  // allocates up to n more slots; returns how many (0: all are)
+  // The prefix cache on disk (q27_cache_disk, q27_cache_disk_save): both return the checkpoints in the file.
+  int cache_disk(const std::string& path, double gib);
+  int cache_disk_save(double seconds);
   // For the server's stats (the C API's q27_cache_stats / q27_memory_report / q27_device_memory).
   void cache_stats(int64_t* out) const;
   std::string memory_report() const;
@@ -909,6 +913,7 @@ class Qwen4Model {
   };
   CheckpointList<Ckpt> ckpts_;
   StateSlots ckpt_slots_;        // pinned [area_bytes_] each
+  std::unique_ptr<DiskCache> disk_;  // (null: no prefix cache on disk)
   std::vector<int32_t> plan_;    // checkpoint positions of the running prefill (ascending)
   int ckpt_interval_ = 8192;     // CHECKPOINT_INTERVAL
   std::vector<uint16_t> page_refs_;  // per pool page: the sequences, parked sequences and checkpoints holding it
@@ -939,6 +944,8 @@ class Qwen4Model {
   void save_ckpt(const char* area, const SeqHost& h);  // the state in `area` (null: the running sequence's)
   void restore_ckpt(Ckpt& c);
   int ckpt_pages() const;  // pages only checkpoints hold
+  struct DiskMeta;
+  void load_ckpt(const DiskEntry& e);  // into a checkpoint, unless there is no room for it
   int ckpt_count() const { return ckpts_.size(); }
   int prefill_cut(int T, bool last) const;  // a chunk's length from pos_ (T at most): up to the next planned checkpoint
   void prefill_done();                     // after a prefill chunk: the planned checkpoint at pos_, if any

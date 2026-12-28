@@ -131,6 +131,8 @@ SIGNATURES = {
     "q27_checkpoint": ([P], I),
     "q27_cache_stats": ([P, P], I),
     "q27_cache_grow": ([P, I, P], I),
+    "q27_cache_disk": ([P, ctypes.c_char_p, F, P], I),
+    "q27_cache_disk_save": ([P, F, P], I),
     "q27_info": ([P, ctypes.c_char_p, I], I),
     "q27_memory_report": ([P, ctypes.c_char_p, I], I),
     "q27_device_memory": ([P, P], I),
@@ -639,6 +641,20 @@ class Engine:
         on WSL2); returns how many (0: all are)."""
         out = ctypes.c_int()
         self._check(lib().q27_cache_grow(self.h, n, ctypes.byref(out)), "q27_cache_grow")
+        return out.value
+
+    def cache_disk(self, path, gib):
+        """The prefix cache on disk: the checkpoints of the file `path` (it need not exist) are found as well, and
+        cache_disk_save writes up to gib GiB to it. Returns the number of checkpoints in it. One file per weights and
+        settings (frontend/diskcache.py)."""
+        out = ctypes.c_int()
+        self._check(lib().q27_cache_disk(self.h, str(path).encode(), gib, ctypes.byref(out)), "q27_cache_disk")
+        return out.value
+
+    def cache_disk_save(self, seconds=60.0):
+        """Writes the checkpoints to the file (cache_disk) for about that long; returns how many it has."""
+        out = ctypes.c_int()
+        self._check(lib().q27_cache_disk_save(self.h, seconds, ctypes.byref(out)), "q27_cache_disk_save")
         return out.value
 
     def cache_stats(self):

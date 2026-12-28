@@ -381,6 +381,75 @@ void Qwen4Model::restore_ckpt(Ckpt& c0) {
   seq_upload();
 }
 
+// A checkpoint's host state in the file: this, then its images' spans.
+struct Qwen4Model::DiskMeta {
+  int32_t mtp_cell, mtp_rows, mtp_keep, spans;
+};
+
+int Qwen4Model::cache_disk(const std::string& path, double gib) {
+  disk_.reset();
+  if (!ckpt_slots_.max() || gib <= 0) return 0;
+  DiskCache::Io io;
+  io.page_bytes = kvh_page_bytes_;
+  io.slot_bytes = area_bytes_;
+  io.page = [this](int p, char* host, bool to_host) {
+    if (p < 0) memcpy(host, kvh_page(-1 - p), kvh_page_bytes_);  // (cache_disk_save: one in host RAM)
+    else page_xfer(p, host, to_host);
+  };
+  io.sync = [this] { Q27_CUDA(cudaStreamSynchronize(s_)); };
+  disk_ = std::make_unique<DiskCache>(path, gib, std::move(io));
+  return disk_->size();
+}
+
+int Qwen4Model::cache_disk_save(double seconds) {
+  if (!disk_) return 0;
+  return disk_->save(
+      ckpts_, ckpt_slots_, seconds,
+      [](const Ckpt& c) {
+        std::vector<char> m(sizeof(DiskMeta) + c.h.spans.size() * sizeof(MmSpan));
+        const DiskMeta d{c.h.mtp_cell, c.h.mtp_rows, c.h.mtp_keep, int32_t(c.h.spans.size())};
+        memcpy(m.data(), &d, sizeof d);
+        if (d.spans) memcpy(m.data() + sizeof d, c.h.spans.data(), m.size() - sizeof d);
+        return m;
+      },
+      [](const Ckpt& c) {
+        if (c.hp.empty()) return c.h.pt;
+        std::vector<int> pages;
+        for (int i : c.hp) pages.push_back(-1 - i);
+        return pages;
+      });
+}
+
+void Qwen4Model::load_ckpt(const DiskEntry& e) {
+  DiskMeta d;
+  memcpy(&d, e.meta.data(), sizeof d);
+  if (e.meta.size() != sizeof d + size_t(d.spans) * sizeof(MmSpan)) return;
+  Ckpt c;
+  c.slot = ckpt_slots_.take();
+  if (c.slot < 0 && evict_one(false)) c.slot = ckpt_slots_.take();
+  if (c.slot < 0) return;
+  bool ok = true;
+  try {
+    while (c.h.pt.size() < e.pages.size()) c.h.pt.push_back(page_alloc());
+    ok = disk_->read(e, ckpt_slots_[c.slot], c.h.pt);
+  } catch (const KvFull&) {
+    ok = false;
+  }
+  if (!ok) {
+    for (int p : c.h.pt) page_unref(p);
+    ckpt_slots_.give_back(c.slot);
+    return;
+  }
+  c.h.pos = int(e.ids.size());
+  c.h.hist = e.ids;
+  c.h.mtp_cell = d.mtp_cell, c.h.mtp_rows = d.mtp_rows, c.h.mtp_keep = d.mtp_keep != 0;
+  c.h.spans.resize(size_t(d.spans));
+  if (d.spans) memcpy(c.h.spans.data(), e.meta.data() + sizeof d, size_t(d.spans) * sizeof(MmSpan));
+  for (MmSpan& s : c.h.spans) s.row = -1;  // (no embeddings: every one of them has run)
+  ckpts_.add(std::move(c));
+  ckpts_.stats.saved--;  // (not a new one)
+}
+
 int Qwen4Model::prefix_begin(const int32_t* ids, int n, const int32_t* at, int nat) {
   drop_pending();
   CacheStats& st = ckpts_.stats;
@@ -391,7 +460,16 @@ int Qwen4Model::prefix_begin(const int32_t* ids, int n, const int32_t* at, int n
   if (h > 0 && h == size_t(pos_) && h < size_t(n) && std::equal(hist_.begin(), hist_.end(), ids)) {
     st.hits++, st.cached_tokens += int64_t(h);  // (the sequence held continues)
   } else {
-    if (Ckpt* best = ckpts_.longest(ids, n)) {
+    Ckpt* best = ckpts_.longest(ids, n);
+    if (disk_) {
+      auto any = [](const DiskEntry& e) { return e.meta.size() >= sizeof(DiskMeta); };
+      if (const DiskEntry* e = disk_->longest(ids, n, (best ? best->pos() : 0) + DiskCache::kMinGain, any)) {
+        reset();  // (the sequence held gives its pages back first)
+        load_ckpt(*e);
+        best = ckpts_.longest(ids, n);  // (it, or without room for it one that is left)
+      }
+    }
+    if (best) {
       restore_ckpt(*best);
       st.hits++, st.cached_tokens += pos_;
     } else {

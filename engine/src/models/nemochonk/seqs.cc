@@ -140,7 +140,15 @@ int NemoChonkModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, i
   ckpts_.stats.lookups++;
   ckpts_.stats.prompt_tokens += n;
   int cached = 0;
-  if (Checkpoint* best = ckpts_.longest(ids, n)) {
+  Checkpoint* best = ckpts_.longest(ids, n);
+  if (disk_) {
+    auto any = [](const DiskEntry&) { return true; };
+    if (const DiskEntry* e = disk_->longest(ids, n, (best ? best->pos() : 0) + DiskCache::kMinGain, any)) {
+      disk_->load(*e, ckpts_, pool_, ckpt_slots_, [](Checkpoint&, const std::vector<char>&) {});
+      best = ckpts_.longest(ids, n);  // (it, or without room for it one that is left)
+    }
+  }
+  if (best) {
     Checkpoint& c = *best;
     const int P = c.pos();
     ckpts_.touch(c);
@@ -173,6 +181,30 @@ int NemoChonkModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, i
   }
   seq_.plan = checkpoint_plan(at, nat, cached, n, opt_.checkpoint_interval);
   return cached;
+}
+
+int NemoChonkModel::cache_disk(const std::string& path, double gib) {
+  disk_.reset();
+  if (ckpt_slots_.max() <= 0 || gib <= 0) return 0;
+  DiskCache::Io io;
+  io.page_bytes = size_t(mqas_) * size_t(kvl_.bytes);
+  io.slot_bytes = state_bytes();
+  io.page = [this](int p, char* host, bool to_host) {
+    for (int l = 0; l < mqas_; l++, host += kvl_.bytes) {
+      uint8_t* d = kv_of(l) + int64_t(p) * kvl_.bytes;
+      if (to_host) Q27_CUDA(cudaMemcpyAsync(host, d, size_t(kvl_.bytes), cudaMemcpyDeviceToHost, s_));
+      else Q27_CUDA(cudaMemcpyAsync(d, host, size_t(kvl_.bytes), cudaMemcpyHostToDevice, s_));
+    }
+  };
+  io.sync = [this] { sync(); };
+  disk_ = std::make_unique<DiskCache>(path, gib, std::move(io));
+  return disk_->size();
+}
+
+int NemoChonkModel::cache_disk_save(double seconds) {
+  if (!disk_) return 0;
+  return disk_->save(ckpts_, ckpt_slots_, seconds, [](const Checkpoint&) { return std::vector<char>(); },
+                     [](const Checkpoint& c) { return c.pages; });
 }
 
 void NemoChonkModel::cache_stats(int64_t* out) const {

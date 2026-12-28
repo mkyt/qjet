@@ -20,6 +20,7 @@
 #include "memory.h"
 #include "ops.h"
 #include "sift.h"
+#include "disk_cache.h"
 #include "prefix_cache.h"
 #include "spec.h"
 #include "step.h"
@@ -105,6 +106,9 @@ class NemoChonkModel {
   void spec_set_masked(int area);
   int last_lane_block(int z) const { return z >= 0 && z < kMaxLanes ? lane_block_[z] : 0; }
   int cache_grow(int n) { return ckpt_slots_.grow(n); }
+  // The prefix cache on disk (q27_cache_disk, q27_cache_disk_save): both return the checkpoints in the file.
+  int cache_disk(const std::string& path, double gib);
+  int cache_disk_save(double seconds);
   void cache_stats(int64_t* out) const;
   std::string memory_report() const;
   void device_memory(int64_t* out) const;
@@ -351,6 +355,7 @@ class NemoChonkModel {
   // Prefix cache
   CheckpointList<Checkpoint> ckpts_;
   StateSlots ckpt_slots_;  // pinned [state_bytes()] each
+  std::unique_ptr<DiskCache> disk_;  // (null: no prefix cache on disk)
   // Sampling
   uint32_t* pen_ = nullptr;     // penalty counts [slots][vocab]
   BiasList* bias_ = nullptr;    // [slots]

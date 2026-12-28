@@ -696,7 +696,16 @@ int Model::prefix_begin(const int32_t* ids, int n, const int32_t* at, int nat, b
   ckpts_.stats.lookups++;
   ckpts_.stats.prompt_tokens += n;
   if (!cache_on_) return 0;
-  Checkpoint* best = ckpts_.longest(ids, n, [&](const Checkpoint& c) { return !spec || c.ring; });
+  auto usable = [&](const Checkpoint& c) { return !spec || c.ring; };
+  Checkpoint* best = ckpts_.longest(ids, n, usable);
+  if (disk_) {
+    auto on_disk = [&](const DiskEntry& e) { return !spec || (!e.meta.empty() && e.meta[0]); };
+    if (const DiskEntry* e = disk_->longest(ids, n, (best ? best->pos() : 0) + DiskCache::kMinGain, on_disk)) {
+      disk_->load(*e, ckpts_, pool_, ckpt_slots_,
+                  [](Checkpoint& c, const std::vector<char>& m) { c.ring = !m.empty() && m[0]; });
+      best = ckpts_.longest(ids, n, usable);  // (it, or without room for it one that is left)
+    }
+  }
   int cached = 0;
   if (best) {
     cached = best->pos();
@@ -748,6 +757,31 @@ int Model::prefix_begin(const int32_t* ids, int n, const int32_t* at, int nat, b
 void Model::checkpoint() {
   spec_flush();
   save_checkpoint(ring_valid_);
+}
+
+int Model::cache_disk(const std::string& path, double gib) {
+  disk_.reset();
+  if (!cache_on_ || gib <= 0) return 0;
+  DiskCache::Io io;
+  io.page_bytes = size_t(kv_slices_) * kv_page_bytes_;
+  io.slot_bytes = ckpt_bytes_;
+  io.page = [this](int p, char* host, bool to_host) {
+    for (int sl = 0; sl < kv_slices_; sl++, host += kv_page_bytes_)
+      if (to_host) Q27_CUDA(cudaMemcpyAsync(host, kv_page(p, sl), kv_page_bytes_, cudaMemcpyDeviceToHost, s_));
+      else Q27_CUDA(cudaMemcpyAsync(kv_page(p, sl), host, kv_page_bytes_, cudaMemcpyHostToDevice, s_));
+  };
+  io.sync = [this] {
+    Q27_CUDA(cudaStreamSynchronize(cs_));  // (the slots' copies)
+    Q27_CUDA(cudaStreamSynchronize(s_));
+  };
+  disk_ = std::make_unique<DiskCache>(path, gib, std::move(io));
+  return disk_->size();
+}
+
+int Model::cache_disk_save(double seconds) {
+  if (!disk_) return 0;
+  return disk_->save(ckpts_, ckpt_slots_, seconds, [](const Checkpoint& c) { return std::vector<char>{char(c.ring)}; },
+                     [](const Checkpoint& c) { return c.pages; });
 }
 
 void Model::cache_stats(int64_t* out) const {

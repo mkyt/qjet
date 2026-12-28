@@ -282,6 +282,12 @@ int q27_cache_stats(void* m, int64_t* out) {
 }
 
 // Allocates up to n more pinned state slots of the prefix cache (*added: how many; 0 once all are).
+int q27_cache_disk(void* m, const char* path, float gib, int* entries) {
+  return guard([&] { *entries = static_cast<Model*>(m)->cache_disk(path, gib); });
+}
+int q27_cache_disk_save(void* m, float seconds, int* entries) {
+  return guard([&] { *entries = static_cast<Model*>(m)->cache_disk_save(seconds); });
+}
 int q27_cache_grow(void* m, int n, int* added) {
   return guard([&] { *added = static_cast<Model*>(m)->cache_grow(n); });
 }

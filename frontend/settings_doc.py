@@ -316,6 +316,13 @@ DETAILS = {
         "When the KV pool runs out of pages, the least recently used checkpoint's pages move to host RAM instead of "
         "the checkpoint being dropped; a request that resumes it copies them back (the outputs are the same). Needs "
         "`STATE_HOST_CACHE`"),
+    "engine.cache_disk_gib": (
+        "GiB on disk for the prefix cache ([Prefix cache on disk](#prefix-cache-on-disk)): the engine writes its "
+        "checkpoints when it stops, and the next one with the same weights and settings resumes conversations from "
+        "them. The files hold the text of the prompts and answers. 0: off. Needs `STATE_HOST_CACHE`"),
+    "engine.cache_disk_dir": (
+        "Folder of the files of `QJET_CACHE_DISK_GIB`; a relative path starts at the folder of `qjet.toml`. With "
+        "Docker, a path in the container (the default is in `./config`, which compose.yaml mounts)"),
     "scheduler.admit_kv": (
         "1: a waiting request starts only when the KV pool can take it: free pages plus pages held only by "
         "prefix-cache checkpoints must cover the remaining prompts of the running requests, `KV_RESERVE_TOKENS` of "

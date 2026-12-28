@@ -3,3 +3,4 @@ qjet.toml
 qjet.toml.old
 profiles/
 state/
+prefix-cache/

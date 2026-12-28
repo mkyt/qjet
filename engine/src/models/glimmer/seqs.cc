@@ -224,7 +224,18 @@ int GlimmerModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, int
   ckpts_.stats.lookups++;
   ckpts_.stats.prompt_tokens += n;
   int cached = 0;
-  if (Ckpt* best = ckpts_.longest(ids, n)) {
+  Ckpt* best = ckpts_.longest(ids, n);
+  if (disk_) {
+    auto any = [](const DiskEntry&) { return true; };
+    if (const DiskEntry* e = disk_->longest(ids, n, (best ? best->pos() : 0) + DiskCache::kMinGain, any)) {
+      disk_->load(*e, ckpts_, gpool_, ckpt_slots_, [](Ckpt& c, const std::vector<char>&) {
+        c.sp0 = window_page0(c.pos());
+        c.nsp = (c.pos() - 1) / kPageTokens - c.sp0 + 1;
+      });
+      best = ckpts_.longest(ids, n);  // (it, or without room for it one that is left)
+    }
+  }
+  if (best) {
     Ckpt& c = *best;
     const int P = c.pos();
     // The sliding window first (the copy of the partial global page below may evict this checkpoint).
@@ -261,6 +272,34 @@ int GlimmerModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, int
   }
   seq_.plan = checkpoint_plan(at, nat, cached, n, opt_.checkpoint_interval);
   return cached;
+}
+
+int GlimmerModel::cache_disk(const std::string& path, double gib) {
+  disk_.reset();
+  if (!cache_on_ || gib <= 0) return 0;
+  DiskCache::Io io;
+  io.page_bytes = (gkpage_bytes_ + gvpage_bytes_) * M::kGlobalLayers;
+  io.slot_bytes = slot_bytes_;
+  io.page = [this](int p, char* host, bool to_host) {
+    for (int i = 0; i < M::kLayers; i++) {
+      if (!M::is_global(i)) continue;
+      for (auto [plane, bytes] : {std::pair(kv_k_[i], gkpage_bytes_), std::pair(kv_v_[i], gvpage_bytes_)}) {
+        char* d = reinterpret_cast<char*>(plane) + size_t(p) * bytes;
+        if (to_host) Q27_CUDA(cudaMemcpyAsync(host, d, bytes, cudaMemcpyDeviceToHost, s_));
+        else Q27_CUDA(cudaMemcpyAsync(d, host, bytes, cudaMemcpyHostToDevice, s_));
+        host += bytes;
+      }
+    }
+  };
+  io.sync = [this] { sync(); };
+  disk_ = std::make_unique<DiskCache>(path, gib, std::move(io));
+  return disk_->size();
+}
+
+int GlimmerModel::cache_disk_save(double seconds) {
+  if (!disk_) return 0;
+  return disk_->save(ckpts_, ckpt_slots_, seconds, [](const Ckpt&) { return std::vector<char>(); },
+                     [](const Ckpt& c) { return c.pages; });
 }
 
 void GlimmerModel::cache_stats(int64_t* out) const {

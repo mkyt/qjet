@@ -70,6 +70,8 @@ UI = {
     "engine.experts_lend_gib": ("VRAM experts the KV may borrow", "offload", "advanced", "GiB", None),
     "engine.kv_ram_gib": ("KV cache in host RAM", "offload", "advanced", "GiB", None),
     "engine.kv_stage_mib": ("Prefill staging range", "offload", "dev", "MiB", {"engine.kv_ram_gib": ">0"}),
+    "engine.cache_disk_gib": ("Prefix cache on disk", "memory", "advanced", "GiB", {"engine.state_host_cache": ">0"}),
+    "engine.cache_disk_dir": ("Folder of the prefix cache on disk", "memory", "dev", None, {"engine.cache_disk_gib": ">0"}),
     "engine.ckpt_kv_ram_gib": ("Prefix cache KV in host RAM", "offload", "advanced", "GiB", None),
     "scheduler.admit_kv": ("Start a request only when its KV fits", "scheduler", "advanced", None, None),
     "scheduler.kv_reserve_tokens": ("Output tokens kept free per request", "scheduler", "advanced", "tokens", None),

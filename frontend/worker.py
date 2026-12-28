@@ -23,7 +23,8 @@ parking area), and one more request would not slow each one below MIN_SEQ_TPS (m
 for each number of requests decoding together). With nothing running, the first waiting request always
 starts. A request waiting for room rather than one suspended later keeps its turn and its KV.
 
-Messages (pickled tuples). In: ("submit", rid, request), ("cancel", rid), ("config", changes, n), ("stop",).
+Messages (pickled tuples). In: ("submit", rid, request), ("cancel", rid), ("config", changes, n), ("stop", seconds to
+save the prefix cache to disk).
 Out: ("ready", info), ("start", rid, info), ("tok", rid, [ids][, logprobs: per id (logprob, [(id, logprob)])]), ("done", rid, finish, info),
 ("prefilled", rid, info: the prompt side of "done"'s info after a prefill ends, for a request a stop string ends),
 ("error", rid, message[, HTTP status: 400 for an image or video that cannot be decoded]), ("metrics", dict), ("config", settings, n: the change answered, or None),
@@ -163,6 +164,8 @@ class Seq:
 
 class Scheduler:
     def __init__(self, conn, cfg):
+        import diskcache
+        import q27lib
         from q27lib import Engine, EngineError, KvFull
 
         self.conn, self.cfg, self.KvFull, self.EngineError = conn, cfg, KvFull, EngineError
@@ -173,6 +176,7 @@ class Scheduler:
                 os.environ[k] = v
         self.engine = Engine(cfg["model"], max_tokens=cfg["max_tokens"], prefill_chunk=cfg["prefill_chunk"],
                              kv_dtype=cfg["kv_dtype"], draft=cfg.get("draft"))
+        self.disk = diskcache.opened(self.engine, cfg, q27lib.LIB_PATH, log)
         self.spec = cfg.get("draft") is not None and self.engine.has_draft
         # What depends on the model comes from the engine (EngineInfo in engine/src/common/capi.h has the meanings).
         # Draft tokens are reported as a step's verified rows but the first, where that is what was drafted.
@@ -231,6 +235,8 @@ class Scheduler:
                 self.configure(msg[1])
                 self.send("config", self.settings(), msg[2])
             elif msg[0] == "stop":
+                if self.disk:
+                    self.disk.save(msg[1])
                 raise SystemExit(0)
 
     def submit(self, rid, req):

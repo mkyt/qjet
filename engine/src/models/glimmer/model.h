@@ -17,6 +17,7 @@
 #include "glimmer.h"
 #include "memory.h"
 #include "ops.h"
+#include "disk_cache.h"
 #include "prefix_cache.h"
 #include "safetensors.h"
 #include "spec.h"
@@ -123,6 +124,9 @@ class GlimmerModel {
   int prefix_begin(const int32_t* ids, int n, const int32_t* at, int nat);
   void checkpoint();
   int cache_grow(int n) { return ckpt_slots_.grow(n); }  // allocates up to n more slots; returns how many (0: all are)
+  // The prefix cache on disk (q27_cache_disk, q27_cache_disk_save): both return the checkpoints in the file.
+  int cache_disk(const std::string& path, double gib);
+  int cache_disk_save(double seconds);
   // out[12]: lookups, hits, prompt tokens, cached tokens, checkpoints saved, evicted, live checkpoints, free global
   // pages, global pages only checkpoints hold, global pool pages, sliding pool pages, slots allocated.
   void cache_stats(int64_t* out) const;
@@ -335,6 +339,7 @@ class GlimmerModel {
   static constexpr int kWindowPages = (M::kWindow + kPageTokens - 2) / kPageTokens + 1;  // 33
   size_t slot_bytes_ = 0;
   StateSlots ckpt_slots_;  // pinned [slot_bytes_] each
+  std::unique_ptr<DiskCache> disk_;  // (null: no prefix cache on disk)
 
   // Sampling.
   uint32_t* pen_ = nullptr;     // penalty counts [1 + areas][vocab] (row 0: the running sequence)

@@ -228,6 +228,12 @@ int q27_prefix_begin(void* m, const int32_t* ids, int n, const int32_t* at, int 
 int q27_checkpoint(void* m) {
   return guard([&] { G(m)->checkpoint(); });
 }
+int q27_cache_disk(void* m, const char* path, float gib, int* entries) {
+  return guard([&] { *entries = G(m)->cache_disk(path, gib); });
+}
+int q27_cache_disk_save(void* m, float seconds, int* entries) {
+  return guard([&] { *entries = G(m)->cache_disk_save(seconds); });
+}
 int q27_cache_grow(void* m, int n, int* added) {
   return guard([&] { *added = G(m)->cache_grow(n); });
 }

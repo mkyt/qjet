@@ -48,6 +48,7 @@ sys.path.insert(0, str(ROOT / "reference"))
 
 import catalog  # noqa: E402
 import config  # noqa: E402
+import diskcache  # noqa: E402
 import models  # noqa: E402
 import reconcile  # noqa: E402
 import structured  # noqa: E402
@@ -237,6 +238,9 @@ class EngineClient:
     stops after that long without a request, and the next request starts it and waits for it."""
 
     LOAD_WAIT_S = 300  # how long a request waits for the engine it started (idle_unload)
+    # How long an engine that stops may write its prefix cache to disk (diskcache.py): on its own, and with the server
+    # (compose.yaml's stop_grace_period covers it).
+    SAVE_S, SAVE_AT_EXIT_S = 60, 20
 
     def __init__(self, cfg, autostart=True, idle_unload=0.0):
         self.cfg = cfg
@@ -261,6 +265,7 @@ class EngineClient:
         self.gen = 0                       # engine generation (a stop or start makes a pending auto-restart stale)
         self.model_gen = 0                 # the server's model (Server.model_gen) the running engine serves
         self.proc = None
+        self.saves = False                 # the engine has a prefix cache on disk to write when it stops
         if autostart:
             self.start()
         elif idle_unload > 0:  # (no VRAM in use until the first request, as after an idle unload)
@@ -279,6 +284,7 @@ class EngineClient:
         parent, child = ctx.Pipe()
         self.proc = ctx.Process(target=worker.run, args=(child, cfg), daemon=True, name="q27-engine")
         self.proc.start()
+        self.saves = diskcache.limit() > 0
         child.close()
         self.conn = parent
         threading.Thread(target=self.reader, args=(self.gen,), daemon=True, name="engine-reader").start()
@@ -350,10 +356,10 @@ class EngineClient:
         if self.ready.is_set():  # (while loading it reads no messages)
             try:
                 with self.send_lock:
-                    self.conn.send(("stop",))
+                    self.conn.send(("stop", self.SAVE_S))
             except OSError:
                 pass
-            proc.join(timeout=15)
+            proc.join(timeout=15 + self.SAVE_S * self.saves)
         for kill in (proc.terminate, proc.kill):
             if proc.is_alive():
                 kill()
@@ -512,10 +518,10 @@ class EngineClient:
             return
         try:
             with self.send_lock:
-                self.conn.send(("stop",))
+                self.conn.send(("stop", self.SAVE_AT_EXIT_S))
         except OSError:
             pass
-        self.proc.join(timeout=10)
+        self.proc.join(timeout=10 + self.SAVE_AT_EXIT_S * self.saves)
         if self.proc.is_alive():
             self.proc.terminate()
 

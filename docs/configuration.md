@@ -187,6 +187,8 @@ The tables of a profile's file (`[model]` and so on; the top level has `descript
 | `kv_ram_gib` | `QWEN4_KV_RAM_GIB` | Qwen4-35B-A3B | 0 | engine restart | GiB of pinned host memory the QSA KV pool may go on into once the VRAM (and `QWEN4_EXPERTS_LEND`) is used up, so `MAX_TOKENS` can be more than the VRAM holds (Qwen4-35B-A3B's native context is 1,048,576 tokens; with FP8 KV about 12 to 15 KB a token in RAM, by the indexer key type). The pool takes these pages last, 1024 pages (65,536 tokens) at a time, and gives them back at a reset when they are free. A host page keeps its K, V and raw indexer keys in RAM, mapped at the same kind of address as the VRAM pages (CUDA virtual memory with host-located memory), so the kernels and the page tables do not change and outputs stay identical; its pooled indexer keys, which the selection reads for every group on every token, stay in VRAM (about 0.7 KB a token, taken at load for the whole range). Decoding reads the 512 selected groups of each layer over PCIe directly (RTX 5090, WSL2: 146K tokens with 111K of them in RAM decode at 162 tokens/s against 173 with all in VRAM). Prefill (forwards of more than 16 rows) copies the sequence's host pages of each attention layer into a VRAM staging range (one layer's K and V for as many pages as one sequence may have in RAM, taken at load: about 1 GiB for 1M tokens with FP8 KV) and reads them there; the pages written before the forward are copied while the layers before the attention layer run (prefill 10.3 s against 10.1 s at 146K; 1,002,390 tokens in 127 s, all 8 needles found, decoding at 107 tokens/s without speculation). `QWEN4_KV_STAGE_MIB` makes the range smaller: a prefill layer then stages the pages its rows select most and reads the others over PCIe, which is much slower (146K: 64 MiB 67 s, 16 MiB 170 s). Needs CUDA virtual memory management (`QJET_KV_VMM` not `0`). Read at startup |
 | `kv_stage_mib` | `QWEN4_KV_STAGE_MIB` | Qwen4-35B-A3B | one sequence's worth | engine restart | `libqwen4.so`, with `QWEN4_KV_RAM_GIB`: MiB of VRAM for the prefill staging range (unset: as many pages as `MAX_TOKENS` may put in host RAM; see `QWEN4_KV_RAM_GIB`). Read at startup |
 | `ckpt_kv_ram_gib` | `QJET_KV_RAM_GIB` | Qwen4-35B-A3B | 0 | engine restart | Qwen4-35B-A3B: pinned host memory (GiB, allocated as needed) for the KV pages of prefix-cache checkpoints. When the KV pool runs out of pages, the least recently used checkpoint's pages move to host RAM instead of the checkpoint being dropped; a request that resumes it copies them back (the outputs are the same). Needs `STATE_HOST_CACHE` |
+| `cache_disk_gib` | `QJET_CACHE_DISK_GIB` | both | 0 | engine restart | GiB on disk for the prefix cache ([Prefix cache on disk](#prefix-cache-on-disk)): the engine writes its checkpoints when it stops, and the next one with the same weights and settings resumes conversations from them. The files hold the text of the prompts and answers. 0: off. Needs `STATE_HOST_CACHE` |
+| `cache_disk_dir` | `QJET_CACHE_DISK_DIR` | both | prefix-cache next to qjet.toml | engine restart | Folder of the files of `QJET_CACHE_DISK_GIB`; a relative path starts at the folder of `qjet.toml`. With Docker, a path in the container (the default is in `./config`, which compose.yaml mounts) |
 
 ### `[scheduler]`: requests at once
 
@@ -223,7 +225,7 @@ is not read). What a change takes depends on the setting (the "Applies" column o
 - **At once**: the API key, the unload when idle, the scheduler's admission settings and the request defaults.
 - **The engine restarts**: another profile, and the engine's settings (weights, KV cache, context, requests at once,
   the draft model, ...). The server waits until no request runs, then restarts the engine with the new settings: the
-  weights load again and the prefix cache is emptied.
+  weights load again and the prefix cache is emptied (one [on disk](#prefix-cache-on-disk) is for the same settings only).
 - **The server restarts**: the global settings that the HTTP server or the process reads at its start (address, port,
   the models folder, ...). The server waits until no request runs, then starts itself again (the same process id), on
   the new address or port.
@@ -479,7 +481,7 @@ finer time.
 The page also starts, stops and restarts the engine (a start takes about 3.3 s with the weights in the page cache, about 10 s
 reading them from a Windows drive under WSL2: see `QJET_LOAD_THREADS`). The engine process holds all the VRAM; the HTTP server
 holds none, so stopping the engine frees the GPU for other work while the service and the page stay up. Requests in
-flight fail with 503, and so do new ones until the engine is started again. The prefix cache is lost. The same from
+flight fail with 503, and so do new ones until the engine is started again. The prefix cache is lost, unless it is [kept on disk](#prefix-cache-on-disk). The same from
 a script: `curl -s -X POST localhost:8000/admin/engine -H 'Content-Type: application/json' -d '{"action": "stop"}'`
 (`start`, `stop` or `restart`; `GET /admin/engine` returns the state: `stopped`, `loading`, `ready`, `restarting`
 after a crash, `stopping`). The JSON content type is required, so that another web page cannot send the action as a
@@ -489,7 +491,7 @@ form.
 
 With `ENGINE_IDLE_UNLOAD_S` above 0 the engine stops after that many seconds without a generation request, so that the
 GPU is free for other work, and the next generation request starts it and waits for it instead of getting 503. It is off by
-default: the first request after an unload takes the load time longer (see above), and the prefix cache is lost, so
+default: the first request after an unload takes the load time longer (see above), and the prefix cache is lost ([on disk](#prefix-cache-on-disk) it is kept), so
 that request and the next ones with its context prefill from the start. Polling `/health`, `/metrics`, `/v1/models` or the stats page does not count as
 a request and does not keep the engine loaded.
 
@@ -614,6 +616,35 @@ The server takes checkpoints at message boundaries and at the end of each genera
 the deepest match. The log line `[api] prompt N tokens, cached C of R reusable` and the `q27:cached_tokens_total` /
 `q27:reusable_tokens_total` metrics show how well it hits. Clients must send the previous turns' reasoning back, since
 the chat template renders it.
+
+### Prefix cache on disk
+
+The checkpoints are in host RAM and in the KV pool, so an engine that stops (unloaded when idle, restarted, stopped from
+the stats page, or with the server) loses them, and the next request of a long conversation prefills all of it again.
+With `QJET_CACHE_DISK_GIB` above 0 the engine writes them to a file before it stops, and the next engine reads one back
+when a prompt starts with it:
+
+```toml
+[engine]
+cache_disk_gib = 16
+```
+
+- **What it saves**: the first token of the next turn of a 144,600-token conversation after a restart came after 2.5 s
+  instead of 10.7 s (Qwen4-35B-A3B, UD-Q4_K_XL) and 2.9 s instead of 19.8 s (Qwen3.8-27B), besides loading the weights.
+- **Size**: a checkpoint takes its state (74 MiB with Qwen4-35B-A3B, 190 MiB with Qwen3.8-27B) and its KV, which the
+  checkpoints of a conversation share. The most recently used are written first, up to the limit. All models and
+  settings share the limit, the oldest files going first; while a file is replaced, the old one is there as well.
+- **When it is used**: only if it holds at least 1,024 tokens more of the prompt than the checkpoints in memory. The
+  answers are those of a conversation that never left memory.
+- **What it belongs to**: a file is for the same weights, drafter, adapters, KV cache type, engine settings and version
+  of the engine library. After an update or a change of these, the prompts are computed again, and the old files go when
+  the limit needs their room.
+- **Time**: about 1 to 1.5 GiB/s on an NVMe SSD. An engine that is unloaded or restarted takes up to 60 s for it; one
+  that stops with the server up to 20 s, and what does not fit in that time is left out. A process that is killed
+  writes nothing: `docker kill`, or **Quit** in the Windows tray app (stop the engine on the stats page first, or let it
+  unload when idle). The file from before is still good then.
+- **Privacy**: the files hold the token ids of the prompts and answers, in `config/prefix-cache/` (`QJET_CACHE_DISK_DIR`)
+  and, except on Windows, readable by your user only. Delete the folder to forget them.
 
 ## Each model's settings
 

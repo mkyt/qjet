@@ -269,6 +269,10 @@ SCHEMA = [
       "VRAM prefill stages host KV pages through", lo=1, family=QWEN4, auto="one sequence's worth"),
     S("engine.ckpt_kv_ram_gib", "QJET_KV_RAM_GIB", "float", None, "engine", "Qwen4-35B-A3B: GiB of pinned host RAM for "
       "prefix-cache checkpoints' KV pages instead of dropping them", lo=0, family=QWEN4, auto="0"),
+    S("engine.cache_disk_gib", "QJET_CACHE_DISK_GIB", "float", None, "engine", "GiB on disk for the prefix cache: written "
+      "when the engine stops, read by the next one with the same weights and settings (0: off)", lo=0, auto="0"),
+    S("engine.cache_disk_dir", "QJET_CACHE_DISK_DIR", "str", None, "engine", "Folder of engine.cache_disk_gib's files",
+      auto="prefix-cache next to qjet.toml"),
     # ---- profile: scheduling
     S("scheduler.admit_kv", "ADMIT_KV", "bool", True, "now", "A waiting request starts only when the KV pool can take it"),
     S("scheduler.kv_reserve_tokens", "KV_RESERVE_TOKENS", "int", 4096, "now", "Output tokens per request admit_kv keeps "

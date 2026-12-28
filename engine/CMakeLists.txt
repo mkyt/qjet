@@ -38,6 +38,7 @@ add_library(qjet_common OBJECT
   src/common/safetensors.cc
   src/common/prefetch.cc
   src/common/row_reader.cc
+  src/common/disk_cache.cc
   src/common/memory.cc
   src/common/kernels.cu
   src/common/gemm_mma.cu
