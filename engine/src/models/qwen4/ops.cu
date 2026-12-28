@@ -3862,15 +3862,17 @@ __global__ void __launch_bounds__(256) df_lattice_kernel(const float* cand_v, co
 
 // The greedy walk (one warp): at position e the best candidate of the row of the previous choice (ties: the lower
 // index).
+// conf (or null): the choices' shares of the softmax over their row's candidates.
 __global__ void df_walk_kernel(const float* lattice, const int32_t* cand_i, int32_t* out, int nd,
-                               const int32_t* vocab_ids) {
+                               const int32_t* vocab_ids, float* conf) {
   pdl_trigger();
   pdl_wait();
   constexpr int K = DF::kSelK;
   const int lane = threadIdx.x;
   int prev = 0;
   for (int e = 0; e < nd; e++) {
-    float v = lane < K ? lattice[(e * K + prev) * K + lane] : -INFINITY;
+    const float own = lane < K ? lattice[(e * K + prev) * K + lane] : -INFINITY;
+    float v = own;
     int idx = lane;
     for (int o = 16; o > 0; o >>= 1) {
       const float ov = __shfl_xor_sync(0xffffffffu, v, o);
@@ -3881,6 +3883,10 @@ __global__ void df_walk_kernel(const float* lattice, const int32_t* cand_i, int3
     if (lane == 0) {
       const int32_t id = cand_i[e * K + idx];
       out[e] = vocab_ids ? vocab_ids[id] : id;
+    }
+    if (conf) {
+      const float z = warp_sum(expf(own - v));
+      if (lane == 0) conf[e] = 1.f / z;
     }
   }
 }
@@ -3985,11 +3991,11 @@ void df_silu_mul(const float* gu, int T, float* out, cudaStream_t s) {
 
 void df_select(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb, const bf16* succ_cb,
                const int32_t* anchor, float* lattice, int32_t* out, cudaStream_t s, int nd, const int32_t* vocab_ids,
-               const int32_t* pred_inv, const bf16* pred_fallback) {
+               const int32_t* pred_inv, const bf16* pred_fallback, float* conf) {
   launch_pdl(df_lattice_kernel, dim3(nd), dim3(256), 0, s, cand_v, cand_i, hp, pred_cb, succ_cb, anchor,
              lattice, pred_inv, pred_fallback);
   Q27_CUDA(cudaGetLastError());
-  launch_pdl(df_walk_kernel, dim3(1), dim3(32), 0, s, lattice, cand_i, out, nd, vocab_ids);
+  launch_pdl(df_walk_kernel, dim3(1), dim3(32), 0, s, lattice, cand_i, out, nd, vocab_ids, conf);
   Q27_CUDA(cudaGetLastError());
 }
 

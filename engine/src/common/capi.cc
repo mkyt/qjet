@@ -234,6 +234,19 @@ int q27t_gg_moe_grouped_fp4(int terms, int A, int experts, int N, int K, const u
                             const int32_t* map, const int4* tiles, const uint8_t* w, float* d) {
   return kernel([&] { gg_moe_grouped_fp4(terms, A, experts, N, K, q, sf, g, map, tiles, w, d, ts()); });
 }
+// gate / up and down one after the other (they run as a pair), or with ew the weighted sum of one token's 8 experts.
+int q27t_gg_moe_tile(int A, int topk, int experts, int I, int N, const float* x, const int32_t* eids, const int4* tiles,
+                     const int32_t* map, const uint8_t* wg, const uint8_t* wu, const uint8_t* wd, const float* ew, void* h,
+                     float* y) {
+  return kernel([&] {
+    gg_moe_tile_gate_up(A, topk, experts, I, N, x, eids, tiles, map, wg, wu, h, ts());
+    if (ew)
+      gg_moe_tile_down_sum(N, I, h, eids, wd, ew, y, ts());
+    else
+      gg_moe_tile_down(A, experts, N, I, h, eids, tiles, wd, y, ts());
+  });
+}
+int q27t_gg_moe_tiles16(int A, int experts) { return gg_moe_tiles16(A, experts); }
 int q27t_gg_moe_fp4_tiles(int terms, int A, int experts) { return gg_moe_fp4_tiles(terms, A, experts); }
 int q27t_gg_dequant(int type, const uint8_t* src, int rows, int K, int64_t src_row_bytes, bf16* out) {
   return kernel([&] { gg_dequant(GgType(type), src, rows, K, src_row_bytes, out, ts()); });

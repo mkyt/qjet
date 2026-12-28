@@ -239,6 +239,9 @@ void Qwen4Model::df_alloc() {
   df_ci_ = dalloc_t<int32_t>(ND * DF::kSelK);
   df_lat_ = dalloc_t<float>(size_t(nlanes_) * DF::kDraft * DF::kSelK * DF::kSelK);
   df_out_ = dalloc_t<int32_t>(ND);
+  df_conf_ = dalloc_t<float>(DF::kDraft);
+  Q27_CUDA(cudaHostAlloc(&df_conf_h_, DF::kDraft * sizeof(float), cudaHostAllocDefault));
+  host_allocs_.push_back(df_conf_h_);
   df_ws_ = dalloc_t<float>(
       std::max({size_t(nlanes_) * qw4::df_attn_ws_floats(df_splits_),
                 size_t(std::min(nlanes_, kDfWideLanes)) * qw4::df_attn_ws_floats(), qw4::df_top16_ws_floats(ND)}));
@@ -323,7 +326,7 @@ void Qwen4Model::df_draft_body() {
   qw4::df_top16(logits_, ND, head.out, df_cv_, df_ci_, df_ws_, s_);  // (logits: the walk is the same as on log-probs)
   qw4::linear_bf16w(df_hn_, kD, df_hproj_, ND, DF::kSelRank, kD, df_hp_, ws, wsb, s_);
   qw4::df_select(df_cv_, df_ci_, df_hp_, df_pred_, df_succ_, df_ids_, df_lat_, df_out_, s_, DF::kDraft,
-                 vocab_lm_.out ? vocab_ids_d_ : nullptr, df_pred_inv_d_, df_pred_fallback_);
+                 vocab_lm_.out ? vocab_ids_d_ : nullptr, df_pred_inv_d_, df_pred_fallback_, df_conf_);
 }
 
 // The blocks of the lanes_ (all DFlash 2, n of them) in one pass, block z in rows B z ..: the anchor from lane z's

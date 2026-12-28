@@ -618,6 +618,9 @@ class Qwen4Model {
   // weighted sum (ym_) with sh / sg the shared expert and its gate logit.
   bool hc_fusable(const Layer& L, bool attn, int T) const;
   void hc_pre_fused(const Layer& L, bool attn, const float* y, const float* sh = nullptr, const float* sg = nullptr);
+  // Few tokens (T < 256): the update of the sub-layer before and the read in 2..3 kernels (hc.cu).
+  bool hc_quick(const LinearGg& down, const LinearGg& up, int T) const;
+  void hc_quick_read(const LinearGg& down, const LinearGg& up, const float* norm, int T, qw4::HcRead r = {});
   float* h2_ = nullptr;  // [kHD]: hc_down_fused's updated h
   float* ym_ = nullptr;  // one token's expert sum (gg_moe_down_sum)
   bool pre_done_ = false;  // the next layer's attention hc_pre already ran (fused into the MoE's update)
@@ -627,7 +630,10 @@ class Qwen4Model {
   void gdn(int i, int T);
   void qsa(const Layer& L, State& S, const int* pos, int T, const qw4::Rows* batch = nullptr);
   void moe(const Layer& L, int T, int layer = -1);  // (layer: the routing statistics' row; -1 the MTP's)
-  void moe_out(const int32_t* slot, int T);  // the MoE's residual update (+ rms_quant with next_norm_)
+  void moe_out(const int32_t* slot, int T, int layer);  // the MoE's residual update (+ rms_quant with next_norm_)
+  void moe_one_out(int layer, bool sh_lora);  // (one token: from ym_)
+  // the update by the MoE's rows fused with the next read (attention or the output mixer): pre_done_ if so
+  bool moe_quick_out(const float* y, const int32_t* slot, const float* ew, int T, int layer);
   const float* next_norm_ = nullptr;
 
   int max_tokens_ = 0, chunk_ = 0, pos_ = 0;
@@ -658,6 +664,7 @@ class Qwen4Model {
   // time, (1 + S[0] + .. + S[D - 1]) / T(D); D = 0 drafts nothing but every kAdaptProbe-th such step (a probe).
   struct AdaptRec {
     int32_t d[kSpecMax];
+    float c[kSpecMax] = {};
     int next = 0, k = 0;  // the position of the token compared next with d[k]
   };
   struct Adapt {
@@ -690,6 +697,19 @@ class Qwen4Model {
   double adapt_last_sync_ = 0.0;  // (seconds; 0: the step before was not launched ahead)
   int64_t graph_new_ = 0;          // graph_run's eager first runs and captures (a step with one is not timed)
   bool adapt_fresh_ = false;        // the step launched ahead ran or captured a graph the first time
+  // The depth chosen after the draft (DFlash 2, QWEN4_SPEC_CONF, default 1): the drafter's own chances of its drafts,
+  // corrected by how often drafts of about that chance were right (bins, decayed, kept across requests), and T(D). The
+  // host waits for the draft; the tokens do not depend on the depth.
+  static constexpr int kConfBins = 12;
+  bool conf_on_ = [] {
+    const char* e = getenv("QWEN4_SPEC_CONF");
+    return !(e && *e && atoi(e) == 0);
+  }();
+  float conf_ok_[kConfBins] = {}, conf_n_[kConfBins] = {};
+  static int conf_bin(float c);
+  float conf_rate(float c) const;
+  void conf_seen(float c, bool ok);
+  int conf_depth(const float* c, int dmax) const;
   int adapt_depth();                         // the next step's D (the policy above)
   // a step's result (Dd drafts, m tokens) into ad_, its time into T(D) (D -1: not timed)
   void adapt_record(const int32_t* out, int m, double now, int D, int Dd);
@@ -809,6 +829,7 @@ class Qwen4Model {
         *df_ao_ = nullptr, *df_y_ = nullptr, *df_gu_ = nullptr, *df_act_ = nullptr;  // block rows
   float *df_hp_ = nullptr, *df_cv_ = nullptr, *df_lat_ = nullptr;
   int32_t *df_ci_ = nullptr, *df_out_ = nullptr;
+  float *df_conf_ = nullptr, *df_conf_h_ = nullptr;  // the drafts' shares of their candidates (device, pinned)
   float* df_ws_ = nullptr;  // the attention's key splits, the top-16's chunks
   std::map<int64_t, cudaGraphExec_t> dgraphs_;  // the context writes of commit(n) by n (key n), the draft (key 0)
   void df_alloc();

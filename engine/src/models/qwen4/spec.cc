@@ -204,6 +204,7 @@ void Qwen4Model::spec_draft_launch(bool adapt) {
     D = std::min(D, a);
     spec_probe_ = kind == kDFlash;
     spec_dpos_ = pos_;
+    if (conf_on_ && kind == kDFlash) D = std::min(spec_dmax_, max_tokens_ - pos_ - 1);  // (chosen below)
   }
   // (the MTP's cells need every token, and its first draft pays almost everywhere: 1 at least)
   if (adapt_on_ && kind == kMtp) D = std::min(D, adapt && !smp_.masked ? std::max(1, adapt_depth()) : kMtpFixed);
@@ -213,6 +214,11 @@ void Qwen4Model::spec_draft_launch(bool adapt) {
   const int32_t* drafts = kind == kMtp ? mtp_out_d_ : kind == kDFlash ? df_out_ : nullptr;
   const int nc = spec_probe_ ? DF::kDraft : D;  // (the estimate compares all the drafts with the output)
   if (nc) Q27_CUDA(cudaMemcpyAsync(io_drafts(), drafts, size_t(nc) * 4, cudaMemcpyDeviceToHost, s_));
+  if (spec_probe_ && conf_on_) {
+    Q27_CUDA(cudaMemcpyAsync(df_conf_h_, df_conf_, DF::kDraft * sizeof(float), cudaMemcpyDeviceToHost, s_));
+    Q27_CUDA(cudaStreamSynchronize(s_));
+    D = conf_depth(df_conf_h_, D);
+  }
   spec_src_ = kind, spec_dd_ = D;
   spec_ext_ = adapt && D >= 1 && !smp_.masked ? ext_plan(D) : 0;  // (a single sequence's step: spec_launch)
   if (spec_ext_) memcpy(h_io_ + 1 + D, ext_tok_, size_t(spec_ext_) * 4);  // (verify_body copies them after the drafts)
@@ -293,7 +299,7 @@ void Qwen4Model::ext_result(int D, int E, int m) {
 
 // The prior step times (ms, RTX 5090, 400 W, a short context): D = 0 a plain step, else the draft and a verify
 // of D + 1 rows. Only their shape matters (the measured steps replace them).
-static constexpr float kAdaptPriorT[8] = {3.47f, 4.42f, 4.78f, 5.08f, 5.43f, 5.81f, 6.25f, 6.42f};
+static constexpr float kAdaptPriorT[8] = {3.17f, 3.89f, 4.34f, 4.49f, 5.03f, 5.16f, 5.50f, 5.54f};
 static constexpr float kAdaptPriorS[7] = {0.6f, 0.45f, 0.35f, 0.3f, 0.25f, 0.2f, 0.15f};
 static constexpr float kAdaptAlpha = 0.1f;  // the moving average of [L > j] (per drafted step)
 // The MTP's: a pass per draft, so T(D) has another shape, and S[j] is the share of the drafts j accepted among those
@@ -301,6 +307,39 @@ static constexpr float kAdaptAlpha = 0.1f;  // the moving average of [L > j] (pe
 static constexpr float kMtpPriorT[8] = {3.47f, 4.28f, 4.54f, 5.17f, 5.76f, 6.22f, 6.83f, 7.4f};
 static constexpr float kMtpPriorS[7] = {0.8f, 0.75f, 0.75f, 0.75f, 0.75f, 0.75f, 0.75f};
 static constexpr float kMtpAlpha = 0.05f;
+
+// Chances near 1 are told apart (most drafts of code and JSON are there): bins of 1 - c by factors of 2.
+int Qwen4Model::conf_bin(float c) {
+  const float r = std::max(1.f - c, 1e-6f);
+  return std::clamp(int(-std::log2(r) * 1.5f), 0, kConfBins - 1);
+}
+
+float Qwen4Model::conf_rate(float c) const {
+  constexpr float kPrior = 8.f;  // (steps the drafter's own number counts for)
+  const int b = conf_bin(c);
+  return (conf_ok_[b] + kPrior * c) / (conf_n_[b] + kPrior);
+}
+
+void Qwen4Model::conf_seen(float c, bool ok) {
+  constexpr float kKeep = 0.995f;
+  const int b = conf_bin(c);
+  conf_ok_[b] = kKeep * conf_ok_[b] + (ok ? 1.f : 0.f), conf_n_[b] = kKeep * conf_n_[b] + 1.f;
+}
+
+int Qwen4Model::conf_depth(const float* c, int dmax) const {
+  const float ram = ex_nram_ ? adapt_tau_ * adapt_rho_ : 0.f;
+  // (the draft is paid already: no draft verified saves only the rows)
+  const float t0 = 2.f * kAdaptPriorT[1] - kAdaptPriorT[2];
+  float acc = 1.f, reach = 1.f, best = 1.f / (t0 + adapt_off_ + ram);
+  int bd = 0;
+  for (int D = 1; D <= std::min(dmax, int(DF::kDraft)); D++) {
+    reach *= conf_rate(c[D - 1]);
+    acc += reach;
+    const float v = acc / (kAdaptPriorT[D] + adapt_off_ + ram * float(D + 1));
+    if (v > best) best = v, bd = D;
+  }
+  return bd;
+}
 
 int Qwen4Model::adapt_depth() {
   const bool mtp = spec_kind_ == kMtp;
@@ -330,6 +369,7 @@ void Qwen4Model::adapt_record(const int32_t* out, int m, double now, int D, int 
   if (spec_probe_) {
     AdaptRec r;
     std::copy(io_drafts(), io_drafts() + DF::kDraft, r.d);
+    if (conf_on_) std::copy(df_conf_h_, df_conf_h_ + DF::kDraft, r.c);
     r.next = pos_ + 1, r.k = 0;
     if (ad_.recs.size() >= 8) ad_.recs.erase(ad_.recs.begin());
     ad_.recs.push_back(r);
@@ -352,6 +392,8 @@ void Qwen4Model::adapt_record(const int32_t* out, int m, double now, int D, int 
     }
     if (done) {
       if (r.k >= 0) adapt_lh_[r.k]++;
+      if (conf_on_)
+        for (int j = 0; j <= std::min(r.k, int(DF::kDraft) - 1); j++) conf_seen(r.c[j], j < r.k);  // (tested ones)
       if (r.k >= 0)
         for (int j = 0; j < DF::kDraft; j++) ad_.S[j] += kAdaptAlpha * ((r.k > j ? 1.f : 0.f) - ad_.S[j]);
       ad_.recs.erase(ad_.recs.begin() + i);

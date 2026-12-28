@@ -93,6 +93,17 @@ def test_skinny_gg_residual():
     torch.testing.assert_close(out, plain + c, rtol=0, atol=1e-5)
 
 
+@pytest.mark.parametrize("name", TYPES)
+def test_few_tokens_match_many(name):
+    """Up to 8 tokens (a kernel of their own, whose plan follows the shape): the same tokens' outputs among 12."""
+    for N, K in [(5584, 2048), (2048, 4096), (4608, 2048), (256, 512), (1024, 6144)]:
+        w = tiled(name, random_rows(name, N, K, seed=3), N, K)
+        q, ds = q8_1(torch.randn(12, K, device=dev))
+        want = run(name, w, q, ds, N, K)
+        for M in (1, 2, 3, 6, 8):
+            assert torch.equal(run(name, w, q[:M], ds[:M], N, K), want[:M]), (N, K, M)
+
+
 def test_gg_tile_rows_offset():
     """Rows 16.. tiled on their own land where the whole matrix's tiling puts them."""
     N, K = 48, 512
@@ -215,6 +226,58 @@ def test_moe_grouped_fp4(N, K, terms):
     scale = torch.stack([W[e].abs() @ a[i].abs() for i, e in enumerate(eids)])
     err = ((d.double().cpu() - ref).abs() / scale.clamp(min=1e-9)).max().item()
     assert err < 1e-5, err
+
+
+def test_moe_tile():
+    """NVFP4 experts on FP16 tensor cores: against FP64, and a token's values the same alone, together, from a tile
+    table and in the one-token sum."""
+    E, T, I, N, top = 9, 13, 512, 2048, 8  # (T > 8: experts with more than one tile)
+    rng = np.random.default_rng(5)
+    raws = [random_rows("NVFP4", E * n, k, seed=s) for s, (n, k) in enumerate([(I, N), (I, N), (N, I)])]
+    Wg, Wu, Wd = (dequantize(r, "NVFP4").double().view(E, n, k) for r, (n, k) in zip(raws, [(I, N), (I, N), (N, I)]))
+    wg, wu, wd = (tiled("NVFP4", r, E * n, k) for r, (n, k) in zip(raws, [(I, N), (I, N), (N, I)]))
+    norm = 1 / (Wg.abs().amax() * 40)  # (values of a sane size: the random scales are not a model's)
+    x = torch.randn(T, N, device=dev) * float(norm)
+    eids = np.stack([rng.permutation(E)[:top] for _ in range(T)]).astype(np.int32)
+
+    def run(rows, tiles=None, ew=None):
+        ids = torch.from_numpy(eids[rows].reshape(-1).copy()).to(dev)
+        A = len(ids)
+        h = torch.full((A, I), float("nan"), dtype=torch.float16, device=dev)
+        y = torch.full((N,) if ew is not None else (A, N), float("nan"), device=dev)
+        t, m = tiles if tiles else (None, None)
+        call("q27t_gg_moe_tile", A, top, E, I, N, x[rows].contiguous(), ids, t, m, wg, wu, wd, ew, h, y)
+        return h, y
+
+    runs = [run(list(range(i, min(i + 8, T)))) for i in range(0, T, 8)]  # (up to 8 tokens without a table)
+    h, y = (torch.cat([r[k] for r in runs]) for k in range(2))
+    a = x.half().double().cpu()
+    for i in range(T * top):
+        e, t = eids[i // top, i % top], i // top
+        g, u = Wg[e] @ a[t], Wu[e] @ a[t]
+        want = torch.sigmoid(g) * g * u
+        assert (h[i].double().cpu() - want).abs().max() < 2e-3 * want.abs().max()
+        hh = h[i].double().cpu()
+        assert ((y[i].double().cpu() - Wd[e] @ hh).abs() / (Wd[e].abs() @ hh.abs())).max() < 1e-5
+    for t in range(T):  # alone
+        h1, y1 = run([t])
+        assert torch.equal(h1, h[top * t:top * (t + 1)]) and torch.equal(y1, y[top * t:top * (t + 1)])
+        ew = torch.rand(top, device=dev)
+        want = torch.zeros(N, device=dev)
+        for k in range(top):
+            want = want + ew[k] * y1[k]
+        assert (run([t], ew=ew)[1] - want).abs().max() <= 1e-6 * want.abs().max()
+    flat = eids.reshape(-1)  # by the table: rows grouped by expert
+    order = np.argsort(flat, kind="stable")
+    tiles = []
+    for e in range(E):
+        r = np.flatnonzero(flat[order] == e)
+        tiles += [(e, m, r[-1] + 1, 0) for m in range(r[0], r[-1] + 1, 8)] if len(r) else []
+    tiles += [(-1, 0, 0, 0)] * (lib().q27t_gg_moe_tiles16(len(flat), E) - len(tiles))
+    h2, y2 = run(list(range(T)), (torch.tensor(np.array(tiles, dtype=np.int32), device=dev),
+                                  torch.from_numpy((order // top).astype(np.int32)).to(dev)))
+    at = torch.from_numpy(order.copy()).to(dev)
+    assert torch.equal(h2, h[at]) and torch.equal(y2, y[at])
 
 
 def test_q8_to_i8b():

@@ -490,6 +490,21 @@ void gg_moe_grouped_fp4(int terms, int A, int experts, int N, int K, const uint8
 void gg_moe_grouped_fp4(int terms, int A, int experts, int N, int K, const uint8_t* q, const uint8_t* sf, const float* g,
                         const int32_t* map, const int4* tiles, const uint8_t* w, bf16* d, cudaStream_t s,
                         const uint8_t* const* tw = nullptr);
+// kNVFP4 experts for few tokens on FP16 tensor cores (gguf_tile.cu): a CTA an expert and its assignments (tiles of 8), a
+// token's values the same in any batch. x: the tokens' FP32 rows [T][K]; h: FP16 [A][I] = silu(gate . x) * (up . x);
+// y [A][N]. tiles null: A <= 64, assignment a is token a / topk's with expert eids[a], h and y in that order; else
+// gg_moe_tiles16(A, experts) entries of at most gg_moe_tile_rows16() rows (as gg_moe_grouped's) and map, the token of
+// each grouped row. gate / up must be launched right before down. down_sum: one token's 8 experts, y [N] =
+// sum_a ew[a] * expert(a) . h[a].
+int gg_moe_tile_rows16();
+int gg_moe_tiles16(int A, int experts);
+void gg_moe_tile_gate_up(int A, int topk, int experts, int I, int K, const float* x, const int32_t* eids,
+                         const int4* tiles, const int32_t* map, const uint8_t* wg, const uint8_t* wu, void* h,
+                         cudaStream_t s, const uint8_t* const* tg = nullptr, const uint8_t* const* tu = nullptr);
+void gg_moe_tile_down(int A, int experts, int N, int K, const void* h, const int32_t* eids, const int4* tiles,
+                      const uint8_t* w, float* y, cudaStream_t s, const uint8_t* const* tw = nullptr);
+void gg_moe_tile_down_sum(int N, int K, const void* h, const int32_t* eids, const uint8_t* w, const float* ew, float* y,
+                          cudaStream_t s, const uint8_t* const* tw = nullptr);
 // s * q - m as ggml dequantizes, rounded.
 void gg_dequant(GgType type, const uint8_t* src, int rows, int K, int64_t src_row_bytes, bf16* out, cudaStream_t s);
 // out[i] = row ids[i] of such rows, in FP32.

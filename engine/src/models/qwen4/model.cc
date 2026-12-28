@@ -1821,6 +1821,7 @@ void Qwen4Model::alloc_buffers() {
   shds_ = dalloc_t<float2>(size_t(batch_rows_) * M::kSharedInter / 32);
   etiles_ = dalloc_t<int4>(std::max({gg_moe_tiles(int(A), M::kExperts),
                                      gg_moe_fp4_tiles(moe_fp4_terms_, int(A), M::kExperts),
+                                     gg_moe_tiles16(batch_rows_ * M::kExpertsUsed, M::kExperts),
                                      gg_moe_vec_tiles(batch_rows_ * M::kExpertsUsed, M::kExperts)}));
 
   prow_ = dalloc_t<int32_t>(size_t(C) * M::kPleHeads);
@@ -2287,6 +2288,36 @@ void Qwen4Model::hc_pre(const Layer& L, bool attn, int T, bool normed) {
   up_mix(up, norm, T);  // (xq_: x_, the sub-layer's input)
 }
 
+bool Qwen4Model::hc_quick(const LinearGg& down, const LinearGg& up, int T) const {
+  static const bool on = [] {
+    const char* e = getenv("QWEN4_HC_QUICK");
+    return !(e && *e) || atoi(e) != 0;
+  }();
+  return on && T < 256 && down.type == GgType::kQ8_0 && up.type == GgType::kQ8_0 && !down.vtiled && !up.vtiled &&
+         !down.lora && !up.lora && down.in == kHD && up.in == M::kHcRank && up.out == kHD &&
+         qw4::hc_read_ws_bytes(T) <= skinny_ws_bytes_;
+}
+
+void Qwen4Model::hc_quick_read(const LinearGg& down, const LinearGg& up, const float* norm, int T, qw4::HcRead r) {
+  r.h = h_, r.lo = lo_, r.lo_ld = M::kHcDownPad, r.w = norm, r.eps = M::kEps;
+  r.down = down.w, r.up = up.w, r.N = down.out, r.lo_out = lo_;
+  r.x = x_, r.q = xq_, r.ds = xds_;
+  qw4::hc_read(r, T, skinny_ws_, s_);
+}
+
+bool Qwen4Model::moe_quick_out(const float* y, const int32_t* slot, const float* ew, int T, int layer) {
+  if (layer < 0 || layer == stop_ || layer + 1 == M::kPleLayer) return false;
+  const bool last = layer + 1 == M::kLayers;
+  const LinearGg& down = last ? out_down_ : layers_[layer + 1].hc_attn_down;
+  const LinearGg& up = last ? out_up_ : layers_[layer + 1].hc_attn_up;
+  if (!hc_quick(down, up, T)) return false;
+  qw4::HcRead r;
+  r.mode = qw4::HcRead::kMoe, r.y = y, r.slot = slot, r.ew = ew;
+  r.sh = sh_, r.sg = rlog_ + M::kExperts, r.sgld = rlog_ld_, r.y_sum = y_;
+  hc_quick_read(down, up, last ? out_norm_ : layers_[layer + 1].hc_attn_norm, T, r);
+  return pre_done_ = true;
+}
+
 bool Qwen4Model::hc_fusable(const Layer& L, bool attn, int T) const {
   const LinearGg& down = attn ? L.hc_attn_down : L.hc_ffn_down;
   const LinearGg& up = attn ? L.hc_attn_up : L.hc_ffn_up;
@@ -2607,6 +2638,29 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
   const uint8_t* const* tg = ex_home_ && layer >= 0 && layer < M::kLayers && !ex_ltab_[layer] ? nullptr : L.etab;
   const uint8_t* const* tu = tg ? tg + M::kExperts : nullptr;
   const uint8_t* const* td = tg ? tg + 2 * M::kExperts : nullptr;
+  static const bool tile16 = [] {
+    const char* e = getenv("QWEN4_MOE_TILE");
+    return !(e && *e) || atoi(e) != 0;
+  }();
+  if (vec && tile16 && L.gate_e.type == GgType::kNVFP4 && L.down_e.type == GgType::kNVFP4) {
+    // kNVFP4 experts: FP16 tensor cores, each expert read once for its tokens (gguf_tile.cu)
+    if (T == 1 && next_norm_) {
+      gg_moe_tile_gate_up(A, E, M::kExperts, I, kD, x_, eids_, nullptr, nullptr, L.gate_e.w, L.up_e.w, ehq_, s_, tg, tu);
+      gg_moe_tile_down_sum(kD, I, ehq_, eids_, L.down_e.w, ew_, ym_, s_, td);
+      moe_one_out(layer, sh_lora);
+      return;
+    }
+    const bool own = T <= gg_moe_tile_rows16();  // (the kernels group the assignments themselves)
+    if (!own)
+      qw4::moe_group(eids_, A, E, M::kExperts, gg_moe_tile_rows16(), gg_moe_tiles16(A, M::kExperts), eslot_, emap_,
+                     etiles_, s_);
+    const int4* tiles = own ? nullptr : etiles_;
+    gg_moe_tile_gate_up(A, E, M::kExperts, I, kD, x_, eids_, tiles, emap_, L.gate_e.w, L.up_e.w, ehq_, s_, tg, tu);
+    gg_moe_tile_down(A, M::kExperts, kD, I, ehq_, eids_, tiles, L.down_e.w, ey_, s_, td);
+    if (!sh_lora) join();
+    moe_out(own ? nullptr : eslot_, T, layer);
+    return;
+  }
   if (vec) {  // few tokens: the experts read on the device
     static const int grp_min = [] {
       if (const char* e = getenv("QWEN4_MOE_GRP_MIN"); e && *e) return atoi(e);
@@ -2619,7 +2673,7 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
                                  ehq_, ehds_, s_, tg, tu);
       gg_moe_grouped_vec_down(L.down_e.type, A, M::kExperts, kD, I, ehq_, ehds_, etiles_, L.down_e.w, ey_, s_, td);
       if (!sh_lora) join();
-      moe_out(eslot_, T);
+      moe_out(eslot_, T, layer);
       return;
     }
     // (early: down's first weights copied while gate / up runs; eids routed before gate / up's predecessor)
@@ -2629,21 +2683,12 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
     // attention hc down when it can be (hc_down_fused with the shared expert), else combine_moe_rms_quant of the sum.
     if (T == 1 && next_norm_) {
       gg_moe_down_sum(L.down_e.type, A, kD, I, ehq_, ehds_, eids_, L.down_e.w, ew_, ym_, s_, td, early);
-      if (!sh_lora) join();
-      const int nx = layer + 1;
-      if (layer >= 0 && layer != stop_ && nx < M::kLayers && nx != M::kPleLayer &&
-          next_norm_ == layers_[nx].hc_attn_norm && hc_fusable(layers_[nx], true, T)) {
-        hc_pre_fused(layers_[nx], true, ym_, sh_, rlog_ + M::kExperts);
-        pre_done_ = true;
-        return;
-      }
-      qw4::combine_moe_rms_quant(h_, ym_, nullptr, nullptr, sh_, rlog_ + M::kExperts, rlog_ld_, lo_, M::kHcDownPad, T,
-                                 next_norm_, M::kEps, rinv_, xq_, xds_, s_);
+      moe_one_out(layer, sh_lora);
       return;
     }
     gg_moe_down(L.down_e.type, A, kD, I, ehq_, ehds_, eids_, L.down_e.w, ey_, s_, td, early);
     if (!sh_lora) join();
-    moe_out(nullptr, T);
+    moe_out(nullptr, T, layer);
     return;
   }
   // Routed experts, many tokens: the assignments grouped by expert on the device, one grouped GEMM per projection.
@@ -2701,16 +2746,32 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
     if (sk + 1 < int(ex_order_.size())) ex_stage_issue(sk + 1);  // (the next layer's copy beside this one's rest)
     else ex_staged_ = -1;                                         // (the next chunk starts over)
   }
-  moe_out(eslot_, T);
+  moe_out(eslot_, T, layer);
 }
 
-void Qwen4Model::moe_out(const int32_t* slot, int T) {
+// One token's update from the experts' weighted sum ym_ and the shared expert.
+void Qwen4Model::moe_one_out(int layer, bool sh_lora) {
+  if (!sh_lora) join();
+  if (moe_quick_out(ym_, nullptr, nullptr, 1, layer)) return;
+  const int nx = layer + 1;
+  if (layer >= 0 && layer != stop_ && nx < M::kLayers && nx != M::kPleLayer &&
+      next_norm_ == layers_[nx].hc_attn_norm && hc_fusable(layers_[nx], true, 1)) {
+    hc_pre_fused(layers_[nx], true, ym_, sh_, rlog_ + M::kExperts);
+    pre_done_ = true;
+    return;
+  }
+  qw4::combine_moe_rms_quant(h_, ym_, nullptr, nullptr, sh_, rlog_ + M::kExperts, rlog_ld_, lo_, M::kHcDownPad, 1,
+                             next_norm_, M::kEps, rinv_, xq_, xds_, s_);
+}
+
+void Qwen4Model::moe_out(const int32_t* slot, int T, int layer) {
   if (bulk_) {
     qw4::bulk_combine_moe(bulk_h_, {ey_, ey_bf16_}, slot, ew_, bulk_sh_, rlog_ + M::kExperts, rlog_ld_, lo_, M::kHcDownPad, T,
                           next_norm_, M::kEps, rinv_, xq_, reinterpret_cast<float*>(xds_), s_);
     ey_bf16_ = false;
     return;
   }
+  if (moe_quick_out(ey_, slot, ew_, T, layer)) return;
   if (next_norm_)
     qw4::combine_moe_rms_quant(h_, ey_, slot, ew_, sh_, rlog_ + M::kExperts, rlog_ld_, lo_, M::kHcDownPad, T,
                                next_norm_, M::kEps, rinv_, xq_, xds_, s_);
@@ -2790,7 +2851,10 @@ void Qwen4Model::run(int T) {
       }
       continue;
     }
-    if (!pre_done_) hc_pre(L, true, T, normed);
+    if (!pre_done_) {
+      if (!normed && hc_quick(L.hc_attn_down, L.hc_attn_up, T)) hc_quick_read(L.hc_attn_down, L.hc_attn_up, L.hc_attn_norm, T);
+      else hc_pre(L, true, T, normed);
+    }
     pre_done_ = false;
     if (dflash_ && stop_ < 0 && df_tap_[i] >= 0) df_tap(i, T);
     if (M::is_attn(i)) {
@@ -2799,7 +2863,11 @@ void Qwen4Model::run(int T) {
     } else {
       gdn(i, T);
     }
-    if (hc_fusable(L, false, T)) {  // (the dense residual update fused into hc down; the MoE's stays apart)
+    if (hc_quick(L.hc_ffn_down, L.hc_ffn_up, T)) {
+      qw4::HcRead r;
+      r.mode = qw4::HcRead::kDense, r.y = y_;
+      hc_quick_read(L.hc_ffn_down, L.hc_ffn_up, L.hc_ffn_norm, T, r);
+    } else if (hc_fusable(L, false, T)) {  // (the dense residual update fused into hc down; the MoE's stays apart)
       hc_pre_fused(L, false, y_);
     } else {
       qw4::combine_rms_quant(h_, y_, lo_, M::kHcDownPad, T, L.hc_ffn_norm, M::kEps, rinv_, xq_, xds_, s_);
@@ -2816,11 +2884,14 @@ void Qwen4Model::run(int T) {
   }
   // Output mixer (no inject): x_ = the lm_head's input. (rms_quant with out_norm_: in the last combine)
   const int R = T - r0;
-  mm(out_down_, R, lo_);  // (rows kHcRank apart: out_down_ has 256 outputs)
-  qw4::act_quant(lo_, M::kHcRank, R, xq_, xds_, s_);
-  mm(out_up_, R, gate8_);
-  qw4::mix_quant(h_ + size_t(r0) * kHD, rinv_, out_norm_, gate8_, R, x_ + size_t(r0) * kD, xq_ + size_t(r0) * kD,
-                 xds_ + size_t(r0) * kD / 32, s_);
+  if (!pre_done_) {
+    mm(out_down_, R, lo_);  // (rows kHcRank apart: out_down_ has 256 outputs)
+    qw4::act_quant(lo_, M::kHcRank, R, xq_, xds_, s_);
+    mm(out_up_, R, gate8_);
+    qw4::mix_quant(h_ + size_t(r0) * kHD, rinv_, out_norm_, gate8_, R, x_ + size_t(r0) * kD, xq_ + size_t(r0) * kD,
+                   xds_ + size_t(r0) * kD / 32, s_);
+  }
+  pre_done_ = false;
   if (lanes_on_) {
     qw4::AddPosLanes ap{};
     if (vdesc_d_) {

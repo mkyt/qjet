@@ -210,6 +210,8 @@ SIGNATURES = {
     "q27t_quant_moe_fp4": ([I, P, I64, I, I, P, P, P], I),
     "q27t_gg_moe_grouped_fp4": ([I, I, I, I, I, P, P, P, P, P, P, P], I),
     "q27t_gg_moe_fp4_tiles": ([I, I, I], I),
+    "q27t_gg_moe_tile": ([I, I, I, I, I, P, P, P, P, P, P, P, P, P, P], I),
+    "q27t_gg_moe_tiles16": ([I, I], I),
     "q27t_skinny_gg": ([I, I, I, I, P, P, P, P, F, P, P, SZ], I),
     "q27t_gemm_gg": ([I, I, I, I, P, P, P, P, F, P], I),
     "q27t_gg_dequant": ([I, P, I, I, I64, P], I),

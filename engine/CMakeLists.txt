@@ -46,6 +46,7 @@ add_library(qjet_common OBJECT
   src/common/skinny_a4x2.cu
   src/common/gguf.cu
   src/common/gguf_fp4.cu
+  src/common/gguf_tile.cu
   src/common/gguf_i8b.cu
   src/common/lora.cc
   src/common/lora.cu
@@ -91,6 +92,7 @@ qjet_add_model(q27 q27 qwen38_27b
 # Qwen4 (GGUF architecture qwen4exp; config.json model_type qwen4_moe): libqwen4.so / qwen4.dll.
 qjet_add_model(qwen4 qwen4 qwen4
   src/models/qwen4/ops.cu
+  src/models/qwen4/hc.cu
   src/models/qwen4/bulk.cu
   src/models/qwen4/gdn.cu
   src/models/qwen4/model.cc

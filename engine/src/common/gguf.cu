@@ -894,6 +894,188 @@ void launch_type(const GgParams& p, dim3 grid, cudaStream_t s) {
   }
 }
 
+// ---------------------------------------------------------------- up to 8 tokens, a CTA an SM
+//
+// gg_skinny_kernel's and gg_vec_kernel's outputs bit for bit (the same products, fp32 updates, K split and order of the
+// splits' sum), with at most a CTA an SM, all of them resident at once: a kernel launched early (PDL) starts only when
+// every CTA of the one before it runs, so a grid of several waves never overlaps with its successor. A warp owns 16-row
+// groups one after another and streams their tiles through its own ring of kS slots; the tokens' whole rows are staged
+// once. Few rows: Q warps share a group, each a range of the K splits, and the splits are summed in shared memory (no
+// reduction kernel).
+constexpr int kFlowM = 8;
+template <GgType kT>
+constexpr int flow_ds() { return kHasMin<kT> ? 2 : 1; }
+struct FlowPlan {
+  int C, R, Q, S, M;  // CTAs, groups at a time, warps a group, ring slots, rows of activations staged
+  size_t act, part, smem;
+};
+
+template <GgType kT, int kS>
+__global__ void __launch_bounds__(256, 1) gg_flow_kernel(GgParams p, FlowPlan f) {
+  constexpr int U = gg_unit_bytes(kT), kTile = 16 * U;
+  extern __shared__ __align__(16) uint8_t smem[];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4, threads = blockDim.x;
+  const int q = warp % f.Q, r = warp / f.Q, groups = p.N / 16, arow = p.K + 16;
+  const int s0 = q * p.splits / f.Q, s1 = (q + 1) * p.splits / f.Q;
+  const int c0 = s0 * p.chunks_per_split, n = min(p.chunks, s1 * p.chunks_per_split) - c0;
+  const int first = blockIdx.x + gridDim.x * r, stride = gridDim.x * f.R;
+  const int steps = first < groups ? (groups - first + stride - 1) / stride * n : 0;
+  uint8_t* act = smem;
+  float* dsc = reinterpret_cast<float*>(smem + size_t(f.M) * arow);
+  float* part = reinterpret_cast<float*>(smem + f.act);  // (Q > 1) [R][splits][32 lanes][4]
+  uint8_t* ring = smem + f.act + f.part + warp * kS * kTile;
+  const uint32_t ringa = uint32_t(__cvta_generic_to_shared(ring));
+  int gi = first, gc = 0;  // the group and chunk issued next
+  int left = steps;
+  auto issue = [&](int slot) {
+    if (left > 0) {
+      const uint8_t* src = p.w + (int64_t(gi) * p.chunks + c0 + gc) * kTile;
+      const uint32_t dst = ringa + slot * kTile;
+      for (int i = lane; i < U; i += 32) cp_async16(dst + 16 * i, src + 16 * i);
+      if (++gc == n) gc = 0, gi += stride;
+      left--;
+    }
+    cp_async_commit();
+  };
+#pragma unroll
+  for (int i = 0; i < kS - 1; i++) issue(i);
+  pdl_trigger();
+  pdl_wait();
+  const int kb = p.K / kQ8Block;
+  for (int i = threadIdx.x; i < f.M * (p.K / 16); i += threads) {
+    const int tok = i / (p.K / 16), at = i % (p.K / 16);
+    reinterpret_cast<uint4*>(act + tok * arow)[at] = reinterpret_cast<const uint4*>(p.a + int64_t(tok) * p.K)[at];
+  }
+  for (int i = threadIdx.x; i < f.M * kb; i += threads) {  // [K / 32][M] d, then the sums
+    const int tok = i / kb, u = i % kb;
+    const float2 v = p.ds[int64_t(tok) * kb + u];
+    dsc[u * f.M + tok] = v.x;
+    if (kHasMin<kT>) dsc[(kb + u) * f.M + tok] = v.y;
+  }
+  __syncthreads();
+  const int ta = min(2 * t, f.M - 1), tb = min(2 * t + 1, f.M - 1);
+  const uint8_t* xr = act + min(g, f.M - 1) * arow + c0 * kChunk + 4 * t;
+  const float* dr = dsc + c0 * 8 * f.M;
+  const uint8_t *r0 = ring + g * U, *r1 = r0 + 8 * U;
+  float acc[4] = {}, v[4] = {};
+  int ch = 0, sp = 0, group = first;
+  for (int s = 0; s < steps; s++) {
+    cp_async_wait<kS - 2>();
+    __syncwarp();  // step s is in; the slot refilled now was read in step s - 1
+    issue((s + kS - 1) % kS);
+    const int slot = (s % kS) * kTile;
+#pragma unroll
+    for (int u = 0; u < kChunk / 32; u++) {
+      const Frag f0 = decode<kT>(r0 + slot, u, t), f1 = decode<kT>(r1 + slot, u, t);
+      const uint8_t* xb = xr + ch * kChunk + 32 * u;
+      const uint32_t b[2] = {ld32(xb), ld32(xb + 16)};
+      const float* du = dr + (ch * 8 + u) * f.M;
+      const float da = du[ta], db = du[tb];
+      if constexpr (kPer16<kT>) {
+        int lo[4], hi[4];
+        mma_s8_k16(lo, f0.w0, f1.w0, b[0]);
+        mma_s8_k16(hi, f0.w1, f1.w1, b[1]);
+        acc[0] = fmaf(f0.s1 * da, float(hi[0]), fmaf(f0.s0 * da, float(lo[0]), acc[0]));
+        acc[1] = fmaf(f0.s1 * db, float(hi[1]), fmaf(f0.s0 * db, float(lo[1]), acc[1]));
+        acc[2] = fmaf(f1.s1 * da, float(hi[2]), fmaf(f1.s0 * da, float(lo[2]), acc[2]));
+        acc[3] = fmaf(f1.s1 * db, float(hi[3]), fmaf(f1.s0 * db, float(lo[3]), acc[3]));
+        if constexpr (kMin16<kT>) {
+          int sm[4];
+          mma_sums16(sm, b);
+          acc[0] = fmaf(-f0.m1 * da, float(sm[2]), fmaf(-f0.m * da, float(sm[0]), acc[0]));
+          acc[1] = fmaf(-f0.m1 * db, float(sm[3]), fmaf(-f0.m * db, float(sm[1]), acc[1]));
+          acc[2] = fmaf(-f1.m1 * da, float(sm[2]), fmaf(-f1.m * da, float(sm[0]), acc[2]));
+          acc[3] = fmaf(-f1.m1 * db, float(sm[3]), fmaf(-f1.m * db, float(sm[1]), acc[3]));
+        }
+      } else {
+        const uint32_t a[4] = {f0.w0, f1.w0, f0.w1, f1.w1};
+        int c[4];
+        mma_s8_k32(c, a, b);
+        acc[0] = fmaf(f0.s0 * da, float(c[0]), acc[0]);
+        acc[1] = fmaf(f0.s0 * db, float(c[1]), acc[1]);
+        acc[2] = fmaf(f1.s0 * da, float(c[2]), acc[2]);
+        acc[3] = fmaf(f1.s0 * db, float(c[3]), acc[3]);
+        if constexpr (kHasMin<kT>) {
+          const float *su = du + kb * f.M;
+          acc[0] = fmaf(-f0.m, su[ta], acc[0]);
+          acc[1] = fmaf(-f0.m, su[tb], acc[1]);
+          acc[2] = fmaf(-f1.m, su[ta], acc[2]);
+          acc[3] = fmaf(-f1.m, su[tb], acc[3]);
+        }
+      }
+    }
+    ch++;
+    if (ch % p.chunks_per_split == 0 || ch == n) {  // a split's sum
+#pragma unroll
+      for (int j = 0; j < 4; j++) {
+        if (f.Q > 1)
+          part[((r * p.splits + s0 + sp) * 32 + lane) * 4 + j] = acc[j];
+        else
+          v[j] += acc[j];
+        acc[j] = 0.f;
+      }
+      sp++;
+    }
+    if (ch == n) {
+      ch = 0, sp = 0;
+      if (f.Q == 1) {
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+          const int row = group * 16 + g + 8 * (j / 2), tok = 2 * t + j % 2;
+          if (tok < p.M) {
+            const int64_t i = int64_t(tok) * p.N + row;
+            p.d[i] = p.c ? fmaf(p.beta, p.c[i], v[j]) : v[j];
+          }
+          v[j] = 0.f;
+        }
+        group += stride;
+      }
+    }
+  }
+  cp_async_wait<0>();
+  if (f.Q == 1) return;
+  __syncthreads();
+  if (q != 0 || first >= groups) return;
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const int row = first * 16 + g + 8 * (j / 2), tok = 2 * t + j % 2;
+    if (tok >= p.M) continue;
+    float o = 0.f;
+    for (int k = 0; k < p.splits; k++) o += part[((r * p.splits + k) * 32 + lane) * 4 + j];
+    const int64_t i = int64_t(tok) * p.N + row;
+    p.d[i] = p.c ? fmaf(p.beta, p.c[i], o) : o;
+  }
+}
+
+template <GgType kT>
+bool launch_flow(const GgParams& p, cudaStream_t s) {
+  constexpr size_t kTile = 16 * gg_unit_bytes(kT), kMax = 99 * 1024;
+  const int groups = p.N / 16, sms = device_sms();
+  FlowPlan f{};
+  f.C = std::min(groups, sms), f.M = p.M;
+  f.R = std::min(8, (groups + f.C - 1) / f.C);
+  f.act = (size_t(p.M) * (p.K + 16) + size_t(p.M) * (p.K / 32) * 4 * flow_ds<kT>() + 15) / 16 * 16;
+  bool ok = false;
+  for (int Q = 8; Q >= 1 && !ok; Q /= 2) {  // the most splits side by side, then the most tiles in flight, that fit
+    if (Q * f.R > 8 || p.splits % Q) continue;
+    f.Q = Q, f.part = Q > 1 ? size_t(f.R) * p.splits * 512 : 0;
+    for (f.S = 3; f.S >= 2; f.S--) {
+      f.smem = f.act + f.part + size_t(f.R) * Q * f.S * kTile;
+      if ((ok = f.smem <= kMax)) break;
+    }
+  }
+  if (!ok) return false;
+  static const bool set = [] {
+    Q27_CUDA(cudaFuncSetAttribute(gg_flow_kernel<kT, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kMax)));
+    Q27_CUDA(cudaFuncSetAttribute(gg_flow_kernel<kT, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kMax)));
+    return true;
+  }();
+  (void)set;
+  launch_pdl(f.S == 3 ? gg_flow_kernel<kT, 3> : gg_flow_kernel<kT, 2>, dim3(unsigned(f.C)),
+             dim3(unsigned(f.R * f.Q * 32)), f.smem, s, p, f);
+  return true;
+}
+
 // ---------------------------------------------------------------- dequantization (load time)
 
 // One thread per (row, chunk of 256) of GGUF rows as in the file (src may be mapped host memory): the chunk's
@@ -1918,6 +2100,21 @@ int skinny_gg_parts(GgType type, int M, int N, int K, const int8_t* a, const flo
   p.a = a, p.ds = ds, p.w = w, p.c = c, p.beta = beta, p.d = d;
   p.part = static_cast<float*>(ws);
   Q27_CHECK(p.splits == 1 || size_t(p.splits) * M * N * sizeof(float) <= ws_bytes, "skinny_gg: workspace too small");
+  static const bool flow = [] {
+    const char* e = qjet_env("QJET_GG_FLOW");
+    return !e || atoi(e) != 0;
+  }();
+  if (flow && reduce && M <= kFlowM) {
+    bool done = false;
+    switch (type) {
+#define Q27_GG_FLOW(T) \
+  case T: done = launch_flow<T>(p, s); break;
+      Q27_GG_TYPES(Q27_GG_FLOW)
+#undef Q27_GG_FLOW
+    }
+    Q27_CUDA(cudaGetLastError());
+    if (done) return p.splits;
+  }
   const dim3 grid(1, p.splits);  // (x: per kG, launch_g)
   bool vec = false;
   if (M <= vec_max()) {

@@ -674,13 +674,33 @@ trip, which keeps decode in one CUDA graph.
 GGUF's tensor names, computed as they are read, so one forward pass and one loader serve both. The BF16 projections
 become Q8_0 blocks; the experts stay NVFP4, as one more block type (`GgType::kNVFP4`): 256 values are their 4-bit codes
 and 16 scales, whose unused sign bits carry the matrix's own scale. Decoding, and prompt passes under 1,024 tokens, run
-them like a GGUF's block type, on int8 tensor cores with 8-bit activations. Longer passes use FP4 tensor cores
+them on FP16 tensor cores (`gguf_tile.cu`, below). Longer passes use FP4 tensor cores
 (`gguf_fp4.cu`), which do twice the products per cycle. An NVFP4 activation alone costs accuracy (perplexity +2.5%), so
 each activation is split into two NVFP4 terms, the second holding what the first rounded off, and the products are
 summed: the accuracy of 8-bit activations, with prefill 15% faster than theirs at 16K tokens. The tiles are built per expert as for
 the other types, and the activations are read through the tile's row map instead of being gathered first. A tile is 256
 outputs by 64 tokens, one block per SM: its weights and rows move through a ring in shared memory, laid out so that the
 tensor cores' reads meet no bank conflicts, and its outputs leave as whole BF16 rows.
+
+**Decode steps** (`hc.cu`, `gguf_tile.cu`, `gg_flow_kernel` in `gguf.cu`). A step of 1 to 8 rows is about a thousand
+kernels of a few microseconds. What they compute takes less time than what they wait for, so the kernels are shaped
+by three rules:
+
+- A kernel is at most one block per SM, and its warps walk through the work in order, the next tile's weights loading
+  while the current one is multiplied. A grid of several waves hides its launch from the kernel after it: programmatic
+  dependent launch only overlaps two kernels when every block of the first one is resident.
+- An expert's weights are read from DRAM once for all tokens that chose it. The products are FP16: the NVFP4 codes
+  become FP16 values, and the activations are not quantized.
+- The four streams' read (the update by the sub-layer before, the norm, the down projection, the gates and the mix) is
+  two or three kernels instead of seven. The norm's factor belongs to a whole stream and a block's integer codes do not
+  depend on it, so the down projection runs on its own 256 values first and is multiplied by the factor afterwards.
+
+Every sum is taken in an order that depends neither on the number of rows nor on a token's row, so a token's values are
+the same alone, in a verify of any depth and in a batch.
+
+The depth of a DFlash 2 step is chosen after its draft: the drafter's own probability of each draft, corrected by how
+often drafts of that probability were accepted so far, gives the expected tokens of each depth, and the depth with
+the most tokens per millisecond is verified (`QWEN4_SPEC_CONF`).
 
 **Long prompt passes** (`bulk.cu`, `QWEN4_BULK_MIN`). A Q8_0 product on int8 tensor cores converts and scales its sums
 every 32 values, and the residual of four streams is 32 KiB a token in FP32: with thousands of rows these, not the

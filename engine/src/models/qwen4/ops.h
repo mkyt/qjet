@@ -105,6 +105,29 @@ void mix_quant(const float* h, const float* rinv, const float* w, const float* g
                float2* ds, cudaStream_t s);
 
 // ---- hyper-connections (h: [T][kHc][kHidden])
+// The update of the sub-layer before and the next one's read of the residual, for few tokens (hc.cu).
+struct HcRead {
+  enum Mode { kNone, kDense, kMoe };  // no update; y [T][kHidden]; the experts' rows and the shared expert
+  Mode mode = kNone;
+  float* h = nullptr;         // [T][4][kHidden], updated
+  const float* y = nullptr;   // kMoe: the experts' rows (slot null: 8 a token), or with ew null their weighted sums
+  const int32_t* slot = nullptr;
+  const float *ew = nullptr, *sh = nullptr, *sg = nullptr;
+  int sgld = 0;
+  float* y_sum = nullptr;     // kMoe: scratch [T][kHidden] for the summed update (or null)
+  const float* lo = nullptr;  // the read before: its gate logits at [t][256 + s], rows lo_ld apart
+  int lo_ld = 0;
+  const float* w = nullptr;   // the norm's weight [4][kHidden]
+  float eps = 0.f;
+  const uint8_t *down = nullptr, *up = nullptr;  // Q8_0, tiled: [N][4 kHidden] and [4 kHidden][256]
+  int N = 0;
+  float* lo_out = nullptr;    // [T][N] (may be lo)
+  float* x = nullptr;         // [T][kHidden], and as q8_1
+  int8_t* q = nullptr;
+  float2* ds = nullptr;
+};
+size_t hc_read_ws_bytes(int T);
+void hc_read(const HcRead& r, int T, void* ws, cudaStream_t s);
 void hc_repeat(const float* x, int T, float* h, cudaStream_t s);
 // a[t][i] = silu(lo[t][i] / kHc) for i < kHcRank (lo rows ld apart): the up projection's input.
 void hc_act(const float* lo, int ld, int T, float* a, cudaStream_t s);
@@ -372,7 +395,7 @@ void df_silu_mul(const float* gu, int T, float* out, cudaStream_t s);
 void df_select(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb, const bf16* succ_cb,
                const int32_t* anchor, float* lattice, int32_t* out, cudaStream_t s, int nd = 7,
                const int32_t* vocab_ids = nullptr, const int32_t* pred_inv = nullptr,
-               const bf16* pred_fallback = nullptr);
+               const bf16* pred_fallback = nullptr, float* conf = nullptr);
 // A batched step's blocks of B rows: lids[z B] = anc[z], the other rows mask (mask: the mask token's id).
 void df_lanes_ids(const int32_t* anc, int n, int B, int32_t mask, int32_t* lids, cudaStream_t s);
 // The verify's tokens of a batched step: ids[r[z]] = lids[z B] (the anchor), ids[r[z] + 1 + i] = drafts[z nd + i] for
