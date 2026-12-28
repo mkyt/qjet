@@ -344,8 +344,9 @@ __global__ void __launch_bounds__(kUpWarps * 32) hc_up_kernel(P2 pp) {
 
 // The experts of each token's first `top` ids, each once, into L2: a word of every 32-byte sector, with loads
 // (prefetch.global.L2 is mostly dropped); all the gates and ups, then the downs. A thread keeps kLoads loads on their
-// way: with the grid the share of DRAM this takes from the kernels beside it.
-constexpr int kLoads = 8, kLoadCtas = 128;
+// way: with the grid the share of DRAM this takes from the kernels beside it. (8 loads: those kernels, which the layer
+// waits for, take longer, and a step of 6 rows 1.6%.)
+constexpr int kLoads = 2, kLoadCtas = 128;
 __global__ void __launch_bounds__(128) l2_experts_kernel(const int32_t* ids, int n, ExpertPlaces x, const int* now, int layer,
                                                        int top, unsigned* never) {
   __shared__ uint32_t bits[M::kExperts / 32];

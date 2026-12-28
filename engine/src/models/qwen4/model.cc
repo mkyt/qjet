@@ -2322,7 +2322,7 @@ void Qwen4Model::hc_pre(const Layer& L, bool attn, int T, bool normed) {
 bool Qwen4Model::guess_on(int i, int T) const {
   static const int min_t = [] {
     const char* e = getenv("QWEN4_MOE_GUESS");
-    return e && *e ? atoi(e) : 4;
+    return e && *e ? atoi(e) : 3;
   }();
   const Layer& L = layers_[i];
   return min_t > 0 && T >= min_t && T <= kGuessRows && !lanes_on_ && !ex_nram_ && L.gate_e.type == GgType::kNVFP4 &&
