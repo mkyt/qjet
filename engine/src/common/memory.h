@@ -113,9 +113,11 @@ Budget budget_for(size_t free, size_t total);
 
 // Host RAM the OS reports as available (Linux MemAvailable, Windows the available physical memory); 0 if unknown.
 size_t host_ram_available();
-// Host RAM that nothing uses, not even the file cache (Linux: MemFree, at most what the container's limit leaves); 0 if
-// unknown.
-size_t host_ram_free();
+// Host RAM the file cache can hold: what is available, the cache of other files included, at most what the container's
+// limit leaves (Linux; elsewhere 0).
+size_t host_ram_cacheable();
+// Pages the host has written to swap since it started (Linux; elsewhere 0).
+size_t host_swapped_out();
 // Throws HostRamError unless `bytes` more of pinned host memory (for `what`) leave QJET_RAM_RESERVE_GIB (default 2) of host RAM
 // available: pinned memory cannot be swapped out, and a host that swaps stalls everything.
 void host_ram_check(size_t bytes, const std::string& what);

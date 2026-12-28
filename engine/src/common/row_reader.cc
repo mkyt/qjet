@@ -192,9 +192,12 @@ void RowReader::warm(int64_t reserve) {
     const int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
     std::vector<uint8_t> buf(kStep);
-    const int64_t end = offset_ + n_rows_ * row_bytes_;
+    // (the cache of other files makes room for the table; the host starting to swap ends it)
+    const int64_t room = int64_t(host_ram_cacheable()) - reserve;
+    const int64_t end = offset_ + std::min(n_rows_ * row_bytes_, std::max<int64_t>(room, 0));
+    const size_t swapped = host_swapped_out();
     for (int64_t at = offset_; at < end && !warm_quit_; at += kStep) {
-      if (int64_t(host_ram_free()) < reserve + 2 * kStep) break;
+      if (int64_t(host_ram_cacheable()) < reserve || host_swapped_out() > swapped + 256) break;  // (1 MiB)
       if (::pread(fd, buf.data(), size_t(std::min(kStep, end - at)), at) <= 0) break;
       cached_ = true;
     }

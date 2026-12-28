@@ -900,7 +900,8 @@ void launch_type(const GgParams& p, dim3 grid, cudaStream_t s) {
 // splits' sum), with at most a CTA an SM, all of them resident at once: a kernel launched early (PDL) starts only when
 // every CTA of the one before it runs, so a grid of several waves never overlaps with its successor. A warp owns 16-row
 // groups one after another and streams their tiles through its own ring of kS slots; the tokens' whole rows are staged
-// once. Few rows: Q warps share a group, each a range of the K splits, and the splits are summed in shared memory (no
+// once. The first tile of a warp goes on into registers, so that kS + 1 of them are in before the kernel's input is ready:
+// a product of few tiles then waits for no weights. Few rows: Q warps share a group, each a range of the K splits, and the splits are summed in shared memory (no
 // reduction kernel).
 constexpr int kFlowM = 8;
 template <GgType kT>
@@ -927,6 +928,7 @@ __global__ void __launch_bounds__(256, 1) gg_flow_kernel(GgParams p, FlowPlan f)
   const uint32_t ringa = uint32_t(__cvta_generic_to_shared(ring));
   int gi = first, gc = 0;  // the group and chunk issued next
   int left = steps;
+  const uint8_t *r0 = ring + g * U, *r1 = r0 + 8 * U;
   auto issue = [&](int slot) {
     if (left > 0) {
       const uint8_t* src = p.w + (int64_t(gi) * p.chunks + c0 + gc) * kTile;
@@ -937,9 +939,17 @@ __global__ void __launch_bounds__(256, 1) gg_flow_kernel(GgParams p, FlowPlan f)
     }
     cp_async_commit();
   };
+  // Before the wait: tile 0 into registers, then tiles 1 .. kS into the ring (tile s in slot s % kS).
 #pragma unroll
-  for (int i = 0; i < kS - 1; i++) issue(i);
+  for (int i = 0; i < kS; i++) issue(i);
   pdl_trigger();
+  cp_async_wait<kS - 1>();
+  __syncwarp();
+  Frag h0[kChunk / 32], h1[kChunk / 32];
+#pragma unroll
+  for (int u = 0; u < kChunk / 32; u++) h0[u] = decode<kT>(r0, u, t), h1[u] = decode<kT>(r1, u, t);
+  __syncwarp();
+  issue(0);
   pdl_wait();
   const int kb = p.K / kQ8Block;
   for (int i = threadIdx.x; i < f.M * (p.K / 16); i += threads) {
@@ -956,17 +966,20 @@ __global__ void __launch_bounds__(256, 1) gg_flow_kernel(GgParams p, FlowPlan f)
   const int ta = min(2 * t, f.M - 1), tb = min(2 * t + 1, f.M - 1);
   const uint8_t* xr = act + min(g, f.M - 1) * arow + c0 * kChunk + 4 * t;
   const float* dr = dsc + c0 * 8 * f.M;
-  const uint8_t *r0 = ring + g * U, *r1 = r0 + 8 * U;
   float acc[4] = {}, v[4] = {};
   int ch = 0, sp = 0, group = first;
   for (int s = 0; s < steps; s++) {
-    cp_async_wait<kS - 2>();
-    __syncwarp();  // step s is in; the slot refilled now was read in step s - 1
-    issue((s + kS - 1) % kS);
+    if (s == 1) cp_async_wait<kS - 1>();
+    if constexpr (kS > 1) {
+      if (s > 1) cp_async_wait<kS - 2>();
+      __syncwarp();  // step s is in; the slot refilled now was read in step s - 1
+      if (s > 1) issue((s + kS - 1) % kS);
+    }
+    __syncwarp();
     const int slot = (s % kS) * kTile;
 #pragma unroll
     for (int u = 0; u < kChunk / 32; u++) {
-      const Frag f0 = decode<kT>(r0 + slot, u, t), f1 = decode<kT>(r1 + slot, u, t);
+      const Frag f0 = s ? decode<kT>(r0 + slot, u, t) : h0[u], f1 = s ? decode<kT>(r1 + slot, u, t) : h1[u];
       const uint8_t* xb = xr + ch * kChunk + 32 * u;
       const uint32_t b[2] = {ld32(xb), ld32(xb + 16)};
       const float* du = dr + (ch * 8 + u) * f.M;
@@ -1059,19 +1072,21 @@ bool launch_flow(const GgParams& p, cudaStream_t s) {
   for (int Q = 8; Q >= 1 && !ok; Q /= 2) {  // the most splits side by side, then the most tiles in flight, that fit
     if (Q * f.R > 8 || p.splits % Q) continue;
     f.Q = Q, f.part = Q > 1 ? size_t(f.R) * p.splits * 512 : 0;
-    for (f.S = 3; f.S >= 2; f.S--) {
+    const int steps = (groups + f.C * f.R - 1) / (f.C * f.R) * ((p.chunks + Q - 1) / Q);  // (a warp's, at most)
+    for (f.S = 3; f.S >= (steps <= 2 ? 1 : 2); f.S--) {
       f.smem = f.act + f.part + size_t(f.R) * Q * f.S * kTile;
       if ((ok = f.smem <= kMax)) break;
     }
   }
   if (!ok) return false;
   static const bool set = [] {
+    Q27_CUDA(cudaFuncSetAttribute(gg_flow_kernel<kT, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kMax)));
     Q27_CUDA(cudaFuncSetAttribute(gg_flow_kernel<kT, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kMax)));
     Q27_CUDA(cudaFuncSetAttribute(gg_flow_kernel<kT, 3>, cudaFuncAttributeMaxDynamicSharedMemorySize, int(kMax)));
     return true;
   }();
   (void)set;
-  launch_pdl(f.S == 3 ? gg_flow_kernel<kT, 3> : gg_flow_kernel<kT, 2>, dim3(unsigned(f.C)),
+  launch_pdl(f.S == 3 ? gg_flow_kernel<kT, 3> : f.S == 2 ? gg_flow_kernel<kT, 2> : gg_flow_kernel<kT, 1>, dim3(unsigned(f.C)),
              dim3(unsigned(f.R * f.Q * 32)), f.smem, s, p, f);
   return true;
 }

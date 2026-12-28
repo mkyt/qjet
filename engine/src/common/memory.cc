@@ -311,31 +311,45 @@ size_t host_ram_available() {
 #endif
 }
 
-size_t host_ram_free() {
+size_t host_ram_cacheable() {
 #ifdef _WIN32
   return 0;
 #else
-  size_t kb = 0;
-  if (FILE* f = fopen("/proc/meminfo", "r")) {
+  auto number = [](const char* path, const char* key) {  // (the file's number, or that of the line `key`; "max", none: 0)
+    unsigned long long v = 0, sum = 0;
     char line[256];
-    while (fgets(line, sizeof(line), f))
-      if (sscanf(line, "MemFree: %zu kB", &kb) == 1) break;
-    fclose(f);
-  }
-  auto number = [](const char* path) {  // ("max", no file: 0)
-    unsigned long long v = 0;
     if (FILE* f = fopen(path, "r")) {
-      if (fscanf(f, "%llu", &v) != 1) v = 0;
+      while (fgets(line, sizeof(line), f))
+        if (!*key ? sscanf(line, "%llu", &v) == 1 : !strncmp(line, key, strlen(key)) && sscanf(line + strlen(key), "%llu", &v) == 1) {
+          sum = v;
+          break;
+        }
       fclose(f);
     }
-    return size_t(v);
+    return size_t(sum);
   };
-  size_t free = kb * 1024;
-  if (const size_t max = number("/sys/fs/cgroup/memory.max")) {
-    const size_t used = number("/sys/fs/cgroup/memory.current");
-    free = std::min(free, max > used ? max - used : 0);
+  size_t room = host_ram_available();
+  if (const size_t max = number("/sys/fs/cgroup/memory.max", "")) {
+    const size_t used = number("/sys/fs/cgroup/memory.current", "");
+    const size_t file = number("/sys/fs/cgroup/memory.stat", "inactive_file ") + number("/sys/fs/cgroup/memory.stat", "active_file ");
+    room = std::min(room, max + file > used ? max + file - used : 0);
   }
-  return free;
+  return room;
+#endif
+}
+
+size_t host_swapped_out() {
+#ifdef _WIN32
+  return 0;
+#else
+  unsigned long long v = 0;
+  if (FILE* f = fopen("/proc/vmstat", "r")) {
+    char line[256];
+    while (fgets(line, sizeof(line), f))
+      if (sscanf(line, "pswpout %llu", &v) == 1) break;
+    fclose(f);
+  }
+  return size_t(v);
 #endif
 }
 

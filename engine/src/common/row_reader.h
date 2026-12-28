@@ -6,8 +6,8 @@
 // queues small lookups with IoRing (overlapped reads on a completion port where IoRing is missing) and reads large
 // ones from a pool of threads. Rows that share a page are read once.
 //
-// Linux: warm() reads the table into the OS's file cache on a thread of its own, as far as memory that nothing uses
-// goes (free, not merely available: nothing is evicted or swapped for it), and lookups then ask the file cache first
+// Linux: warm() reads the table into the OS's file cache on a thread of its own, as far as the available memory goes
+// (in place of other files' cache; it stops if the host swaps), and lookups then ask the file cache first
 // without ever waiting (RWF_NOWAIT). The pages stay the kernel's: any program that needs the memory gets it, and rows
 // no longer there come from the SSD again.
 #pragma once
@@ -44,7 +44,7 @@ class RowReader {
   // done; the calling thread reads too. Returns false with the error in err when a read fails. Not reentrant.
   bool read(const int32_t* ids, int n, uint8_t* out, std::string& err);
 
-  // Starts filling the file cache with the table, leaving `reserve` bytes of RAM free (Linux with O_DIRECT; else nothing).
+  // Starts filling the file cache with the table, leaving `reserve` bytes of RAM available (Linux with O_DIRECT; else nothing).
   void warm(int64_t reserve);
 
   bool direct() const { return direct_; }  // reads bypass the page cache
