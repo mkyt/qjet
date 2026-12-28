@@ -490,7 +490,7 @@ void Qwen4Model::load(const std::string& model_path, const std::string& table_pa
     uint8_t* hi = static_cast<uint8_t*>(dalloc(head_screen_bytes(kDvLead + M::kVocab, kD)));
     head_ws_ = dalloc(head_screen_ws_bytes());
     head_screen_make(lm_head_.w - gg_tiled_bytes(lm_head_.type, kDvLead, kD), kDvLead + M::kVocab, kD, hi, head_ws_, s_);
-    head_hi_ = hi + head_screen_bytes(kDvLead, kD);
+    head_hi_ = head_bits_from(head_bits(hi, kDvLead + M::kVocab, kD), kDvLead, kD);
   }
   {
     const TensorInfo& info = f.info("token_embd.weight");

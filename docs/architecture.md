@@ -707,7 +707,8 @@ Around the layers of a step:
 - **LM head** (`head_screen.cu`). Sampling needs the 20 largest of 248K logits, not all of them. A copy of the head's high
   4 bits (half the bytes to read) gives every logit with a known error; the ids whose upper bound (8 standard deviations)
   reaches the 20th largest lower bound, some hundreds, are then computed in full, with the bits the whole product has. The
-  drafter's candidates come from the same kernels.
+  drafter's candidates, which need not be exact, come from the same kernels reading the high 2 bits only: the 256 best
+  ids by them are computed in full. The copy is stored as two planes of 2 bits for that.
 - **The drafter's vocabulary** (`QWEN4_MTP_VOCAB`). A token the drafter cannot propose ends the accepted run, and the whole
   head costs 0.1 ms a step more than a part of it. The tokenizer's first 98,304 ids hold nearly all tokens of English and code;
   other languages have half of theirs behind them. So a request drafts from a window of the head, those ids and the special

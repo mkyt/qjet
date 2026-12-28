@@ -302,9 +302,9 @@ void Qwen4Model::df_draft_body(bool chained) {
   const LinearGg head = dv_head();
   // (logits: the walk is the same as on log-probs)
   const int lead = dv_lead();
-  if (head_hi_ && gg_splits(head.out, kD) == 1) {  // (a window below ~43K ids: multiplied whole)
-    head_topk(head.w, head_hi_ - head_screen_bytes(lead, kD), ND, head.out, kD, xq_, xds_, DF::kSelK, logits_, head_ws_,
-              df_cv_, df_ci_, s_);
+  if (head_hi_.hi && gg_splits(head.out, kD) == 1) {  // (a window below ~43K ids: multiplied whole)
+    head_topk(head.w, head_bits_from(head_hi_, -lead, kD), ND, head.out, kD, xq_, xds_, DF::kSelK, logits_, head_ws_, df_cv_,
+              df_ci_, s_, kDvRough);
     head_topk_reset(head_ws_, s_);
   } else {
     mm(head, ND, logits_);

@@ -828,6 +828,7 @@ class Qwen4Model {
   // one contiguous matrix, the leading kDvLead + dv_win_ rows, read in place. A sequence drafts from the window while
   // it hardly outputs an id outside (Adapt::out), else from the whole vocabulary (QWEN4_MTP_VOCAB).
   static constexpr int kDvLead = 512, kDvWindow = 98304;
+  static constexpr int kDvRough = 256;  // DFlash 2's candidates: the ids a row whose logits are computed in full
   static constexpr float kDvAlpha = 0.01f, kDvOut = 0.0125f, kDvCap = 0.04f;
   int dv_win_ = kDvWindow;  // the window's ids without the lead (0: always the whole vocabulary)
   bool dv_fixed_ = false;   // (the window whatever the output)
@@ -938,10 +939,10 @@ class Qwen4Model {
   int embed_type_ = 0;
   const float* out_norm_ = nullptr;
   // QWEN4_HEAD_SCREEN: the sampler's top k of up to 8 rows through the head's high bits (kernels.h, head_topk).
-  uint8_t* head_hi_ = nullptr;
+  HeadBits head_hi_;  // (from row 0; kDvLead rows before it, as lm_head_)
   void* head_ws_ = nullptr;
   bool head_screen(int k) const {
-    return head_hi_ && k <= 8 && !lm_head_.lora && !lanes_on_ && !smp_.biased && !smp_.masked && smp_.logprobs < 0;
+    return head_hi_.hi && k <= 8 && !lm_head_.lora && !lanes_on_ && !smp_.biased && !smp_.masked && smp_.logprobs < 0;
   }
   LinearGg out_down_, out_up_, lm_head_;
   std::unique_ptr<LoraSet> lora_;  // (QJET_LORA; null: no adapters)
