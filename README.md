@@ -31,8 +31,8 @@ takes, and how to download them: [Models](docs/models/README.md#weight-formats).
 - **The full context on a 32 GB card.** The engine plans the VRAM once at startup and gives everything it can to the KV
   cache: 602K tokens with Qwen3.8-27B, 2.7–6.1x what vLLM, SGLang and NInfer fit in the settings measured, with eight
   requests, images and speculative decoding enabled at once ([how](docs/models/qwen3.8-27b.md#long-context-on-a-32-gb-card)).
-- **Speed.** Qwen3.8-27B decodes one request 1.2–4.0x as fast as those engines and answers a 152K-token prompt in 22 s
-  instead of 31–51 s ([comparison](docs/other-engines.md), v0.7.0 on 2026-11-23).
+- **Speed.** Qwen3.8-27B decodes one request 1.3–3.8x as fast as those engines and answers a 152K-token prompt in 22 s
+  instead of 31–51 s ([comparison](docs/other-engines.md)).
 - **Made for agents.** Up to eight requests at once (Qwen4-35B-A3B 32), a prefix cache for growing conversations, tool
   calls, structured output, images, and videos (not with NemoChonk Nano), with the same API for every model.
 - **Speculative decoding** with each model's own draft, which is downloaded with it.

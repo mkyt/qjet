@@ -6,7 +6,7 @@ seed and engine), takes the speed between consecutive prompt lengths, (differenc
 the first token), and fits the time per token as a + b * position. Writes one SVG for light and one for dark themes.
 
     python3 scripts/plot_prefill_depth.py \
-        --engine 'This engine v0.7.0=bench/results/20261123-*-dspine-v070-prefill-s*.json' \
+        --engine 'QJet ac7333c=docs/results/20261228-*-dspine-ac7333c-prefill-s*.json' \
         --engine 'NInfer ebdc67e=bench/results/20261123-*-ninfer-ebdc67e-c1-prefill-s*.json' ...
 """
 import argparse

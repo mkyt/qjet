@@ -7,7 +7,7 @@ Each --engine names the result files of each measurement, since some engines ser
 configurations:
 
     python3 scripts/plot_decode.py \
-        --engine 'This engine v0.7.0|decode=docs/results/*-dspine-v070-decode.json|concurrent=docs/results/*-dspine-v070-concurrent.json' \
+        --engine 'QJet ac7333c|decode=docs/results/*-dspine-ac7333c-decode.json|concurrent=docs/results/*-dspine-ac7333c-concurrent.json' \
         --engine 'SGLang v0.5.23|decode=...-fast-decode.json|c1=...-fast-concurrent1.json|c4=...-agent-concurrent14.json|c8=...-parallel-concurrent8.json'
 
 `concurrent=` supplies C=1, 4 and 8 from one file; `c1=` / `c4=` / `c8=` override single levels.

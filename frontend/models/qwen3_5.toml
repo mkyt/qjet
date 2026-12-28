@@ -31,7 +31,7 @@ repo = "juzbox/Qwen3.8-27B-NVFP4-GDN"
 format = "nvfp4"
 size_gb = 19.5
 quality = "golden KL 0.043 to BF16"
-decode = "407 / 742 / 250 tok/s (code / JSON / prose)"
+decode = "492 / 696 / 257 tok/s (code / JSON / prose)"
 measured = true
 default = true
 

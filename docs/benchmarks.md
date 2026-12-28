@@ -19,8 +19,8 @@ QJet against vLLM, SGLang and NInfer: [other-engines.md](other-engines.md). The 
 | --- | --- |
 | GPU | RTX 5090 (32 GB), power limit **400 W** (below the card's default 575 W; every number here is at 400 W) |
 | Host | WSL2 (kernel 6.18), Docker with the NVIDIA Container Toolkit, NVIDIA driver 621.01 |
-| Build | v0.7.0, the serving image (CUDA 13.3), `ghcr.io/mkyt/qwen3-27b-5090:0.7.0` (`328ea56`); the one-request decode and concurrent rows were taken on `2f0e0c3`, the same engine before two CI-only commits |
-| Date | 2026-11-23 |
+| Build | the serving image (CUDA 13.3) of the version or commit each table names; Qwen3.8-27B's detailed runs: `ac7333c` (after v0.15.1) |
+| Date | each table's; Qwen3.8-27B's detailed runs: 2026-12-28 |
 
 Prefill is power-bound at 400 W: the FP4 / FP8 GEMMs and attention all run at the power limit. The card's default
 575 W limit and the energy per token at both limits are in [Power limit and energy](#power-limit-and-energy).
@@ -42,7 +42,7 @@ same GPU, power limit and host as above, with the commands of [Reproduce](models
 
 Muse Glimmer's prompts are 18.2K / 67.9K / 141K tokens of its own tokenizer. In-process, Qwen3.8-27B (`gdnfp4`,
 `bench_decode.py`, the command in [Reproduce](models/qwen3.8-27b.md#reproduce)) prefills 73K / 194K tokens at 9,280 / 6,149 tok/s and decodes
-after them at 87.1 / 76.9 tok/s without speculation, the same as on v0.7.0. Qwen4-35B-A3B with 32 requests decoding at
+after them at 87.1 / 76.9 tok/s without speculation. Qwen4-35B-A3B with 32 requests decoding at
 once: [Qwen4 batched decode](models/qwen4-35b-a3b.md#batched-decode-through-32-workers).
 
 The three decode runs of a prompt differ by up to 40% (the first one after the start is the slowest), but each run
@@ -103,7 +103,7 @@ The runs are [results/](results/) `20261027-*-pl575-*.json` and `20261027-*-pl40
   experts in host RAM over PCIe, once per 4,096 tokens.
 - **Several long requests decoding at once.** Decode attention is tuned for one long request or several short ones;
   four requests with long contexts each decode slower per request than the bandwidth would allow.
-- **Prefill beyond 100K tokens** slows down as attention takes over (6,149 tok/s at 194K), and is power-bound.
+- **Prefill beyond 100K tokens** slows down as attention takes over (6,288 tok/s at 194K), and is power-bound.
 - **More than eight concurrent requests** with Qwen3.8-27B need kernel changes (the batched GEMMs handle up to 64 rows: 8 requests of
   up to 8 tokens).
 - Only the RTX 5090 is supported.

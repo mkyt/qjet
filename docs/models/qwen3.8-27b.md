@@ -156,8 +156,8 @@ start). gdnfp4 is then not needed for the GGUF.
   draft tokens (about 8% faster than the adaptive chain); the output distribution is always plain decoding's, and
   [`deterministic`](../configuration.md#engine-memory-and-the-engine) makes every request's tokens bit-identical to
   plain decoding, alone or batched.
-  DSpine is faster for one request on structured text (JSON 1.53x, code 1.12x; prose 0.92x). In a batch each DSpine
-  request verifies 4 to 16 rows of its own, chosen from its recent acceptance; on long reasoning DFlash2 is still 3–6%
+  DSpine is faster for one request on structured text (JSON 1.37x, code 1.26x; prose 0.97x). In a batch each DSpine
+  request verifies 4 to 16 rows of its own, chosen from its recent acceptance; on long reasoning DFlash2 is about 3%
   faster with four requests at once and level with eight, so a server that mostly runs many such requests may prefer
   `SPEC=dflash2`.
 - **NVFP4 weights including the Gated DeltaNet projections**
@@ -171,7 +171,7 @@ start). gdnfp4 is then not needed for the GGUF.
 
 ## Long context on a 32 GB card
 
-| Qwen3.8-27B | QJet (v0.7.0) | NInfer (`ebdc67e`) | SGLang (v0.5.23) | vLLM (v0.34.0) |
+| Qwen3.8-27B | QJet (`ac7333c`) | NInfer (`ebdc67e`) | SGLang (v0.5.23) | vLLM (v0.34.0) |
 | --- | ---: | ---: | ---: | ---: |
 | KV cache (tokens) | **601,856** | about 220,000 | 214,219 | 169,491 |
 | Longest context of one request | **262,144** (the model's limit) | 131,072 | 196,608 | 160,000 |
@@ -198,17 +198,17 @@ Long prompts stay fast and accurate:
 
 | Context | Prefill | Decode, no speculation |
 | ---: | ---: | ---: |
-| 73K tokens | 9,272 tok/s (7.9 s) | 87 tok/s |
-| 194K tokens | 6,149 tok/s (32 s) | 77 tok/s |
+| 73K tokens | 9,524 tok/s (7.7 s) | 87 tok/s |
+| 194K tokens | 6,288 tok/s (31 s) | 77 tok/s |
 
 Needle retrieval finds 16 of 16 facts at 190K tokens and 58 of 64 at 256K.
 
 ## Speed
 
-These are the detailed runs of 2026-11-23 on v0.7.0 in the default configuration (`docker compose up -d serve` with no
+These are the detailed runs of 2026-12-28 on `ac7333c` (after v0.15.1) in the default configuration (`docker compose up -d serve` with no
 settings changed: weights `gdnfp4`, KV cache `nvfp4`, DSpine, `MAX_SEQS=8`, `MAX_TOKENS=262144`), DSpine and DFlash2 on
 the same build, under the [conditions](../benchmarks.md#conditions) of all benchmarks; other dates are given where they
-apply. The newer numbers of v0.14.0 are in [All models](../benchmarks.md#all-models), the comparison with vLLM, SGLang
+apply. The numbers of v0.14.0 beside the other models are in [All models](../benchmarks.md#all-models), the comparison with vLLM, SGLang
 and NInfer in [other-engines.md](../other-engines.md).
 
 ### One request
@@ -219,14 +219,14 @@ checkpoint's default sampling (temperature 1.0, top-k 20, top-p 0.95), thinking 
 
 | Prompt | DSpine (default), decode tok/s, median (range) | DFlash2 | DSpine / DFlash2 (median) |
 | --- | ---: | ---: | ---: |
-| code | 407 (400–422) | 365 (361–491) | 1.12 |
-| JSON | 742 (721–749) | 485 (482–518) | 1.53 |
-| prose | 250 (248–254) | 273 (259–280) | 0.92 |
+| code | 492 (376–530) | 390 (341–433) | 1.26 |
+| JSON | 696 (648–699) | 509 (509–517) | 1.37 |
+| prose | 257 (256–272) | 266 (244–278) | 0.97 |
 
 The speed depends on how many draft tokens are accepted, which depends on the text: structured output goes faster
 than prose. DSpine drafts blocks of 16 tokens and verifies 16 or 8 rows depending on how many it has been getting
 accepted, so it gains most where long runs of tokens are predictable (JSON, code); on prose DFlash2 is a little
-faster. Without speculative decoding (`SPEC=none`) one request decodes at about 93 tok/s at a 19K-token context.
+faster. Without speculative decoding (`SPEC=none`) one request decodes at about 92 tok/s at a 19K-token context.
 
 ### Prefill and decode by context length
 
@@ -236,9 +236,9 @@ after a warm-up; decode is the median of 64 greedy steps after the prefill. The 
 
 | Context | Prefill tok/s | Prefill time | Decode tok/s |
 | ---: | ---: | ---: | ---: |
-| 19,000 | 12,170 | 1.56 s | 93.0 |
-| 73,000 | 9,272 | 7.87 s | 87.0 |
-| 194,000 | 6,149 | 31.6 s | 76.7 |
+| 19,000 | 12,509 | 1.52 s | 92.5 |
+| 73,000 | 9,524 | 7.67 s | 86.6 |
+| 194,000 | 6,288 | 30.9 s | 76.6 |
 
 ### Concurrent requests
 
@@ -248,9 +248,9 @@ divides all output tokens by the time from the start to the last response. Two r
 
 | C | Sum tok/s | Per request (p50) | Wall tok/s | DFlash2, sum tok/s |
 | ---: | ---: | ---: | ---: | ---: |
-| 1 | 318 | 318 | 316–317 | 323 |
-| 4 | 872–899 | 216–222 | 839–859 | 920–923 |
-| 8 | 1,339–1,399 | 168–171 | 1,242–1,277 | 1,364–1,368 |
+| 1 | 284 | 284 | 281–282 | 302–303 |
+| 4 | 856–868 | 216–218 | 817–827 | 886–887 |
+| 8 | 1,303–1,305 | 164 | 1,237–1,239 | 1,310 |
 
 All C requests run as one batch, and each request's tokens are bit-identical to running it alone. With DFlash2 every
 request verifies 8 rows per step; with DSpine each request verifies 4, 8, 12 or 16 rows of its own, chosen from the
@@ -258,8 +258,10 @@ tokens it has been getting accepted at each width and a model of the step's time
 [configuration.md](../configuration.md)). On this reasoning prompt wider blocks hardly raise the acceptance, so DSpine
 keeps most requests at 8 rows and accepts fewer of them than DFlash2. Since v0.7.0 each request then verifies only the
 prefix of its draft that is worth its time, judged from the draft's own confidence before any token is drawn
-(`Q27_SPEC_CUT`), which made four and eight requests 2.5% and 2.7% faster here; DFlash2 is still 3–6% faster with four
-requests, and the two are level with eight. With one request this prompt is a single fixed-seed text, so its rate moves
+(`Q27_SPEC_CUT`), which made four and eight requests 2.5% and 2.7% faster here; DFlash2 is about 3% faster with four
+requests, and the two are level with eight. These two sums are 3–5% below those of v0.7.0 at the same time per step: since
+v0.11.0 a seed gives the same tokens whatever the draft and the batch, which accepts 4–7% fewer tokens per step on this
+prompt ([decisions.md](../decisions.md#sampling)). With one request this prompt is a single fixed-seed text, so its rate moves
 with any change of the numerics that changes the text: over eight seeds one request runs within about ±7% of the
 mean. The per-request rows pay off when the requests differ or produce predictable text: in-process,
 greedy (`scripts/batch_test.py bench --temperature 0`), against 8 rows each, four and eight mixed requests (code, JSON,
@@ -272,11 +274,12 @@ Through the server (`scripts/bench_agentic.py --scenarios agent,longctx`).
 
 - **agent**: sessions that share a 4,000-token system prompt and 20 tools, each running 8 turns of tool calls with
   800–3,000-token tool results (the history grows to about 20K tokens). One session: time to the first token of a
-  later turn 0.21 s (p50), decode 352 tok/s (DFlash2 313), prefix cache hit rate 84% of the prompt tokens, 99.6% of
-  the ones that can be reused. Four at once: 0.24 s, 160 tok/s each (DFlash2 193), 98.5% of the reusable tokens. The
-  turns differ between runs (the model decides when to call tools), so the decode rates are rough.
-- **longctx**: a long unique document, then a follow-up question on it. 19.5K tokens: first token after 1.65 s cold,
-  0.05 s for the follow-up. 73K tokens: 7.92 s cold, 0.17 s for the follow-up.
+  later turn 0.30 s (p50; DFlash2 0.25 s), 0.12 s per 1K tokens the turn adds, decode 325 tok/s (DFlash2 275), prefix
+  cache hit rate 82% of the prompt tokens, all of the ones that can be reused. Four at once: 0.23 s (DFlash2 0.65 s),
+  180 tok/s each (DFlash2 159), 96% of the reusable tokens. The turns differ between runs (the model decides when to
+  call tools), so the times to the first token and the decode rates are rough.
+- **longctx**: a long unique document, then a follow-up question on it. 19.5K tokens: first token after 1.70 s cold,
+  0.05 s for the follow-up. 73K tokens: 8.05 s cold, 0.12 s for the follow-up.
 
 ### Video input
 
@@ -322,13 +325,13 @@ GGUF files instead of the gdnfp4 checkpoint, with the same engine kernels
 
 | | `UD-Q4_K_XL` | `gdnfp4` (default, above) |
 | --- | ---: | ---: |
-| Decode, one request, code / JSON / prose (tok/s, median) | 380 / 552 / 213 | 407 / 742 / 250 |
-| Concurrent, sum at C=1 / 4 / 8 (tok/s) | 251–252 / 713–738 / 982–997 | 318 / 872–899 / 1,339–1,399 |
-| Prefill at 19K / 73K / 194K (tok/s) | 4,008 / 3,633 / 2,984 | 12,170 / 9,272 / 6,149 |
-| Time to first token, 19K / 73K / 194K | 4.74 / 20.1 / 65.0 s | 1.56 / 7.87 / 31.6 s |
-| Prefill through the server, 19.5K / 73K / 152K (tok/s, cold; 2026-12-08) | 3,985 / 3,654 / 3,203 | 11,669 / 9,135 / 6,852 |
-| Time to first token through the server, 19.5K / 73K / 152K | 4.88 / 20.0 / 47.4 s | 1.67 / 7.99 / 22.2 s |
-| Decode without speculation at 19K / 73K / 194K (tok/s) | 79.8 / 74.9 / 67.2 | 93.0 / 87.0 / 76.7 |
+| Decode, one request, code / JSON / prose (tok/s, median) | 380 / 552 / 213 | 492 / 696 / 257 |
+| Concurrent, sum at C=1 / 4 / 8 (tok/s) | 251–252 / 713–738 / 982–997 | 284 / 856–868 / 1,303–1,305 |
+| Prefill at 19K / 73K / 194K (tok/s) | 4,008 / 3,633 / 2,984 | 12,509 / 9,524 / 6,288 |
+| Time to first token, 19K / 73K / 194K | 4.74 / 20.1 / 65.0 s | 1.52 / 7.67 / 30.9 s |
+| Prefill through the server, 19.5K / 73K / 152K (tok/s, cold; 2026-12-08) | 3,985 / 3,654 / 3,203 | 11,569 / 9,054 / 6,850 |
+| Time to first token through the server, 19.5K / 73K / 152K | 4.88 / 20.0 / 47.4 s | 1.68 / 8.06 / 22.2 s |
+| Decode without speculation at 19K / 73K / 194K (tok/s) | 79.8 / 74.9 / 67.2 | 92.5 / 86.6 / 76.6 |
 | KV pool (tokens) | 521,600 | 601,856 |
 
 Decode reads 1.3 GiB more weights per step (0.85 times without speculation); prefill and the batched verify steps run
@@ -368,9 +371,9 @@ docker compose --profile dev run --rm dev python scripts/bench_decode.py --weigh
   --ctx 19000,73000,194000 --tokens 64 --prefill-reps 2   # (and --weights unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL)
 ```
 
-The results go to `bench/results/`. The runs above are [results/](../results/) `20261123-*-dspine-v070-*.json`
-(DSpine), `20261123-*-dflash2-v070-*.json` (DFlash2) and
-[results/20261123-v070-prefill-decode.json](../results/20261123-v070-prefill-decode.json) (by context length).
+The results go to `bench/results/`. The runs above are [results/](../results/) `20261228-*-dspine-ac7333c-*.json`
+(DSpine), `20261228-*-dflash2-ac7333c-*.json` (DFlash2) and
+[results/20261228-ac7333c-prefill-decode.json](../results/20261228-ac7333c-prefill-decode.json) (by context length).
 
 ## Quality
 

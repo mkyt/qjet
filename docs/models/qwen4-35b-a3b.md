@@ -271,16 +271,16 @@ one request (`UD-Q4_K_XL`, 320 tokens, in-process, RTX 5090 at 400 W, 2026-12-28
 `WEIGHTS=unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` with its defaults: KV cache `fp8` with FP8 indexer keys, the
 DFlash 2 drafter (`QWEN4_SPEC=dflash:7`), `MAX_SEQS=4`, `MAX_TOKENS=262144`, `VISION=host`. Measured on 2026-12-08
 on `c3c1c3c` (the serving image built from the checkout, CUDA 13.3), the same GPU, power limit, host and scripts as
-above. The Qwen3.8-27B column repeats the 2026-11-23 runs of `gdnfp4` with DSpine.
+above. The Qwen3.8-27B column repeats the 2026-12-28 runs of `gdnfp4` with DSpine.
 
 | Through the server | Qwen4-35B-A3B | Qwen3.8-27B (`gdnfp4`) |
 | --- | ---: | ---: |
-| Decode, one request: code / JSON / prose (tok/s, median of 3) | 669 / 729 / 411 | 407 / 742 / 250 |
-| ... range | 600–671 / 709–764 / 395–437 | 400–422 / 721–749 / 248–254 |
-| Concurrent, sum at C=1 / 4 (tok/s; reasoning prompt, 4,096 tokens each, 2 runs) | 632 / 1,275–1,277 | 318 / 872–899 |
+| Decode, one request: code / JSON / prose (tok/s, median of 3) | 669 / 729 / 411 | 492 / 696 / 257 |
+| ... range | 600–671 / 709–764 / 395–437 | 376–530 / 648–699 / 256–272 |
+| Concurrent, sum at C=1 / 4 (tok/s; reasoning prompt, 4,096 tokens each, 2 runs) | 632 / 1,275–1,277 | 284 / 856–868 |
 | Concurrent, wall at C=4 (tok/s) | 1,203–1,206 | |
-| Prefill of 19.5K / 73K / 152K tokens (tok/s, cold) | 15,868 / 15,012 / 14,097 | 11,669 / 9,135 / 6,852 |
-| Time to first token, 19.5K / 73K / 152K | 1.23 / 4.86 / 10.8 s | 1.67 / 7.99 / 22.2 s |
+| Prefill of 19.5K / 73K / 152K tokens (tok/s, cold) | 15,868 / 15,012 / 14,097 | 11,569 / 9,054 / 6,850 |
+| Time to first token, 19.5K / 73K / 152K | 1.23 / 4.86 / 10.8 s | 1.68 / 8.06 / 22.2 s |
 | Decode after the 19.5K / 73K / 152K-token prompt (tok/s, 256 tokens) | 298 / 282 / 275 | |
 
 The prompts, sampling and timing are those of [One request](qwen3.8-27b.md#one-request), [Concurrent requests](qwen3.8-27b.md#concurrent-requests)

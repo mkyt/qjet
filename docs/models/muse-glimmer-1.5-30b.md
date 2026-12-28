@@ -186,17 +186,17 @@ weights on the tensor cores.
 `WEIGHTS=glimmer` (meta-models' NVFP4 checkpoint, `QJET_PROFILE=muse-glimmer-30b`) with its defaults: the global
 layers' KV cache in FP8, its DFlash 2 drafter with the lookup extension, `MAX_SEQS=8`, `MAX_TOKENS=1048576`,
 `VISION=host`. Measured on 2026-12-20 on v0.13.0 (the serve image built from the tag), the same GPU, power limit, host and
-scripts as above. The Qwen3.8-27B column repeats the 2026-11-23 runs of `gdnfp4` with DSpine. Glimmer's tokenizer
+scripts as above. The Qwen3.8-27B column repeats the 2026-12-28 runs of `gdnfp4` with DSpine. Glimmer's tokenizer
 makes the long documents shorter: the documents of 19.5K / 73K / 152K Qwen tokens are 18.2K / 67.9K / 141K.
 
 | Through the server | Muse Glimmer 1.5 30B | Qwen3.8-27B (`gdnfp4`) |
 | --- | ---: | ---: |
-| Decode, one request: code / JSON / prose (tok/s, median of 3) | 339 / 591 / 231 | 407 / 742 / 250 |
-| ... range | 324–348 / 587–603 / 219–237 | 400–422 / 721–749 / 248–254 |
-| Concurrent, sum at C=1 / 4 / 8 (tok/s; reasoning prompt, 4,096 tokens each, 2 runs) | 389 / 696 / 1,023 | 318 / 872–899 / 1,339–1,399 |
+| Decode, one request: code / JSON / prose (tok/s, median of 3) | 339 / 591 / 231 | 492 / 696 / 257 |
+| ... range | 324–348 / 587–603 / 219–237 | 376–530 / 648–699 / 256–272 |
+| Concurrent, sum at C=1 / 4 / 8 (tok/s; reasoning prompt, 4,096 tokens each, 2 runs) | 389 / 696 / 1,023 | 284 / 856–868 / 1,303–1,305 |
 | Concurrent, wall at C=8 (tok/s) | 983 | |
 | Prefill of 18.2K / 67.9K / 141K tokens (tok/s, cold) | 11,669 / 9,752 / 7,910 | |
-| Time to first token, the same documents (19.5K / 73K / 152K Qwen tokens) | 1.56 / 6.96 / 17.9 s | 1.67 / 7.99 / 22.2 s |
+| Time to first token, the same documents (19.5K / 73K / 152K Qwen tokens) | 1.56 / 6.96 / 17.9 s | 1.68 / 8.06 / 22.2 s |
 
 The concurrent runs sample at the model's defaults (temperature 1.0, top_p 0.95, top_k 64). The model is dense
 (15.7 GB of NVFP4 weights on the card); the drafter proposes 15 tokens a step and a step verifies 16 rows (more with
