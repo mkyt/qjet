@@ -35,7 +35,8 @@ GlimmerModel::Options options(const char* model_dir, int max_tokens, int prefill
   o.kv = KvType(kv_type);
   o.max_seqs = std::clamp(int(env_double("MAX_SEQS", 1)), 1, kMaxLanes);
   o.state_cache_gib = std::max(0.0, env_double("STATE_HOST_CACHE", 0));
-  o.checkpoint_interval = std::max(64, int(env_double("CHECKPOINT_INTERVAL", 8192)) / 64 * 64);
+  const int ci = int(env_double("CHECKPOINT_INTERVAL", 8192));
+  o.checkpoint_interval = ci <= 0 ? 0 : std::max(64, ci / 64 * 64);
   o.kv_pool_tokens = std::max(0, int(env_double("KV_POOL_TOKENS", 0)));
   const char* fit = getenv("MAX_TOKENS_FIT");
   o.fit_max_tokens = fit && *fit == '1';

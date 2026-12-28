@@ -63,7 +63,6 @@ int NemoChonkModel::seq_park() {
   int a = 0;
   while (a < park_slots() && areas_[size_t(a)].used) a++;
   Q27_CHECK(a < park_slots(), "seq_park: no free parking area");
-  seq_.plan.clear();
   std::swap(areas_[size_t(a)].seq, seq_);
   areas_[size_t(a)].used = true;
   reset();
@@ -80,7 +79,6 @@ void NemoChonkModel::seq_unpark(int a) {
 void NemoChonkModel::seq_swap(int a) {
   Q27_CHECK(a >= 0 && a < park_slots() && areas_[size_t(a)].used, "seq_swap: no such parked sequence");
   plan_.ready = false;
-  seq_.plan.clear();
   std::swap(areas_[size_t(a)].seq, seq_);
 }
 
