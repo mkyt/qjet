@@ -150,7 +150,6 @@ int GlimmerModel::seq_park() {
   while (a < park_slots() && areas_[a].used) a++;
   Q27_CHECK(a < park_slots(), "seq_park: no free parking area");
   sync();
-  seq_.plan.clear();
   std::swap(areas_[a].seq, seq_);
   areas_[a].used = true;
   park_rows(a);
@@ -173,7 +172,6 @@ void GlimmerModel::seq_unpark(int a) {
 void GlimmerModel::seq_swap(int a) {
   Q27_CHECK(a >= 0 && a < park_slots() && areas_[a].used, "seq_swap: no such parked sequence");
   sync();
-  seq_.plan.clear();
   std::swap(areas_[a].seq, seq_);
   park_rows(a);
   ring_copy(a, 2);
