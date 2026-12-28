@@ -45,6 +45,10 @@ def test_the_key_follows_what_the_states_depend_on(setup, monkeypatch):
     changed()
     cfg["draft"] = str(tmp / "blobs")
     changed()
+    cfg["draft"] = f"{tmp / 'blobs'},{tmp / 'model'}"
+    changed()
+    cfg["draft"] = "mtp"
+    changed()
     lib.write_bytes(b"a newer library")
     changed()
     (tmp / "blobs/b").write_bytes(b"other weights")

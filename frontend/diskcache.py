@@ -52,8 +52,9 @@ def key(cfg, library, environ=os.environ):
         h.update(repr(x).encode() + b"\0")
 
     add("library", hashlib.sha256(pathlib.Path(library).read_bytes()).hexdigest())
-    for k in ("model", "draft"):
-        add(k, files_of(cfg[k]) if cfg.get(k) else None)
+    add("model", files_of(cfg["model"]))
+    for d in (cfg.get("draft") or "").split(","):  # (directories, or a word: the model's own MTP block)
+        add("draft", files_of(d) if os.path.exists(d) else d)
     if gguf := paths.gguf_path(cfg["weights"]):  # (cfg["model"] only names it)
         for p in ggufmeta.parts(pathlib.Path(gguf).as_posix()):
             add(files_of(p))
