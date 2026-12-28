@@ -8,6 +8,7 @@
 !reference/qwen27b/__init__.py
 !reference/qwen27b/paths.py
 !reference/qwen27b/ggufmeta.py
+!reference/qwen27b/adapters.py
 !reference/qwen27b/image_tokens.py
 !reference/qwen27b/templates/
 !reference/qwen27b/tekken.py
