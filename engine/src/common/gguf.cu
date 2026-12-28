@@ -3,7 +3,7 @@
 //
 // Layout (gg_tile): rows in groups of 16, and per group the tiles of 256 input values, one after the other:
 // tile (group, chunk) = 16 units of U bytes, unit r the 256 values of row 16 group + r. A unit is the row's
-// ggml blocks of those values with every value bit kept; some types are rearranged so that every field is
+// ggml blocks of those values with every value bit kept (kNVFP4: gg_rearrange); some types are rearranged so that every field is
 // word-aligned (kernels.h GgType): Q6_K / Q3_K get two zero bytes of padding, Q8_0 / IQ4_NL (blocks of 32) put
 // the 8 blocks' f16 scales first and their codes after.
 //
@@ -64,6 +64,18 @@ __device__ __forceinline__ void gg_rearrange(GgType type, const uint8_t* s, uint
       }
       return;
     }
+    case GgType::kNVFP4: {  // Q4_0's code order after the 16 scales; their sign bits (scales are >= 0) carry the
+                            // matrix's scale * 2^12 as f16 (within 2^-12 of the fp32 one)
+      float g;
+      uint8_t* gb = reinterpret_cast<uint8_t*>(&g);
+      for (int j = 0; j < 4; j++) gb[j] = s[144 + j];
+      const uint32_t h = __half_as_ushort(__float2half_rn(g * 4096.f));
+      for (int j = 0; j < 16; j++) d[j] = uint8_t((s[128 + j] & 0x7F) | (((h >> j) & 1u) << 7));
+      auto code = [&](int v) { return (s[v / 2] >> (4 * (v & 1))) & 0xF; };
+      for (int u = 0; u < 8; u++)
+        for (int j = 0; j < 16; j++) d[16 + 16 * u + j] = uint8_t(code(32 * u + j) | (code(32 * u + 16 + j) << 4));
+      return;
+    }
     case GgType::kIQ2XXS: case GgType::kIQ2XS: case GgType::kIQ2S: case GgType::kIQ3XXS: case GgType::kIQ3S:
     case GgType::kIQ1S:
       for (int j = 0; j < S - 2; j++) d[j] = s[j + 2];
@@ -103,16 +115,17 @@ struct Frag {
 
 template <GgType kT>
 constexpr bool kPer16 = kT == GgType::kQ6K || kT == GgType::kQ3K || kT == GgType::kQ2K || kT == GgType::kIQ2XS ||
-                        kT == GgType::kIQ2S || kT == GgType::kIQ1M;
+                        kT == GgType::kIQ2S || kT == GgType::kIQ1M || kT == GgType::kNVFP4;
 template <GgType kT>
 constexpr bool kHasMin = kT == GgType::kQ4K || kT == GgType::kQ5K || kT == GgType::kQ4_1;  // a minimum per 32
 template <GgType kT>
 constexpr bool kMin16 = kT == GgType::kQ2K;  // a minimum per 16 (with kPer16)
-// The types decode_x reads (the ones added after UD-Q4_K_XL's seven).
+// The types decode_x reads (the ones added after UD-Q4_K_XL's seven, and kNVFP4).
 template <GgType kT>
 constexpr bool kDecodeX = kT == GgType::kQ4_0 || kT == GgType::kQ4_1 || kT == GgType::kQ2K ||
                           kT == GgType::kIQ2XXS || kT == GgType::kIQ2XS || kT == GgType::kIQ2S ||
-                          kT == GgType::kIQ3XXS || kT == GgType::kIQ3S || kT == GgType::kIQ1S || kT == GgType::kIQ1M;
+                          kT == GgType::kIQ3XXS || kT == GgType::kIQ3S || kT == GgType::kIQ1S || kT == GgType::kIQ1M ||
+                          kT == GgType::kNVFP4;
 
 // get_scale_min_k4 of sub-block j (0..7) of the 12 packed bytes q.
 __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& sc, int& m) {
@@ -124,10 +137,10 @@ __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& sc, i
   }
 }
 
-// IQ4 codes: the table's values of the 4 low nibbles (x) and the 4 high nibbles (y) of q (llama.cpp's
+// 4-bit codes: the values (t0..t3: 16 int8) of the 4 low nibbles (x) and the 4 high nibbles (y) of q (llama.cpp's
 // get_int_from_table_16).
-__device__ __forceinline__ int2 iq4_lookup(uint32_t q) {
-  constexpr uint32_t t0 = 0xBFAD9881u, t1 = 0xF6EADDCFu, t2 = 0x26190D01u, t3 = 0x71594535u;  // kvalues_iq4nl
+template <uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3>
+__device__ __forceinline__ int2 nibble_lookup(uint32_t q) {
   uint32_t tmp[2];
   const uint32_t sel = 0x32103210u | ((q & 0x88888888u) >> 1);
 #pragma unroll
@@ -137,6 +150,13 @@ __device__ __forceinline__ int2 iq4_lookup(uint32_t q) {
     tmp[i] = __byte_perm(lo, hi, sel >> sh);
   }
   return make_int2(__byte_perm(tmp[0], tmp[1], 0x6420), __byte_perm(tmp[0], tmp[1], 0x7531));
+}
+__device__ __forceinline__ int2 iq4_lookup(uint32_t q) {  // (kvalues_iq4nl)
+  return nibble_lookup<0xBFAD9881u, 0xF6EADDCFu, 0x26190D01u, 0x71594535u>(q);
+}
+// E2M1 codes as twice their values: 0 1 2 3 4 6 8 12, then the negatives.
+__device__ __forceinline__ int2 e2m1_lookup(uint32_t q) {
+  return nibble_lookup<0x03020100u, 0x0C080604u, 0xFDFEFF00u, 0xF4F8FAFCu>(q);
 }
 
 // Unit readers for decode_x: bytes at a pointer (shared memory) or a unit's words in registers (constant offsets).
@@ -193,6 +213,15 @@ __device__ __forceinline__ Frag decode_x(const R& r, int u, int t) {
     const uint32_t c0 = r.b(2 * u), c1 = r.b(2 * u + 1);
     f.s0 = d * float(c0 & 0xF), f.s1 = d * float(c1 & 0xF);
     f.m = dm * float(c0 >> 4), f.m1 = dm * float(c1 >> 4);
+  } else if constexpr (kT == GgType::kNVFP4) {
+    const int2 v = e2m1_lookup(r.w(16 + 16 * u + 4 * t));
+    f.w0 = uint32_t(v.x), f.w1 = uint32_t(v.y);
+    uint32_t g = 0;  // the matrix's scale * 2^12 (f16) from the sign bits of the 16 scales
+#pragma unroll
+    for (int i = 0; i < 4; i++) g |= ((((r.w(4 * i) >> 7) & 0x01010101u) * 0x10204080u) >> 28) << (4 * i);
+    // an E4M3 code's bits as an fp32's exponent and mantissa: its value * 2^-120 (subnormals too)
+    const float d = __half2float(__ushort_as_half(uint16_t(g))) * 0x1p107f;  // (2^120 / 2^12 / 2)
+    f.s0 = __uint_as_float((r.b(2 * u) & 0x7Fu) << 20) * d, f.s1 = __uint_as_float((r.b(2 * u + 1) & 0x7Fu) << 20) * d;
   } else if constexpr (kT == GgType::kIQ2XXS) {
     const uint32_t a1 = r.w(8 * u + 4);
     f.w0 = gg_signed(__ldg(&kGg_iq2xxs_grid[2 * r.b(8 * u + l0) + h]), gg_ksigns((a1 >> (7 * l0)) & 127) >> (4 * h));

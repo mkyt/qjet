@@ -990,6 +990,7 @@ class Qwen4Model {
   // tokens up to which the routed experts run as gg_moe_* (every token as a decode step would): a verify block's rows,
   // a batched verify's batch_rows_
   int moe_vec_max_ = kMoeVecMax;
+  int moe_fp4_terms_ = 2;  // QWEN4_MOE_FP4_TERMS: the terms of the activations of NVFP4 experts on FP4 tensor cores
   bool rowwise() const { return lanes_on_ || spec_; }  // (a verify: every row as a decode step's arithmetic)
   float *rlog_ = nullptr, *ew_ = nullptr, *shg_ = nullptr, *sh_ = nullptr,
         *eg_ = nullptr, *eu_ = nullptr, *ey_ = nullptr;

@@ -1,7 +1,8 @@
 // The vision tower of a llama.cpp mmproj GGUF (projector qwen3vl_merger): Qwen3.8-27B's and Qwen4-35B-A3B's (the
 // same tower, vision.h; the merger's output is the language model's hidden size). The tensors are laid out in one
 // device region and one pinned host region (the kHost weight matrices), so that a model plans them in its own pools
-// (mmproj_bytes) or allocates them, and reads them in later (load_mmproj).
+// (mmproj_bytes) or allocates them, and reads them in later (load_mmproj). A path may also be the directory of a
+// safetensors checkpoint with the same tower in BF16 (model.visual.*; shards may be missing if none of it is in them).
 #pragma once
 
 #include <string>

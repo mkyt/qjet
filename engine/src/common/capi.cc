@@ -220,6 +220,14 @@ int q27t_gemm_gg(int type, int M, int N, int K, const int8_t* a, const float2* d
                 float beta, float* d) {
   return kernel([&] { gemm_gg(GgType(type), M, N, K, a, ds, w, c, beta, d, ts()); });
 }
+int q27t_quant_moe_fp4(int terms, const float* x, int64_t ld, int rows, int K, uint8_t* q, uint8_t* sf, float* g) {
+  return kernel([&] { quant_moe_fp4(terms, x, ld, rows, K, q, sf, g, ts()); });
+}
+int q27t_gg_moe_grouped_fp4(int terms, int A, int experts, int N, int K, const uint8_t* q, const uint8_t* sf, const float* g,
+                            const int32_t* map, const int4* tiles, const uint8_t* w, float* d) {
+  return kernel([&] { gg_moe_grouped_fp4(terms, A, experts, N, K, q, sf, g, map, tiles, w, d, ts()); });
+}
+int q27t_gg_moe_fp4_tiles(int terms, int A, int experts) { return gg_moe_fp4_tiles(terms, A, experts); }
 int q27t_gg_dequant(int type, const uint8_t* src, int rows, int K, int64_t src_row_bytes, bf16* out) {
   return kernel([&] { gg_dequant(GgType(type), src, rows, K, src_row_bytes, out, ts()); });
 }

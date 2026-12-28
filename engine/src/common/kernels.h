@@ -332,16 +332,19 @@ void skinny_bf16(int M, int N, int K, const bf16* a, const bf16* w, float alpha,
 
 // ---------------------------------------------------------------- GGUF block weights (gguf.cu, Phase G)
 
-// The ggml types of the supported blocks (their ggml type ids).
+// The ggml types of the supported blocks (their ggml type ids), and kNVFP4 (not a ggml type: an id of ours past theirs):
+// E2M1 values with an E4M3 scale per 16 and an fp32 scale per matrix. Its 256 values "in the file": 128 bytes of codes
+// (the even value in the low nibble), the 16 E4M3 scales, the matrix's scale.
 enum class GgType : int {
   kQ4_0 = 2, kQ4_1 = 3, kQ8_0 = 8, kQ2K = 10, kQ3K = 11, kQ4K = 12, kQ5K = 13, kQ6K = 14, kIQ2XXS = 16, kIQ2XS = 17,
-  kIQ3XXS = 18, kIQ1S = 19, kIQ4NL = 20, kIQ3S = 21, kIQ2S = 22, kIQ4XS = 23, kIQ1M = 29
+  kIQ3XXS = 18, kIQ1S = 19, kIQ4NL = 20, kIQ3S = 21, kIQ2S = 22, kIQ4XS = 23, kIQ1M = 29,
+  kNVFP4 = 200
 };
 // Every supported type, for switches: X(type) per type.
 #define Q27_GG_TYPES(X)                                                                                              \
   X(GgType::kQ4_0) X(GgType::kQ4_1) X(GgType::kQ8_0) X(GgType::kQ2K) X(GgType::kQ3K) X(GgType::kQ4K) X(GgType::kQ5K) \
   X(GgType::kQ6K) X(GgType::kIQ2XXS) X(GgType::kIQ2XS) X(GgType::kIQ3XXS) X(GgType::kIQ1S) X(GgType::kIQ4NL)       \
-  X(GgType::kIQ3S) X(GgType::kIQ2S) X(GgType::kIQ4XS) X(GgType::kIQ1M)
+  X(GgType::kIQ3S) X(GgType::kIQ2S) X(GgType::kIQ4XS) X(GgType::kIQ1M) X(GgType::kNVFP4)
 bool gg_supported(int ggml_type);
 // Bytes of a row's 256 values in the tiled layout (gguf.cu): padded to words, the blocks of 32 (Q8_0, IQ4_NL, Q4_0,
 // Q4_1) with the 8 blocks' scales first, the i-quants with their f16 scale moved after the codes.
@@ -364,6 +367,7 @@ __host__ __device__ constexpr int gg_unit_bytes(GgType t) {
     case GgType::kIQ2S: return 84;
     case GgType::kIQ4XS: return 136;
     case GgType::kIQ1M: return 56;
+    case GgType::kNVFP4: return 144;
   }
   return 0;
 }
@@ -387,6 +391,7 @@ __host__ __device__ constexpr int gg_source_bytes(GgType t) {
     case GgType::kIQ2S: return 82;
     case GgType::kIQ4XS: return 136;
     case GgType::kIQ1M: return 56;
+    case GgType::kNVFP4: return 148;
   }
   return 0;
 }
@@ -446,6 +451,19 @@ int gg_moe_tiles(int A, int experts);
 int gg_moe_tile_rows();
 void gg_moe_grouped(GgType type, int A, int experts, int N, int K, const int8_t* a, const float2* ds, const int4* tiles,
                     const uint8_t* w, float* d, cudaStream_t s, const uint8_t* const* tw = nullptr);
+// The same with kNVFP4 experts on NVFP4 activations (gguf_fp4.cu: FP4 tensor cores), for many tokens. quant_moe_fp4:
+// x [rows][K] (ld apart; K 512 or 2048) as codes q [rows][terms][K / 2] (in that file's nibble order), scales sf
+// [rows][terms][K / 16] and a scale per row g; terms: 1, or 2 (the second the quantization of what the first leaves:
+// about q8_1's accuracy). The tile table is for gg_moe_fp4_tile_rows(terms) rows, gg_moe_fp4_tiles entries. silu_mul_quant_moe_fp4: of silu(gate) * up. map: the activation row of each assignment row
+// (null: its own).
+void quant_moe_fp4(int terms, const float* x, int64_t ld, int rows, int K, uint8_t* q, uint8_t* sf, float* g, cudaStream_t s);
+void silu_mul_quant_moe_fp4(int terms, const float* gate, const float* up, int64_t ld, int rows, int K, uint8_t* q, uint8_t* sf,
+                             float* g, cudaStream_t s);
+int gg_moe_fp4_tile_rows(int terms);
+int gg_moe_fp4_tiles(int terms, int A, int experts);
+void gg_moe_grouped_fp4(int terms, int A, int experts, int N, int K, const uint8_t* q, const uint8_t* sf, const float* g,
+                        const int32_t* map, const int4* tiles, const uint8_t* w, float* d, cudaStream_t s,
+                        const uint8_t* const* tw = nullptr);
 // s * q - m as ggml dequantizes, rounded.
 void gg_dequant(GgType type, const uint8_t* src, int rows, int K, int64_t src_row_bytes, bf16* out, cudaStream_t s);
 // out[i] = row ids[i] of such rows, in FP32.

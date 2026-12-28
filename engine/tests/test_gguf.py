@@ -11,10 +11,10 @@ from qwen27b.quant import quant_act_q8_1
 
 dev = "cuda"
 TYPES = ["Q4_K", "Q5_K", "Q6_K", "Q3_K", "IQ4_XS", "IQ4_NL", "Q8_0", "Q4_0", "Q4_1", "Q2_K", "IQ2_XXS", "IQ2_XS",
-         "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M"]
+         "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "NVFP4"]
 F16_AT = {"Q4_K": (0, 2), "Q5_K": (0, 2), "Q6_K": (208,), "Q3_K": (108,), "IQ4_XS": (0,), "IQ4_NL": (0,), "Q8_0": (0,),
           "Q4_0": (0,), "Q4_1": (0, 2), "Q2_K": (80, 82), "IQ2_XXS": (0,), "IQ2_XS": (0,), "IQ2_S": (0,),
-          "IQ3_XXS": (0,), "IQ3_S": (0,), "IQ1_S": (0,), "IQ1_M": (), "Q5_1": (0, 2), "Q5_0": (0,)}
+          "IQ3_XXS": (0,), "IQ3_S": (0,), "IQ1_S": (0,), "IQ1_M": (), "NVFP4": (), "Q5_1": (0, 2), "Q5_0": (0,)}
 WS = 64 << 20
 
 
@@ -35,6 +35,9 @@ def random_rows(name, N, K, seed=0):
         for k in range(4):
             sc[:, k] = (sc[:, k] & 0x0FFF) | (((h >> (4 * k)) & 0xF) << 12)
         blocks[:, 48:56] = sc.view(np.uint8)
+    if name == "NVFP4":  # (positive scales, no NaN; the matrix's scale exact in the f16 the tiles hold, * 2^12)
+        blocks[:, 128:144] = blocks[:, 128:144] % 127
+        blocks[:, 144:] = np.frombuffer(np.float32(np.float16(0.731) / 4096).tobytes(), np.uint8)
     return torch.from_numpy(blocks.reshape(N, -1))
 
 
@@ -164,3 +167,51 @@ def test_quant_q8_1_vtiled():
     ds = torch.empty_like(ds0)
     call("q27t_quant_q8_1_vtiled", x, 48 * 128, T, q, ds)
     assert torch.equal(q, q0) and torch.equal(ds, ds0)
+
+
+def fp4_rows(q, sf, g, K):
+    """The values of quant_moe_fp4' rows (gguf_fp4.cu: in 8 values, byte i holds the values i and i + 4)."""
+    v = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6], dtype=torch.float64)
+    q = q.cpu().long().view(q.shape[0], K // 8, 4)
+    x = torch.cat([v[q & 15], v[q >> 4]], -1).view(q.shape[0], K)
+    c = sf.cpu().long()
+    e, m = c >> 3, (c & 7).double() / 8
+    s = torch.where(e > 0, (1 + m) * torch.exp2(e.double() - 7), m * 2.0 ** -6)
+    return x * s.repeat_interleave(16, -1) * g.cpu().double()[:, None]
+
+
+@pytest.mark.parametrize("terms", [1, 2])
+@pytest.mark.parametrize("N,K", [(512, 2048), (2048, 512)])
+def test_moe_grouped_fp4(N, K, terms):
+    """NVFP4 experts on NVFP4 activations: the quantizer's error, and the outputs against its decoded rows."""
+    E, T, A = 5, 90, 300
+    x = torch.randn(T, K, device=dev) * torch.exp(torch.randn(T, 1, device=dev) * 2)
+    x[3] = 0
+    q = torch.empty(T, terms, K // 2, dtype=torch.uint8, device=dev)
+    sf = torch.empty(T, terms, K // 16, dtype=torch.uint8, device=dev)
+    g = torch.empty(T, device=dev)
+    call("q27t_quant_moe_fp4", terms, x, K, T, K, q, sf, g)
+    xq = sum(fp4_rows(q[:, z], sf[:, z], g, K) for z in range(terms))
+    err = (xq - x.cpu()).norm(dim=1) / x.cpu().norm(dim=1).clamp(min=1e-9)
+    assert err.max() < (0.13 if terms == 1 else 0.017) and xq[3].abs().max() == 0, err
+    raw = random_rows("NVFP4", E * N, K, seed=7)
+    W = dequantize(raw, "NVFP4").double().view(E, N, K)
+    w = tiled("NVFP4", raw, E * N, K)
+    rng = np.random.default_rng(3)
+    eids = np.sort(rng.choice([0, 1, 3, 4], A, p=[0.6, 0.02, 0.18, 0.2]))
+    map_ = rng.integers(0, T, A).astype(np.int32)
+    tiles = []
+    for e in range(E):
+        rows = np.flatnonzero(eids == e)
+        tiles += [(e, m, rows[-1] + 1, 0) for m in range(rows[0], rows[-1] + 1, 64 // terms)] if len(rows) else []
+    n = lib().q27t_gg_moe_fp4_tiles(terms, A, E)
+    assert len(tiles) <= n
+    tiles += [(-1, 0, 0, 0)] * (n - len(tiles))
+    d = torch.full((A, N), float("nan"), device=dev)
+    call("q27t_gg_moe_grouped_fp4", terms, A, E, N, K, q, sf, g, torch.from_numpy(map_).to(dev),
+         torch.tensor(np.array(tiles, dtype=np.int32), device=dev), w, d)
+    a = xq[torch.from_numpy(map_).long()]
+    ref = torch.stack([W[e] @ a[i] for i, e in enumerate(eids)])
+    scale = torch.stack([W[e].abs() @ a[i].abs() for i, e in enumerate(eids)])
+    err = ((d.double().cpu() - ref).abs() / scale.clamp(min=1e-9)).max().item()
+    assert err < 1e-5, err

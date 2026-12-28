@@ -37,6 +37,7 @@ GGML_TYPES = {
     17: ("IQ2_XS", 256, 74), 22: ("IQ2_S", 256, 82), 18: ("IQ3_XXS", 256, 98), 21: ("IQ3_S", 256, 110),
     19: ("IQ1_S", 256, 50), 29: ("IQ1_M", 256, 56), 7: ("Q5_1", 32, 24),
     6: ("Q5_0", 32, 22),
+    200: ("NVFP4", 256, 148),  # (the engine's own: 128 bytes of E2M1 codes, 16 E4M3 scales, an fp32 scale; no GGUF has it)
 }
 TYPE_IDS = {v[0]: k for k, v in GGML_TYPES.items()}
 
@@ -415,10 +416,22 @@ def _iq1_m(b):
     return torch.cat(out, -1)
 
 
+def _dq_nvfp4(b):
+    codes = b[..., :128].long()
+    v = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
+    q = torch.stack([codes & 15, codes >> 4], -1).flatten(-2)
+    q = v[q & 7] * (1 - 2 * (q >> 3)).float()
+    s = b[..., 128:144].long() & 127
+    e, m = s >> 3, (s & 7).float() / 8
+    s = torch.where(e > 0, (1 + m) * torch.exp2(e.float() - 7), m * 2.0 ** -6)
+    g = b[..., 144:].contiguous().view(torch.float32)
+    return q * (s * g).repeat_interleave(16, -1)
+
+
 _DECODERS = {"Q8_0": _q8_0, "IQ4_NL": _iq4_nl, "IQ4_XS": _iq4_xs, "Q4_K": _q4_k, "Q5_K": _q5_k, "Q6_K": _q6_k,
              "Q3_K": _q3_k, "Q4_0": _q4_0, "Q4_1": _q4_1, "Q2_K": _q2_k, "IQ2_XXS": _iq2_xxs, "IQ2_XS": _iq2_xs,
              "IQ2_S": _iq2_s, "IQ3_XXS": _iq3_xxs, "IQ3_S": _iq3_s, "IQ1_S": _iq1_s, "IQ1_M": _iq1_m,
-             "Q5_1": _q5_1, "Q5_0": _q5_0}
+             "Q5_1": _q5_1, "Q5_0": _q5_0, "NVFP4": _dq_nvfp4}
 
 
 def dequantize(raw: torch.Tensor, type_name: str) -> torch.Tensor:

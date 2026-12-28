@@ -255,7 +255,7 @@ int64_t TensorInfo::numel() const {
   return n;
 }
 
-SafeTensors::SafeTensors(const std::string& dir) : dir_(dir) {
+SafeTensors::SafeTensors(const std::string& dir, bool skip_missing) : dir_(dir) {
   try {
     if (dir.size() > 5 && dir.compare(dir.size() - 5, 5, ".gguf") == 0) {
       open_gguf(dir);
@@ -289,6 +289,8 @@ SafeTensors::SafeTensors(const std::string& dir) : dir_(dir) {
       for (const auto& component : relative)
         Q27_CHECK(component != ".." && component != ".", "invalid shard path");
       std::string path = base + "/" + shard;
+      std::error_code ec;
+      if (skip_missing && !std::filesystem::exists(fs_path(path), ec)) continue;
       int fd = open_ro(path);
       if (fd < 0) fail("cannot open " + path);
       fds_.push_back(fd);
@@ -354,18 +356,29 @@ void SafeTensors::read_range(const std::string& name, int64_t begin, int64_t len
   const auto& t = info(name);
   Q27_CHECK(begin >= 0 && len >= 0 && begin <= t.nbytes && len <= t.nbytes - begin,
             "read_range out of bounds: " + name);
+  if (const auto v = views_.find(name); v != views_.end()) {
+    if (len) v->second(begin, len, dst);
+    return;
+  }
   Q27_CHECK(t.offset <= t.file_size && begin <= t.file_size - t.offset && len <= t.file_size - t.offset - begin,
             "truncated tensor data: " + name);
   pread_all(t.fd, dst, len, t.offset + begin);
 }
 
+void SafeTensors::add_view(const std::string& name, TensorInfo info, Fill fill) {
+  info.fd = -1;
+  Q27_CHECK(tensors_.emplace(name, std::move(info)).second, "duplicate tensor: " + name);
+  views_.emplace(name, std::move(fill));
+}
+
 void SafeTensors::drop_cache(const std::string& name, int64_t begin, int64_t len) const {
   const auto& t = info(name);
-  drop_cached(t.fd, t.offset + begin, len);
+  if (t.fd >= 0) drop_cached(t.fd, t.offset + begin, len);
 }
 
 void SafeTensors::drop_cache_all() const {
-  for (const auto& [name, t] : tensors_) drop_cached(t.fd, t.offset, t.nbytes);
+  for (const auto& [name, t] : tensors_)
+    if (t.fd >= 0) drop_cached(t.fd, t.offset, t.nbytes);
 }
 
 }  // namespace q27

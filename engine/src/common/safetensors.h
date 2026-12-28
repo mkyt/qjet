@@ -5,6 +5,7 @@
 // with params.json as config(). A path ending in ".safetensors" is that one file, without a config().
 #pragma once
 
+#include <functional>
 #include <map>
 #include <string>
 #include <vector>
@@ -28,7 +29,8 @@ struct TensorInfo {
 
 class SafeTensors {
  public:
-  explicit SafeTensors(const std::string& dir);
+  // skip_missing: shards that are not there are left out (their tensors are then not in the checkpoint).
+  explicit SafeTensors(const std::string& dir, bool skip_missing = false);
   ~SafeTensors();
   SafeTensors(const SafeTensors&) = delete;
   SafeTensors& operator=(const SafeTensors&) = delete;
@@ -44,6 +46,9 @@ class SafeTensors {
   void read(const std::string& name, void* dst) const;
   // Reads a byte range of the tensor.
   void read_range(const std::string& name, int64_t begin, int64_t len, void* dst) const;
+  // Adds a tensor computed from others: read / read_range call fill(begin, len, dst) for its bytes.
+  using Fill = std::function<void(int64_t, int64_t, void*)>;
+  void add_view(const std::string& name, TensorInfo info, Fill fill);
   // Advises the OS to drop a read range from the page cache (Linux; a no-op elsewhere): for data copied into memory
   // the process keeps (e.g. a pinned table), so that it does not take the RAM twice.
   void drop_cache(const std::string& name, int64_t begin, int64_t len) const;
@@ -58,6 +63,7 @@ class SafeTensors {
   void open_gguf(const std::string& path);
   std::vector<int> fds_;
   std::map<std::string, TensorInfo> tensors_;
+  std::map<std::string, Fill> views_;
 };
 
 }  // namespace q27

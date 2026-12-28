@@ -1,5 +1,6 @@
 // Qwen4-35B-A3B runner (model.h). The layer code follows reference/qwen4/model.py line by line.
 #include "model.h"
+#include "release.h"
 #include "spec.h"
 
 #include <algorithm>
@@ -62,7 +63,7 @@ bool is_prime(int64_t n) {
 std::string model_file(const std::string& path) {
   namespace fs = std::filesystem;
   const fs::path p = fs_path(path);
-  if (!fs::is_directory(p)) return path;
+  if (!fs::is_directory(p) || qw4::is_release(path)) return path;
   std::vector<std::string> found;
   for (const auto& e : fs::directory_iterator(p)) {
     const std::string n = e.path().filename().string();
@@ -76,6 +77,8 @@ std::string model_file(const std::string& path) {
 std::string table_file(const std::string& model) {
   std::string t = env_path("QWEN4_PLE_TABLE");
   if (!t.empty()) return t;
+  Q27_CHECK(!qw4::is_release(model), model + ": the safetensors release needs QWEN4_PLE_TABLE, a GGUF file with the "
+                                             "n-gram table");
   const size_t at = model.rfind("-00001-of-00002");
   if (at == std::string::npos) return model;  // (one file with the table in it: load_table checks)
   t = model;
@@ -116,7 +119,8 @@ Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chun
   load(mf, table_file(mf));
   if (const std::string l = lora_env(); !l.empty()) load_lora(l);
   std::vector<std::string> draft_paths;
-  for (size_t at = 0; at < drafts.size();) {  // a directory with a config.json: DFlash 2; else the MTP GGUF
+  // a directory with a config.json: DFlash 2 (with a shard index: the release's MTP block); else the MTP GGUF
+  for (size_t at = 0; at < drafts.size();) {
     size_t end = drafts.find(',', at);
     if (end == std::string::npos) end = drafts.size();
     const std::string d = drafts.substr(at, end - at);
@@ -129,7 +133,7 @@ Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chun
   }
   for (const std::string& d : draft_paths) {
     dtag(kPoolWeights, "draft model");
-    if (std::filesystem::exists(fs_path(d) / "config.json"))
+    if (std::filesystem::exists(fs_path(d) / "config.json") && !qw4::is_release(d))
       load_dflash(d);
     else
       load_mtp(d);
@@ -384,22 +388,26 @@ void Qwen4Model::load_table(const SafeTensors& f, const std::string& path) {
 }
 
 void Qwen4Model::load(const std::string& model_path, const std::string& table_path) {
-  SafeTensors f(model_path), ft(table_path);
+  const std::unique_ptr<SafeTensors> file =
+      qw4::is_release(model_path) ? qw4::open_release(model_path, false) : std::make_unique<SafeTensors>(model_path);
+  SafeTensors ft(table_path);
+  const SafeTensors& f = *file;
   const Json& m = f.gguf_meta();
   auto meta_int = [&](const std::string& k) {
     Q27_CHECK(m.has(k), model_path + ": no " + k);
     return m[k].as_int();
   };
-  Q27_CHECK(m.has("general.architecture") && m["general.architecture"].as_str() == "qwen4exp",
+  Q27_CHECK(!f.gguf() || (m.has("general.architecture") && m["general.architecture"].as_str() == "qwen4exp"),
             model_path + ": not a qwen4exp GGUF");
-  Q27_CHECK(meta_int("qwen4exp.embedding_length") == kD && meta_int("qwen4exp.block_count") >= M::kLayers &&
+  Q27_CHECK(!f.gguf() ||  // (open_release checked the release's)
+            (meta_int("qwen4exp.embedding_length") == kD && meta_int("qwen4exp.block_count") >= M::kLayers &&
                 meta_int("qwen4exp.expert_count") == M::kExperts &&
                 meta_int("qwen4exp.expert_used_count") == M::kExpertsUsed &&
                 meta_int("qwen4exp.attention.head_count") == M::kHeads &&
                 meta_int("qwen4exp.attention.head_count_kv") == M::kKvHeads &&
                 meta_int("qwen4exp.hyper_connection.count") == M::kHc &&
                 meta_int("qwen4exp.attention.indexer.top_k") == M::kIdxTopK &&
-                meta_int("qwen4exp.ple.eos_token_id") == M::kPleEos,
+                meta_int("qwen4exp.ple.eos_token_id") == M::kPleEos),
             model_path + ": not Qwen4-35B-A3B (the dimensions this runtime is built for)");
   // n-gram ids: the multipliers (checked against the checkpoint's buffers) and the 16 heads' sizes, the
   // primes above the vocabulary base, with their running offsets.
@@ -554,7 +562,8 @@ void Qwen4Model::tile_host(const uint8_t* src, int64_t rows, int64_t cols, int64
 void Qwen4Model::load_mtp(const std::string& path) {
   namespace fs = std::filesystem;
   std::string file = path;
-  if (fs::is_directory(fs_path(path))) {
+  const bool release = qw4::is_release(path);
+  if (!release && fs::is_directory(fs_path(path))) {
     std::vector<std::string> found;
     for (const auto& e : fs::directory_iterator(fs_path(path))) {
       const std::string n = e.path().filename().string();
@@ -564,9 +573,10 @@ void Qwen4Model::load_mtp(const std::string& path) {
     Q27_CHECK(found.size() == 1, path + ": expected one GGUF file named *mtp*.gguf");
     file = found[0];
   }
-  SafeTensors f(file);
+  const std::unique_ptr<SafeTensors> fp = release ? qw4::open_release(path, true) : std::make_unique<SafeTensors>(file);
+  const SafeTensors& f = *fp;
   const std::string b = "blk." + std::to_string(M::kLayers) + ".";
-  Q27_CHECK(f.has(b + "nextn.eh_proj.weight"), file + ": no MTP block " + b + "nextn.*");
+  Q27_CHECK(release || f.has(b + "nextn.eh_proj.weight"), file + ": no MTP block " + b + "nextn.*");
   load_layer(f, M::kLayers, mtp_l_);
   mtp_enorm_ = load_f32(f, b + "nextn.enorm.weight", kD);
   mtp_hnorm_ = load_f32(f, b + "nextn.hnorm.weight", kHD);
@@ -574,7 +584,10 @@ void Qwen4Model::load_mtp(const std::string& path) {
   load_linear(f, b + "nextn.hc_head_down.weight", mtp_head_down_);
   load_linear(f, b + "nextn.hc_head_up.weight", mtp_head_up_);
   Q27_CHECK(mtp_head_down_.out == M::kHcRank && mtp_head_up_.out == kHD, "MTP head: unexpected shapes");
-  {  // eh_proj [2048][4096] -> its column halves (the GGUF blocks of 32 do not straddle them)
+  if (release) {
+    load_linear(f, b + "nextn.eh_embedding.weight", mtp_we_);
+    load_linear(f, b + "nextn.eh_hidden.weight", mtp_wh_);
+  } else {  // eh_proj [2048][4096] -> its column halves (the GGUF blocks of 32 do not straddle them)
     const std::string n = b + "nextn.eh_proj.weight";
     const TensorInfo& info = f.info(n);
     Q27_CHECK(info.ggml >= 0 && gg_supported(info.ggml) && info.shape.size() == 2 && info.shape[0] == kD &&
@@ -615,7 +628,9 @@ void Qwen4Model::load_draft_vocab() {
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     Q27_CHECK(!ids.empty(), vf + ": no token ids");
     while (ids.size() % 16) ids.push_back(ids.back());  // (a repeated row maps to the same id)
-    SafeTensors fm(model_file_);
+    const std::unique_ptr<SafeTensors> file = qw4::is_release(model_file_) ? qw4::open_release(model_file_, false)
+                                                                           : std::make_unique<SafeTensors>(model_file_);
+    const SafeTensors& fm = *file;
     const TensorInfo& info = fm.info("output.weight");
     const int64_t rb = info.row_bytes, n = int64_t(ids.size());
     std::vector<uint8_t> rows(size_t(n * rb));
@@ -1752,6 +1767,10 @@ void Qwen4Model::alloc_buffers() {
   nsel_ = dalloc_t<int32_t>(C);
 
   const size_t A = size_t(C) * M::kExpertsUsed;  // routed assignments
+  if (const char* e = getenv("QWEN4_MOE_FP4_TERMS"); e && *e) {
+    moe_fp4_terms_ = atoi(e);
+    Q27_CHECK(moe_fp4_terms_ == 1 || moe_fp4_terms_ == 2, "QWEN4_MOE_FP4_TERMS: 1 or 2");
+  }
   rlog_ = dalloc_t<float>(size_t(C) * kRouter);
   ew_ = dalloc_t<float>(A);
   eids_ = dalloc_t<int32_t>(A);
@@ -1777,8 +1796,9 @@ void Qwen4Model::alloc_buffers() {
   shq_ = dalloc_t<int8_t>(size_t(batch_rows_) * M::kSharedInter);
   shds_ = dalloc_t<float2>(size_t(batch_rows_) * M::kSharedInter / 32);
   ehds_ = dalloc_t<float2>(A * M::kExpertInter / 32);
-  etiles_ = dalloc_t<int4>(std::max(gg_moe_tiles(int(A), M::kExperts),
-                                    gg_moe_vec_tiles(batch_rows_ * M::kExpertsUsed, M::kExperts)));
+  etiles_ = dalloc_t<int4>(std::max({gg_moe_tiles(int(A), M::kExperts),
+                                     gg_moe_fp4_tiles(moe_fp4_terms_, int(A), M::kExperts),
+                                     gg_moe_vec_tiles(batch_rows_ * M::kExpertsUsed, M::kExperts)}));
 
   prow_ = dalloc_t<int32_t>(size_t(C) * M::kPleHeads);
   if (!table_path_.empty()) {
@@ -2516,13 +2536,34 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
     Q27_CUDA(cudaStreamWaitEvent(s_, ev_copied_[sk % 2], 0));
     tg = ex_ptab_[layer], tu = tg + M::kExperts, td = tg + 2 * M::kExperts;
   }
-  const int tiles = gg_moe_tiles(A, M::kExperts);
-  qw4::moe_group(eids_, A, E, M::kExperts, gg_moe_tile_rows(), tiles, eslot_, emap_, etiles_, s_);
-  qw4::gather_q8_1(xq_, xds_, emap_, A, kD, exq_, exds_, s_);
-  gg_moe_grouped(L.gate_e.type, A, M::kExperts, I, kD, exq_, exds_, etiles_, L.gate_e.w, eg_, s_, tg);
-  gg_moe_grouped(L.up_e.type, A, M::kExperts, I, kD, exq_, exds_, etiles_, L.up_e.w, eu_, s_, tu);
-  silu_mul_quant_q8_1(eg_, eu_, I, A, I, ehq_, ehds_, s_);
-  gg_moe_grouped(L.down_e.type, A, M::kExperts, kD, I, ehq_, ehds_, etiles_, L.down_e.w, ey_, s_, td);
+  // kNVFP4 experts in passes of many tokens: NVFP4 activations too, on FP4 tensor cores.
+  static const int fp4_min = [] {
+    const char* e = getenv("QWEN4_MOE_FP4_MIN");
+    return e && *e ? atoi(e) : 1024;
+  }();
+  if (fp4_min > 0 && T >= fp4_min && L.gate_e.type == GgType::kNVFP4 && L.up_e.type == GgType::kNVFP4 &&
+      L.down_e.type == GgType::kNVFP4) {
+    // (the rows' codes, block scales and scales in the q8_1 buffers; the down's block scales after the input's)
+    const int n = moe_fp4_terms_;
+    qw4::moe_group(eids_, A, E, M::kExperts, gg_moe_fp4_tile_rows(n), gg_moe_fp4_tiles(n, A, M::kExperts), eslot_, emap_,
+                   etiles_, s_);
+    uint8_t *aq = reinterpret_cast<uint8_t*>(exq_), *as = aq + size_t(T) * n * kD / 2;
+    uint8_t *hq = reinterpret_cast<uint8_t*>(ehq_), *hs = as + size_t(T) * n * kD / 16;
+    float *ag = reinterpret_cast<float*>(exds_), *hg = reinterpret_cast<float*>(ehds_);
+    quant_moe_fp4(n, x_, kD, T, kD, aq, as, ag, s_);
+    gg_moe_grouped_fp4(n, A, M::kExperts, I, kD, aq, as, ag, emap_, etiles_, L.gate_e.w, eg_, s_, tg);
+    gg_moe_grouped_fp4(n, A, M::kExperts, I, kD, aq, as, ag, emap_, etiles_, L.up_e.w, eu_, s_, tu);
+    silu_mul_quant_moe_fp4(n, eg_, eu_, I, A, I, hq, hs, hg, s_);
+    gg_moe_grouped_fp4(n, A, M::kExperts, kD, I, hq, hs, hg, nullptr, etiles_, L.down_e.w, ey_, s_, td);
+  } else {
+    const int tiles = gg_moe_tiles(A, M::kExperts);
+    qw4::moe_group(eids_, A, E, M::kExperts, gg_moe_tile_rows(), tiles, eslot_, emap_, etiles_, s_);
+    qw4::gather_q8_1(xq_, xds_, emap_, A, kD, exq_, exds_, s_);
+    gg_moe_grouped(L.gate_e.type, A, M::kExperts, I, kD, exq_, exds_, etiles_, L.gate_e.w, eg_, s_, tg);
+    gg_moe_grouped(L.up_e.type, A, M::kExperts, I, kD, exq_, exds_, etiles_, L.up_e.w, eu_, s_, tu);
+    silu_mul_quant_q8_1(eg_, eu_, I, A, I, ehq_, ehds_, s_);
+    gg_moe_grouped(L.down_e.type, A, M::kExperts, kD, I, ehq_, ehds_, etiles_, L.down_e.w, ey_, s_, td);
+  }
   if (sk >= 0) {
     Q27_CUDA(cudaEventRecord(ev_used_[sk % 2], s_));
     if (sk + 1 < int(ex_order_.size())) ex_stage_issue(sk + 1);  // (the next layer's copy beside this one's rest)

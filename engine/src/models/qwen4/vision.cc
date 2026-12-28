@@ -8,8 +8,10 @@
 #include <vector>
 
 #include "common.h"
+#include "fs.h"
 #include "mmproj.h"
 #include "model.h"
+#include "release.h"
 
 namespace q27 {
 
@@ -22,7 +24,9 @@ void Qwen4Model::load_vision(const std::string& model_gguf) {
   if (const char* p = getenv("IMAGE_MAX_PIXELS"); p && *p) image_max_pixels_ = atoi(p);
   if (const char* p = getenv("IMAGE_TOKENS"); p && *p) image_tokens_ = atoi(p);
   Q27_CHECK(image_max_pixels_ >= 65536 && image_tokens_ >= 256, "IMAGE_MAX_PIXELS >= 65536, IMAGE_TOKENS >= 256");
-  const std::string path = mmproj_file(model_gguf);
+  // (the safetensors release has the tower itself; QJET_MMPROJ goes first, as with a GGUF)
+  const std::string path =
+      qw4::is_release(model_gguf) && env_path("QJET_MMPROJ").empty() ? model_gguf : mmproj_file(model_gguf);
   const MmprojBytes mb = mmproj_bytes(M::kHidden, mode);
   void* host = nullptr;
   if (mb.host) {

@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <utility>
 #include <vector>
 
 #include "check.h"
@@ -88,9 +89,36 @@ std::vector<Place> layout(const std::vector<Item>& it, VisionMode mode, MmprojBy
   return out;
 }
 
+// The name in a safetensors checkpoint (Hugging Face's, all BF16) of an mmproj GGUF's tensor.
+std::string hf_name(const std::string& n) {
+  static const std::pair<const char*, const char*> kNames[] = {
+      {"v.patch_embd.", "patch_embed.proj."}, {"v.position_embd.", "pos_embed."}, {"v.post_ln.", "merger.norm."},
+      {"mm.0.", "merger.linear_fc1."}, {"mm.2.", "merger.linear_fc2."}, {"ln1.", "norm1."}, {"ln2.", "norm2."},
+      {"attn_qkv.", "attn.qkv."}, {"attn_out.", "attn.proj."}, {"ffn_up.", "mlp.linear_fc1."}, {"ffn_down.", "mlp.linear_fc2."}};
+  std::string head = "model.visual.", rest = n;
+  if (n.rfind("v.blk.", 0) == 0) {
+    const size_t at = n.find('.', 6) + 1;
+    head += "blocks." + n.substr(6, at - 6), rest = n.substr(at);
+  }
+  for (const auto& [from, to] : kNames)
+    if (rest.rfind(from, 0) == 0) return head + to + rest.substr(strlen(from));
+  fail("hf_name: " + n);
+}
+
 void check_file(const SafeTensors& f, const std::string& path, int out_hidden) {
   using namespace vdims;
-  Q27_CHECK(f.gguf(), path + ": not a GGUF file");
+  if (!f.gguf()) {
+    VisionWeights V;
+    for (const Item& x : items(out_hidden, V)) {
+      const std::string n = hf_name(x.name);
+      Q27_CHECK(f.has(n), path + ": no " + n + " (a shard is missing, or not the vision tower of this model)");
+      const TensorInfo& info = f.info(n);
+      Q27_CHECK(info.dtype == "BF16" && info.numel() == int64_t(x.out) * x.in &&
+                    (x.kind == Kind::kVec || info.shape[0] == x.out),
+                n + ": expected BF16 of " + std::to_string(x.out) + " x " + std::to_string(x.in) + " values");
+    }
+    return;
+  }
   const Json& m = f.gguf_meta();
   auto meta = [&](const std::string& k) {
     Q27_CHECK(m.has(k), path + ": no " + k);
@@ -152,7 +180,7 @@ std::string mmproj_file(const std::string& model_gguf) {
 }
 
 void mmproj_check(const std::string& path, int out_hidden) {
-  SafeTensors f(path);
+  SafeTensors f(path, /*skip_missing=*/true);
   check_file(f, path, out_hidden);
 }
 
@@ -165,7 +193,7 @@ MmprojBytes mmproj_bytes(int out_hidden, VisionMode mode) {
 
 void load_mmproj(const std::string& path, int out_hidden, VisionMode mode, void* dev, void* host, VisionWeights& V,
                  cudaStream_t s) {
-  SafeTensors f(path);
+  SafeTensors f(path, /*skip_missing=*/true);
   check_file(f, path, out_hidden);
   const std::vector<Item> it = items(out_hidden, V);
   MmprojBytes bytes;
@@ -182,7 +210,9 @@ void load_mmproj(const std::string& path, int out_hidden, VisionMode mode, void*
     const Place& p = pl[k];
     const size_t n = size_t(x.out) * x.in;
     buf.resize(n);
-    if (x.kind == Kind::kPatch) {  // [1152][3][16][16] for each frame -> [1152][3][2][16][16] (channel, frame, row, col)
+    if (!f.gguf()) {  // (BF16 in this layout already, the patch embedding too)
+      f.read(hf_name(x.name), buf.data());
+    } else if (x.kind == Kind::kPatch) {  // [1152][3][16][16] for each frame -> [1152][3][2][16][16] (channel, frame, row, col)
       constexpr int C = 3, P2 = vdims::kPatchPixels * vdims::kPatchPixels;
       f32.resize(n);
       f.read("v.patch_embd.weight", f32.data());
