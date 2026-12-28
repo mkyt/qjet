@@ -84,7 +84,7 @@ class Model:
 
     def prefill_chunk(self, model):
         """PREFILL_CHUNK when unset. model: the file or directory the engine opens."""
-        return 2048
+        return self.defaults.get("engine.prefill_chunk", 2048)
 
     # ------------------------------------------------------------ weights
 

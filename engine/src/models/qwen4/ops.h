@@ -12,6 +12,30 @@
 
 namespace q27::qw4 {
 
+// An fp32 or a BF16 matrix (the values between the kernels of the bulk path are BF16 where nothing adds to them).
+struct FMat {
+  const void* p = nullptr;
+  bool b16 = false;
+  FMat() = default;
+  FMat(const float* x) : p(x) {}
+  FMat(const bf16* x) : p(x), b16(true) {}
+  FMat(const float* x, bool is_b16) : p(x), b16(is_b16) {}  // (an fp32 buffer that holds BF16 values)
+  FMat at(int64_t i) const {
+    FMat m = *this;
+    m.p = static_cast<const char*>(p) + i * (b16 ? 2 : 4);
+    return m;
+  }
+};
+
+// f(const float*) or f(const bf16*), by m's type.
+template <class F>
+void by_type(const FMat& m, F&& f) {
+  if (m.b16)
+    f(static_cast<const bf16*>(m.p));
+  else
+    f(static_cast<const float*>(m.p));
+}
+
 // Maximum concurrent lanes in a Qwen4 batched step (decoupled from q27::kMaxLanes = 8).
 constexpr int kMaxLanes = 32;
 
@@ -124,10 +148,10 @@ void ple_exchange(const int32_t* rows, int n, int32_t* host_rows, unsigned* req,
 // q, k [T][16][128] l2-normalized (q also / sqrt(128)), v [T][32][128] and g, beta [T][32] in grouped order (grouped
 // head g * 2 + j = tiled head j * 16 + g) for the shared delta-rule kernels; state <- the last 3 inputs.
 // ba rows ldb apart: beta logits (32) | alpha (32), tiled. g = softplus(alpha + dt) * a (a = -exp(A_log)).
-void gdn_conv_split(const float* qkv, int ld, float* state, const float* w, const float* ba, int ldb, const float* a,
-                    const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s);
-void gdn_conv_split(const bf16* qkv, int ld, float* state, const float* w, const bf16* ba, int ldb, const float* a,
-                    const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s);
+// ba has qkv's type; q, k, v: O = float or bf16.
+template <typename O>
+void gdn_conv_split(FMat qkv, int ld, float* state, const float* w, FMat ba, int ldb, const float* a, const float* dt,
+                    int T, O* q, O* k, O* v, float* g, float* beta, cudaStream_t s);
 // gdn_conv_split in one kernel per head (few tokens: the conv runs over the tokens one after another), the conv
 // state read from state and written to state_out (may be state); raw: null, or [T][kConvDim] the conv inputs.
 void gdn_prep(const float* qkv, int ld, const float* state, float* state_out, float* raw, const float* w,
@@ -197,12 +221,12 @@ struct Rows {
 };
 // out[t][h][:] = RMSNorm(x[t][h][:D]) * w, then RoPE (NeoX halves of the first 64 dims) at position pos0 + t.
 // x rows ldx apart, heads hstride apart.
-void norm_rope(const float* x, int64_t ldx, int hstride, int H, int D, const float* w, const Rows& R, float eps,
+void norm_rope(FMat x, int64_t ldx, int hstride, int H, int D, const float* w, const Rows& R, float eps,
                float* out, cudaStream_t s);
 // K, V (k [T][2][256] normalized, v rows ldv apart) -> f16 caches [L][2][256] at pos0.
 // The QSA KV cache: a K plane and a V plane, row cell * kKvHeads + head of kv_row_bytes<M>(kv, k) bytes (f16 for
 // KvType::BF16, E4M3, NVFP4; FP8_NVFP4: K E4M3, V NVFP4).
-void kv_store(const float* k, const float* v, int ldv, const Rows& R, uint8_t* kc, uint8_t* vc, KvType kv,
+void kv_store(const float* k, FMat v, int ldv, const Rows& R, uint8_t* kc, uint8_t* vc, KvType kv,
               cudaStream_t s);
 // The indexer's keys in the cache (QWEN4_IDX_DTYPE): raw and pooled F32, both BF16, or raw E4M3 and pooled BF16.
 enum class IdxType : int { F32 = 0, BF16 = 1, FP8 = 2 };
@@ -254,32 +278,36 @@ void hc_combine_moe(float* h, const float* ey, const int32_t* slot, const float*
                     int sgld, const float* lo, int ld, int T, cudaStream_t s);
 
 // Bulk: the same steps for passes of many tokens (bulk.cu), the residual h [T][kHc][kHidden] in BF16 and the dense
-// products' inputs as E4M3 rows q with a scale each, qs [T] (gemm_fp8_scaled). bulk_read: h from fp32, and
-// rms_quant's values as a row of kHc * kHidden; bulk_combine(_moe): combine(_moe)_rms_quant (ey: the experts' outputs,
-// fp32 or BF16); bulk_act: act_quant; bulk_up_mix: hc_up_mix without the quantization of x; bulk_quant_x: x's rows
-// (and x in BF16 to xb unless null); bulk_h32: h in fp32.
-void bulk_read(const float* h32, bf16* h, int T, const float* w, float eps, float* rinv, uint8_t* q, float* qs,
+// products' inputs as int8 rows q with a scale per 128 values, qs (gemm_i8b). bulk_read: h from fp32, and
+// rms_quant's values as a row of kHc * kHidden; bulk_combine(_moe): combine(_moe)_rms_quant (ey: the experts' outputs);
+// bulk_act: act_quant; bulk_up_mix: hc_up_mix without the quantization of x, x in BF16; bulk_quant_x: x's rows;
+// bulk_gdn_out_norm: gdn_out_norm; bulk_f32: n BF16 values in fp32; bulk_attn_out: qsa_attention's output from its
+// partials ws (one split).
+void bulk_read(const float* h32, bf16* h, int T, const float* w, float eps, float* rinv, int8_t* q, float* qs,
                cudaStream_t s);
-void bulk_combine(bf16* h, const float* y, const float* lo, int ld, int T, const float* w, float eps, float* rinv,
-                  uint8_t* q, float* qs, cudaStream_t s);
-void bulk_combine_moe(bf16* h, const void* ey, bool ey_bf16, const int32_t* slot, const float* ew, const float* sh,
-                      const float* sg, int sgld, const float* lo, int ld, int T, const float* w, float eps, float* rinv,
-                      uint8_t* q, float* qs, cudaStream_t s);
-void bulk_act(const float* lo, int ld, int T, uint8_t* q, float* qs, cudaStream_t s);
-void bulk_up_mix(const uint8_t* a, const float* as, const uint8_t* wt, const float* ws, const bf16* h, const float* rinv,
-                 const float* w, int T, float* x, cudaStream_t s);
-void bulk_quant_x(const float* x, int T, uint8_t* q, float* qs, bf16* xb, cudaStream_t s);
-void bulk_gdn_out_norm(const float* o, const float* z, int ldz, const float* w, int T, float eps, uint8_t* q, float* qs,
+void bulk_combine(bf16* h, FMat y, const float* lo, int ld, int T, const float* w, float eps, float* rinv, int8_t* q,
+                  float* qs, cudaStream_t s);
+void bulk_combine_moe(bf16* h, FMat ey, const int32_t* slot, const float* ew, FMat sh, const float* sg, int sgld,
+                      const float* lo, int ld, int T, const float* w, float eps, float* rinv, int8_t* q, float* qs,
+                      cudaStream_t s);
+void bulk_act(const float* lo, int ld, int T, int8_t* q, float* qs, cudaStream_t s);
+void bulk_up_mix(const int8_t* a, const float* as, const int8_t* wt, const float* ws, const bf16* h, const float* rinv,
+                 const float* w, int T, bf16* x, cudaStream_t s);
+void bulk_glu(const float* gu, int T, int8_t* q, float* qs, cudaStream_t s);
+void bulk_quant_x(const bf16* x, int T, int8_t* q, float* qs, cudaStream_t s);
+void bulk_gdn_out_norm(const bf16* o, FMat z, int ldz, const float* w, int T, float eps, int8_t* q, float* qs,
                        cudaStream_t s);
-void bulk_gdn_out_norm(const float* o, const bf16* z, int ldz, const float* w, int T, float eps, uint8_t* q, float* qs,
-                       cudaStream_t s);
-void bulk_attn_out(const float* part, const float* qg, int ldg, int T, uint8_t* q, float* qs, cudaStream_t s);
-// qsa_attention for one sequence's many tokens, the output as E4M3 rows; with FP8 K / V, q and the softmax weights are
+void bulk_f32(const bf16* x, int64_t n, float* out, cudaStream_t s);
+void bulk_attn_out(const float* ws, FMat qg, int ldg, int T, int8_t* q, float* qs, cudaStream_t s);
+// qsa_select for one sequence's many tokens (the last one the sequence's token end - 1): BF16 products, scores compared
+// in fp16.
+void bulk_select(const float* q, const void* pooled, IdxType it, const Rows& R, int end, int L, int32_t* sel,
+                 int32_t* nsel, float* ws, cudaStream_t s);
+// qsa_attention for one sequence's many tokens, the output as int8 rows; with FP8 K / V, q and the softmax weights are
 // E4M3 as well.
-void bulk_attention(const float* q, const float* qg, int ldg, const uint8_t* kc, const uint8_t* vc, KvType kv,
-                    const int32_t* sel, const int32_t* nsel, const Rows& R, uint8_t* o, float* os, float* ws,
+void bulk_attention(const float* q, FMat qg, int ldg, const uint8_t* kc, const uint8_t* vc, KvType kv,
+                    const int32_t* sel, const int32_t* nsel, const Rows& R, int8_t* o, float* os, float* ws,
                     cudaStream_t s);
-void bulk_h32(const bf16* h, int T, float* out, cudaStream_t s);
 
 // MTP: pack the kept rows into equal-width blocks. meta[z] = {rows, first cell, anchor, unused}.
 struct MtpLanes {

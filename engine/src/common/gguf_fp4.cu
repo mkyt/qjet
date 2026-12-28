@@ -281,6 +281,10 @@ void quant_moe_fp4(int terms, const float* x, int64_t ld, int rows, int K, uint8
                     cudaStream_t s) {
   quant_rows<false, float>(terms, x, nullptr, ld, rows, K, q, sf, g, s);
 }
+void quant_moe_fp4(int terms, const bf16* x, int64_t ld, int rows, int K, uint8_t* q, uint8_t* sf, float* g,
+                    cudaStream_t s) {
+  quant_rows<false, bf16>(terms, x, nullptr, ld, rows, K, q, sf, g, s);
+}
 void silu_mul_quant_moe_fp4(int terms, const float* gate, const float* up, int64_t ld, int rows, int K, uint8_t* q,
                              uint8_t* sf, float* g, cudaStream_t s) {
   quant_rows<true>(terms, gate, up, ld, rows, K, q, sf, g, s);

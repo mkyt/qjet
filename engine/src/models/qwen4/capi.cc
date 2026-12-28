@@ -262,7 +262,7 @@ int q27_info(void* m, char* buf, int cap) {
   const Qwen4Model& x = *static_cast<Qwen4Model*>(m);
   EngineInfo i;
   i.vocab = Qwen4Model::M::kVocab, i.prefill_chunk = x.prefill_chunk();
-  i.prefill_shared = x.prefill_chunk();
+  i.prefill_shared = Qwen4Model::kSharedChunk;
   i.image_tokens = x.has_vision() ? x.image_tokens() : 0;
   i.lane_cost = 0.098;  // 777 / 1,213 / 1,678 / 2,118 tok/s in all with 4 / 8 / 16 / 32 lanes
   return text_out(info_text(i), buf, cap);

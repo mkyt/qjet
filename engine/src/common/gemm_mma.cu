@@ -7,6 +7,9 @@
 // m16n8k16. Their fragments hold the same bytes as the NVFP4 k64 ones (32 bytes of a row per k step), so the
 // tiles, ldmatrix and the epilogue are shared; a stage is 64 bytes of each row (NVFP4 128 elements of K, E4M3 64,
 // BF16 32) and only NVFP4 carries scales.
+// int8 with a scale per 128 values (kInI8): mma m16n8k32 with 32-bit integer sums, converted and scaled every second
+// stage; the 128 scales of a tile's rows in one block of K are 512 contiguous bytes (kernels.h i8b_at), copied into
+// that stage by the producer.
 // A CTA owns a 128 x 128 tile of D: 8 MMA warps (2 x 4, 64 x 32 each: 4 m16 x 4 n8 MMA tiles) and one
 // producer warp. K moves in stages of 64 bytes per row through a ring of kStages: the producer fills a
 // stage with TMA (A and B tiles: 64 bytes per row, 64-byte swizzle = 16-byte piece c of row r at
@@ -37,16 +40,17 @@ constexpr int kMmaWarps = 8;
 // (+ the producer warp and, for kOutGlu, a store warp: registers are allocated per 4 warps, so the 10th
 // warp costs none)
 constexpr int kThreads = 32 * (kMmaWarps + 2);
-enum { kInFp4, kInFp8, kInBf16 };  // the operand type
+enum { kInFp4, kInFp8, kInBf16, kInI8 };  // the operand type
 template <int kIn>
-constexpr int kStageK = kIn == kInFp4 ? 128 : kIn == kInFp8 ? 64 : 32;  // elements of K per stage
-// Ring stages: as many as fit next to the epilogue staging in the 99 KiB of shared memory (NVFP4 4, E4M3 5).
+constexpr int kStageK = kIn == kInFp4 ? 128 : kIn == kInBf16 ? 32 : 64;  // elements of K per stage
+// Ring stages: as many as fit next to the epilogue staging in the 99 KiB of shared memory (NVFP4 and int8 4, E4M3 5).
 template <int kIn>
-constexpr int kRingStages = kIn == kInFp4 ? 4 : 5;
+constexpr int kRingStages = kIn == kInFp4 || kIn == kInI8 ? 4 : 5;
 constexpr int kEpiBytes = 2048;  // per MMA warp: the output staging buffer of the TMA stores (one 16-row box of fp32)
 constexpr int kGluEpiBytes = 128 * 32 + 512;  // kOutGlu: per tile (two of them in the CTA's staging space)
 constexpr int kTileBytes = kBM * kRowBytes;    // 8 KiB (A; B the same)
 constexpr int kSfBytes = 2 * 512;              // two scale atoms per operand
+constexpr int kI8ScaleBytes = 128 * 4;         // kInI8: a tile's scales per operand
 // kOut: the epilogue. kGlu (the MLP gate | up, stored interleaved: kernels.h glu_row): the B tile of 128 rows
 // is 64 gate rows and the same 64 up rows, with one scale atom as any tile; the epilogue writes silu(gate) * up
 // NVFP4-quantized (the next GEMM's activations). (With gate and up stored apart, the tile took half of a gate
@@ -59,7 +63,7 @@ constexpr bool kIsBf16 = kOut == kOutBf16 || kOut == kOutBf16S;
 template <int kOut>
 constexpr bool kIsGlu = kOut == kOutGlu || kOut == kOutGluB;
 template <int kIn>
-constexpr int kStageBytes = 2 * kTileBytes + (kIn == kInFp4 ? 2 * kSfBytes : 0);
+constexpr int kStageBytes = 2 * kTileBytes + (kIn == kInFp4 ? 2 * kSfBytes : kIn == kInI8 ? 2 * kI8ScaleBytes : 0);
 
 struct MmaParams {
   int M, N, K;
@@ -137,19 +141,19 @@ __device__ __forceinline__ void mbar_arrive(uint32_t bar) {
 // shared::cta, not shared::cluster: without .multicast::cluster the latter compiles to a driver syscall, and once a
 // kernel with such a syscall has been launched in the process (even one that returns at once), other kernels run
 // slower, for a reason not known: gdn_prep_kernel 22.6 -> 30-45 us per call, dequant_weight_kernel 0.14-0.6 -> 1.5 ms.
-template <bool kScales>
+template <int kScales>  // (the bytes of scales per operand, 0: none)
 __device__ __forceinline__ void issue_stage(uint32_t st, uint32_t bar, uint32_t bytes, const TmaDesc* ma, const TmaDesc* mb,
                                             int x, int ya, int yb, const void* sfa, const void* sfb) {
-  if constexpr (kScales)
+  if constexpr (kScales > 0)
     asm volatile(
         "{\n.reg .pred p;\nelect.sync _|p, 0xffffffff;\n"
         "@p mbarrier.arrive.expect_tx.shared::cta.b64 _, [%1], %2;\n"
         "@p cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%0], [%3, {%5, %6}], [%1];\n"
         "@p cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes [%8], [%4, {%5, %7}], [%1];\n"
-        "@p cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%9], [%11], 1024, [%1];\n"
-        "@p cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%10], [%12], 1024, [%1];\n}" ::"r"(st),
+        "@p cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%9], [%11], %13, [%1];\n"
+        "@p cp.async.bulk.shared::cta.global.mbarrier::complete_tx::bytes [%10], [%12], %13, [%1];\n}" ::"r"(st),
         "r"(bar), "r"(bytes), "l"(ma), "l"(mb), "r"(x), "r"(ya), "r"(yb), "r"(st + kTileBytes), "r"(st + 2 * kTileBytes),
-        "r"(st + 2 * kTileBytes + kSfBytes), "l"(sfa), "l"(sfb)
+        "r"(st + 2 * kTileBytes + kScales), "l"(sfa), "l"(sfb), "n"(kScales)
         : "memory");
   else
     asm volatile(
@@ -289,6 +293,87 @@ __device__ __forceinline__ void mainloop(float (&acc)[4][4][4], uint32_t base, u
   }
 }
 
+// The K loop of kInI8: a block (two stages, k steps 0..3) of m16 tiles 0 and 1, then of tiles 2 and 3, so that half as
+// many integer sums live beside the fp32 ones (all 64 of each did not fit the registers). The sums start at the bits of
+// 1.5 * 2^23: as a float such a word is that constant plus the sum (exact below 2^22; a block's is at most 127^2 * 128),
+// so a subtraction converts it.
+constexpr uint32_t kI8Zero = 0x4b400000u;
+template <int kStages, int kWc>
+__device__ __forceinline__ void mainloop_i8(float (&acc)[4][4][4], uint32_t base, uint32_t full, uint32_t empty,
+                                            int blocks, FragOffsets o, int wm, int lane, int& s, uint32_t& phase) {
+  static_assert(kStages % 2 == 0, "a block's two stages are neighbours");
+  constexpr int kStage = kStageBytes<kInI8>;
+  const int g = lane / 4, t = lane % 4;
+  uint32_t oa = (wm + g) * 4, ob = kI8ScaleBytes + (kWc * 32 + 2 * t) * 4;  // this thread's scales
+  Frags f[2];
+  int sum[2][4][4];
+#pragma unroll
+  for (int i = 0; i < 32; i++) sum[i / 16][i / 4 % 4][i % 4] = kI8Zero;
+  auto load = [&](Frags& x, uint32_t st, int half, int ks) {
+    const uint32_t a = st + (ks ? o.a1 : o.a), b = st + (ks ? o.b1 : o.b);
+#pragma unroll
+    for (int i = 0; i < 2; i++) ldsm_x4(x.a[i], a + (2 * half + i) * 2048);
+#pragma unroll
+    for (int np = 0; np < 2; np++) {
+      uint32_t y[4];
+      ldsm_x4(y, b + np * 1024);
+      x.b[2 * np][0] = y[0], x.b[2 * np][1] = y[1], x.b[2 * np + 1][0] = y[2], x.b[2 * np + 1][1] = y[3];
+    }
+  };
+  mbar_wait(full + 8 * s, phase);
+  load(f[0], base + s * kStage, 0, 0);
+  for (int blk = 0; blk < blocks; blk++) {
+    asm volatile("" : "+r"(o.a), "+r"(o.b), "+r"(o.a1), "+r"(o.b1), "+r"(oa), "+r"(ob));  // (as mainloop)
+    const uint32_t st = base + s * kStage, sc = st + kStage + 2 * kTileBytes;
+    const int s1 = s + 2 == kStages ? 0 : s + 2;
+    const uint32_t phase1 = s1 == 0 ? phase ^ 1 : phase;
+#pragma unroll
+    for (int i = 0; i < 8; i++) {
+      const int half = i / 4;
+      // the operands of the next step
+      if (i == 1) mbar_wait(full + 8 * (s + 1), phase);
+      if (i < 7) {
+        load(f[(i + 1) % 2], st + ((i + 1) % 4 / 2) * kStage, (i + 1) / 4, (i + 1) % 2);
+      } else if (blk + 1 < blocks) {
+        mbar_wait(full + 8 * s1, phase1);
+        load(f[0], base + s1 * kStage, 0, 0);
+      }
+      const Frags& x = f[i % 2];
+#pragma unroll
+      for (int nt = 0; nt < 4; nt++)
+#pragma unroll
+        for (int mt = 0; mt < 2; mt++) mma_s8_16832(sum[mt][nt], x.a[mt], x.b[nt]);
+      if (i == 5) {  // (step 5's operands, the first stage's last ones, are in registers)
+        __syncwarp();
+        mbar_arrive_lane0(empty + 8 * s, lane);
+      }
+      if (i % 4 != 3) continue;
+      float2 bs[4];
+#pragma unroll
+      for (int nt = 0; nt < 4; nt++)
+        asm volatile("ld.shared.v2.f32 {%0, %1}, [%2];" : "=f"(bs[nt].x), "=f"(bs[nt].y) : "r"(sc + ob + nt * 32));
+#pragma unroll
+      for (int mt = 0; mt < 2; mt++)
+#pragma unroll
+        for (int h = 0; h < 2; h++) {
+          float as;
+          asm volatile("ld.shared.f32 %0, [%1];" : "=f"(as) : "r"(sc + oa + ((2 * half + mt) * 32 + h * 8) * 4));
+#pragma unroll
+          for (int nt = 0; nt < 4; nt++) {
+            int* v = &sum[mt][nt][2 * h];
+            float* d = &acc[2 * half + mt][nt][2 * h];
+            constexpr float kZero = 12582912.f;
+            d[0] += (__int_as_float(v[0]) - kZero) * (as * bs[nt].x), d[1] += (__int_as_float(v[1]) - kZero) * (as * bs[nt].y);
+            v[0] = v[1] = kI8Zero;
+          }
+        }
+    }
+    __syncwarp();
+    mbar_arrive_lane0(empty + 8 * (s + 1), lane);
+    s = s1, phase = phase1;
+  }
+}
+
 __device__ __forceinline__ void tma_store_2d(const TmaDesc* map, uint32_t src, int x, int y) {
   asm volatile("cp.async.bulk.tensor.2d.global.shared::cta.bulk_group [%0, {%1, %2}], [%3];" ::"l"(map), "r"(x), "r"(y),
                "r"(src)
@@ -350,8 +435,20 @@ __device__ __forceinline__ void consumer(const MmaParams& p, const TmaDesc& map_
     int mi, ni;
     tile_mn(tile, mtiles, ntiles / mtiles, p.gm, mi, ni);
     const int m0 = mi * kBM, n0 = ni * (kGlu ? kBN / 2 : kBN);
+    if (kIn == kInI8 && n0 + wn >= p.N) {  // (all of its columns past the edge: only the ring's hand-over)
+      for (int kt = 0; kt < ktiles; kt++) {
+        mbar_wait(full + 8 * s, phase);
+        __syncwarp();
+        mbar_arrive_lane0(empty + 8 * s, lane);
+        if (++s == kStages) s = 0, phase ^= 1;
+      }
+      continue;
+    }
     float acc[4][4][4] = {};
-    mainloop<kStages, kWc, kOut, kIn>(acc, base, full, empty, ktiles, o, lane, s, phase);
+    if constexpr (kIn == kInI8)
+      mainloop_i8<kStages, kWc>(acc, base, full, empty, ktiles / 2, o, wm, lane, s, phase);
+    else
+      mainloop<kStages, kWc, kOut, kIn>(acc, base, full, empty, ktiles, o, lane, s, phase);
     if constexpr (kGlu) {
       // silu(gate) * up of row r0 (+ 8), columns n0 + wn + 8 j + 2t, + 1 (j = 0, 1: one 16-element NVFP4
       // block over the quad), quantized as quant_block16 does (gate and up in fp32: not rounded to BF16).
@@ -528,8 +625,17 @@ __global__ void __launch_bounds__(kThreads) gemm_mma_kernel(const __grid_constan
       const uint8_t* sfb = p.b_sf + int64_t(ni) * steps * 512;
       for (int kt = 0; kt < ktiles; kt++) {
         mbar_wait(empty + 8 * s, phase ^ 1);
-        // (kGlu: B rows 128 ni = gate | up)
-        issue_stage<kIn == kInFp4>(base + s * kStage, full + 8 * s, kStage, &map_a, &map_b, kt * kRowBytes, mi * kBM,
+        if constexpr (kIn == kInI8) {
+          const uint32_t st = base + s * kStage;
+          const int64_t nb = p.K / 128, b = kt / 2;
+          if (kt & 1)
+            issue_stage<kI8ScaleBytes>(st, full + 8 * s, kStage, &map_a, &map_b, kt * kRowBytes, mi * kBM, ni * kBN,
+                                       p.a_sf + (mi * nb + b) * kI8ScaleBytes, p.b_sf + (ni * nb + b) * kI8ScaleBytes);
+          else
+            issue_stage<0>(st, full + 8 * s, 2 * kTileBytes, &map_a, &map_b, kt * kRowBytes, mi * kBM, ni * kBN, nullptr,
+                           nullptr);
+        } else  // (kGlu: B rows 128 ni = gate | up)
+        issue_stage<kIn == kInFp4 ? kSfBytes : 0>(base + s * kStage, full + 8 * s, kStage, &map_a, &map_b, kt * kRowBytes, mi * kBM,
                                    ni * kBN, sfa + kt * kSfBytes, sfb + kt * kSfBytes);
         if (++s == kStages) s = 0, phase ^= 1;
       }
@@ -598,12 +704,12 @@ void run(const uint8_t* a, const uint8_t* b, const MmaParams& p, cudaStream_t s)
   if (kIn == kInBf16)
     Q27_CHECK(p.N % 8 == 0 && p.K % 8 == 0 && (p.N % kBN == 0 || !p.c || (p.c == p.d && p.beta == 1.f)),
               "gemm_bf16_mma: N and K must be multiples of 8 (and of 128 with a separate C)");
-  else if (kIn == kInFp8 && (kOut == kOutF32S || kOut == kOutBf16S))  // (the same edges in N; wscale is read up to a multiple of 128)
-    Q27_CHECK(p.N % 32 == 0 && p.K % 128 == 0 && (p.N % kBN == 0 || !p.c), "gemm_fp8_scaled: N or K");
+  else if (kIn == kInI8 || (kIn == kInFp8 && (kOut == kOutF32S || kOut == kOutBf16S)))  // (the same edges in N; wscale is read up to a multiple of 128)
+    Q27_CHECK(p.N % 32 == 0 && p.K % 128 == 0 && (p.N % kBN == 0 || !p.c), "gemm_fp8_scaled, gemm_i8b: N or K");
   else
     Q27_CHECK(p.N % kBN == 0 && p.K % 128 == 0, "gemm_*_mma: N and K must be multiples of 128");
   // (kGlu: B is the interleaved [2 N][K])
-  const int row_bytes = kIn == kInFp4 ? p.K / 2 : kIn == kInFp8 ? p.K : 2 * p.K;
+  const int row_bytes = kIn == kInFp4 ? p.K / 2 : kIn == kInBf16 ? 2 * p.K : p.K;
   const TmaDesc ma = tile_map(a, p.M, row_bytes, kBM), mb = tile_map(b, kGlu ? 2 * p.N : p.N, row_bytes, kBN);
   // Output: boxes of 16 rows (one m16 tile) x 32 columns: BF16 64-byte rows, fp32 128-byte rows.
   const TmaDesc md = kGlu ? map_2d(p.q, CU_TENSOR_MAP_DATA_TYPE_UINT8, 1, p.M, p.N / 2, kBM, 32, CU_TENSOR_MAP_SWIZZLE_32B)
@@ -650,6 +756,19 @@ void gemm_fp8_scaled(int M, int N, int K, const uint8_t* a, const float* ascale,
   MmaParams p{M, N, K, nullptr, nullptr, 1.f, 0.f, nullptr, nullptr, d};
   p.ascale = ascale, p.wscale = wscale;
   run<kOutBf16S, kInFp8>(a, b, p, s);
+}
+
+void gemm_i8b(int M, int N, int K, const int8_t* a, const float* as, const int8_t* b, const float* bs, float* d,
+              cudaStream_t s) {
+  run<kOutF32, kInI8>(reinterpret_cast<const uint8_t*>(a), reinterpret_cast<const uint8_t*>(b),
+                      {M, N, K, reinterpret_cast<const uint8_t*>(as), reinterpret_cast<const uint8_t*>(bs), 1.f, 0.f,
+                       nullptr, d, nullptr}, s);
+}
+void gemm_i8b(int M, int N, int K, const int8_t* a, const float* as, const int8_t* b, const float* bs, bf16* d,
+              cudaStream_t s) {
+  run<kOutBf16, kInI8>(reinterpret_cast<const uint8_t*>(a), reinterpret_cast<const uint8_t*>(b),
+                       {M, N, K, reinterpret_cast<const uint8_t*>(as), reinterpret_cast<const uint8_t*>(bs), 1.f, 0.f,
+                        nullptr, nullptr, d}, s);
 }
 
 void gemm_fp4_rows(int M, int N, int K, const uint8_t* a, const uint8_t* a_sf, const float* ascale, const uint8_t* b,

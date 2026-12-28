@@ -205,9 +205,10 @@ __device__ __forceinline__ uint32_t swz128(int row, int unit) { return row * 128
 // kFold (QJET_GDN_CHUNK=2): no v, and the solve gives A = (I + L)^-1 alone (f16, over ws.w), so that
 // W = A diag(beta e^gamma) K and U = A diag(beta) V are never written: gdn_chunk2_kernel forms
 // delta^T = (diag(beta) V - diag(beta e^gamma) K S)^T A^T itself (-110 MB of traffic per 2,048 tokens).
-template <class M, bool kFold>
-__global__ void __launch_bounds__(kChPrepThreads, kFold ? 2 : 1) gdn_chunk_prep_kernel(const float* __restrict__ q,
-                                                                        const float* __restrict__ k,
+// I: the type of q, k (and of v, o in gdn_chunk2_kernel): float, or bf16 (kFold only).
+template <class M, bool kFold, class I = float>
+__global__ void __launch_bounds__(kChPrepThreads, kFold ? 2 : 1) gdn_chunk_prep_kernel(const I* __restrict__ q,
+                                                                        const I* __restrict__ k,
                                                                         float* __restrict__ v, const float* g,
                                                                         const float* beta, int T, int off, ChunkWs ws) {
   pdl_trigger();
@@ -240,6 +241,27 @@ __global__ void __launch_bounds__(kChPrepThreads, kFold ? 2 : 1) gdn_chunk_prep_
     constexpr int kN = kFold ? kAll / 2 : kAll;             // per round (kFold: two rounds, 128 registers)
 #pragma unroll
     for (int round = 0; round < kAll / kN; round++) {
+    if constexpr (std::is_same_v<I, bf16>) {
+      uint4 kv[kN], qv[kN];
+#pragma unroll
+      for (int n = 0; n < kN; n++) {
+        const int i = tid + (round * kN + n) * kChPrepThreads, r = i / 16, t = t0 + r;
+        const bool ok = t >= 0 && t < T;
+        const int64_t idx = (int64_t(t) * M::kKHeads + kh) * M::kKDim + i % 16 * 8;
+        kv[n] = ok ? *reinterpret_cast<const uint4*>(k + idx) : make_uint4(0, 0, 0, 0);
+        qv[n] = ok ? *reinterpret_cast<const uint4*>(q + idx) : make_uint4(0, 0, 0, 0);
+      }
+#pragma unroll
+      for (int n = 0; n < kN; n++) {
+        const int i = tid + (round * kN + n) * kChPrepThreads, r = i / 16, un = i % 16;
+        const uint4 ku = kv[n], qu = qv[n];
+        asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(skq + swz256(r, un)), "r"(ku.x), "r"(ku.y),
+                     "r"(ku.z), "r"(ku.w));
+        asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(sqq + swz256(r, un)), "r"(qu.x), "r"(qu.y),
+                     "r"(qu.z), "r"(qu.w));
+        if (qk_out) reinterpret_cast<uint4*>(kb)[i] = ku, reinterpret_cast<uint4*>(qb)[i] = qu;
+      }
+    } else {
     float4 kv[2 * kN], qv[2 * kN];
 #pragma unroll
     for (int n = 0; n < kN; n++) {
@@ -263,6 +285,7 @@ __global__ void __launch_bounds__(kChPrepThreads, kFold ? 2 : 1) gdn_chunk_prep_
       asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(sqq + swz256(r, un)), "r"(qu.x), "r"(qu.y),
                    "r"(qu.z), "r"(qu.w));
       if (qk_out) reinterpret_cast<uint4*>(kb)[i] = ku, reinterpret_cast<uint4*>(qb)[i] = qu;
+    }
     }
     }
   }
@@ -571,9 +594,9 @@ __global__ void __launch_bounds__(kChWarps * 32, 1) gdn_chunk_kernel(const float
 // gdn_chunk2_kernel (QJET_GDN_CHUNK=2, the default), the grid of gdn_chunk_kernel, with A from the kFold prep:
 //   Y^T = S^T K^T,  X^T = V^T diag(beta) - Y^T diag(beta e^gamma),  delta^T = X^T A^T,
 // then O^T and S^T as in gdn_chunk_kernel. The next chunk's Q, K, A, M and decays load during this one.
-template <class M>
-__global__ void __launch_bounds__(kChWarps * 32, 1) gdn_chunk2_kernel(const float* v, int T, int off, int nc,
-                                                                      ChunkWs ws, float* state, float* o) {
+template <class M, class I = float>
+__global__ void __launch_bounds__(kChWarps * 32, 1) gdn_chunk2_kernel(const I* v, int T, int off, int nc,
+                                                                      ChunkWs ws, float* state, I* o) {
   pdl_trigger();
   pdl_wait();
   extern __shared__ __align__(128) uint8_t chk_smem[];
@@ -623,7 +646,7 @@ __global__ void __launch_bounds__(kChWarps * 32, 1) gdn_chunk2_kernel(const floa
 #pragma unroll
       for (int e = 0; e < 4; e++) {
         const int t = t0 + nt * 8 + c2 + (e & 1);
-        x[nt][e] = t >= 0 && t < T ? v[(int64_t(t) * M::kVHeads + h) * M::kVDim + n0 + r0 + 8 * (e / 2)] : 0.f;
+        x[nt][e] = t >= 0 && t < T ? float(v[(int64_t(t) * M::kVHeads + h) * M::kVDim + n0 + r0 + 8 * (e / 2)]) : 0.f;
       }
     uint32_t sa[M::kKDim / 16][4];
 #pragma unroll
@@ -717,7 +740,7 @@ __global__ void __launch_bounds__(kChWarps * 32, 1) gdn_chunk2_kernel(const floa
 #pragma unroll
       for (int e = 0; e < 4; e++) {
         const int t = t0 + nt * 8 + c2 + (e & 1);
-        if (t >= 0 && t < T) o[(int64_t(t) * M::kVHeads + h) * M::kVDim + n0 + r0 + 8 * (e / 2)] = ot[nt][e];
+        if (t >= 0 && t < T) o[(int64_t(t) * M::kVHeads + h) * M::kVDim + n0 + r0 + 8 * (e / 2)] = I(ot[nt][e]);
       }
     // S^T = e^gamma_last S^T + (delta^T diag(e^(gamma_last - gamma))) K.
     const float* ed = sdec + kCh;
@@ -1352,6 +1375,29 @@ void gdn_chunked(const float* q, const float* k, float* v, const float* g, const
   Q27_CUDA(cudaGetLastError());
   launch_pdl(gdn_chunk_kernel<M>, dim3(M::kVHeads, M::kVDim / (16 * kChWarps)), dim3(kChWarps * 32), kChSmem<M>, s,
              static_cast<const float*>(v), T, off, nc, w, state, o);
+  Q27_CUDA(cudaGetLastError());
+}
+
+// gdn_chunked with q, k, v and o in BF16 (QJET_GDN_CHUNK=2 only).
+template <class M>
+void gdn_chunked16(const bf16* q, const bf16* k, const bf16* v, const float* g, const float* beta, int T, int pos0,
+                   float* state, bf16* o, void* ws, cudaStream_t s) {
+  if (T == 0) return;
+  const auto prep = gdn_chunk_prep_kernel<M, true, bf16>;
+  const auto rec = gdn_chunk2_kernel<M, bf16>;
+  static bool init = [&] {
+    Q27_CUDA(cudaFuncSetAttribute(prep, cudaFuncAttributeMaxDynamicSharedMemorySize, kChPrep2Smem<M>));
+    Q27_CUDA(cudaFuncSetAttribute(rec, cudaFuncAttributeMaxDynamicSharedMemorySize, kCh2Smem<M>));
+    return true;
+  }();
+  (void)init;
+  const int off = pos0 % kCh, nc = chunk_count(T, pos0);
+  const ChunkWs w = chunk_ws<M>(ws, nc);
+  launch_pdl(prep, dim3(nc, M::kVHeads), dim3(kChPrepThreads), kChPrep2Smem<M>, s, q, k, static_cast<float*>(nullptr), g,
+             beta, T, off, w);
+  Q27_CUDA(cudaGetLastError());
+  launch_pdl(rec, dim3(M::kVHeads, M::kVDim / (16 * kChWarps)), dim3(kChWarps * 32), kCh2Smem<M>, s, v, T, off, nc, w,
+             state, o);
   Q27_CUDA(cudaGetLastError());
 }
 

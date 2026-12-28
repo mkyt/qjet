@@ -197,6 +197,13 @@ int q27t_gemm_fp8_scaled(int M, int N, int K, const uint8_t* a, const float* asc
                          const float* wscale, const float* c, float beta, float* d) {
   return kernel([&] { gemm_fp8_scaled(M, N, K, a, ascale, b, wscale, c, beta, d, ts()); });
 }
+int q27t_gemm_i8b(int M, int N, int K, const int8_t* a, const float* as, const int8_t* b, const float* bs, float* d,
+                  bf16* d16) {
+  return kernel([&] { d16 ? gemm_i8b(M, N, K, a, as, b, bs, d16, ts()) : gemm_i8b(M, N, K, a, as, b, bs, d, ts()); });
+}
+int q27t_gg_q8_to_i8b(const uint8_t* w, int N, int K, int8_t* out, float* scale) {
+  return kernel([&] { gg_q8_to_i8b(w, N, K, out, scale, ts()); });
+}
 int q27t_skinny_fp8_scaled(int M, int N, int K, const uint8_t* a, const float* ascale, const uint8_t* w,
                            const float* wscale, const float* c, float beta, float* d, void* ws, size_t ws_bytes) {
   return kernel([&] { skinny_fp8_scaled(M, N, K, a, ascale, w, wscale, c, beta, d, ws, ws_bytes, ts()); });

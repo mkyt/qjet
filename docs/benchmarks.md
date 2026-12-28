@@ -37,10 +37,11 @@ same GPU, power limit and host as above, with the commands of [Reproduce](models
 | Decode, one request: code / JSON / prose (tok/s, median of 3) | 487 / 691 / 255 | 341 / 559 / 224 | 602 / 713 / 435 | 321 / 548 / 244 |
 | ... range | 373–527 / 643–693 / 254–269 | 337–399 / 554–576 / 210–234 | 578–605 / 669–733 / 413–447 | 307–344 / 520–587 / 230–246 |
 | Concurrent, sum at C=1 / 4 / 8 (tok/s; reasoning prompt, 4,096 tokens each) | 283 / 852 / 1,306 | 223 / 683 / 974 | 683 / 1,626 / (4 at most) | 373 / 700 / 1,038 |
-| Prefill of 19.5K / 73K / 152K tokens (tok/s, cold) | 11,565 / 9,049 / 6,831 | 3,893 / 3,586 / 3,184 | 14,559 / 14,563 / 13,835 | 11,820 / 9,924 / 8,047 |
-| Time to first token, 19.5K / 73K / 152K | 1.68 / 8.06 / 22.2 s | 5.00 / 20.3 / 47.7 s | 1.34 / 5.01 / 11.0 s | 1.54 / 6.84 / 17.6 s |
+| Prefill of 19.5K / 73K / 152K tokens (tok/s, cold) | 11,565 / 9,049 / 6,831 | 3,893 / 3,586 / 3,184 | 21,479 / 21,898 / 21,300 | 11,820 / 9,924 / 8,047 |
+| Time to first token, 19.5K / 73K / 152K | 1.68 / 8.06 / 22.2 s | 5.00 / 20.3 / 47.7 s | 0.91 / 3.33 / 7.14 s | 1.54 / 6.84 / 17.6 s |
 
-Muse Glimmer's prompts are 18.2K / 67.9K / 141K tokens of its own tokenizer. In-process, Qwen3.8-27B (`gdnfp4`,
+Qwen4-35B-A3B's prefill was measured again on 2026-12-28, after the change of its long prompt passes (v0.14.0: 1.34 /
+5.01 / 11.0 s; the NVFP4 release: 0.77 / 2.62 s for 19.5K / 73K). Muse Glimmer's prompts are 18.2K / 67.9K / 141K tokens of its own tokenizer. In-process, Qwen3.8-27B (`gdnfp4`,
 `bench_decode.py`, the command in [Reproduce](models/qwen3.8-27b.md#reproduce)) prefills 73K / 194K tokens at 9,280 / 6,149 tok/s and decodes
 after them at 87.1 / 76.9 tok/s without speculation. Qwen4-35B-A3B with 32 requests decoding at
 once: [Qwen4 batched decode](models/qwen4-35b-a3b.md#batched-decode-through-32-workers).

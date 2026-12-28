@@ -46,7 +46,7 @@ add_library(qjet_common OBJECT
   src/common/skinny_a4x2.cu
   src/common/gguf.cu
   src/common/gguf_fp4.cu
-  src/common/gguf_fp8.cu
+  src/common/gguf_i8b.cu
   src/common/lora.cc
   src/common/lora.cu
   src/common/sampling.cu

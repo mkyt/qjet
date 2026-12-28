@@ -199,6 +199,8 @@ SIGNATURES = {
     "q27t_skinny_fp4_x2": ([I, I, I, P, P, P, P, F, P, P, P, SZ, I], I),
     "q27t_skinny_fp8": ([I, I, I, P, P, F, P, F, P, P, SZ], I),
     "q27t_gemm_fp8_scaled": ([I, I, I, P, P, P, P, P, F, P], I),
+    "q27t_gemm_i8b": ([I, I, I, P, P, P, P, P, P], I),
+    "q27t_gg_q8_to_i8b": ([P, I, I, P, P], I),
     "q27t_skinny_fp8_scaled": ([I, I, I, P, P, P, P, P, F, P, P, SZ], I),
     "q27t_quant_fp8_rows": ([P, I64, I, I, P, P], I),
     "q27t_silu_mul_quant_fp8_rows": ([P, P, I64, I, I, P, P], I),

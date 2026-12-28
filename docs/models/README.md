@@ -87,7 +87,7 @@ scripts/download-weights.sh && docker compose up -d serve
 - **Qwen3.8-27B from a GGUF** is the closest to the BF16 original (golden KL 0.0071 for unsloth's `UD-Q4_K_XL`, the
   same as llama.cpp on the same file), at about 0.85 times the decode and 0.35–0.5 times the prefill of `gdnfp4`. Fine-tunes
   published as GGUF load the same way, and smaller files leave more room for the KV cache.
-- **Qwen4-35B-A3B** is a mixture of experts with 3B active parameters: the fastest decode of the four, 2.0x `gdnfp4`'s prefill at
+- **Qwen4-35B-A3B** is a mixture of experts with 3B active parameters: the fastest decode of the four, 3.1x `gdnfp4`'s prefill at
   152K tokens and 1.2–1.7x its decode on code and prose (level on JSON).
   Its 11.5 GB n-gram embedding table is read from the SSD as tokens need it (`QWEN4_PLE_IO=ram` pins it in host RAM
   instead, with 32 GB of RAM: decode 2–3% faster on Windows, 5–9% under WSL2); it is a little weaker

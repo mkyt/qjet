@@ -91,9 +91,9 @@ WEIGHTS=qwen4-nvfp4 docker compose up -d serve                                # 
 | | `qwen4-nvfp4` | `UD-Q4_K_XL` |
 | --- | ---: | ---: |
 | Weights in VRAM | **20.3 GiB** | 23.0 GiB |
-| Prefill of 16K / 32K tokens, in-process (tok/s) | **27,004 / 26,434** | 21,436 / 21,097 |
-| The same with `PREFILL_CHUNK=8192` (3.2 GiB more VRAM) | **29,083 / 28,228** | 23,389 / 23,107 |
-| Time to first token, 19.5K / 73K-token prompt | **1.19 / 4.50 s** | 1.31 / 4.96 s |
+| Prefill of 16K / 64K tokens, in-process (tok/s) | **30,468 / 30,130** | 23,746 / 23,532 |
+| The same with `PREFILL_CHUNK=8192` (0.9 GiB more VRAM) | **31,118 / 30,805** | 24,433 / 24,209 |
+| Time to first token, 19.5K / 73K-token prompt | **0.77 / 2.62 s** | 0.91 / 3.33 s |
 | Decode, one request: code / JSON / prose (tok/s, median of 3) | 616 / 732 / 475 | 593 / 713 / 432 |
 | Concurrent requests, total: 1 / 4 (tok/s) | 670 / 1,648 | 670 / 1,627 |
 | GSM8K, all 1,319 questions | 96.1% | 96.5% (p = 0.50) |
@@ -224,8 +224,8 @@ belongs) and, after the eighth, either ends the answer or adds it (through the e
 small numerical differences decide it: the server ends there with or without the drafter, the engine library adds it.
 It does not come from the KV pages in host RAM (the same outputs as in VRAM), the FP8 indexer keys (FP32 keys miss it
 too) or the prefill chunk. Prefill slows down as the context grows (12,000 tokens/s at the start, 4,400 at
-1M), since every token's indexer scores all the groups before it. A larger prefill chunk takes about 0.54 MiB of VRAM
-per token of the chunk for its work buffers, so the KV in VRAM shrinks; the default 2048 stays. Through the engine
+1M), since every token's indexer scores all the groups before it. A larger prefill chunk takes about 0.24 MiB of VRAM
+per token of the chunk for its work buffers, so the KV in VRAM shrinks; the default is 4096. Through the engine
 library with an 8,192-token chunk and FP32 indexer keys, without the drafter: 1,002,390 tokens in 127 s, and all 8 of
 another set of needles. With all experts in VRAM the server starts the same
 1M context with 110,208 tokens of the KV in VRAM.
@@ -236,14 +236,14 @@ prefill 7.2 against 6.7 s, decode 226 against 243 tok/s.
 
 ## Speed
 
-v0.14.0 (2026-12-23), each model's defaults, the same scripts and settings ([All models](../benchmarks.md#all-models)):
+v0.14.0 (2026-12-23; Qwen4's prefill: 2026-12-28), each model's defaults, the same scripts and settings ([All models](../benchmarks.md#all-models)):
 
 | On one RTX 5090 at 400 W, through the server | Qwen4-35B-A3B | Qwen3.8-27B (`gdnfp4`) |
 | --- | ---: | ---: |
 | Decode, one request: code / JSON / prose (tok/s) | **602 / 713 / 435** | 487 / 691 / 255 |
 | Concurrent requests, total: 1 / 4 (tok/s) | **683 / 1,626** | 283 / 852 |
-| Prefill of 19K / 73K / 152K tokens (tok/s) | **14,559 / 14,563 / 13,835** | 11,565 / 9,049 / 6,831 |
-| Time to first token for a 152K-token prompt | **11.0 s** | 22.2 s |
+| Prefill of 19K / 73K / 152K tokens (tok/s) | **21,479 / 21,898 / 21,300** | 11,565 / 9,049 / 6,831 |
+| Time to first token for a 152K-token prompt | **7.1 s** | 22.2 s |
 | Requests at once, at the full 262,144-token context | 4 by default (8: 243,712 tokens) | 8 |
 
 ### DFlash 2 or MTP

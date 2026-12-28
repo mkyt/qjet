@@ -168,3 +168,27 @@ def test_gemm_fp8_scaled(M, N, K):
     d2 = torch.empty_like(d)
     call("q27t_gemm_fp8_scaled", M, N, K, a8, asd, b8, wsd, c, 0.5, d2)
     assert rel_err(d2.cpu().double(), prod + 0.5 * c.cpu().double()) < 1e-5
+
+
+def i8b_scales(s):
+    """[rows][blocks] scales in the order of kernels.h i8b_at: tiles of 128 rows, a block's 128 rows together."""
+    R, B = s.shape
+    s = torch.cat([s, torch.zeros(-R % 128, B)])
+    return s.view(-1, 128, B).transpose(1, 2).contiguous().view(-1)
+
+
+@pytest.mark.parametrize("M", [1, 77, 300, 2048])
+@pytest.mark.parametrize("N,K", [(10240, 2048), (2048, 4096), (288, 8192), (2048, 512)])
+def test_gemm_i8b(M, N, K):
+    """int8 with a scale per 128 values of both operands: exact integer sums per block; fp32 and BF16 outputs."""
+    a, b = (torch.randint(-127, 128, (r, K), dtype=torch.int8) for r in (M, N))
+    sa, sb = torch.rand(M, K // 128) * 0.02 + 1e-3, torch.rand(N, K // 128) * 1e-3 + 1e-5
+    af, bf = ((x.double().view(-1, K // 128, 128) * s.double()[:, :, None]).view(-1, K) for x, s in ((a, sa), (b, sb)))
+    prod = af.to(dev) @ bf.to(dev).T
+    args = [a.to(dev), i8b_scales(sa).to(dev), b.to(dev), i8b_scales(sb).to(dev)]
+    guard = torch.full((M + 1, N), 7.0, device=dev)
+    call("q27t_gemm_i8b", M, N, K, *args, guard, None)
+    assert rel_err(guard[:M].double(), prod) < 1e-5 and (guard[M] == 7).all()
+    d16 = torch.empty(M, N, dtype=torch.bfloat16, device=dev)
+    call("q27t_gemm_i8b", M, N, K, *args, None, d16)
+    assert torch.equal(d16, guard[:M].bfloat16())

@@ -8,6 +8,17 @@
 #include "kernels.h"
 
 namespace q27 {
+// The scale (or magnitude) for a block whose own is s beside one of o: the larger of the two, or that times the smallest
+// power of two from 1/16 on that still covers s. (Two such blocks' integer sums add up after a shift.)
+__device__ __forceinline__ float i8b_tied(float s, float o) {
+  if (!(s < o)) return s;
+  float r = o;
+#pragma unroll
+  for (int i = 0; i < 4; i++)
+    if (r * 0.5f >= s) r *= 0.5f;
+  return r;
+}
+
 namespace {
 
 constexpr int kThreads = 256;

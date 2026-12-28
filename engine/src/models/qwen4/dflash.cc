@@ -289,7 +289,7 @@ void Qwen4Model::df_ctx(int n) {
 void Qwen4Model::df_draft_body() {
   constexpr int B = DF::kBlock, ND = DF::kDraft, AQ = DF::kHeads * DF::kHeadDim;
   float* ws = lin_ws_[0];
-  const size_t wsb = lin_ws_bytes_;
+  const size_t wsb = lin_ws_bytes_[0];
   Q27_CUDA(cudaMemcpyAsync(df_ids_, h_io_, 4, cudaMemcpyHostToDevice, s_));
   qw4::gg_rows(embed_type_, embed_, embed_row_bytes_, df_ids_, B, kD, df_x_, s_);
   const size_t ring_bytes = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim * df_ring_elem_bytes();
@@ -341,7 +341,7 @@ int Qwen4Model::df_draft_lanes_body(int nd) {
   const int B = trim ? ND + 1 : DF::kBlock;
   const int n = int(lanes_.size()), R = n * B;
   float* ws = lin_ws_[0];
-  const size_t wsb = lin_ws_bytes_;
+  const size_t wsb = lin_ws_bytes_[0];
   Q27_CUDA(cudaMemcpyAsync(lane_anc_d_, lane_anc_h_, size_t(n) * 4, cudaMemcpyHostToDevice, s_));
   qw4::df_lanes_ids(lane_anc_d_, n, B, DF::kMaskId, df_lids_, s_);
   qw4::gg_rows(embed_type_, embed_, embed_row_bytes_, df_lids_, R, kD, df_x_, s_);

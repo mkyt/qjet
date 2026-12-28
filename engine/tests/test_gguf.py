@@ -215,3 +215,20 @@ def test_moe_grouped_fp4(N, K, terms):
     scale = torch.stack([W[e].abs() @ a[i].abs() for i, e in enumerate(eids)])
     err = ((d.double().cpu() - ref).abs() / scale.clamp(min=1e-9)).max().item()
     assert err < 1e-5, err
+
+
+def test_q8_to_i8b():
+    """Q8_0 rows as int8 with one scale per 128 values: the largest of the block's scales."""
+    N, K, block = 144, 2048, 128
+    raw = random_rows("Q8_0", N, K)
+    r = torch.as_tensor(np.asarray(raw).copy()).view(N, K // 32, 34)
+    d = r[:, :, :2].contiguous().view(torch.float16).float()
+    x = d * r[:, :, 2:].contiguous().view(torch.int8).float()
+    out = torch.empty(N, K, dtype=torch.int8, device=dev)
+    sc = torch.empty((N + 127) // 128 * 128 * (K // block), device=dev)
+    call("q27t_gg_q8_to_i8b", tiled("Q8_0", raw, N, K), N, K, out, sc)
+    s = d.abs().view(N, K // block, block // 32).amax(2)
+    got = sc.cpu().view(-1, K // block, 128).transpose(1, 2).reshape(-1, K // block)[:N]
+    assert torch.equal(got, s)
+    want = (x.view(N, K // block, block) / s[:, :, None]).nan_to_num(0).clamp(max=127)
+    assert (out.cpu().view(N, K // block, block).float() - want).abs().max() <= 0.501

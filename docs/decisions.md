@@ -588,14 +588,24 @@ gate without an explicit decision, recorded below with its numbers.
     attention projections and `lm_head` in BF16: a separate unquantized-activation path for it would gain no
     measurable quality over Q8_0 blocks, and its 31.5 GB leaves little room for a KV cache on a 32 GB card.
 
-- **PM-84: other formats for long prompt passes of Qwen4-35B-A3B.** A second copy of the dense weights in FP8 would take
-  1.8 GB; converting each matrix before its product costs 1% of the pass instead. FP8 everywhere, NVFP4 only for the
-  experts that are published in it: one-term NVFP4 activations cost 2.5% of perplexity. Short passes and decoding keep
-  the Q8_0 arithmetic, so a token's output does not depend on how decoding batches it; a prompt's may differ in the last
-  bits between a pass of 1,024 tokens or more and shorter ones, as it does between a prompt read at once and one
-  continued from the prefix cache. Quality: no difference in the negative log-likelihood of 28,668 tokens with either
-  weights. The read-ahead of the n-gram rows used the row cache before, where rows of the same slot evicted each other
-  before the GPU asked for them, and it stopped after three chunks.
+- **PM-84: other formats for long prompt passes of Qwen4-35B-A3B.** A second copy of the dense weights would take
+  1.8 GB; converting each matrix before its product costs 2% of the pass instead. NVFP4 stays for the experts that are
+  published in it: one-term NVFP4 activations cost 2.5% of perplexity. Short passes and decoding keep the Q8_0
+  arithmetic, so a token's output does not depend on how decoding batches it; a prompt's may differ in the last bits
+  with the length of its passes, as it does between a prompt read at once and one continued from the prefix cache.
+  - The dense products ran in FP8 (E4M3) with one scale per row at first. A sample of 28,668 tokens showed no loss;
+    139,520 tokens of long texts did: +0.005 of negative log-likelihood, with either weights. Taking one matrix at a time
+    out of FP8 traced half of it to the recurrent layers' output projection; the BF16 residual, the FP8 attention and
+    the BF16 recurrence cost nothing. Integers with a scale per 128 values lose nothing measurable
+    (+0.0009, 95% interval -0.0005 to +0.0023, with `UD-Q4_K_XL`; 0.0000, -0.0014 to +0.0014, with the NVFP4 release)
+    and are 1 to 4% slower than FP8. 256 values per scale already lose +0.0015.
+  - Splitting the products with few output columns along the input, to keep every SM busy, made those products 40%
+    faster and the pass 1% at most: the partial sums leave the L2 cache, and at the power limit the time an idle SM
+    saves is spent by the other kernels at a lower clock. Not kept.
+  - The default chunk was 2,048 because longer ones took 0.54 MiB of VRAM per token. With the sub-layers' buffers in one
+    allocation, 4,096 takes less than 2,048 did and is 9% faster; 8,192 is another 2 to 3% for 0.9 GiB.
+  - The read-ahead of the n-gram rows used the row cache before, where rows of the same slot evicted each other before
+    the GPU asked for them, and it stopped after three chunks.
 - **PM-77: Qwen4-35B-A3B's n-gram table from another file.** One setting (`model.ple_table`) covers the ways publishers
   split the model: tables on their own, models without one, both in one file, or two files. The rows are decoded in the
   type they have, so swapping rewrites nothing. The indexer's and the n-gram layer's small matrices are widened from any

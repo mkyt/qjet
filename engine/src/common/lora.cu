@@ -56,7 +56,7 @@ __device__ __forceinline__ void act16(const LoraAct& a, int K, int t, int g, flo
       v[i] = s * float(__half(__nv_cvt_fp8_to_halfraw(__nv_fp8_storage_t(w[i / 4] >> (8 * (i % 4))), __NV_E4M3)));
   } else {
     const uint4 q = *reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(a.x) + int64_t(t) * K + 16 * g);
-    const float d = a.ds[int64_t(t) * (K / 32) + g / 2].x;
+    const float d = kKind == LoraAct::kI8b ? a.row_scale[i8b_at(t, g / 8, K / 128)] : a.ds[int64_t(t) * (K / 32) + g / 2].x;
     const uint32_t w[4] = {q.x, q.y, q.z, q.w};
 #pragma unroll
     for (int i = 0; i < 16; i++) v[i] = d * float(int8_t(w[i / 4] >> (8 * (i % 4))));
@@ -182,6 +182,7 @@ void by_kind(int kind, F f) {
     case LoraAct::kBf16: f(std::integral_constant<int, LoraAct::kBf16>{}); break;
     case LoraAct::kFp4: f(std::integral_constant<int, LoraAct::kFp4>{}); break;
     case LoraAct::kFp8: f(std::integral_constant<int, LoraAct::kFp8>{}); break;
+    case LoraAct::kI8b: f(std::integral_constant<int, LoraAct::kI8b>{}); break;
     case LoraAct::kFp4x2: f(std::integral_constant<int, LoraAct::kFp4x2>{}); break;
     default: f(std::integral_constant<int, LoraAct::kQ8_1>{});
   }

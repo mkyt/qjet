@@ -1070,11 +1070,11 @@ __global__ void gdn_state_kernel(const E* qkv, int ld, float* state, int T) {
 // A thread keeps its channel's 3 past inputs in registers, so each input is read once (plus 3 at the tile start).
 // The conv state is not written (gdn_state_kernel after).
 constexpr int kConvTile = 16;
-template <typename E>
+template <typename E, typename O>
 __global__ void __launch_bounds__(256) gdn_conv_split_kernel(const E* qkv, int ld, const float* state,
                                                              const float* w, const E* ba, int ldb, const float* a,
-                                                             const float* dt, int T, float* q, float* k, float* v,
-                                                             float* g, float* beta) {
+                                                             const float* dt, int T, O* q, O* k, O* v, float* g,
+                                                             float* beta) {
   pdl_trigger();
   pdl_wait();
   constexpr int Q = M::kKHeads * M::kKDim, H = M::kConvK - 1;
@@ -1105,7 +1105,7 @@ __global__ void __launch_bounds__(256) gdn_conv_split_kernel(const E* qkv, int l
     const float x = siluf(acc);
     if (isv) {
       const int gh = (hv % M::kKHeads) * (M::kVHeads / M::kKHeads) + hv / M::kKHeads;
-      v[(int64_t(t) * M::kVHeads + gh) * M::kVDim + d] = x;
+      v[(int64_t(t) * M::kVHeads + gh) * M::kVDim + d] = O(x);
       continue;
     }
     float* rb = red[t & 1];  // double-buffered: one barrier per token
@@ -1116,9 +1116,9 @@ __global__ void __launch_bounds__(256) gdn_conv_split_kernel(const E* qkv, int l
     const float sq = r[0] + r[1] + r[2] + r[3];
     const float n = x * rsqrtf(sq + 1e-6f);
     if (isk)
-      k[(int64_t(t) * M::kKHeads + y) * M::kKDim + d] = n;
+      k[(int64_t(t) * M::kKHeads + y) * M::kKDim + d] = O(n);
     else
-      q[(int64_t(t) * M::kKHeads + y) * M::kKDim + d] = n * rsqrtf(float(M::kKDim));
+      q[(int64_t(t) * M::kKHeads + y) * M::kKDim + d] = O(n * rsqrtf(float(M::kKDim)));
     if (y == 0 && j < M::kVHeads) {
       const int h = j, gh = (h % M::kKHeads) * (M::kVHeads / M::kKHeads) + h / M::kKHeads;
       const E* bt = ba + int64_t(t) * ldb;
@@ -1349,7 +1349,8 @@ __device__ __forceinline__ RowAt row_at(const Rows& R, int t) {
 }
 
 // Block per (t, head), D threads.
-__global__ void norm_rope_kernel(const float* x, int64_t ldx, int hstride, int H, int D, const float* w,
+template <typename E>
+__global__ void norm_rope_kernel(const E* x, int64_t ldx, int hstride, int H, int D, const float* w,
                                  const __grid_constant__ Rows R, float eps, float* out) {
   pdl_trigger();
   pdl_wait();
@@ -1357,7 +1358,7 @@ __global__ void norm_rope_kernel(const float* x, int64_t ldx, int hstride, int H
   const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
   const RowAt ra = row_at(R, t);
   const Rows& RD = R.dev ? *R.dev : R;
-  const float v = x[int64_t(t) * ldx + int64_t(h) * hstride + d];
+  const float v = float(x[int64_t(t) * ldx + int64_t(h) * hstride + d]);
   const float inv = rsqrtf(block_sum(v * v) / D + eps);
   xs[d] = v * inv * w[d];
   __syncthreads();
@@ -1402,8 +1403,8 @@ __device__ __forceinline__ void kv_put(uint8_t* row, float x, int d) {
 }
 
 // Block per (row t, KV head), kHeadDim threads.
-template <int KF, int VF>
-__global__ void kv_store_kernel(const float* k, const float* v, int ldv, const __grid_constant__ Rows R, uint8_t* kc,
+template <int KF, int VF, typename E>
+__global__ void kv_store_kernel(const float* k, const E* v, int ldv, const __grid_constant__ Rows R, uint8_t* kc,
                                 uint8_t* vc) {
   pdl_trigger();
   pdl_wait();
@@ -1412,7 +1413,7 @@ __global__ void kv_store_kernel(const float* k, const float* v, int ldv, const _
   const RowAt ra = row_at(R, t);
   const int64_t cell = pcell(ra.pt, ra.p);
   kv_put<KF>(kv_at<KF>(kc, cell, h), k[(int64_t(t) * M::kKvHeads + h) * D + d], d);
-  kv_put<VF>(kv_at<VF>(vc, cell, h), v[int64_t(t) * ldv + h * D + d], d);
+  kv_put<VF>(kv_at<VF>(vc, cell, h), float(v[int64_t(t) * ldv + h * D + d]), d);
 }
 
 // The indexer's keys (IdxType): raw keys as F32, BF16 or E4M3 (RF), pooled keys F32 (IdxType::F32) or BF16 (PF).
@@ -1701,6 +1702,161 @@ __global__ void __launch_bounds__(kSelThreads) qsa_select_kernel(const float* q,
     if (key > prefix || (key == prefix && r++ < remaining)) out[at++] = g;
   }
   if (threadIdx.x == 0) nsel[t] = tot;
+}
+
+// The indexer of the bulk path: the same scores with q and the pooled keys in BF16 on tensor cores, kept as fp16 codes
+// (scores are >= 0: the codes order as the scores do), and the 512 best by those.
+constexpr int kScT = 64, kScG = 128, kScRow = M::kIdxDim + 8;  // a tile's tokens and groups; a group's row in halves
+
+__device__ __forceinline__ uint32_t bf16_pair(float a, float b) {
+  const __nv_bfloat162 v = __floats2bfloat162_rn(a, b);
+  return *reinterpret_cast<const uint32_t*>(&v);
+}
+
+// CTA (groups x, tokens y): warp w holds the q of 4 tokens x 4 heads in registers and scores the tile's 128 groups. Row r
+// of its m16 tiles: token r % 4, head r / 4. Codes of token t0 + i to keys + i * stride (a multiple of kScG).
+template <int PF>
+__global__ void __launch_bounds__(kScT * 8, 2) bulk_score_kernel(const float* q, const void* pooled, int t0, int T,
+                                                                 const int* posp, uint16_t* keys, int64_t stride,
+                                                                 const int* pt) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int D = M::kIdxDim, H = M::kIdxHeads;
+  static_assert(D == 128 && H == 4, "bulk_score_kernel: 4 heads of 128 dims");
+  __shared__ __align__(16) __half ks[kScG][kScRow];
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, g = lane / 4, t = lane % 4;
+  const int g0 = blockIdx.x * kScG, tb = blockIdx.y * kScT;
+  const int nmax = (*posp + t0 + min(T, tb + kScT)) / M::kGroup;  // the tile's last token's groups
+  if (g0 >= nmax || nmax <= M::kSelGroups) return;
+#pragma unroll 2
+  for (int i = tid; i < kScG * (D / 8); i += kScT * 8) {
+    const int r = i / (D / 8), at = i % (D / 8) * 8;
+    if (g0 + r >= nmax) break;  // (their codes: whatever the row held)
+    const int64_t k = pgroup(pt, g0 + r) * D + at;
+    uint4 v;
+    if constexpr (PF == int(IdxType::F32)) {
+      const float4 a = pooled4<PF>(pooled, k), b = pooled4<PF>(pooled, k + 4);
+      v = make_uint4(bf16_pair(a.x, a.y), bf16_pair(a.z, a.w), bf16_pair(b.x, b.y), bf16_pair(b.z, b.w));
+    } else {
+      v = *reinterpret_cast<const uint4*>(static_cast<const bf16*>(pooled) + k);
+    }
+    *reinterpret_cast<uint4*>(&ks[r][at]) = v;
+  }
+  const int tl = tb + warp * 4 + g % 4;  // rows g and g + 8: heads g / 4 and g / 4 + 2 of token t0 + tl
+  uint32_t a[D / 16][4];
+  {
+    const float* qr = q + (int64_t(t0 + min(tl, T - 1)) * H + g / 4) * D + 2 * t;
+#pragma unroll
+    for (int kk = 0; kk < D / 16; kk++)
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        const float2 v = *reinterpret_cast<const float2*>(qr + i % 2 * 2 * D + 16 * kk + i / 2 * 8);
+        a[kk][i] = bf16_pair(v.x, v.y);
+      }
+  }
+  __syncthreads();
+  const uint32_t kbase = uint32_t(__cvta_generic_to_shared(ks));
+  uint16_t* out = keys + int64_t(tl) * stride + g0;
+  const float inv = rsqrtf(float(D));
+#pragma unroll 1
+  for (int nt = 0; nt < kScG / 16; nt++) {
+    float acc[2][4] = {};
+#pragma unroll
+    for (int kk = 0; kk < D / 16; kk++) {
+      uint32_t b[4];  // (matrix i: groups 8 (i / 2) .., dims 8 (i % 2) ..)
+      ldsm_x4(b, kbase + uint32_t(((nt * 16 + lane / 16 * 8 + lane % 8) * kScRow + kk * 16 + lane / 8 % 2 * 8) * 2));
+      mma_bf16_16816(acc[0], a[kk], b);
+      mma_bf16_16816(acc[1], a[kk], b + 2);
+    }
+    float s[2][2];
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+#pragma unroll
+      for (int j = 0; j < 2; j++) {
+        s[i][j] = fmaxf(acc[i][j], 0.f) + fmaxf(acc[i][2 + j], 0.f);
+        s[i][j] += __shfl_xor_sync(0xffffffffu, s[i][j], 16);
+      }
+    if (tl >= T) continue;
+    const int i = lane / 16;  // (lanes 0-15 and 16-31 hold the same tokens: one n8 tile each)
+    const __half2 h = __floats2half2_rn(fminf(s[i][0] * inv, 65504.f), fminf(s[i][1] * inv, 65504.f));
+    *reinterpret_cast<uint32_t*>(out + nt * 16 + i * 8 + 2 * t) = *reinterpret_cast<const uint32_t*>(&h);
+  }
+}
+
+// Block per token: its 512 largest codes (ties at the last place: the lower groups), ascending. Two histogram passes
+// (11 and 4 bits), one to count, one to write; a thread reads 8 codes at a time.
+__global__ void __launch_bounds__(kSelThreads) bulk_select_kernel(const uint16_t* keys, int64_t stride, int t0,
+                                                                  const int* posp, int32_t* sel, int32_t* nsel) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int S = M::kSelGroups, kLow = 4, kBins = 1 << (15 - kLow), kPer = kBins / 64;
+  const int tid = threadIdx.x, t = t0 + blockIdx.x, n = (*posp + t + 1) / M::kGroup;
+  int32_t* out = sel + int64_t(t) * S;
+  if (n <= S) {
+    for (int g = tid; g < n; g += kSelThreads) out[g] = g;
+    if (tid == 0) nsel[t] = n;
+    return;
+  }
+  __shared__ int hist[kBins], part[64], s_at, s_rem;
+#pragma unroll
+  for (int i = tid; i < kBins; i += kSelThreads) hist[i] = 0;
+  __syncthreads();
+  const uint4* kv = reinterpret_cast<const uint4*>(keys + int64_t(blockIdx.x) * stride);
+  const int nv = (n + 7) / 8;
+  // f(code, group) over the 8 codes of vector i
+  auto each = [&](int i, auto f) {
+    const uint4 v = kv[i];
+    const uint32_t w[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      const int g = i * 8 + j;
+      if (g < n) f((w[j / 2] >> (16 * (j % 2))) & 0xffffu, g);
+    }
+  };
+  for (int i = tid; i < nv; i += kSelThreads) each(i, [&](uint32_t c, int) { atomicAdd(&hist[c >> kLow], 1); });
+  __syncthreads();
+  if (tid < 64) {
+    int sum = 0;
+    for (int i = 0; i < kPer; i++) sum += hist[tid * kPer + i];
+    part[tid] = sum;
+  }
+  __syncthreads();
+  if (tid == 0) {
+    int rem = S, d = 63;
+    for (; d > 0 && part[d] < rem; d--) rem -= part[d];
+    int b = d * kPer + kPer - 1;
+    for (; b > d * kPer && hist[b] < rem; b--) rem -= hist[b];
+    s_at = b, s_rem = rem;
+  }
+  __syncthreads();
+  const uint32_t top = s_at;
+  __syncthreads();
+  if (tid < (1 << kLow)) hist[tid] = 0;
+  __syncthreads();
+  for (int i = tid; i < nv; i += kSelThreads)
+    each(i, [&](uint32_t c, int) {
+      if (c >> kLow == top) atomicAdd(&hist[c & ((1 << kLow) - 1)], 1);
+    });
+  __syncthreads();
+  if (tid == 0) {
+    int rem = s_rem, d = (1 << kLow) - 1;
+    for (; d > 0 && hist[d] < rem; d--) rem -= hist[d];
+    s_at = int(top << kLow) | d, s_rem = rem;
+  }
+  __syncthreads();
+  // The codes above the threshold, and the first s_rem (by index) equal to it, in index order.
+  const uint32_t th = s_at;
+  const int rem = s_rem, per = (nv + kSelThreads - 1) / kSelThreads, i0 = min(nv, tid * per), i1 = min(nv, i0 + per);
+  int gt = 0, eq = 0, tot;
+  for (int i = i0; i < i1; i++) each(i, [&](uint32_t c, int) { gt += c > th, eq += c == th; });
+  int r = block_scan(eq, &tot);
+  int at = block_scan(gt, &tot) + min(r, rem);
+  if (gt || (eq && r < rem))
+    for (int i = i0; i < i1; i++)
+      each(i, [&](uint32_t c, int g) {
+        if (c > th || (c == th && r++ < rem)) out[at++] = g;
+      });
+  if (tid == 0) nsel[t] = S;
 }
 
 // The token's cells (the selected groups' cells, then the incomplete group's), split kAttnSplits ways for few tokens
@@ -2814,27 +2970,23 @@ void gdn_conv_commit(const float* raw, int rs, int n, const float* in, float* ou
   Q27_CUDA(cudaGetLastError());
 }
 
-namespace {
-template <typename E>
-void conv_split(const E* qkv, int ld, float* state, const float* w, const E* ba, int ldb, const float* a,
-                const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s) {
+template <typename O>
+void gdn_conv_split(FMat qkv, int ld, float* state, const float* w, FMat ba, int ldb, const float* a, const float* dt,
+                    int T, O* q, O* k, O* v, float* g, float* beta, cudaStream_t s) {
   if (T == 0) return;
-  launch_pdl(gdn_conv_split_kernel<E>, dim3((T + kConvTile - 1) / kConvTile, M::kKHeads + M::kVHeads / 2), dim3(256),
-             0, s, qkv, ld, state, w, ba, ldb, a, dt, T, q, k, v, g, beta);
+  by_type(qkv, [&](auto* p) {
+    using E = std::decay_t<decltype(*p)>;
+    launch_pdl(gdn_conv_split_kernel<E, O>, dim3((T + kConvTile - 1) / kConvTile, M::kKHeads + M::kVHeads / 2), dim3(256),
+               0, s, p, ld, state, w, static_cast<const E*>(ba.p), ldb, a, dt, T, q, k, v, g, beta);
+    Q27_CUDA(cudaGetLastError());
+    launch_pdl(gdn_state_kernel<E>, dim3(blocks(M::kConvDim, 256)), dim3(256), 0, s, p, ld, state, T);
+  });
   Q27_CUDA(cudaGetLastError());
-  launch_pdl(gdn_state_kernel<E>, dim3(blocks(M::kConvDim, 256)), dim3(256), 0, s, qkv, ld, state, T);
-  Q27_CUDA(cudaGetLastError());
 }
-}  // namespace
-
-void gdn_conv_split(const float* qkv, int ld, float* state, const float* w, const float* ba, int ldb, const float* a,
-                    const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s) {
-  conv_split(qkv, ld, state, w, ba, ldb, a, dt, T, q, k, v, g, beta, s);
-}
-void gdn_conv_split(const bf16* qkv, int ld, float* state, const float* w, const bf16* ba, int ldb, const float* a,
-                    const float* dt, int T, float* q, float* k, float* v, float* g, float* beta, cudaStream_t s) {
-  conv_split(qkv, ld, state, w, ba, ldb, a, dt, T, q, k, v, g, beta, s);
-}
+template void gdn_conv_split(FMat, int, float*, const float*, FMat, int, const float*, const float*, int, float*, float*,
+                             float*, float*, float*, cudaStream_t);
+template void gdn_conv_split(FMat, int, float*, const float*, FMat, int, const float*, const float*, int, bf16*, bf16*,
+                             bf16*, float*, float*, cudaStream_t);
 
 void gdn_prep(const float* qkv, int ld, const float* state, float* state_out, float* raw, const float* w,
               const float* ba, int ldb, const float* a, const float* dt, int T, float* q, float* k, float* v, float* g,
@@ -2881,11 +3033,14 @@ Rows Rows::one(int T, const int* pos, const int* pt, Mrope mr) {
   return r;
 }
 
-void norm_rope(const float* x, int64_t ldx, int hstride, int H, int D, const float* w, const Rows& R, float eps,
+void norm_rope(FMat x, int64_t ldx, int hstride, int H, int D, const float* w, const Rows& R, float eps,
                float* out, cudaStream_t s) {
   Q27_CHECK(D % 32 == 0 && D <= 256 && D >= M::kRotaryDim, "norm_rope: D");
   if (R.rows() == 0) return;
-  launch_pdl(norm_rope_kernel, dim3(R.rows(), H), dim3(D), 0, s, x, ldx, hstride, H, D, w, R, eps, out);
+  by_type(x, [&](auto* p) {
+    launch_pdl(norm_rope_kernel<std::decay_t<decltype(*p)>>, dim3(R.rows(), H), dim3(D), 0, s, p, ldx, hstride, H, D, w,
+               R, eps, out);
+  });
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -2909,12 +3064,15 @@ void kv_dispatch(KvType t, F&& f) {
   }
 }
 
-void kv_store(const float* k, const float* v, int ldv, const Rows& R, uint8_t* kc, uint8_t* vc, KvType kv,
+void kv_store(const float* k, FMat v, int ldv, const Rows& R, uint8_t* kc, uint8_t* vc, KvType kv,
               cudaStream_t s) {
   const int T = R.rows();
   if (T == 0) return;
   kv_dispatch(kv, [&](auto KF, auto VF) {
-    launch_pdl(kv_store_kernel<KF, VF>, dim3(T, M::kKvHeads), dim3(M::kHeadDim), 0, s, k, v, ldv, R, kc, vc);
+    by_type(v, [&](auto* p) {
+      launch_pdl(kv_store_kernel<KF, VF, std::decay_t<decltype(*p)>>, dim3(T, M::kKvHeads), dim3(M::kHeadDim), 0, s, k,
+                 p, ldv, R, kc, vc);
+    });
   });
   Q27_CUDA(cudaGetLastError());
 }
@@ -2991,6 +3149,29 @@ void qsa_select_t(const float* q, const void* pooled, const Rows& R, int L, int3
   }
 }
 
+void bulk_select(const float* q, const void* pooled, IdxType it, const Rows& R, int end, int L, int32_t* sel,
+                 int32_t* nsel, float* ws, cudaStream_t s) {
+  Q27_CHECK(R.n == 1, "bulk_select: one sequence");
+  const int T = R.rows(), groups = end / M::kGroup;
+  const int64_t stride = (groups + kScG - 1) / kScG * kScG;
+  uint16_t* keys = reinterpret_cast<uint16_t*>(ws);
+  // (the workspace holds a row of L / 4 + 1 fp32 keys at least: two rows of codes)
+  const int64_t fit = int64_t(qsa_select_ws_bytes(T, L)) / 2 / std::max<int64_t>(stride, 1);
+  const int rows = fit >= kScT ? int(std::min<int64_t>(T, fit / kScT * kScT)) : int(std::max<int64_t>(1, fit));
+  for (int t0 = 0; t0 < T; t0 += rows) {
+    const int n = std::min(rows, T - t0);
+    if (groups > M::kSelGroups) {
+      const dim3 grid(unsigned(stride / kScG), unsigned((n + kScT - 1) / kScT));
+      idx_dispatch(it, [&](auto, auto PF) {
+        launch_pdl(bulk_score_kernel<PF>, grid, dim3(kScT * 8), 0, s, q, pooled, t0, n, R.pos[0], keys, stride, R.pt[0]);
+      });
+      Q27_CUDA(cudaGetLastError());
+    }
+    launch_pdl(bulk_select_kernel, dim3(n), dim3(kSelThreads), 0, s, keys, stride, t0, R.pos[0], sel, nsel);
+    Q27_CUDA(cudaGetLastError());
+  }
+}
+
 void qsa_select(const float* q, const void* pooled, IdxType it, const Rows& R, int L, int32_t* sel, int32_t* nsel,
                 float* ws, cudaStream_t s) {
   idx_dispatch(it, [&](auto, auto PF) { qsa_select_t<PF>(q, pooled, R, L, sel, nsel, ws, s); });
@@ -3016,8 +3197,8 @@ void qsa_attn_many(const float* q, const uint8_t* kc, const uint8_t* vc, KvType 
 }
 }  // namespace
 
-void bulk_attention(const float* q, const float* qg, int ldg, const uint8_t* kc, const uint8_t* vc, KvType kv,
-                    const int32_t* sel, const int32_t* nsel, const Rows& R, uint8_t* o, float* os, float* ws,
+void bulk_attention(const float* q, FMat qg, int ldg, const uint8_t* kc, const uint8_t* vc, KvType kv,
+                    const int32_t* sel, const int32_t* nsel, const Rows& R, int8_t* o, float* os, float* ws,
                     cudaStream_t s) {
   qsa_attn_many(q, kc, vc, kv, sel, nsel, R, true, ws, s);
   bulk_attn_out(ws, qg, ldg, R.rows(), o, os, s);

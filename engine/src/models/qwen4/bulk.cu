@@ -1,5 +1,5 @@
 // The sub-layers' elementwise passes for many tokens (ops.h, "bulk"): the residual h in BF16, the dense products'
-// inputs as E4M3 rows with an fp32 scale each (gemm_fp8_scaled). Few tokens (decode, verifies, short prompts) run
+// inputs as int8 rows with an fp32 scale per 128 values (gemm_i8b). Few tokens (decode, verifies, short prompts) run
 // ops.cu's kernels: fp32 residual, q8_1 inputs.
 #include <cuda_fp16.h>
 
@@ -46,8 +46,23 @@ __device__ __forceinline__ void store8(bf16* x, float* v) {
   }
   *reinterpret_cast<uint4*>(x) = make_uint4(w[0], w[1], w[2], w[3]);
 }
-__device__ __forceinline__ uint32_t fp8x4(const float* v, float inv) {
-  return fp8x2(v[0] * inv, v[1] * inv) | fp8x2(v[2] * inv, v[3] * inv) << 16;
+// v / scale as int8 codes; the scale of a block whose largest magnitude is am, and its inverse.
+__device__ __forceinline__ uint32_t i8x4(const float* v, float inv) {
+  uint32_t r = uint32_t(__float2int_rn(v[3] * inv)) << 24;
+#pragma unroll
+  for (int j = 0; j < 3; j++) r |= (uint32_t(__float2int_rn(v[j] * inv)) & 255u) << (8 * j);
+  return r;
+}
+__device__ __forceinline__ float i8_scale(float am, float* inv) {
+  *inv = am > 0.f ? 127.f / am : 0.f;
+  return am / 127.f;
+}
+// The largest of n (a power of two) consecutive lanes' values.
+template <int n>
+__device__ __forceinline__ float lanes_max(float x) {
+#pragma unroll
+  for (int o = n / 2; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, o));
+  return x;
 }
 
 // The block's sums of the kHc values of every thread.
@@ -72,26 +87,24 @@ __device__ __forceinline__ void block_sums(float (&v)[M::kHc]) {
 struct BulkMoe {
   const void* ey;  // the experts' outputs [A][kD]
   const int32_t* slot;
-  const float *w, *sh, *sg;
+  const float *w, *sg;
   int sgld;
 };
-enum { kRead, kDense, kMoeF32, kMoeBf16 };  // nothing to add (h from fp32) | y | the MoE's sum
+enum { kRead, kDense, kMoe };  // nothing to add (h from fp32) | y | the MoE's sum (y: the shared expert's output)
 
 // Block per token: h += 2 sigmoid(lo[kHcRank + k] / kHc) * y in every stream k, then the next read's RMSNorm (rinv,
-// w) and its values as an E4M3 row of kHD.
-template <int kKind>
-__global__ void __launch_bounds__(kT) bulk_combine_kernel(const float* h32, bf16* h, const float* y, BulkMoe my,
+// w) and its values as an int8 row of kHD.
+template <int kKind, typename Y = float, typename E = float>
+__global__ void __launch_bounds__(kT) bulk_combine_kernel(const float* h32, bf16* h, const Y* y, BulkMoe my,
                                                           const float* lo, int ld, const float* w, float eps,
-                                                          float* rinv, uint8_t* q, float* qs) {
+                                                          float* rinv, int8_t* q, float* qs) {
   pdl_trigger();
   pdl_wait();
   const int64_t t = blockIdx.x;
   const int i0 = threadIdx.x * 8;
   float yv[8] = {};
-  if constexpr (kKind == kDense) load8(y + t * kD + i0, yv);
-  if constexpr (kKind == kMoeF32 || kKind == kMoeBf16) {
-    using E = std::conditional_t<kKind == kMoeBf16, bf16, float>;
-    load8(my.sh + t * kD + i0, yv);
+  if constexpr (kKind != kRead) load8(y + t * kD + i0, yv);
+  if constexpr (kKind == kMoe) {
     const float g = sigmoidf(my.sg[t * my.sgld]);
 #pragma unroll
     for (int j = 0; j < 8; j++) yv[j] *= g;
@@ -122,25 +135,24 @@ __global__ void __launch_bounds__(kT) bulk_combine_kernel(const float* h32, bf16
     for (int j = 0; j < 8; j++) ss[k] += v[k][j] * v[k][j];
   }
   block_sums(ss);
-  float am = 0.f;
 #pragma unroll
   for (int k = 0; k < M::kHc; k++) {
     const float inv = rsqrtf(ss[k] / kD + eps);
     if (threadIdx.x == k) rinv[t * M::kHc + k] = inv;
     float wv[8];
     load8(w + k * kD + i0, wv);
+    float am = 0.f, qi;
 #pragma unroll
     for (int j = 0; j < 8; j++) v[k][j] = v[k][j] * inv * wv[j], am = fmaxf(am, fabsf(v[k][j]));
+    const float rs = i8_scale(lanes_max<16>(am), &qi);
+    if (threadIdx.x % 16 == 0) qs[i8b_at(t, (k * kD + i0) / 128, kHD / 128)] = rs;
+    *reinterpret_cast<uint2*>(q + (t * M::kHc + k) * kD + i0) = make_uint2(i8x4(v[k], qi), i8x4(v[k] + 4, qi));
   }
-  const float rs = fp8_row_scale(block_max(am)), inv = 1.f / rs;
-  if (threadIdx.x == 0) qs[t] = rs;
-#pragma unroll
-  for (int k = 0; k < M::kHc; k++)
-    *reinterpret_cast<uint2*>(q + (t * M::kHc + k) * kD + i0) = make_uint2(fp8x4(v[k], inv), fp8x4(v[k] + 4, inv));
 }
 
-// silu(lo / kHc) of the kHcRank down outputs: a warp per token, 8 values a lane.
-__global__ void bulk_act_kernel(const float* lo, int ld, int T, uint8_t* q, float* qs) {
+constexpr int kRankB = M::kHcRank / 128;  // blocks of 128 values
+// silu(lo / kHc) of the kHcRank down outputs, the two blocks' scales tied (i8b_tied): a warp per token, 8 values a lane.
+__global__ void bulk_act_kernel(const float* lo, int ld, int T, int8_t* q, float* qs) {
   pdl_trigger();
   pdl_wait();
   const int64_t t = int64_t(blockIdx.x) * (blockDim.x / 32) + threadIdx.x / 32;
@@ -150,21 +162,22 @@ __global__ void bulk_act_kernel(const float* lo, int ld, int T, uint8_t* q, floa
   load8(lo + t * ld + i0, v);
 #pragma unroll
   for (int j = 0; j < 8; j++) v[j] = siluf(v[j] / M::kHc), am = fmaxf(am, fabsf(v[j]));
-#pragma unroll
-  for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
-  const float rs = fp8_row_scale(am), inv = 1.f / rs;
-  if (i0 == 0) qs[t] = rs;
-  *reinterpret_cast<uint2*>(q + t * M::kHcRank + i0) = make_uint2(fp8x4(v, inv), fp8x4(v + 4, inv));
+  float inv;
+  am = lanes_max<16>(am);
+  const float rs = i8_scale(i8b_tied(am, __shfl_xor_sync(0xffffffffu, am, 16)), &inv);
+  if (i0 % 128 == 0) qs[i8b_at(t, i0 / 128, kRankB)] = rs;
+  *reinterpret_cast<uint2*>(q + t * M::kHcRank + i0) = make_uint2(i8x4(v, inv), i8x4(v + 4, inv));
 }
 
-// x[t][n] = mean_k(h rinv w sigmoid(gate[k kD + n])), gate = up . act: hc_up_mix_kernel (ops.cu) with E4M3 rows. CTA:
+// x[t][n] = mean_k(h rinv w sigmoid(gate[k kD + n])), gate = up . act: hc_up_mix_kernel (ops.cu) with int8 rows. CTA:
 // 32 outputs n, kToks tokens; warp w of the product: stream w / 4, 16 of the outputs, half of the tokens (kNT n8 tiles),
 // its weights loaded two steps ahead; a thread of the mix: one token, 8 of the outputs. sigmoid(gate) stays on chip, in
-// f16. (Few registers: two blocks per SM need 64 or fewer.)
+// f16. (Few registers: two blocks per SM need 64 or fewer. So the sums of the two blocks of 128 values are one integer:
+// their scales are a power of two apart, i8b_tied.)
 constexpr int kToks = 128, kNT = kToks / 16, kRow = M::kHcRank + 16, kMixT = kToks * 4;
-__global__ void __launch_bounds__(kMixT, 2) bulk_up_mix_kernel(const uint8_t* a, const float* as, const uint8_t* wt,
+__global__ void __launch_bounds__(kMixT, 2) bulk_up_mix_kernel(const int8_t* a, const float* as, const int8_t* wt,
                                                              const float* ws, const bf16* h, const float* rinv,
-                                                             const float* w, int T, float* x) {
+                                                             const float* w, int T, bf16* x) {
   pdl_trigger();
   pdl_wait();
   __shared__ __align__(16) uint8_t sm[kToks * kRow];  // the rows, then the gate [token][k][32]
@@ -177,9 +190,13 @@ __global__ void __launch_bounds__(kMixT, 2) bulk_up_mix_kernel(const uint8_t* a,
     *reinterpret_cast<uint4*>(sm + r * kRow + 16 * p) =
         *reinterpret_cast<const uint4*>(a + int64_t(min(t0 + r, T - 1)) * M::kHcRank + 16 * p);
   }
+  if (threadIdx.x < kToks * kRankB) {  // the rows' scales behind them
+    const int r = threadIdx.x / kRankB, b = threadIdx.x % kRankB;
+    *reinterpret_cast<float*>(sm + r * kRow + M::kHcRank + 4 * b) = as[i8b_at(min(t0 + r, T - 1), b, kRankB)];
+  }
   const int k = warp / 4, half = warp % 4 / 2, row0 = k * kD + n0 + 16 * (warp % 2);
-  const uint8_t* w0 = wt + int64_t(row0 + g) * M::kHcRank + 4 * t;
-  const uint8_t* w1 = w0 + 8 * M::kHcRank;
+  const int8_t* w0 = wt + int64_t(row0 + g) * M::kHcRank + 4 * t;
+  const int8_t* w1 = w0 + 8 * M::kHcRank;
   auto load_w = [&](int u, uint32_t* af) {
     af[0] = *reinterpret_cast<const uint32_t*>(w0 + 32 * u);
     af[1] = *reinterpret_cast<const uint32_t*>(w1 + 32 * u);
@@ -189,31 +206,57 @@ __global__ void __launch_bounds__(kMixT, 2) bulk_up_mix_kernel(const uint8_t* a,
   uint32_t af[3][4];
   load_w(0, af[0]), load_w(1, af[1]);
   __syncthreads();
-  float acc[kNT][4];
+  static_assert(kRankB == 2);
+  int acc[kNT][4];
 #pragma unroll
-  for (int nt = 0; nt < kNT; nt++) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.f;
+  for (int nt = 0; nt < kNT; nt++) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0;
+  const uint32_t rs = half * (kToks / 2) * kRow + 2 * t * kRow + M::kHcRank;  // the scales of tokens 2 t (+ 1) of tile 0
 #pragma unroll
   for (int u = 0; u < M::kHcRank / 32; u++) {
+    if (u == 4) {  // the first block's sums in the second one's unit
+      auto ratio = [](float a, float b) { return int(__float_as_uint(a) >> 23) - int(__float_as_uint(b) >> 23); };
+      int dw[2];
+#pragma unroll
+      for (int h = 0; h < 2; h++) dw[h] = 8 - ratio(ws[i8b_at(row0 + g + 8 * h, 0, 2)], ws[i8b_at(row0 + g + 8 * h, 1, 2)]);
+#pragma unroll
+      for (int nt = 0; nt < kNT; nt++)
+#pragma unroll
+        for (int i = 0; i < 2; i++) {
+          const float2 as2 = *reinterpret_cast<const float2*>(sm + rs + (nt * 8 + i) * kRow);
+          const int da = ratio(as2.x, as2.y);
+#pragma unroll
+          for (int h = 0; h < 2; h++) acc[nt][2 * h + i] = (acc[nt][2 * h + i] << 8) >> (dw[h] - da);
+        }
+    }
     if (u + 2 < M::kHcRank / 32) load_w(u + 2, af[(u + 2) % 3]);
 #pragma unroll
     for (int nt = 0; nt < kNT; nt++) {
       const uint8_t* xr = sm + (half * (kToks / 2) + nt * 8 + g) * kRow + 32 * u + 4 * t;
       const uint32_t bf[2] = {*reinterpret_cast<const uint32_t*>(xr), *reinterpret_cast<const uint32_t*>(xr + 16)};
-      mma_e4m3_16832(acc[nt], af[u % 3], bf);
+      mma_s8_16832(acc[nt], af[u % 3], bf);
     }
   }
-  const float s0 = ws[row0 + g], s1 = ws[row0 + g + 8];
+  const float s0 = ws[i8b_at(row0 + g, 1, 2)], s1 = ws[i8b_at(row0 + g + 8, 1, 2)];
+#pragma unroll
+  for (int nt = 0; nt < kNT; nt++) {
+    const float a0 = *reinterpret_cast<const float*>(sm + rs + nt * 8 * kRow + 4),
+                a1 = *reinterpret_cast<const float*>(sm + rs + (nt * 8 + 1) * kRow + 4);
+    const __half2 x = __floats2half2_rn(sigmoidf(float(acc[nt][0]) * s0 * a0), sigmoidf(float(acc[nt][1]) * s0 * a1));
+    const __half2 y = __floats2half2_rn(sigmoidf(float(acc[nt][2]) * s1 * a0), sigmoidf(float(acc[nt][3]) * s1 * a1));
+    acc[nt][0] = *reinterpret_cast<const int*>(&x), acc[nt][1] = *reinterpret_cast<const int*>(&y);
+  }
   __syncthreads();  // (the rows are read)
   __half* gt = reinterpret_cast<__half*>(sm);
   const int nl = 16 * (warp % 2) + g;
 #pragma unroll
   for (int nt = 0; nt < kNT; nt++) {
     const int tk = half * (kToks / 2) + nt * 8 + 2 * t;
-    const float a0 = as[min(t0 + tk, T - 1)], a1 = as[min(t0 + tk + 1, T - 1)];
-    gt[(tk * M::kHc + k) * 32 + nl] = __float2half(sigmoidf(acc[nt][0] * s0 * a0));
-    gt[((tk + 1) * M::kHc + k) * 32 + nl] = __float2half(sigmoidf(acc[nt][1] * s0 * a1));
-    gt[(tk * M::kHc + k) * 32 + nl + 8] = __float2half(sigmoidf(acc[nt][2] * s1 * a0));
-    gt[((tk + 1) * M::kHc + k) * 32 + nl + 8] = __float2half(sigmoidf(acc[nt][3] * s1 * a1));
+#pragma unroll
+    for (int h = 0; h < 2; h++) {
+      const __half2 v = *reinterpret_cast<const __half2*>(&acc[nt][h]);
+      gt[(tk * M::kHc + k) * 32 + nl + 8 * h] = __low2half(v);
+      gt[((tk + 1) * M::kHc + k) * 32 + nl + 8 * h] = __high2half(v);
+    }
   }
   __syncthreads();
   const int mr = threadIdx.x / 4, n8 = threadIdx.x % 4 * 8;  // the mix's token and outputs
@@ -237,13 +280,11 @@ __global__ void __launch_bounds__(kMixT, 2) bulk_up_mix_kernel(const uint8_t* a,
       sv[2 * j + 1] += __uint_as_float(hw[j] & 0xffff0000u) * ri * wv[2 * j + 1] * g2.y;
     }
   }
-  float4* o = reinterpret_cast<float4*>(x + tt * kD + n0 + n8);
-  o[0] = make_float4(sv[0], sv[1], sv[2], sv[3]), o[1] = make_float4(sv[4], sv[5], sv[6], sv[7]);
+  store8(x + tt * kD + n0 + n8, sv);
 }
 
-// Block per token: x as an E4M3 row and (kBf) in BF16.
-template <bool kBf>
-__global__ void bulk_quant_x_kernel(const float* x, uint8_t* q, float* qs, bf16* xb) {
+// Block per token: x as an int8 row.
+__global__ void bulk_quant_x_kernel(const bf16* x, int8_t* q, float* qs) {
   pdl_trigger();
   pdl_wait();
   const int64_t at = int64_t(blockIdx.x) * kD + threadIdx.x * 8;
@@ -251,15 +292,30 @@ __global__ void bulk_quant_x_kernel(const float* x, uint8_t* q, float* qs, bf16*
   load8(x + at, v);
 #pragma unroll
   for (int j = 0; j < 8; j++) am = fmaxf(am, fabsf(v[j]));
-  const float rs = fp8_row_scale(block_max(am)), inv = 1.f / rs;
-  if (threadIdx.x == 0) qs[blockIdx.x] = rs;
-  *reinterpret_cast<uint2*>(q + at) = make_uint2(fp8x4(v, inv), fp8x4(v + 4, inv));
-  if constexpr (kBf) store8(xb + at, v);
+  float inv;
+  const float rs = i8_scale(lanes_max<16>(am), &inv);
+  if (threadIdx.x % 16 == 0) qs[i8b_at(blockIdx.x, threadIdx.x / 16, kD / 128)] = rs;
+  *reinterpret_cast<uint2*>(q + at) = make_uint2(i8x4(v, inv), i8x4(v + 4, inv));
 }
 
-// gdn_out_norm (ops.cu) with E4M3 rows. Block per token; a warp: 4 heads, a lane 4 values of each.
+// silu(gate) * up of the shared expert (gu [T][2][kSharedInter]) as int8 rows: a warp per 128 values.
+__global__ void bulk_glu_kernel(const float* gu, int8_t* q, float* qs) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int I = M::kSharedInter;
+  const int64_t t = blockIdx.x;
+  const int i0 = threadIdx.x * 4;
+  const float4 g = load4(gu + t * 2 * I + i0), u = load4(gu + t * 2 * I + I + i0);
+  const float v[4] = {siluf(g.x) * u.x, siluf(g.y) * u.y, siluf(g.z) * u.z, siluf(g.w) * u.w};
+  float inv;
+  const float rs = i8_scale(lanes_max<32>(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])))), &inv);
+  if (threadIdx.x % 32 == 0) qs[i8b_at(t, threadIdx.x / 32, I / 128)] = rs;
+  *reinterpret_cast<uint32_t*>(q + t * I + i0) = i8x4(v, inv);
+}
+
+// gdn_out_norm (ops.cu) with int8 rows, a scale per head. Block per token; a warp: 4 heads, a lane 4 values of each.
 template <typename E>
-__global__ void bulk_gdn_out_norm_kernel(const float* o, const E* z, int ldz, const float* w, float eps, uint8_t* q,
+__global__ void bulk_gdn_out_norm_kernel(const bf16* o, const E* z, int ldz, const float* w, float eps, int8_t* q,
                                          float* qs) {
   pdl_trigger();
   pdl_wait();
@@ -267,62 +323,56 @@ __global__ void bulk_gdn_out_norm_kernel(const float* o, const E* z, int ldz, co
   const int64_t t = blockIdx.x;
   const int warp = threadIdx.x / 32, d0 = threadIdx.x % 32 * 4;
   const float4 wv = *reinterpret_cast<const float4*>(w + d0);
-  float v[4][4], am = 0.f;
 #pragma unroll
   for (int i = 0; i < 4; i++) {
     const int h = warp * 4 + i, gh = (h % M::kKHeads) * (M::kVHeads / M::kKHeads) + h / M::kKHeads;
-    const float4 x = *reinterpret_cast<const float4*>(o + (t * M::kVHeads + gh) * M::kVDim + d0);
+    const float4 x = load4(o + (t * M::kVHeads + gh) * M::kVDim + d0);
     const float4 zv = load4(z + t * ldz + h * M::kVDim + d0);
     float ss = x.x * x.x + x.y * x.y + x.z * x.z + x.w * x.w;
 #pragma unroll
     for (int s = 16; s > 0; s >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, s);
     const float inv = rsqrtf(ss / M::kVDim + eps);
-    v[i][0] = x.x * inv * wv.x * sigmoidf(zv.x), v[i][1] = x.y * inv * wv.y * sigmoidf(zv.y);
-    v[i][2] = x.z * inv * wv.z * sigmoidf(zv.z), v[i][3] = x.w * inv * wv.w * sigmoidf(zv.w);
-#pragma unroll
-    for (int j = 0; j < 4; j++) am = fmaxf(am, fabsf(v[i][j]));
+    const float v[4] = {x.x * inv * wv.x * sigmoidf(zv.x), x.y * inv * wv.y * sigmoidf(zv.y),
+                        x.z * inv * wv.z * sigmoidf(zv.z), x.w * inv * wv.w * sigmoidf(zv.w)};
+    float qi;
+    const float rs =
+        i8_scale(lanes_max<32>(fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])))), &qi);
+    if (d0 == 0) qs[i8b_at(t, h, M::kVHeads)] = rs;
+    *reinterpret_cast<uint32_t*>(q + (t * M::kVHeads + h) * M::kVDim + d0) = i8x4(v, qi);
   }
-  const float rs = fp8_row_scale(block_max(am)), inv = 1.f / rs;
-  if (threadIdx.x == 0) qs[t] = rs;
-#pragma unroll
-  for (int i = 0; i < 4; i++)
-    *reinterpret_cast<uint32_t*>(q + (t * M::kVHeads + warp * 4 + i) * M::kVDim + d0) = fp8x4(v[i], inv);
 }
 
-// The attention's output o from its partials [T][heads][2 + dim] (m, l, sums; one split), times sigmoid(gate), as E4M3
+// The attention's output o from its partials [T][heads][2 + dim] (m, l, sums; one split), times sigmoid(gate), as int8
 // rows. Block per token; a warp: 2 heads, a lane 8 values of each.
-__global__ void bulk_attn_out_kernel(const float* part, const float* qg, int ldg, uint8_t* q, float* qs) {
+template <typename E>
+__global__ void bulk_attn_out_kernel(const float* part, const E* qg, int ldg, int8_t* q, float* qs) {
   pdl_trigger();
   pdl_wait();
   constexpr int D = M::kHeadDim;
   static_assert(M::kHeads * D == 16 * kT && D == 256, "bulk_attn_out: 256 threads of 16 values");
   const int64_t t = blockIdx.x;
   const int warp = threadIdx.x / 32, d0 = threadIdx.x % 32 * 8;
-  float v[2][8], am = 0.f;
 #pragma unroll
   for (int i = 0; i < 2; i++) {
     const int h = warp * 2 + i;
     const float* pp = part + (t * M::kHeads + h) * (D + 2);
     const float il = 1.f / pp[1];
     const float2* p2 = reinterpret_cast<const float2*>(pp + 2 + d0);
-    float z[8];
+    float z[8], v[8], am = 0.f, qi;
     load8(qg + t * ldg + h * 2 * D + D + d0, z);
 #pragma unroll
     for (int j = 0; j < 4; j++) {
       const float2 a = p2[j];
-      v[i][2 * j] = a.x * il * sigmoidf(z[2 * j]), v[i][2 * j + 1] = a.y * il * sigmoidf(z[2 * j + 1]);
-      am = fmaxf(am, fmaxf(fabsf(v[i][2 * j]), fabsf(v[i][2 * j + 1])));
+      v[2 * j] = a.x * il * sigmoidf(z[2 * j]), v[2 * j + 1] = a.y * il * sigmoidf(z[2 * j + 1]);
+      am = fmaxf(am, fmaxf(fabsf(v[2 * j]), fabsf(v[2 * j + 1])));
     }
+    const float rs = i8_scale(lanes_max<16>(am), &qi);
+    if (threadIdx.x % 16 == 0) qs[i8b_at(t, 2 * h + d0 / 128, 2 * M::kHeads)] = rs;
+    *reinterpret_cast<uint2*>(q + (t * M::kHeads + h) * D + d0) = make_uint2(i8x4(v, qi), i8x4(v + 4, qi));
   }
-  const float rs = fp8_row_scale(block_max(am)), inv = 1.f / rs;
-  if (threadIdx.x == 0) qs[t] = rs;
-#pragma unroll
-  for (int i = 0; i < 2; i++)
-    *reinterpret_cast<uint2*>(q + (t * M::kHeads + warp * 2 + i) * D + d0) =
-        make_uint2(fp8x4(v[i], inv), fp8x4(v[i] + 4, inv));
 }
 
-__global__ void bulk_h32_kernel(const bf16* h, int64_t n, float* out) {
+__global__ void bulk_f32_kernel(const bf16* h, int64_t n, float* out) {
   pdl_trigger();
   pdl_wait();
   const int64_t i = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) * 8;
@@ -335,56 +385,64 @@ __global__ void bulk_h32_kernel(const bf16* h, int64_t n, float* out) {
 
 }  // namespace
 
-void bulk_read(const float* h32, bf16* h, int T, const float* w, float eps, float* rinv, uint8_t* q, float* qs,
+void bulk_read(const float* h32, bf16* h, int T, const float* w, float eps, float* rinv, int8_t* q, float* qs,
                cudaStream_t s) {
   launch_pdl(bulk_combine_kernel<kRead>, dim3(T), dim3(kT), 0, s, h32, h, nullptr, BulkMoe{}, nullptr, 0, w, eps, rinv,
              q, qs);
   Q27_CUDA(cudaGetLastError());
 }
-void bulk_combine(bf16* h, const float* y, const float* lo, int ld, int T, const float* w, float eps, float* rinv,
-                  uint8_t* q, float* qs, cudaStream_t s) {
-  launch_pdl(bulk_combine_kernel<kDense>, dim3(T), dim3(kT), 0, s, nullptr, h, y, BulkMoe{}, lo, ld, w, eps, rinv, q,
-             qs);
+void bulk_combine(bf16* h, FMat y, const float* lo, int ld, int T, const float* w, float eps, float* rinv, int8_t* q,
+                  float* qs, cudaStream_t s) {
+  by_type(y, [&](auto* p) {
+    launch_pdl(bulk_combine_kernel<kDense, std::decay_t<decltype(*p)>>, dim3(T), dim3(kT), 0, s, nullptr, h, p,
+               BulkMoe{}, lo, ld, w, eps, rinv, q, qs);
+  });
   Q27_CUDA(cudaGetLastError());
 }
-void bulk_combine_moe(bf16* h, const void* ey, bool ey_bf16, const int32_t* slot, const float* ew, const float* sh,
-                      const float* sg, int sgld, const float* lo, int ld, int T, const float* w, float eps, float* rinv,
-                      uint8_t* q, float* qs, cudaStream_t s) {
-  launch_pdl(ey_bf16 ? bulk_combine_kernel<kMoeBf16> : bulk_combine_kernel<kMoeF32>, dim3(T), dim3(kT), 0, s, nullptr,
-             h, nullptr, BulkMoe{ey, slot, ew, sh, sg, sgld}, lo, ld, w, eps, rinv, q, qs);
+void bulk_combine_moe(bf16* h, FMat ey, const int32_t* slot, const float* ew, FMat sh, const float* sg, int sgld,
+                      const float* lo, int ld, int T, const float* w, float eps, float* rinv, int8_t* q, float* qs,
+                      cudaStream_t s) {
+  by_type(sh, [&](auto* p) {
+    by_type(ey, [&](auto* e) {
+      launch_pdl(bulk_combine_kernel<kMoe, std::decay_t<decltype(*p)>, std::decay_t<decltype(*e)>>, dim3(T), dim3(kT), 0,
+                 s, nullptr, h, p, BulkMoe{e, slot, ew, sg, sgld}, lo, ld, w, eps, rinv, q, qs);
+    });
+  });
   Q27_CUDA(cudaGetLastError());
 }
-void bulk_act(const float* lo, int ld, int T, uint8_t* q, float* qs, cudaStream_t s) {
+void bulk_act(const float* lo, int ld, int T, int8_t* q, float* qs, cudaStream_t s) {
   launch_pdl(bulk_act_kernel, dim3((T + 7) / 8), dim3(256), 0, s, lo, ld, T, q, qs);
   Q27_CUDA(cudaGetLastError());
 }
-void bulk_up_mix(const uint8_t* a, const float* as, const uint8_t* wt, const float* ws, const bf16* h, const float* rinv,
-                 const float* w, int T, float* x, cudaStream_t s) {
+void bulk_up_mix(const int8_t* a, const float* as, const int8_t* wt, const float* ws, const bf16* h, const float* rinv,
+                 const float* w, int T, bf16* x, cudaStream_t s) {
   launch_pdl(bulk_up_mix_kernel, dim3(kD / 32, (T + kToks - 1) / kToks), dim3(kMixT), 0, s, a, as, wt, ws, h, rinv, w, T,
              x);
   Q27_CUDA(cudaGetLastError());
 }
-void bulk_quant_x(const float* x, int T, uint8_t* q, float* qs, bf16* xb, cudaStream_t s) {
-  launch_pdl(xb ? bulk_quant_x_kernel<true> : bulk_quant_x_kernel<false>, dim3(T), dim3(kT), 0, s, x, q, qs, xb);
+void bulk_quant_x(const bf16* x, int T, int8_t* q, float* qs, cudaStream_t s) {
+  launch_pdl(bulk_quant_x_kernel, dim3(T), dim3(kT), 0, s, x, q, qs);
   Q27_CUDA(cudaGetLastError());
 }
-void bulk_gdn_out_norm(const float* o, const float* z, int ldz, const float* w, int T, float eps, uint8_t* q, float* qs,
+void bulk_glu(const float* gu, int T, int8_t* q, float* qs, cudaStream_t s) {
+  launch_pdl(bulk_glu_kernel, dim3(T), dim3(M::kSharedInter / 4), 0, s, gu, q, qs);
+  Q27_CUDA(cudaGetLastError());
+}
+void bulk_gdn_out_norm(const bf16* o, FMat z, int ldz, const float* w, int T, float eps, int8_t* q, float* qs,
                        cudaStream_t s) {
-  launch_pdl(bulk_gdn_out_norm_kernel<float>, dim3(T), dim3(kT), 0, s, o, z, ldz, w, eps, q, qs);
+  by_type(z, [&](auto* p) {
+    launch_pdl(bulk_gdn_out_norm_kernel<std::decay_t<decltype(*p)>>, dim3(T), dim3(kT), 0, s, o, p, ldz, w, eps, q, qs);
+  });
   Q27_CUDA(cudaGetLastError());
 }
-void bulk_gdn_out_norm(const float* o, const bf16* z, int ldz, const float* w, int T, float eps, uint8_t* q, float* qs,
-                       cudaStream_t s) {
-  launch_pdl(bulk_gdn_out_norm_kernel<bf16>, dim3(T), dim3(kT), 0, s, o, z, ldz, w, eps, q, qs);
+void bulk_attn_out(const float* ws, FMat qg, int ldg, int T, int8_t* q, float* qs, cudaStream_t s) {
+  by_type(qg, [&](auto* p) {
+    launch_pdl(bulk_attn_out_kernel<std::decay_t<decltype(*p)>>, dim3(T), dim3(kT), 0, s, ws, p, ldg, q, qs);
+  });
   Q27_CUDA(cudaGetLastError());
 }
-void bulk_attn_out(const float* part, const float* qg, int ldg, int T, uint8_t* q, float* qs, cudaStream_t s) {
-  launch_pdl(bulk_attn_out_kernel, dim3(T), dim3(kT), 0, s, part, qg, ldg, q, qs);
-  Q27_CUDA(cudaGetLastError());
-}
-void bulk_h32(const bf16* h, int T, float* out, cudaStream_t s) {
-  const int64_t n = int64_t(T) * kHD;
-  launch_pdl(bulk_h32_kernel, dim3(unsigned((n / 8 + 255) / 256)), dim3(256), 0, s, h, n, out);
+void bulk_f32(const bf16* x, int64_t n, float* out, cudaStream_t s) {
+  launch_pdl(bulk_f32_kernel, dim3(unsigned((n / 8 + 255) / 256)), dim3(256), 0, s, x, n, out);
   Q27_CUDA(cudaGetLastError());
 }
 

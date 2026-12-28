@@ -33,6 +33,9 @@ template <class Mt>
 void gdn_chunked(const float* q, const float* k, float* v, const float* g, const float* beta, int T, int pos0,
                  float* state, float* o, void* ws, cudaStream_t s);
 template <class Mt>
+void gdn_chunked16(const bf16* q, const bf16* k, const bf16* v, const float* g, const float* beta, int T, int pos0,
+                   float* state, bf16* o, void* ws, cudaStream_t s);
+template <class Mt>
 void gdn_recurrent(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
                    float* state, float* o, cudaStream_t s);
 
@@ -1722,7 +1725,6 @@ void Qwen4Model::alloc_buffers() {
   x_ = dalloc_t<float>(size_t(C) * kD);
   h_ = dalloc_t<float>(size_t(C) * kHD);
   h2_ = dalloc_t<float>(kHD);
-  xn_ = dalloc_t<float>(size_t(C) * kHD);
   rinv_ = dalloc_t<float>(size_t(C) * M::kHc);
   lo_ = dalloc_t<float>(size_t(C) * M::kHcDownPad);
   act_ = dalloc_t<float>(size_t(C) * M::kHcRank);
@@ -1742,36 +1744,65 @@ void Qwen4Model::alloc_buffers() {
   skinny_ws_bytes_ = std::max({skinny_ws_bytes_, size_t(12) << 20, size_t(device_sms()) * 128 * 128 * 4});
   skinny_ws_ = dalloc(skinny_ws_bytes_);
 
-  qkvz_ = dalloc_t<float>(size_t(C) * kGdnIn);
-  conv_ = dalloc_t<float>(size_t(C) * kHD);
-  gq_ = dalloc_t<float>(size_t(C) * M::kKHeads * M::kKDim);
-  gk_ = dalloc_t<float>(size_t(C) * M::kKHeads * M::kKDim);
-  gv_ = dalloc_t<float>(size_t(C) * M::kVHeads * M::kVDim);
-  gg_ = dalloc_t<float>(size_t(C) * M::kVHeads);
-  gbeta_ = dalloc_t<float>(size_t(C) * M::kVHeads);
-  go_ = dalloc_t<float>(size_t(C) * M::kVHeads * M::kVDim);
-  chunk_ws_ = dalloc(gdn_chunk_ws_bytes<M>(C));
-
-  qg_ = dalloc_t<float>(size_t(C) * kQkv);
-  qn_ = dalloc_t<float>(size_t(C) * M::kHeads * M::kHeadDim);
-  kn_ = dalloc_t<float>(size_t(C) * M::kKvHeads * M::kHeadDim);
-  idxk_ = dalloc_t<float>(size_t(C) * M::kIdxDim);
-  idxq_ = dalloc_t<float>(size_t(C) * M::kIdxHeads * M::kIdxDim);
-  idxqn_ = dalloc_t<float>(size_t(C) * M::kIdxHeads * M::kIdxDim);
-  attn_ws_ = static_cast<float*>(dalloc(std::max(qw4::qsa_attention_ws_bytes(C, nlanes_ > 1 ? vrows_ : int(kSpecMax)),
-                                                 qw4::top1_logsoftmax_ws_bytes(kSpecMax))));
-  lin_ws_bytes_ = size_t(C) * 8 * 288 * 4;  // (the router's 8 K splits)
-  lin_ws_[0] = static_cast<float*>(dalloc(lin_ws_bytes_));
-  lin_ws_[1] = static_cast<float*>(dalloc(lin_ws_bytes_));
-  sel_ = dalloc_t<int32_t>(size_t(C) * M::kSelGroups);
-  nsel_ = dalloc_t<int32_t>(C);
-
+  // The n-gram layer, a GDN, an attention and a MoE sub-layer never run beside each other, and what one leaves to the
+  // next is in the buffers above and below: their own buffers share one allocation (each group from its start).
   const size_t A = size_t(C) * M::kExpertsUsed;  // routed assignments
+  // (8 K splits: of the indexer's rows; of the few rows whose n-gram projections are not on tensor cores)
+  lin_ws_bytes_[1] = size_t(C) * 8 * 288 * 4;
+  lin_ws_bytes_[0] = std::min(lin_ws_bytes_[1], size_t(kTcRows) * 8 * kHD * 4);
+  std::vector<std::pair<void**, size_t>> parts;  // a buffer's pointer, its offset
+  size_t at = 0, most = 0;
+  auto group = [&] { at = 0; };
+  auto take = [&](auto*& p, size_t n) {
+    parts.push_back({reinterpret_cast<void**>(&p), at});
+    at += (n * sizeof(*p) + 255) / 256 * 256, most = std::max(most, at);
+  };
+  group();  // GDN
+  take(qkvz_, size_t(C) * kGdnIn);
+  take(gq_, size_t(C) * M::kKHeads * M::kKDim);
+  take(gk_, size_t(C) * M::kKHeads * M::kKDim);
+  take(gv_, size_t(C) * M::kVHeads * M::kVDim);
+  take(gg_, size_t(C) * M::kVHeads);
+  take(gbeta_, size_t(C) * M::kVHeads);
+  take(go_, size_t(C) * M::kVHeads * M::kVDim);
+  take(chunk_ws_, gdn_chunk_ws_bytes<M>(C));
+  group();  // attention (with lin_ws_[1], attn_q_ and attn_qs_)
+  take(qg_, size_t(C) * kQkv);
+  take(qn_, size_t(C) * M::kHeads * M::kHeadDim);
+  take(kn_, size_t(C) * M::kKvHeads * M::kHeadDim);
+  take(idxk_, size_t(C) * M::kIdxDim);
+  take(idxq_, size_t(C) * M::kIdxHeads * M::kIdxDim);
+  take(idxqn_, size_t(C) * M::kIdxHeads * M::kIdxDim);
+  take(attn_ws_, std::max(qw4::qsa_attention_ws_bytes(C, nlanes_ > 1 ? vrows_ : int(kSpecMax)),
+                          qw4::top1_logsoftmax_ws_bytes(kSpecMax)) / 4);
+  take(lin_ws_[1], lin_ws_bytes_[1] / 4);
+  take(sel_, size_t(C) * M::kSelGroups);
+  take(nsel_, size_t(C));
+  take(attn_q_, size_t(C) * M::kHeads * M::kHeadDim);
+  take(attn_qs_, size_t(C) * M::kHeads * M::kHeadDim / 128);
+  group();  // MoE
+  take(shg_, size_t(C) * 2 * M::kSharedInter);
+  take(eg_, A * M::kExpertInter);
+  take(eu_, A * M::kExpertInter);
+  take(ey_, A * kD);
+  take(exq_, A * kD);
+  take(exds_, A * kD / 32);
+  take(ehq_, A * M::kExpertInter);
+  take(ehds_, A * M::kExpertInter / 32);
+  group();  // n-grams (xn_: also the MTP's input, before its sub-layers)
+  take(xn_, size_t(C) * kHD);
+  take(pquery_, size_t(C) * kHD);
+  take(pkeys_, size_t(C) * kHD);
+  take(pval_, size_t(C) * kD);
+  uint8_t* base = static_cast<uint8_t*>(dalloc(most));
+  for (const auto& [p, o] : parts) *p = base + o;
+  lin_ws_[0] = static_cast<float*>(dalloc(lin_ws_bytes_[0]));
+
   if (const char* e = getenv("QWEN4_MOE_FP4_TERMS"); e && *e) {
     moe_fp4_terms_ = atoi(e);
     Q27_CHECK(moe_fp4_terms_ == 1 || moe_fp4_terms_ == 2, "QWEN4_MOE_FP4_TERMS: 1 or 2");
   }
-  rlog_ = dalloc_t<float>(size_t(C) * kRouter);
+  rlog_ = dalloc_t<float>(size_t(C) * kRouterPad);
   ew_ = dalloc_t<float>(A);
   eids_ = dalloc_t<int32_t>(A);
   emap_ = dalloc_t<int32_t>(A);
@@ -1784,18 +1815,10 @@ void Qwen4Model::alloc_buffers() {
     Q27_CUDA(cudaMemset(rstat_, 0, nc * 4));
     Q27_CUDA(cudaMemset(runi_, 0, nu * 8));
   }
-  shg_ = dalloc_t<float>(size_t(C) * 2 * M::kSharedInter);
   sh_ = dalloc_t<float>(size_t(C) * kD);
-  eg_ = dalloc_t<float>(A * M::kExpertInter);
-  eu_ = dalloc_t<float>(A * M::kExpertInter);
-  ey_ = dalloc_t<float>(A * kD);
   ym_ = dalloc_t<float>(kD);
-  exq_ = dalloc_t<int8_t>(A * kD);
-  exds_ = dalloc_t<float2>(A * kD / 32);
-  ehq_ = dalloc_t<int8_t>(A * M::kExpertInter);
   shq_ = dalloc_t<int8_t>(size_t(batch_rows_) * M::kSharedInter);
   shds_ = dalloc_t<float2>(size_t(batch_rows_) * M::kSharedInter / 32);
-  ehds_ = dalloc_t<float2>(A * M::kExpertInter / 32);
   etiles_ = dalloc_t<int4>(std::max({gg_moe_tiles(int(A), M::kExperts),
                                      gg_moe_fp4_tiles(moe_fp4_terms_, int(A), M::kExperts),
                                      gg_moe_vec_tiles(batch_rows_ * M::kExpertsUsed, M::kExperts)}));
@@ -1816,9 +1839,7 @@ void Qwen4Model::alloc_buffers() {
   }
   pemb_ = dalloc_t<float>(size_t(C) * kD);
   xbf_ = dalloc_t<bf16>(size_t(C) * kD);
-  rtmp_ = dalloc_t<float>(size_t(C) * kRouterPad);
-  pkey_ = dalloc_t<float>(size_t(C) * kHD);
-  pval_ = dalloc_t<float>(size_t(C) * kD);
+  pkey_ = dalloc_t<float>(size_t(vrows_) * kHD);  // (a verify's: its commit reads them)
   pscore_ = dalloc_t<float>(size_t(C) * M::kHc);
 
   logits_ = dalloc_t<float>(size_t(batch_rows_) * M::kVocab);
@@ -2187,8 +2208,8 @@ void Qwen4Model::mm(const LinearGg& l, const int8_t* a, const float2* ds, int T,
   }
 }
 
-// Many tokens (bulk.cu): the dense Q8_0 matrices as E4M3 rows, converted right before each product into a scratch
-// buffer (a few percent of the product's time, and no second copy of 1.8 GB of weights).
+// Many tokens (bulk.cu): the dense Q8_0 matrices as int8 rows with a scale per 128 values, converted right before each
+// product into a scratch buffer (no second copy of 1.8 GB of weights).
 void Qwen4Model::bulk_init() {
   if (const char* e = getenv("QWEN4_BULK_MIN"); e && *e) bulk_min_ = atoi(e);
   if (bulk_min_ > 0) bulk_min_ = std::max(bulk_min_, 256);
@@ -2200,48 +2221,47 @@ void Qwen4Model::bulk_init() {
     if (M::is_attn(i)) all.insert(all.end(), {&L.qkv, &L.o});
     else all.insert(all.end(), {&L.qkvzba, &L.ssm_out});
   }
-  size_t rows = 0;
+  size_t bytes = 0, scales = 0;
   for (const LinearGg* l : all) {
     if (l->type != GgType::kQ8_0 || l->vtiled) return void(bulk_min_ = 0);
-    rows += size_t(l->out + 127) / 128 * 128;
-    bulk_w_bytes_ = std::max(bulk_w_bytes_, size_t(l->out + 127) / 128 * 128 * l->in);
+    const size_t n = size_t(l->out + 127) / 128 * 128 * l->in;
+    bytes = std::max(bytes, n), scales = std::max(scales, n / 128);
   }
-  bulk_w_ = dalloc_t<uint8_t>(bulk_w_bytes_);
-  float* scales = dalloc_t<float>(rows);
-  for (const LinearGg* l : all) {
-    gg_q8_row_scales(l->w, l->out, l->in, scales, s_);
-    bulk_scales_[l->w] = scales;
-    scales += size_t(l->out + 127) / 128 * 128;
-  }
-  Q27_CUDA(cudaStreamSynchronize(s_));
+  bulk_w_ = dalloc_t<int8_t>(bytes);
+  bulk_ws_ = dalloc_t<float>(scales);
 }
 
-const float* Qwen4Model::bulk_weights(const LinearGg& l) {
-  const float* scale = bulk_scales_.at(l.w);
-  gg_q8_to_fp8(l.w, l.out, l.in, scale, bulk_w_, s_);
-  return scale;
-}
-
-void Qwen4Model::bulk_mm(const LinearGg& l, const uint8_t* q, const float* qs, int T, float* d) {
-  const float* scale = bulk_weights(l);
-  gemm_fp8_scaled(T, l.out, l.in, q, qs, bulk_w_, scale, nullptr, 0.f, d, s_);
+void Qwen4Model::bulk_mm(const LinearGg& l, const int8_t* q, const float* qs, int T, float* d) {
+  gg_q8_to_i8b(l.w, l.out, l.in, bulk_w_, bulk_ws_, s_);
+  gemm_i8b(T, l.out, l.in, q, qs, bulk_w_, bulk_ws_, d, s_);
   if (l.lora) {
-    LoraAct x{LoraAct::kFp8, q};
+    LoraAct x{LoraAct::kI8b, q};
     x.row_scale = qs;
     lora_apply(l.lora, x, T, d, l.out, lora_ws_, s_, false);
   }
 }
 
-// hc_pre from the normed rows in xq_: x_, its rows in xq_ and (the MoE's router) x in BF16.
+// The same with the output in BF16 (in d's memory) unless an adapter adds to it: returns d as what it holds.
+qw4::FMat Qwen4Model::bulk_mm16(const LinearGg& l, const int8_t* q, const float* qs, int T, float* d) {
+  if (l.lora) {
+    bulk_mm(l, q, qs, T, d);
+    return d;
+  }
+  gg_q8_to_i8b(l.w, l.out, l.in, bulk_w_, bulk_ws_, s_);
+  gemm_i8b(T, l.out, l.in, q, qs, bulk_w_, bulk_ws_, reinterpret_cast<bf16*>(d), s_);
+  return {d, true};
+}
+
+// hc_pre from the normed rows in xq_: x in BF16 (xbf_) and its rows in xq_.
 void Qwen4Model::bulk_pre(const Layer& L, bool attn, int T) {
   const LinearGg& up = attn ? L.hc_attn_up : L.hc_ffn_up;
-  uint8_t* q = reinterpret_cast<uint8_t*>(xq_);
+  int8_t* q = xq_;
   float* qs = reinterpret_cast<float*>(xds_);
   bulk_mm(attn ? L.hc_attn_down : L.hc_ffn_down, q, qs, T, lo_);
-  const float* scale = bulk_weights(up);
+  gg_q8_to_i8b(up.w, up.out, up.in, bulk_w_, bulk_ws_, s_, true);
   qw4::bulk_act(lo_, M::kHcDownPad, T, q, qs, s_);
-  qw4::bulk_up_mix(q, qs, bulk_w_, scale, bulk_h_, rinv_, attn ? L.hc_attn_norm : L.hc_ffn_norm, T, x_, s_);
-  qw4::bulk_quant_x(x_, T, q, qs, attn ? nullptr : xbf_, s_);
+  qw4::bulk_up_mix(q, qs, bulk_w_, bulk_ws_, bulk_h_, rinv_, attn ? L.hc_attn_norm : L.hc_ffn_norm, T, xbf_, s_);
+  qw4::bulk_quant_x(xbf_, T, q, qs, s_);
 }
 
 // The gated residual's read: x_ = mean_s(xn * sigmoid(up(silu(down(xn) / 4)))), lo_ the down | inject logits.
@@ -2355,23 +2375,24 @@ void Qwen4Model::ple(const Layer& L, int T) {
   } else {
     join();  // (ple_fetch)
   }
+  float* pkey = rowwise() ? pkey_ : pkeys_;
   // (a batched verify: gemv, every row as a single step's)
   if (T > kTcRows && !rowwise()) {  // (prefill: x as BF16 on tensor cores)
     qw4::to_bf16(pemb_, kD, T, kD, xbf_, s_);
-    gemm_bf16(T, kHD, kD, xbf_, L.ple_key, 1.f, nullptr, 0.f, pkey_, s_);
+    gemm_bf16(T, kHD, kD, xbf_, L.ple_key, 1.f, nullptr, 0.f, pkey, s_);
     gemm_bf16(T, kD, kD, xbf_, L.ple_value, 1.f, nullptr, 0.f, pval_, s_);
   } else {
-    qw4::linear_bf16w(pemb_, kD, L.ple_key, T, kHD, kD, pkey_, lin_ws_[0], lin_ws_bytes_, s_, rowwise());
-    qw4::linear_bf16w(pemb_, kD, L.ple_value, T, kD, kD, pval_, lin_ws_[0], lin_ws_bytes_, s_, rowwise());
+    qw4::linear_bf16w(pemb_, kD, L.ple_key, T, kHD, kD, pkey, lin_ws_[0], lin_ws_bytes_[0], s_, rowwise());
+    qw4::linear_bf16w(pemb_, kD, L.ple_value, T, kD, kD, pval_, lin_ws_[0], lin_ws_bytes_[0], s_, rowwise());
   }
   float* keyn = xn_;
-  float* query = conv_;
-  qw4::rms_rows(pkey_, kD, T * M::kHc, kD, L.ple_nk, M::kHc, M::kEps, keyn, s_);
+  float* query = pquery_;
+  qw4::rms_rows(pkey, kD, T * M::kHc, kD, L.ple_nk, M::kHc, M::kEps, keyn, s_);
   qw4::rms_rows(h_, kD, T * M::kHc, kD, L.ple_nq, M::kHc, M::kEps, query, s_);
   qw4::ple_score(keyn, query, T, pscore_, s_);
   float* gated = gate8_;
   qw4::ple_gate(pval_, pscore_, T, gated, s_);
-  float* normed = pkey_;  // (a verify's commit reads it)
+  float* normed = pkey;  // (a verify's commit reads it)
   qw4::rms_rows(gated, kD, T * M::kHc, kD, L.ple_nc, M::kHc, M::kEps, normed, s_);
   if (lanes_on_) {
     qw4::PleLanes pl{};
@@ -2397,15 +2418,12 @@ void Qwen4Model::ple(const Layer& L, int T) {
 void Qwen4Model::gdn(int i, int T) {
   const Layer& L = layers_[i];
   State& S = st_[i];
-  uint8_t* bq = reinterpret_cast<uint8_t*>(xq_);
+  int8_t* bq = xq_;
   float* bqs = reinterpret_cast<float*>(xds_);
   const int gi = S.gi, c = par_;
-  bf16* z16 = reinterpret_cast<bf16*>(qkvz_);  // (bulk: the projections in BF16; an adapter adds to fp32)
-  const bool b16 = bulk_ && !L.qkvzba.lora;
-  if (b16)
-    gemm_fp8_scaled(T, L.qkvzba.out, L.qkvzba.in, bq, bqs, bulk_w_, bulk_weights(L.qkvzba), z16, s_);
-  else if (bulk_)
-    bulk_mm(L.qkvzba, bq, bqs, T, qkvz_);
+  qw4::FMat z = qkvz_;
+  if (bulk_)
+    z = bulk_mm16(L.qkvzba, bq, bqs, T, qkvz_);
   else
     mm(L.qkvzba, T, qkvz_);
   // the inputs kept per layer for the commit's replay (rows r0 ..), the states into the other copy
@@ -2452,22 +2470,19 @@ void Qwen4Model::gdn(int i, int T) {
     qw4::gdn_prep(qkvz_, kGdnIn, conv_st(gi, c), conv_st(gi, c), nullptr, L.conv_w, qkvz_ + kQkvz, kGdnIn, L.ssm_a,
                   L.dt, T, gq_, gk_, gv_, gg_, gbeta_, s_);
     gdn_recurrent<M>(gq_, gk_, gv_, gg_, gbeta_, T, ssm_st(gi, c), go_, s_);
-  } else {
-    if (b16)
-      qw4::gdn_conv_split(z16, kGdnIn, conv_st(gi, c), L.conv_w, z16 + kQkvz, kGdnIn, L.ssm_a, L.dt, T, gq_, gk_, gv_,
-                          gg_, gbeta_, s_);
-    else
-      qw4::gdn_conv_split(qkvz_, kGdnIn, conv_st(gi, c), L.conv_w, qkvz_ + kQkvz, kGdnIn, L.ssm_a, L.dt, T, gq_, gk_,
-                          gv_, gg_, gbeta_, s_);
-    gdn_chunked<M>(gq_, gk_, gv_, gg_, gbeta_, T, pos_, ssm_st(gi, c), go_, chunk_ws_, s_);
-  }
-  if (bulk_) {
-    if (b16)
-      qw4::bulk_gdn_out_norm(go_, z16 + M::kConvDim, kGdnIn, L.ssm_norm, T, M::kEps, bq, bqs, s_);
-    else
-      qw4::bulk_gdn_out_norm(go_, qkvz_ + M::kConvDim, kGdnIn, L.ssm_norm, T, M::kEps, bq, bqs, s_);
-    bulk_mm(L.ssm_out, bq, bqs, T, y_);
+  } else if (bulk_) {  // (q, k, v and the output in BF16, in the same buffers)
+    bf16 *q = reinterpret_cast<bf16*>(gq_), *k = reinterpret_cast<bf16*>(gk_), *v = reinterpret_cast<bf16*>(gv_);
+    bf16* o = reinterpret_cast<bf16*>(go_);
+    qw4::gdn_conv_split(z, kGdnIn, conv_st(gi, c), L.conv_w, z.at(kQkvz), kGdnIn, L.ssm_a, L.dt, T, q, k, v, gg_, gbeta_,
+                        s_);
+    gdn_chunked16<M>(q, k, v, gg_, gbeta_, T, pos_, ssm_st(gi, c), o, chunk_ws_, s_);
+    qw4::bulk_gdn_out_norm(o, z.at(M::kConvDim), kGdnIn, L.ssm_norm, T, M::kEps, bq, bqs, s_);
+    bulk_y_ = bulk_mm16(L.ssm_out, bq, bqs, T, y_);
     return;
+  } else {
+    qw4::gdn_conv_split(z, kGdnIn, conv_st(gi, c), L.conv_w, z.at(kQkvz), kGdnIn, L.ssm_a, L.dt, T, gq_, gk_, gv_, gg_,
+                        gbeta_, s_);
+    gdn_chunked<M>(gq_, gk_, gv_, gg_, gbeta_, T, pos_, ssm_st(gi, c), go_, chunk_ws_, s_);
   }
   qw4::gdn_out_norm(go_, qkvz_ + M::kConvDim, kGdnIn, L.ssm_norm, T, M::kEps, xq_, xds_, s_);
   mm(L.ssm_out, T, y_);
@@ -2496,30 +2511,37 @@ void Qwen4Model::qsa(const Layer& L, State& S, const int* pos, int T, const qw4:
   // The indexer and the selection on the side stream, beside the q / k / v GEMM.
   const bool select_all = lanes_on_ && lanes_select_all_;
   fork();
-  qw4::linear_bf16w(x_, kD, L.idx_k, T, M::kIdxDim, kD, idxk_, lin_ws_[1], lin_ws_bytes_, s2_, rowwise());
-  if (!select_all)
-    qw4::linear_bf16w(x_, kD, L.idx_q, T, IQ, kD, idxq_, lin_ws_[1], lin_ws_bytes_, s2_, rowwise());
+  auto idx_mm = [&](const bf16* w, int N, float* y) {
+    if (bulk_)
+      gemm_bf16(T, N, kD, xbf_, w, 1.f, nullptr, 0.f, y, s2_);
+    else
+      qw4::linear_bf16w(x_, kD, w, T, N, kD, y, lin_ws_[1], lin_ws_bytes_[1], s2_, rowwise());
+  };
+  idx_mm(L.idx_k, M::kIdxDim, idxk_);
+  if (!select_all) idx_mm(L.idx_q, IQ, idxq_);
   // Keep the index keys for later steps, including steps past the selection budget.
   qw4::idx_store(idxk_, R, S.idx_raw, L.idx_k_norm, M::kEps, S.idx_pooled, idx_type_, s2_);
   if (!select_all) {
     qw4::norm_rope(idxq_, IQ, M::kIdxDim, M::kIdxHeads, M::kIdxDim, L.idx_q_norm, R, M::kEps, idxqn_, s2_);
-    qw4::qsa_select(idxqn_, S.idx_pooled, idx_type_, R, max_tokens_, sel_, nsel_, sel_ws_, s2_);
+    if (bulk_)
+      qw4::bulk_select(idxqn_, S.idx_pooled, idx_type_, R, pos_ + T, max_tokens_, sel_, nsel_, sel_ws_, s2_);
+    else
+      qw4::qsa_select(idxqn_, S.idx_pooled, idx_type_, R, max_tokens_, sel_, nsel_, sel_ws_, s2_);
   }
+  qw4::FMat qg = qg_;
   if (bulk_)
-    bulk_mm(L.qkv, reinterpret_cast<uint8_t*>(xq_), reinterpret_cast<float*>(xds_), T, qg_);
+    qg = bulk_mm16(L.qkv, xq_, reinterpret_cast<float*>(xds_), T, qg_);
   else
     mm(L.qkv, T, qg_);  // q | gate, k, v
-  qw4::norm_rope(qg_, kQkv, 2 * HD, M::kHeads, HD, L.q_norm, R, M::kEps, qn_, s_);
-  qw4::norm_rope(qg_ + kQg, kQkv, HD, M::kKvHeads, HD, L.k_norm, R, M::kEps, kn_, s_);
-  qw4::kv_store(kn_, qg_ + kQg + kKv, kQkv, R, S.kc, S.vc, kv_type_, s_);
+  qw4::norm_rope(qg, kQkv, 2 * HD, M::kHeads, HD, L.q_norm, R, M::kEps, qn_, s_);
+  qw4::norm_rope(qg.at(kQg), kQkv, HD, M::kKvHeads, HD, L.k_norm, R, M::kEps, kn_, s_);
+  qw4::kv_store(kn_, qg.at(kQg + kKv), kQkv, R, S.kc, S.vc, kv_type_, s_);
   join();
   // (no staging while lanes_on_, kvs_prepare: select_all never meets the host pages' staging)
   if (stage_on_) kvs_copy(S, T), R.pt[0] = pt_stage_d_;  // (the selection read the pooled keys: in VRAM)
   if (bulk_) {
-    uint8_t* q = reinterpret_cast<uint8_t*>(exq_);
-    float* qs = reinterpret_cast<float*>(exds_);
-    qw4::bulk_attention(qn_, qg_, kQkv, S.kc, S.vc, kv_type_, sel_, nsel_, R, q, qs, attn_ws_, s_);
-    bulk_mm(L.o, q, qs, T, y_);
+    qw4::bulk_attention(qn_, qg, kQkv, S.kc, S.vc, kv_type_, sel_, nsel_, R, attn_q_, attn_qs_, attn_ws_, s_);
+    bulk_y_ = bulk_mm16(L.o, attn_q_, attn_qs_, T, y_);
     return;
   }
   qw4::qsa_attention(qn_, qg_, kQkv, S.kc, S.vc, kv_type_, select_all ? nullptr : sel_, select_all ? nullptr : nsel_,
@@ -2553,14 +2575,15 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
   // router | shared gate (a batched verify: gemv, every row as a single step's)
   if (T > kTcRows && !rowwise()) {  // (prefill: x as BF16 on tensor cores)
     if (!bulk_) qw4::to_bf16(x_, kD, T, kD, xbf_, s_);  // (else bulk_pre)
-    gemm_bf16(T, kRouterPad, kD, xbf_, L.router, 1.f, nullptr, 0.f, rtmp_, s_);
-    Q27_CUDA(cudaMemcpy2DAsync(rlog_, kRouter * 4, rtmp_, kRouterPad * 4, kRouter * 4, T, cudaMemcpyDeviceToDevice, s_));
+    gemm_bf16(T, kRouterPad, kD, xbf_, L.router, 1.f, nullptr, 0.f, rlog_, s_);
+    rlog_ld_ = kRouterPad;
   } else {
-    qw4::linear_bf16w(x_, kD, L.router, T, kRouter, kD, rlog_, lin_ws_[0], lin_ws_bytes_, s_, rowwise());
+    rlog_ld_ = kRouter;
+    qw4::linear_bf16w(x_, kD, L.router, T, kRouter, kD, rlog_, lin_ws_[0], lin_ws_bytes_[0], s_, rowwise());
   }
   // (the adaptive placement's counts in the routing kernel; graphs_drop when ex_nram_ turns 0 or not)
   const bool count = ex_cnt_ && ex_nram_ && layer >= 0 && L.etab && T <= moe_vec_max_;
-  qw4::moe_route(rlog_, kRouter, T, eids_, ew_, s_,
+  qw4::moe_route(rlog_, rlog_ld_, T, eids_, ew_, s_,
                  !ex_perm_d_.empty() && layer >= 0 && layer < M::kLayers ? ex_perm_d_[size_t(layer)] : nullptr,
                  count ? ex_cnt_ + size_t(layer) * M::kExperts : nullptr);
   if (rstat_ && layer >= 0) {
@@ -2569,11 +2592,11 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
                    runi_ + (size_t(layer) * (batch_rows_ + 1) + (pre ? 0 : std::min(T, batch_rows_))) * 2, s_);
   }
   if (bulk_) {
-    bulk_mm(L.sh_gu, reinterpret_cast<uint8_t*>(xq_), reinterpret_cast<float*>(xds_), T, shg_);
-    uint8_t* q = reinterpret_cast<uint8_t*>(ehq_);
+    bulk_mm(L.sh_gu, xq_, reinterpret_cast<float*>(xds_), T, shg_);
+    int8_t* q = ehq_;
     float* qs = reinterpret_cast<float*>(ehds_);
-    silu_mul_quant_fp8_rows(shg_, shg_ + M::kSharedInter, 2 * M::kSharedInter, T, M::kSharedInter, q, qs, s_);
-    bulk_mm(L.sh_down, q, qs, T, sh_);
+    qw4::bulk_glu(shg_, T, q, qs, s_);
+    bulk_sh_ = bulk_mm16(L.sh_down, q, qs, T, sh_);
   } else if (!vec || sh_lora) {
     mm(L.sh_gu, T, shg_);
     silu_mul_quant_q8_1(shg_, shg_ + M::kSharedInter, 2 * M::kSharedInter, T, M::kSharedInter, ehq_, ehds_, s_);
@@ -2614,7 +2637,7 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
         pre_done_ = true;
         return;
       }
-      qw4::combine_moe_rms_quant(h_, ym_, nullptr, nullptr, sh_, rlog_ + M::kExperts, kRouter, lo_, M::kHcDownPad, T,
+      qw4::combine_moe_rms_quant(h_, ym_, nullptr, nullptr, sh_, rlog_ + M::kExperts, rlog_ld_, lo_, M::kHcDownPad, T,
                                  next_norm_, M::kEps, rinv_, xq_, xds_, s_);
       return;
     }
@@ -2645,23 +2668,26 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
     uint8_t *aq = reinterpret_cast<uint8_t*>(exq_), *as = aq + size_t(T) * n * kD / 2;
     uint8_t *hq = reinterpret_cast<uint8_t*>(ehq_), *hs = as + size_t(T) * n * kD / 16;
     float *ag = reinterpret_cast<float*>(exds_), *hg = reinterpret_cast<float*>(ehds_);
-    quant_moe_fp4(n, x_, kD, T, kD, aq, as, ag, s_);
-    if (bulk_) {  // (the experts' values in BF16)
-      bf16 *gate = reinterpret_cast<bf16*>(eg_), *up = reinterpret_cast<bf16*>(eu_);
+    if (bulk_) {  // (the experts' inputs and outputs in BF16)
+      bf16 *gate = reinterpret_cast<bf16*>(eg_), *up = reinterpret_cast<bf16*>(eu_), *ey = reinterpret_cast<bf16*>(ey_);
+      quant_moe_fp4(n, xbf_, kD, T, kD, aq, as, ag, s_);
       gg_moe_grouped_fp4(n, A, M::kExperts, I, kD, aq, as, ag, emap_, etiles_, L.gate_e.w, gate, s_, tg);
       gg_moe_grouped_fp4(n, A, M::kExperts, I, kD, aq, as, ag, emap_, etiles_, L.up_e.w, up, s_, tu);
       silu_mul_quant_moe_fp4(n, gate, up, I, A, I, hq, hs, hg, s_);
-      gg_moe_grouped_fp4(n, A, M::kExperts, kD, I, hq, hs, hg, nullptr, etiles_, L.down_e.w,
-                         reinterpret_cast<bf16*>(ey_), s_, td);
+      gg_moe_grouped_fp4(n, A, M::kExperts, kD, I, hq, hs, hg, nullptr, etiles_, L.down_e.w, ey, s_, td);
       ey_bf16_ = true;
     } else {
-    gg_moe_grouped_fp4(n, A, M::kExperts, I, kD, aq, as, ag, emap_, etiles_, L.gate_e.w, eg_, s_, tg);
-    gg_moe_grouped_fp4(n, A, M::kExperts, I, kD, aq, as, ag, emap_, etiles_, L.up_e.w, eu_, s_, tu);
-    silu_mul_quant_moe_fp4(n, eg_, eu_, I, A, I, hq, hs, hg, s_);
-    gg_moe_grouped_fp4(n, A, M::kExperts, kD, I, hq, hs, hg, nullptr, etiles_, L.down_e.w, ey_, s_, td);
+      quant_moe_fp4(n, x_, kD, T, kD, aq, as, ag, s_);
+      gg_moe_grouped_fp4(n, A, M::kExperts, I, kD, aq, as, ag, emap_, etiles_, L.gate_e.w, eg_, s_, tg);
+      gg_moe_grouped_fp4(n, A, M::kExperts, I, kD, aq, as, ag, emap_, etiles_, L.up_e.w, eu_, s_, tu);
+      silu_mul_quant_moe_fp4(n, eg_, eu_, I, A, I, hq, hs, hg, s_);
+      gg_moe_grouped_fp4(n, A, M::kExperts, kD, I, hq, hs, hg, nullptr, etiles_, L.down_e.w, ey_, s_, td);
     }
   } else {
-    if (bulk_) quant_q8_1(x_, kD, T, kD, xq_, xds_, s_);
+    if (bulk_) {
+      qw4::bulk_f32(xbf_, int64_t(T) * kD, x_, s_);
+      quant_q8_1(x_, kD, T, kD, xq_, xds_, s_);
+    }
     const int tiles = gg_moe_tiles(A, M::kExperts);
     qw4::moe_group(eids_, A, E, M::kExperts, gg_moe_tile_rows(), tiles, eslot_, emap_, etiles_, s_);
     qw4::gather_q8_1(xq_, xds_, emap_, A, kD, exq_, exds_, s_);
@@ -2680,25 +2706,26 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
 
 void Qwen4Model::moe_out(const int32_t* slot, int T) {
   if (bulk_) {
-    qw4::bulk_combine_moe(bulk_h_, ey_, ey_bf16_, slot, ew_, sh_, rlog_ + M::kExperts, kRouter, lo_, M::kHcDownPad, T,
-                          next_norm_, M::kEps, rinv_, reinterpret_cast<uint8_t*>(xq_), reinterpret_cast<float*>(xds_), s_);
+    qw4::bulk_combine_moe(bulk_h_, {ey_, ey_bf16_}, slot, ew_, bulk_sh_, rlog_ + M::kExperts, rlog_ld_, lo_, M::kHcDownPad, T,
+                          next_norm_, M::kEps, rinv_, xq_, reinterpret_cast<float*>(xds_), s_);
     ey_bf16_ = false;
     return;
   }
   if (next_norm_)
-    qw4::combine_moe_rms_quant(h_, ey_, slot, ew_, sh_, rlog_ + M::kExperts, kRouter, lo_, M::kHcDownPad, T,
+    qw4::combine_moe_rms_quant(h_, ey_, slot, ew_, sh_, rlog_ + M::kExperts, rlog_ld_, lo_, M::kHcDownPad, T,
                                next_norm_, M::kEps, rinv_, xq_, xds_, s_);
   else
-    qw4::hc_combine_moe(h_, ey_, slot, ew_, sh_, rlog_ + M::kExperts, kRouter, lo_, M::kHcDownPad, T, s_);
+    qw4::hc_combine_moe(h_, ey_, slot, ew_, sh_, rlog_ + M::kExperts, rlog_ld_, lo_, M::kHcDownPad, T, s_);
 }
 
-void Qwen4Model::forward(const int32_t* ids, int T) {
+void Qwen4Model::forward(const int32_t* ids, int T, bool all_rows) {
   Q27_CHECK(T >= 1 && T <= chunk_, "forward: 1..prefill_chunk tokens");
   drop_pending();
   if (pos_ + T > max_tokens_) throw KvFull("qwen4: the sequence would exceed max_tokens");
   ensure_pages(pos_ + T);
   kvs_prepare(T);
   if (mtp_) mtp_flush(ids[0] >= M::kVocab && !mm_spans_.empty() ? kImagePad : ids[0]);
+  all_rows_ = all_rows;
   mm_chunk_ = upload_ids(ids, T);  // (ids_d_; image rows: the image pad, their table rows in mm_ids_d_)
   run(T);
   mm_chunk_ = false, stage_on_ = false;
@@ -2725,11 +2752,12 @@ void Qwen4Model::run(int T) {
   // The residual updates are fused with the next read's RMSNorm (combine_*rms_quant) except before the PLE layer.
   bool normed = false;
   const bool bulk = bulk_min_ > 0 && T >= bulk_min_ && !lanes_on_ && !spec_ && stop_ < 0;
+  int r0 = 0;  // the first row of the output (bulk: only the last rows, unless all_rows_)
   for (int i = 0; i < M::kLayers; i++) {
     const Layer& L = layers_[i];
     if (i == M::kPleLayer) ple(L, T);
     if (bulk && i >= M::kPleLayer) {  // (the first layers, up to the n-gram rows' addition, in fp32)
-      uint8_t* q = reinterpret_cast<uint8_t*>(xq_);
+      int8_t* q = xq_;
       float* qs = reinterpret_cast<float*>(xds_);
       bulk_ = true;
       if (i == M::kPleLayer) {
@@ -2737,21 +2765,28 @@ void Qwen4Model::run(int T) {
         qw4::bulk_read(h_, bulk_h_, T, L.hc_attn_norm, M::kEps, rinv_, q, qs, s_);
       }
       bulk_pre(L, true, T);
-      if (dflash_ && df_tap_[i] >= 0) df_tap(i, T);
+      if (dflash_ && df_tap_[i] >= 0) {
+        const int n = std::min(T, df_rows_);
+        qw4::bulk_f32(xbf_ + size_t(T - n) * kD, int64_t(n) * kD, x_ + size_t(T - n) * kD, s_);
+        df_tap(i, T);
+      }
       if (M::is_attn(i)) {
         qsa(L, st_[i], pos_d_, T);
         if (stage_on_ && next_attn(i + 1) < M::kLayers) kvs_prefetch(st_[next_attn(i + 1)]);
       } else {
         gdn(i, T);
       }
-      qw4::bulk_combine(bulk_h_, y_, lo_, M::kHcDownPad, T, L.hc_ffn_norm, M::kEps, rinv_, q, qs, s_);
+      qw4::bulk_combine(bulk_h_, bulk_y_, lo_, M::kHcDownPad, T, L.hc_ffn_norm, M::kEps, rinv_, q, qs, s_);
       bulk_pre(L, false, T);
       next_norm_ = i + 1 < M::kLayers ? layers_[i + 1].hc_attn_norm : out_norm_;
       moe(L, T, i);
       bulk_ = false;
       if (i + 1 == M::kLayers) {
-        qw4::bulk_h32(bulk_h_, T, h_, s_);
-        qw4::rms_quant(h_, kD, T * M::kHc, out_norm_, M::kHc, M::kEps, rinv_, xq_, xds_, s_);
+        // (the rows of h whose MTP cells or logits follow; the mixer in gate8_, bulk_h_'s memory, after it)
+        r0 = all_rows_ ? 0 : std::max(0, T - 32);
+        const int h0 = mtp_ ? 0 : r0;
+        qw4::bulk_f32(bulk_h_ + size_t(h0) * kHD, int64_t(T - h0) * kHD, h_ + size_t(h0) * kHD, s_);
+        qw4::rms_quant(h_ + size_t(r0) * kHD, kD, (T - r0) * M::kHc, out_norm_, M::kHc, M::kEps, rinv_, xq_, xds_, s_);
       }
       continue;
     }
@@ -2780,10 +2815,12 @@ void Qwen4Model::run(int T) {
     }
   }
   // Output mixer (no inject): x_ = the lm_head's input. (rms_quant with out_norm_: in the last combine)
-  mm(out_down_, T, lo_);  // (rows kHcRank apart: out_down_ has 256 outputs)
-  qw4::act_quant(lo_, M::kHcRank, T, xq_, xds_, s_);
-  mm(out_up_, T, gate8_);
-  qw4::mix_quant(h_, rinv_, out_norm_, gate8_, T, x_, xq_, xds_, s_);
+  const int R = T - r0;
+  mm(out_down_, R, lo_);  // (rows kHcRank apart: out_down_ has 256 outputs)
+  qw4::act_quant(lo_, M::kHcRank, R, xq_, xds_, s_);
+  mm(out_up_, R, gate8_);
+  qw4::mix_quant(h_ + size_t(r0) * kHD, rinv_, out_norm_, gate8_, R, x_ + size_t(r0) * kD, xq_ + size_t(r0) * kD,
+                 xds_ + size_t(r0) * kD / 32, s_);
   if (lanes_on_) {
     qw4::AddPosLanes ap{};
     if (vdesc_d_) {
@@ -2874,7 +2911,7 @@ void Qwen4Model::forward_topk(const int32_t* ids, int n, int k,
   for (int c0 = 0, T; c0 < n; c0 += T) {
     const int p0 = pos_;
     T = prefill_cut(std::min(chunk_, n - c0), n - c0 <= chunk_);
-    forward(ids + c0, T);  // (leaves x_ in xq_ as q8_1)
+    forward(ids + c0, T, !last_only);  // (leaves x_ in xq_ as q8_1)
     if (last_only && c0 + T < n) {
       prefill_done();
       continue;
@@ -2896,8 +2933,9 @@ int Qwen4Model::prefill(const int32_t* ids, int n, int budget) {
   drop_pending();
   int done = 0;
   ple_hint(ids, n);
-  while (n - done > chunk_ && done < budget) {  // (ending at the checkpoints the prefill plans)
-    const int T = prefill_cut(chunk_, false);
+  const int most = std::min(chunk_, std::max(budget, int(kSharedChunk)));
+  while (n - done > most && done < budget) {  // (ending at the checkpoints the prefill plans)
+    const int T = prefill_cut(most, false);
     forward(ids + done, T);
     prefill_done();
     done += T;
@@ -3155,7 +3193,7 @@ void Qwen4Model::forward_hidden(const int32_t* ids, int n, int layer, float* out
   Q27_CHECK(n >= 1 && n <= chunk_ && layer >= 0 && layer <= M::kLayers, "forward_hidden: n or layer out of range");
   stop_ = layer < M::kLayers ? layer : -1;
   try {
-    forward(ids, n);
+    forward(ids, n, true);
   } catch (...) {
     stop_ = -1;
     throw;

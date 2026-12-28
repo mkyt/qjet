@@ -12,6 +12,8 @@ template void gdn_recurrent_to<Qwen4_35B_A3B>(const float*, const float*, const 
 template size_t gdn_chunk_ws_bytes<Qwen4_35B_A3B>(int);
 template void gdn_chunked<Qwen4_35B_A3B>(const float*, const float*, float*, const float*, const float*, int, int,
                                          float*, float*, void*, cudaStream_t);
+template void gdn_chunked16<Qwen4_35B_A3B>(const bf16*, const bf16*, const bf16*, const float*, const float*, int, int,
+                                           float*, bf16*, void*, cudaStream_t);
 
 namespace {
 using M4 = Qwen4_35B_A3B;

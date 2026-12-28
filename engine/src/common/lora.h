@@ -17,11 +17,11 @@ namespace q27 {
 
 // The activations a projection read, as the engines hold them.
 struct LoraAct {
-  enum Kind { kFloat, kBf16, kFp4, kFp8, kQ8_1, kFp4x2 } kind = kFloat;
+  enum Kind { kFloat, kBf16, kFp4, kFp8, kQ8_1, kFp4x2, kI8b } kind = kFloat;
   const void* x = nullptr;          // [T][K], rows adjacent (kFp4: packed e2m1; kFp4x2: quant_fp4x2's two terms)
   const uint8_t* sf = nullptr;      // kFp4: swizzled scale factors; kFp4x2: row-major
   const float2* ds = nullptr;       // kQ8_1: (d, sum) per 32 values
-  const float* row_scale = nullptr; // kFp4, kFp8: a scale per row besides `scale`
+  const float* row_scale = nullptr; // kFp4, kFp8: a scale per row besides `scale`; kI8b: per 128 values (i8b_at)
   float scale = 1.f;                // kFp4, kFp4x2, kFp8: the input scale
   int row2 = 0;                     // kFp4: > 0: the second term's first row
 };

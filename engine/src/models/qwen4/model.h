@@ -14,7 +14,6 @@
 #include <memory>
 #include <set>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "linear.h"
@@ -60,7 +59,9 @@ class Qwen4Model {
   // out (layer = kLayers: the lm_head's input, [n][2048]).
   void forward_hidden(const int32_t* ids, int n, int layer, float* out);
   // Prompt chunks without logits while more than one chunk of ids is left, at least `budget` tokens; returns the
-  // tokens run (the rest goes to forward_topk).
+  // tokens run (the rest goes to forward_topk). A budget below prefill_chunk: chunks of that length, kSharedChunk at
+  // the least.
+  static constexpr int kSharedChunk = 2048;
   int prefill(const int32_t* ids, int n, int budget);
 
   // Speculative verify: runs the k (1..kSpecMax) tokens ids at pos() without committing them, the top-`topk`
@@ -455,7 +456,8 @@ class Qwen4Model {
   void mm(const LinearGg& l, const int8_t* a, const float2* ds, int T, float* d, cudaStream_t st = nullptr);
   void mm(const LinearGg& l, int T, float* d) { mm(l, xq_, xds_, T, d); }
 
-  void forward(const int32_t* ids, int T);  // one chunk; leaves the mixed hidden states in x_
+  // One chunk; leaves the mixed hidden states in x_ (and as q8_1 in xq_): of every row, or at least of the last ones.
+  void forward(const int32_t* ids, int T, bool all_rows = false);
   void run(int T);                          // forward's device work (ids_d_ in place; advances pos_d_ only)
   void decode_body(int k);
   bool decode_graph(int32_t id, int k, int32_t* ti, float* tl);
@@ -979,7 +981,7 @@ class Qwen4Model {
   int32_t* io_drafts() { return h_io_ + io_ids_ + 2 * kSpecMax * 64 + 2; }  // [kSpecMax]: a spec step's drafts
   std::map<int, cudaGraphExec_t> graphs_;  // decode graphs by (k, copy) (null: not captured yet)
 
-  // Activation buffers (chunk_ rows)
+  // Activation buffers (chunk_ rows; those of the GDN, QSA, MoE and PLE sub-layers share one allocation)
   int32_t* ids_d_ = nullptr;
   float *x_ = nullptr, *h_ = nullptr, *xn_ = nullptr, *rinv_ = nullptr, *lo_ = nullptr, *act_ = nullptr, *gate8_ = nullptr,
         *y_ = nullptr;
@@ -988,30 +990,33 @@ class Qwen4Model {
   void* skinny_ws_ = nullptr;
   size_t skinny_ws_bytes_ = 0;
   // GDN
-  float *qkvz_ = nullptr, *conv_ = nullptr, *gq_ = nullptr, *gk_ = nullptr, *gv_ = nullptr,
+  float *qkvz_ = nullptr, *gq_ = nullptr, *gk_ = nullptr, *gv_ = nullptr,
         *gg_ = nullptr, *gbeta_ = nullptr, *go_ = nullptr;
-  void* chunk_ws_ = nullptr;
+  uint8_t* chunk_ws_ = nullptr;
   // QSA
   float *qg_ = nullptr, *qn_ = nullptr, *kn_ = nullptr, *idxk_ = nullptr,
         *idxq_ = nullptr, *idxqn_ = nullptr, *sel_ws_ = nullptr, *attn_ws_ = nullptr;
   int32_t *sel_ = nullptr, *nsel_ = nullptr;
+  int8_t* attn_q_ = nullptr;  // (bulk: the output projection's input rows and their scales)
+  float* attn_qs_ = nullptr;
   float* lin_ws_[2] = {};  // the fp32 GEMMs' K splits (linear_*w): main stream, side stream
-  size_t lin_ws_bytes_ = 0;
+  size_t lin_ws_bytes_[2] = {};
   // MoE
   static constexpr int kMoeVecMax = 16;
   // tokens up to which the routed experts run as gg_moe_* (every token as a decode step would): a verify block's rows,
   // a batched verify's batch_rows_
   int moe_vec_max_ = kMoeVecMax;
-  // Passes of at least bulk_min_ tokens (QWEN4_BULK_MIN; 0: never): the BF16 residual and FP8 dense products of bulk.cu.
+  // Passes of at least bulk_min_ tokens (QWEN4_BULK_MIN; 0: never): the BF16 residual and block-scaled int8 products of bulk.cu.
   int bulk_min_ = 1024;
   bool bulk_ = false, ey_bf16_ = false;  // (inside such a layer; the experts' outputs in BF16)
+  bool all_rows_ = false;                 // such a pass's output for every row (else for its last ones)
+  qw4::FMat bulk_y_, bulk_sh_;            // the sub-layer's output, the shared expert's
   bf16* bulk_h_ = nullptr;
-  uint8_t* bulk_w_ = nullptr;  // the matrix of the product at hand as E4M3 rows
-  size_t bulk_w_bytes_ = 0;
-  std::unordered_map<const uint8_t*, const float*> bulk_scales_;  // by LinearGg::w
+  int8_t* bulk_w_ = nullptr;  // the matrix of the product at hand as int8 rows (gg_q8_to_i8b), its scales
+  float* bulk_ws_ = nullptr;
   void bulk_init();
-  const float* bulk_weights(const LinearGg& l);
-  void bulk_mm(const LinearGg& l, const uint8_t* q, const float* qs, int T, float* d);
+  void bulk_mm(const LinearGg& l, const int8_t* q, const float* qs, int T, float* d);
+  qw4::FMat bulk_mm16(const LinearGg& l, const int8_t* q, const float* qs, int T, float* d);
   void bulk_pre(const Layer& L, bool attn, int T);
   int moe_fp4_terms_ = 2;  // QWEN4_MOE_FP4_TERMS: the terms of the activations of NVFP4 experts on FP4 tensor cores
   bool rowwise() const { return lanes_on_ || spec_; }  // (a verify: every row as a decode step's arithmetic)
@@ -1034,11 +1039,11 @@ class Qwen4Model {
   std::vector<int> sh_toff_;
   // PLE
   int32_t* prow_ = nullptr;
-  float *pemb_ = nullptr, *pkey_ = nullptr, *pval_ = nullptr, *pscore_ = nullptr;
-  // Prefill GEMMs of fp32 activations on tensor cores (the PLE projections, the router): x as BF16, the router's
-  // output [C][264]
+  float *pemb_ = nullptr, *pval_ = nullptr, *pscore_ = nullptr, *pquery_ = nullptr;
+  float *pkeys_ = nullptr, *pkey_ = nullptr;  // the normed gated values: a pass's; a verify's [vrows_], kept for its commit
+  // Prefill GEMMs of fp32 activations on tensor cores (the PLE projections, the router): x as BF16
   bf16* xbf_ = nullptr;
-  float* rtmp_ = nullptr;
+  int rlog_ld_ = 0;  // floats from a row of rlog_ to the next
   // Output
   // forward_topk processes positions in chunks even when the batched logits buffer is larger.
   static constexpr int kLogitRows = kMaxBatchRows;
