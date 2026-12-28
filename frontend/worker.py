@@ -599,6 +599,9 @@ class Scheduler:
         if self.batch and len(decodes) >= 2:
             # By parking area, the running one last: the engine's batched CUDA graphs are captured per lane order, and a
             # request that takes the place of a finished one then finds them again (by age every lane would move up).
+            # (more than a step takes, e.g. 16 requests with DFlash 2: those that waited longest)
+            if len(decodes) > self.engine.max_lanes:
+                decodes = sorted(decodes, key=lambda s: s.last_run)[:self.engine.max_lanes]
             return ("batch", sorted(decodes, key=lambda s: (s.area is None, s.area or 0)))
         if decodes:
             return ("decode", min(decodes, key=lambda s: s.last_run))

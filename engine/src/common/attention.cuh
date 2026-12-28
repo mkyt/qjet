@@ -2270,7 +2270,7 @@ template <class M>
 void attn_prep_lanes(const float* qg, int ldq, const float* k, const float* v, int ldkv, const bf16* q_norm,
                      const bf16* k_norm, const SeqLanes& lanes, KvLayer kv, KvType kv_type, float* q_out,
                      cudaStream_t s) {
-  Q27_CHECK(lanes.n >= 1 && lanes.n <= kMaxLanes && lanes.lr.n == lanes.n, "attn_prep_lanes: 1..8 lanes");
+  Q27_CHECK(lanes.n >= 1 && lanes.n <= kMaxLanes && lanes.lr.n == lanes.n, "attn_prep_lanes: 1..16 lanes");
   const dim3 grid(lanes.lr.total(), M::kHeads + M::kKvHeads);
   if (kv_type == KvType::BF16)
     launch_pdl(attn_prep_kernel<M, bf16, true>, grid, dim3(M::kHeadDim), 0, s, qg, ldq, k, v, ldkv, q_norm, k_norm,
@@ -2302,7 +2302,7 @@ template <class M>
 void attention_decode_lanes(const float* q, const float* qg, int ldq, const SeqLanes& lanes, KvLayer kv,
                             KvType kv_type, float* out, void* ws, size_t ws_bytes, cudaStream_t s, uint8_t* q8,
                             float in_scale) {
-  Q27_CHECK(lanes.n >= 1 && lanes.n <= kMaxLanes && lanes.lr.n == lanes.n, "attention_decode_lanes: 1..8 lanes");
+  Q27_CHECK(lanes.n >= 1 && lanes.n <= kMaxLanes && lanes.lr.n == lanes.n, "attention_decode_lanes: 1..16 lanes");
   const int g_attn_sms = device_sms();
   const int T = lanes.lr.max_rows();
   Q27_CHECK(T <= kT8MaxT, "attention_decode_lanes: at most 16 rows per lane");

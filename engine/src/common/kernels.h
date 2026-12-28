@@ -45,7 +45,7 @@ constexpr size_t kv_v_offset(KvType t) {
 // kernels take the lane from a grid dimension (or the row) and its scalars at strided offsets (pos + z, ...); what
 // differs per lane otherwise (states, page tables) comes as pointer arrays. What outlives a step (the anchor, the
 // commit path, the grammar masks) sits in per-lane slots of kLaneSlot rows, independent of the layout.
-constexpr int kMaxLanes = 8;      // MAX_SEQS 1..8 (Phase 7)
+constexpr int kMaxLanes = 16;     // MAX_SEQS 1..16 (DSpine: 16 x 4 = 64 rows; DFlash2/BF16 KV: <= 8)
 constexpr int kLaneSlot = 16;     // a lane's longest block (kSpecBlock)
 constexpr int kMaxBatchRows = 64; // rows of a batched step (the skinny GEMMs)
 // Rows of a batched step with MAX_SEQS = lanes: 8 per lane, at least the 32 of a tree verify (the GDN verify inputs
@@ -70,10 +70,11 @@ struct alignas(16) LaneRows {
 #if defined(__CUDACC__)
   __device__ LaneRows live() const {
     if (!dev) return *this;
-    const int4 v = *reinterpret_cast<const int4*>(dev);  // (n, then row0 from byte 4)
+    const int4* vp = reinterpret_cast<const int4*>(dev);  // (n, then row0 from byte 4)
+    const int4 v0 = vp[0], v1 = vp[1];
     LaneRows r;
-    r.n = v.x;
-    const uint32_t w[3] = {uint32_t(v.y), uint32_t(v.z), uint32_t(v.w)};
+    r.n = v0.x;
+    const uint32_t w[5] = {uint32_t(v0.y), uint32_t(v0.z), uint32_t(v0.w), uint32_t(v1.x), uint32_t(v1.y)};
     Q27_UNROLL
     for (int j = 0; j <= kMaxLanes; j++) r.row0[j] = uint8_t(w[j / 4] >> (8 * (j % 4)));
     return r;
@@ -131,7 +132,7 @@ struct alignas(16) LaneRows {
     return true;
   }
 };
-static_assert(offsetof(LaneRows, row0) == 4 && kMaxLanes + 1 <= 12, "LaneRows::live reads n and row0 as one int4");
+static_assert(offsetof(LaneRows, row0) == 4 && kMaxLanes + 1 <= 20, "LaneRows::live reads n and row0 as two int4s");
 struct SeqLanes {
   int n = 0;                                   // lanes (0: an unbatched call)
   const int32_t* pos = nullptr;                // [n] committed lengths

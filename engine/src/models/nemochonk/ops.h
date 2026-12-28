@@ -50,6 +50,7 @@ void add_norm(const Part& a, const Part& b, const Part& c, const float* w, float
 // other. A lane's state lives in a slot; the kernels find it through the step's map, on the device, so a captured step
 // does not depend on which sequences it runs. Row r's results are those of the lane decoded alone, a token at a time.
 // (A single lane's step may be longer: tokens guessed from the sequence itself, lookup.h.)
+constexpr int kMaxLanes = 8;
 constexpr int kLaneRows = 1 + M::kDrafts;
 constexpr int kStepRows = kMaxLanes * kLaneRows;
 struct LaneMap {

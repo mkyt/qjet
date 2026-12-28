@@ -52,14 +52,22 @@ __device__ __forceinline__ void pdl_trigger() {
   asm volatile("griddepcontrol.launch_dependents;" ::: "memory");
 }
 
-// a[z] of a small parameter array (z < 8) by a tree of selects: a dynamic index into a kernel parameter
+// a[z] of a small parameter array (z < N) by a tree of selects: a dynamic index into a kernel parameter
 // goes through the stack.
 template <class T, int N>
 __device__ __forceinline__ T lane_sel(const T (&a)[N], int z) {
-  static_assert(N == 8, "lane arrays have kMaxLanes entries");
-  const T lo = z < 2 ? (z == 0 ? a[0] : a[1]) : (z == 2 ? a[2] : a[3]);
-  const T hi = z < 6 ? (z == 4 ? a[4] : a[5]) : (z == 6 ? a[6] : a[7]);
-  return z < 4 ? lo : hi;
+  static_assert(N == 8 || N == 16, "lane arrays have kMaxLanes entries");
+  if constexpr (N == 8) {
+    const T lo = z < 2 ? (z == 0 ? a[0] : a[1]) : (z == 2 ? a[2] : a[3]);
+    const T hi = z < 6 ? (z == 4 ? a[4] : a[5]) : (z == 6 ? a[6] : a[7]);
+    return z < 4 ? lo : hi;
+  } else {
+    const T q0 = z < 2 ? (z == 0 ? a[0] : a[1]) : (z == 2 ? a[2] : a[3]);
+    const T q1 = z < 6 ? (z == 4 ? a[4] : a[5]) : (z == 6 ? a[6] : a[7]);
+    const T q2 = z < 10 ? (z == 8 ? a[8] : a[9]) : (z == 10 ? a[10] : a[11]);
+    const T q3 = z < 14 ? (z == 12 ? a[12] : a[13]) : (z == 14 ? a[14] : a[15]);
+    return z < 8 ? (z < 4 ? q0 : q1) : (z < 12 ? q2 : q3);
+  }
 }
 
 template <class... KArgs, class... Args>

@@ -66,15 +66,20 @@ class DiskCache {
   // False: no slot or pages for it, or the file cannot be read.
   template <class C, class F>
   bool load(const DiskEntry& e, CheckpointList<C>& list, PagePool& pool, StateSlots& slots, F set) {
+    return load(e, list, pool, slots, set, [&] { return list.take_slot(pool, slots); }, [&] { return list.evict(pool, slots); });
+  }
+  // The same for a model that evicts its checkpoints itself: take_slot() a slot or -1, evict() false when none is left.
+  template <class C, class F, class S, class E>
+  bool load(const DiskEntry& e, CheckpointList<C>& list, PagePool& pool, StateSlots& slots, F set, S take_slot, E evict) {
     if (pool.free_pages() + list.own_pages(pool.pages(), [&](int32_t p) { return pool.refs(p); }) < int(e.pages.size()))
       return false;  // (evicting every checkpoint would not do)
     C c;
-    c.slot = list.take_slot(pool, slots);
+    c.slot = take_slot();
     if (c.slot < 0) return false;
     while (c.pages.size() < e.pages.size()) {
       const int p = pool.alloc();
       if (p >= 0) c.pages.push_back(p);
-      else if (!list.evict(pool, slots)) break;
+      else if (!evict()) break;
     }
     if (c.pages.size() < e.pages.size() || !read(e, slots[c.slot], c.pages)) {
       for (int32_t p : c.pages) pool.unref(p);
