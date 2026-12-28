@@ -59,7 +59,8 @@ DETAILS = {
         "that the engine takes it) or `scripts/download-weights.sh --repo ORG/NAME` (see [Other "
         "checkpoints](models/qwen3.8-27b.md#nvfp4-checkpoints-safetensors)). A GGUF of Qwen4-35B-A3B, named the same way, e.g. "
         "`unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` (both files, the n-gram table in pinned host memory: 11.5 GB of "
-        "RAM), with RadixArk's DFlash 2 drafter (`libqwen4.so`; see [Qwen4-35B-A3B](models/qwen4-35b-a3b.md)). `nemochonk`: Mistral's "
+        "RAM), with RadixArk's DFlash 2 drafter (`libqwen4.so`; see [Qwen4-35B-A3B](models/qwen4-35b-a3b.md)). `qwen4-nvfp4`: RadixArk's "
+        "release of it with NVFP4 experts ([The NVFP4 release](models/qwen4-35b-a3b.md#the-nvfp4-release)). `nemochonk`: Mistral's "
         "release of NemoChonk Nano 95B A7B, or a GGUF of it (see [NemoChonk Nano](models/nemochonk-nano-95b-a7b.md)). Or a model "
         "directory inside the container. From Python: `qwen27b.weights.engine_target(...)`; scripts take `--weights`"),
     "model.spec": (

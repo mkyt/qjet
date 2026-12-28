@@ -384,6 +384,70 @@ def test_qwen4_builtin_mtp(tmp_path, monkeypatch):
     assert paths.qwen4_spec_drafts(gg, "mtp:2") == str(standalone)
 
 
+def test_qwen4_release(tmp_path, monkeypatch):
+    """RadixArk's safetensors release: the shards it needs, its model directory, the tested GGUF's n-gram table."""
+    import launch
+
+    hub = tmp_path / "hub"
+    repo, commit = paths.QWEN4_NVFP4
+    snap = hub / f"models--{repo.replace('/', '--')}" / "snapshots" / commit
+    (snap / "tokenizer-compat").mkdir(parents=True)
+    monkeypatch.setattr(paths, "HF_HUB", hub)
+    monkeypatch.setattr(paths, "LOCAL_COPIES", tmp_path / "none")
+    monkeypatch.delenv("QWEN4_PLE_TABLE", raising=False)
+    lm = "model.language_model."
+    weight_map = {lm + "layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight": "table.safetensors",
+                  lm + "layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight": "a.safetensors",
+                  lm + "embed_tokens.weight": "a.safetensors",
+                  lm + "layers.0.mlp.experts.0.gate_proj.weight_scale_2": "b.safetensors"}
+    (snap / paths.INDEX).write_text(json.dumps({"weight_map": weight_map}))
+    (snap / "config.json").write_text(json.dumps({"model_type": "qwen4_moe", "text_config": {}, "quantization_config": {}}))
+    (snap / "generation_config.json").write_text(json.dumps({"eos_token_id": [248046, 248044]}))
+    added = [{"id": i, "content": c, "special": True} for i, c in ((1, "<|im_end|>"), (2, "<think>"), (3, "</tool_call>"))]
+    compat = snap / "tokenizer-compat"
+    (compat / "tokenizer.json").write_text(json.dumps({"model": {"type": "BPE", "vocab": {"a": 0}}, "added_tokens": added}))
+    (compat / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<|im_end|>"}))
+    (compat / "chat_template.jinja").write_text("{{ messages }}")
+    w = "qwen4-nvfp4"
+    assert paths.qwen4_shards(weight_map) == ["a.safetensors", "b.safetensors"] and paths.qwen4_problem(weight_map) is None
+    assert "NVFP4" in paths.qwen4_problem({lm + "layers.0.mlp.experts.gate_up_proj": "a.safetensors"})
+    assert paths.model_type(w) == launch.family(w) == "qwen4_moe" and not paths.is_downloaded(w)
+    with pytest.raises(FileNotFoundError, match="not downloaded completely"):
+        paths.engine_target(w)
+    for f in ("a", "b"):  # (not the shard of the table alone)
+        (snap / f"{f}.safetensors").write_bytes(b"")
+    assert paths.is_downloaded(w)
+    d = paths.engine_target(w)
+    assert d == paths.engine_target(repo) and d.parent == tmp_path / "qjet" / "qwen4"  # (by its repository's name too)
+    assert paths.model_type(repo) == "qwen4_moe" and paths.engine_source(w) == str(snap)
+    assert json.loads((d / "tokenizer_config.json").read_text())["chat_template"] == "{{ messages }}"
+    assert [t["special"] for t in json.loads((d / "tokenizer.json").read_text())["added_tokens"]] == [True, False, False]
+    # the drafters: DFlash 2, the release's own MTP block without it or when asked for
+    assert paths.qwen4_spec_drafts(snap, "mtp:3") == paths.qwen4_spec_drafts(snap, "") == str(snap)
+    dflash = hub / f"models--{paths.QWEN4_DFLASH2[0].replace('/', '--')}" / "snapshots" / paths.QWEN4_DFLASH2[1]
+    dflash.mkdir(parents=True)
+    assert paths.qwen4_spec_drafts(snap, "") == str(dflash)
+    # the n-gram table of the tested GGUF, whose model file is not needed, or model.ple_table's
+    model, env = launch.model_of(w), {}
+    with pytest.raises(FileNotFoundError, match="not downloaded"):
+        model.engine_files(w, d, None, "none", env)
+    table = hub / f"models--{paths.QWEN4[0].replace('/', '--')}" / "snapshots" / paths.QWEN4[1] / paths.QWEN4[2].replace("00001-of", "00002-of")
+    table.parent.mkdir(parents=True)
+    table.write_bytes(b"")
+    assert model.engine_files(w, d, None, "none", env) == (str(snap), None) and env == {"QWEN4_PLE_TABLE": str(table)}
+    other = tmp_path / "t.gguf"
+    other.write_bytes(b"")
+    monkeypatch.setenv("QWEN4_PLE_TABLE", str(other))
+    model.engine_files(w, d, None, "none", env)
+    assert env == {"QWEN4_PLE_TABLE": str(other)}
+    # a fine-tune in the same format is listed; the release has its own name
+    tune = hub / "models--org--tune" / "snapshots" / ("f" * 40)
+    tune.mkdir(parents=True)
+    for f in (paths.INDEX, "config.json"):
+        (tune / f).write_text((snap / f).read_text())
+    assert list(paths.downloaded_repos()) == ["org/tune@" + "f" * 40]
+
+
 def test_gguf_path(tmp_path, monkeypatch):
     hub = tmp_path / "hub"
     commit = "c" * 40

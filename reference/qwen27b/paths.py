@@ -39,6 +39,9 @@ QWEN4_TESTED = f"{QWEN4[0]}@{QWEN4[1]}:UD-Q4_K_XL"
 # the update changed only the MTP layer built into them, which the engine does not read, and moving would download 24.7 GB.
 QWEN4_MTP = (QWEN4[0], "3260a77d6f04ad2a5b227b1915b6a1d148140fad", "MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf")
 QWEN4_DFLASH2 = ("RadixArk/Qwen4-35B-A3B-Dflash2", "cb9d9b21871526620506c9a6fb4d3f5ffff1bdc7")
+# RadixArk's safetensors release of it (NVFP4 experts, the rest BF16; the vision tower and the MTP block built in;
+# qwen4_model_dir). Its n-gram table is BF16 (41 GB): the server takes QWEN4_TESTED's instead unless model.ple_table names one.
+QWEN4_NVFP4 = ("RadixArk/Qwen4-35B-A3B-NVFP4", "b5e5f103d0413640b83981af5b9cb932fd0e6d53")
 # Muse Glimmer 1.5 30B (libglimmer, model_type muse_glimmer): Meta's NVFP4 checkpoint (ModelOpt MIXED_PRECISION) and
 # its DFlash 2 drafter (W4A16 NVFP4).
 GLIMMER = ("meta-models/Muse-Glimmer-1.5-30B-NVFP4", "10be8b0abc62ea899ac715f7d9ad29517b203604")
@@ -47,7 +50,7 @@ GLIMMER_DFLASH2 = ("meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", "29586efd
 # block built in; params.json and tekken.json instead of Hugging Face's files: nemochonk_model_dir). GGUFs of it, unsloth's or
 # ISTA's, are named like any.
 NEMOCHONK = ("mistralai/NemoChonk-Nano-95B-A7B-Preview", "001e8a39c5a0559a4da5683056bcc5547f0a2a18")
-RELEASES = {"glimmer": GLIMMER, "nemochonk": NEMOCHONK}  # the other models' tested checkpoints, by their WEIGHTS value
+RELEASES = {"glimmer": GLIMMER, "nemochonk": NEMOCHONK, "qwen4-nvfp4": QWEN4_NVFP4}  # the other models' tested checkpoints, by their WEIGHTS value
 NEMOCHONK_TEMPLATE = pathlib.Path(__file__).with_name("templates") / "nemochonk.jinja"  # (neither ships one we use)
 # Words in the repository names of the models served (the Windows fix of the links, unreadable_repos)
 MODEL_WORDS = ("qwen3.8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b", "nemochonk-nano")
@@ -106,10 +109,12 @@ def qwen4_drafts(gguf=None, kind=None) -> str | None:
     """The drafters of a Qwen4-35B-A3B GGUF (default the tested one) downloaded, as the engine takes them
     (comma-separated: llama.cpp's MTP GGUF of its repository, the DFlash 2 directory), or None. kind "mtp" or
     "dflash": that drafter only (each takes VRAM from the KV: the MTP GGUF about 0.9 GiB and a KV layer, DFlash 2
-    about 0.7 GiB)."""
+    about 0.7 GiB). The directory of the safetensors release (qwen4_release) has the MTP block itself."""
     gguf = pathlib.Path(gguf or qwen4_model())
     out = []
-    if kind in (None, "mtp"):
+    if kind in (None, "mtp") and qwen4_release(gguf):
+        out.append(str(gguf))
+    elif kind in (None, "mtp"):
         try:  # (a GGUF of unsloth's repository: the pinned, updated MTP GGUF when downloaded, else the one next to it)
             if QWEN4[0].replace("/", "--") in str(gguf):
                 out.append(str(gguf_file(*QWEN4_MTP)))
@@ -157,8 +162,8 @@ def gguf_model_type(path) -> str | None:
 
 def model_type(weights: str) -> str:
     """The model WEIGHTS name (qwen3_5: Qwen3.8-27B, qwen4_moe: Qwen4-35B-A3B, muse_glimmer: Muse Glimmer 1.5 30B,
-    nemochonk: NemoChonk Nano 95B A7B): a GGUF's by its header, a checkpoint's by its config.json (glimmer, nemochonk: the
-    tested ones), else Qwen3.8-27B's.
+    nemochonk: NemoChonk Nano 95B A7B): a GGUF's by its header, a checkpoint's by its config.json (the names of
+    RELEASES: the tested ones), else Qwen3.8-27B's.
     FileNotFoundError when a GGUF is not downloaded."""
     gguf = gguf_path(weights)
     if gguf:
@@ -167,13 +172,15 @@ def model_type(weights: str) -> str:
         return "muse_glimmer"
     if weights == "nemochonk":
         return "nemochonk"
+    if weights == "qwen4-nvfp4":
+        return "qwen4_moe"
     if weights in WEIGHT_VARIANTS:
         return "qwen3_5"
     try:
         cfg = json.loads((engine_target(weights) / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError, FileNotFoundError):
         return "qwen3_5"
-    return cfg["model_type"] if cfg.get("model_type") in ("muse_glimmer", "nemochonk") else "qwen3_5"
+    return cfg["model_type"] if cfg.get("model_type") in ("muse_glimmer", "nemochonk", "qwen4_moe") else "qwen3_5"
 
 
 # Files a GGUF stands for that the server reads from a model directory, made from its header (gguf_model_dir): the
@@ -290,8 +297,9 @@ def nemochonk_complete(path) -> bool:
     return nemochonk_release(path) and all((path / f).is_file() for f in set(index["weight_map"].values()))
 
 
-def nemochonk_source(weights="nemochonk") -> str:
-    """What libnemochonk opens for a WEIGHTS value: the release's directory or the GGUF (first) file."""
+def engine_source(weights) -> str:
+    """What the engine opens for a WEIGHTS value whose model directory is a made one (NemoChonk Nano, Qwen4-35B-A3B): the
+    release's directory or the GGUF (first) file."""
     cfg = json.loads((engine_target(weights) / "config.json").read_text(encoding="utf-8"))
     return cfg.get("release") or cfg["gguf"]
 
@@ -306,6 +314,83 @@ def nemochonk_model_dir(release) -> pathlib.Path:
         _write_nemochonk_dir(out, spec, {"release": str(src.parent), "name": "NemoChonk Nano 95B A7B"})
 
     return _made_dir("nemochonk", pathlib.Path(release).resolve() / "tekken.json", "nemochonk-nano-95b-a7b", write)
+
+
+INDEX = "model.safetensors.index.json"
+_weight_maps = {}
+
+
+def _weight_map(path) -> dict:
+    """{tensor: shard} of a snapshot's index, {} without one (kept: Qwen4-35B-A3B's is 14 MB)."""
+    f = pathlib.Path(path) / INDEX
+    try:
+        st = f.stat()
+        key = (str(f), st.st_size, st.st_mtime_ns)
+        if key not in _weight_maps:
+            _weight_maps[key] = json.loads(f.read_text(encoding="utf-8"))["weight_map"]
+        return _weight_maps[key]
+    except (OSError, ValueError, KeyError):
+        return {}
+
+
+def qwen4_release(path) -> bool:
+    """Whether a path is the directory of a safetensors checkpoint of Qwen4-35B-A3B (not one made for the server)."""
+    try:
+        cfg = json.loads((pathlib.Path(path) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return cfg.get("model_type") == "qwen4_moe" and "text_config" in cfg
+
+
+def qwen4_shards(weight_map) -> list:
+    """The shards the engine reads of a safetensors checkpoint of Qwen4-35B-A3B: all but those with rows of the BF16
+    n-gram table alone."""
+    return sorted({f for t, f in weight_map.items() if ".ngram_embedding." not in t})
+
+
+def qwen4_problem(weight_map) -> str | None:
+    """None if the experts of a safetensors checkpoint of Qwen4-35B-A3B are in the format the engine reads (NVFP4 as
+    ModelOpt writes it), by its index; else why not."""
+    if "model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_2" in weight_map:
+        return None
+    return f"its experts are not in ModelOpt's NVFP4: the server reads Qwen4-35B-A3B from GGUF files and from checkpoints like {QWEN4_NVFP4[0]}"
+
+
+def qwen4_complete(path) -> bool:
+    """Whether every shard the engine reads is there."""
+    files = qwen4_shards(_weight_map(path))
+    return bool(files) and all((pathlib.Path(path) / f).is_file() for f in files)
+
+
+def qwen4_model_dir(release) -> pathlib.Path:
+    """The model directory the server reads for a safetensors checkpoint of Qwen4-35B-A3B (gguf_model_dir's
+    counterpart); its config.json names the directory the engine opens. The tokenizer and the chat template are
+    Hugging Face's files (in tokenizer-compat/ of the release, beside its tiktoken vocabulary)."""
+    release = pathlib.Path(release).resolve()
+    if why := qwen4_problem(_weight_map(release)):
+        raise ValueError(f"{release.name}: {why}")
+    if not qwen4_complete(release):
+        raise FileNotFoundError(f"{release} is not downloaded completely (scripts/download_weights.py --weights qwen4-nvfp4)")
+    tok = next((d for d in (release / "tokenizer-compat", release) if (d / "tokenizer.json").is_file()), None)
+    if tok is None:
+        raise FileNotFoundError(f"{release}: no tokenizer.json (scripts/download_weights.py --weights qwen4-nvfp4)")
+
+    def write(src, out):
+        cfg = json.loads((tok / "tokenizer_config.json").read_text(encoding="utf-8"))
+        if (tok / "chat_template.jinja").is_file():
+            cfg["chat_template"] = (tok / "chat_template.jinja").read_text(encoding="utf-8")
+        vocab = json.loads(src.read_text(encoding="utf-8"))
+        for t in vocab["added_tokens"]:  # (special here only: as in the GGUFs and Qwen3.8-27B, whose ids are the same)
+            if t["content"].strip("</>") in ("tool_call", "tool_response", "think"):
+                t["special"] = False
+        (out / "tokenizer.json").write_text(json.dumps(vocab, ensure_ascii=False), encoding="utf-8")
+        (out / "generation_config.json").write_bytes((release / "generation_config.json").read_bytes())
+        for f, v in {"tokenizer_config.json": cfg, "preprocessor_config.json": PREPROCESSOR,
+                     "video_preprocessor_config.json": VIDEO_PREPROCESSOR,
+                     "config.json": {"model_type": "qwen4_moe", "release": str(release), "name": "Qwen4-35B-A3B"}}.items():
+            (out / f).write_text(json.dumps(v, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    return _made_dir("qwen4", tok / "tokenizer.json", "qwen4-35b-a3b", write)
 
 
 # Another checkpoint of the model on the Hugging Face Hub, e.g. a fine-tune quantized like NVIDIA's (modelopt) or
@@ -323,7 +408,10 @@ def hf_repo(weights: str):
 
 def commit_of(repo: str, rev: str | None = None) -> str:
     """The commit of a downloaded repository's commit, branch or tag (default main), through the cache's refs/, as
-    huggingface_hub and scripts/download_weights.py record them."""
+    huggingface_hub and scripts/download_weights.py record them. A release without a revision: the tested commit, as
+    the download script takes it, unless main was downloaded."""
+    if not rev and not (HF_HUB / f"models--{repo.replace('/', '--')}" / "refs" / "main").is_file():
+        rev = dict(RELEASES.values()).get(repo)
     rev = rev or "main"
     if not re.fullmatch(r"[0-9a-f]{40}", rev):
         ref = HF_HUB / f"models--{repo.replace('/', '--')}" / "refs" / rev
@@ -452,7 +540,7 @@ _vocab_checked = {}
 def downloaded_repos():
     """{weights value: snapshot} of the models' checkpoints in the cache besides the weight variants, the releases and the
     drafters (is_model, or a GGUF's header; the engine checks the rest when it plans them). model_type(weights): whose."""
-    pinned = {r for r, _ in (TARGET, QUASAR, GDNFP4, BF16, DFLASH2, DSPINE, GLIMMER, GLIMMER_DFLASH2, NEMOCHONK)}
+    pinned = {r for r, _ in (TARGET, QUASAR, GDNFP4, BF16, DFLASH2, DSPINE, GLIMMER, GLIMMER_DFLASH2, NEMOCHONK, QWEN4_NVFP4)}
     out = {}
     for base in sorted(HF_HUB.glob("models--*--*")):
         repo = base.name.removeprefix("models--").replace("--", "/", 1)
@@ -483,11 +571,14 @@ def unreadable_repos():
 
 
 def is_model(path: pathlib.Path) -> bool:
-    """Whether config.json describes a quantized Muse Glimmer (its model_type) or Qwen3.8-27B (the engine's dims.h)."""
+    """Whether config.json describes a quantized Muse Glimmer (its model_type), Qwen3.8-27B (the engine's dims.h) or
+    Qwen4-35B-A3B (with NVFP4 experts)."""
     try:
         cfg = json.loads((path / "config.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return False
+    if cfg.get("model_type") == "qwen4_moe":
+        return qwen4_problem(_weight_map(path)) is None
     text = cfg.get("text_config", cfg)
     dims = (text.get("hidden_size"), text.get("num_hidden_layers"), text.get("vocab_size"), text.get("intermediate_size"))
     quantized = "quantization_config" in cfg or (path / "hf_quant_config.json").is_file()
@@ -501,6 +592,8 @@ def is_downloaded(weights) -> bool:
             return True
         if weights == "nemochonk":  # (engine_target would make its model directory)
             return nemochonk_complete(snapshot(*NEMOCHONK))
+        if weights == "qwen4-nvfp4":
+            return qwen4_complete(snapshot(*QWEN4_NVFP4))
         return (engine_target(weights) / "config.json").is_file()
     except (ValueError, KeyError, OSError):
         return False
@@ -531,10 +624,12 @@ def engine_target(weights: str = "nvidia") -> pathlib.Path:
         if not nemochonk_complete(path):
             raise FileNotFoundError(f"{NEMOCHONK[0]} is not downloaded completely (scripts/download_weights.py --weights nemochonk)")
         return nemochonk_model_dir(path)
+    if weights == "qwen4-nvfp4":  # Qwen4-35B-A3B (libqwen4), the safetensors release
+        return qwen4_model_dir(snapshot(*QWEN4_NVFP4))
     if weights not in ("nvidia", "quasar"):
         repo = hf_repo(weights)
         path = repo_snapshot(*repo) if repo else pathlib.Path(weights)
-        return nemochonk_model_dir(path) if nemochonk_release(path) else path
+        return nemochonk_model_dir(path) if nemochonk_release(path) else qwen4_model_dir(path) if qwen4_release(path) else path
     if weights == "quasar":
         os.environ["Q27_LM_HEAD_CKPT"] = str(snapshot(*TARGET))
         return snapshot(*QUASAR)

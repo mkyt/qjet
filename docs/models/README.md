@@ -17,7 +17,7 @@ llama.cpp runs. Both load as they are: nothing is converted on disk.
 | Model | safetensors | GGUF |
 | --- | --- | --- |
 | [Qwen3.8-27B](qwen3.8-27b.md#weights) | **Yes**: NVFP4 (`gdnfp4`, `nvidia`, `quasar`, and other NVFP4 checkpoints and fine-tunes, `ORG/NAME`) | **Yes**: llama.cpp's quantizations from IQ1 to Q8_0, fine-tunes too |
-| [Qwen4-35B-A3B](qwen4-35b-a3b.md#weights) | No | **Yes**: unsloth's quantizations from `UD-IQ1_S` to `Q8_0`, except `UD-Q8_K_XL`; others' in the same types; the n-gram table from [another file](qwen4-35b-a3b.md#another-n-gram-table) if you like |
+| [Qwen4-35B-A3B](qwen4-35b-a3b.md#weights) | **Yes**: NVFP4 experts (`qwen4-nvfp4`, RadixArk's release) | **Yes**: unsloth's quantizations from `UD-IQ1_S` to `Q8_0`, except `UD-Q8_K_XL`; others' in the same types; the n-gram table from [another file](qwen4-35b-a3b.md#another-n-gram-table) if you like |
 | [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b.md#weights) | **Yes**: NVFP4 (`glimmer`, meta-models' checkpoint) | **Yes**: llama.cpp's quantizations, for example unsloth's `UD-Q4_K_XL` |
 | [NemoChonk Nano 95B A7B](nemochonk-nano-95b-a7b.md#weights) | **Yes**: MXFP4 (`nemochonk`, Mistral's release) | **Yes**: for example `IQ3_XXS`, for a PC with less host RAM |
 
@@ -110,6 +110,7 @@ Windows package: `profile` in `qjet.toml`, or **Settings** in the tray menu):
 | Qwen3.8-27B, NVFP4 | `gdnfp4` (the default) | the gdnfp4 checkpoint (19.5 GB) and the DSpine draft (4.1 GB) | 23 GB |
 | Qwen3.8-27B, GGUF | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` | the one GGUF file (17.7 GB), `mmproj-BF16.gguf` (the vision tower, 0.9 GB) and the DSpine draft | 22.7 GB |
 | Qwen4-35B-A3B, GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | the two GGUF files (24.7 GB and the 11.5 GB n-gram table), `mmproj-BF16.gguf` and RadixArk's DFlash 2 drafter (0.8 GB) | 37.9 GB |
+| Qwen4-35B-A3B, NVFP4 | `qwen4-nvfp4` | RadixArk's release without its BF16 n-gram table (26.4 GB; its MTP layer and vision tower are in it), the GGUF's 11.5 GB table and the DFlash 2 drafter | 38.7 GB |
 | Muse Glimmer 1.5 30B, NVFP4 | `glimmer` | meta-models' NVFP4 checkpoint (17.4 GB) and its DFlash 2 drafter (1.9 GB) | 19.3 GB |
 | Muse Glimmer 1.5 30B, GGUF | `unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL` | the GGUF file (15.7 GB), its mmproj GGUF (the vision tower, 3.9 GB) and the DFlash 2 drafter | 21.4 GB |
 | NemoChonk Nano 95B A7B, MXFP4 | `nemochonk` | Mistral's release (its MTP block and vision tower are in it) | 63 GB |

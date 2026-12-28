@@ -1,10 +1,10 @@
 # Qwen4-35B-A3B
 
-[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) runs from unsloth's GGUF with an engine of its own
-(`libqwen4.so`) behind the same server: 40 layers of Gated DeltaNet and Qwen Sparse Attention (an indexer picks the
+[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) runs from unsloth's GGUF or RadixArk's NVFP4
+release with an engine of its own (`libqwen4.so`) behind the same server: 40 layers of Gated DeltaNet and Qwen Sparse Attention (an indexer picks the
 2,048 tokens each query reads), 256 experts of which 8 run per token, and a 10-million-row n-gram embedding table.
 
-Contents: [Specification](#specification) · [Weights](#weights) ([another n-gram table](#another-n-gram-table)) · [How it runs](#how-it-runs) ·
+Contents: [Specification](#specification) · [Weights](#weights) ([the NVFP4 release](#the-nvfp4-release) · [another n-gram table](#another-n-gram-table)) · [How it runs](#how-it-runs) ·
 [Settings and behavior](#settings-and-behavior) · [A 1M-token context](#a-1m-token-context) · [Speed](#speed) ·
 [Quality](#quality) · [Reproduce](#reproduce)
 
@@ -15,7 +15,7 @@ Contents: [Specification](#specification) · [Weights](#weights) ([another n-gra
 | Layers | 40: three of Gated DeltaNet and one of Qwen Sparse Attention, ten times |
 | Experts | 256 per layer, 8 per token, plus a shared one (3B active parameters) |
 | Dimensions | hidden size 2048; an n-gram embedding table of 10 million rows |
-| Weight formats | safetensors: **no** · GGUF: **yes** |
+| Weight formats | safetensors: **yes** (NVFP4 experts) · GGUF: **yes** |
 | Context | 262,144 tokens; 1,048,576 (the model's limit) with the KV cache partly in host RAM |
 | KV cache | FP8 by default, 12,160 bytes per token (10 layers, with the indexer's keys) |
 | Requests at once | 4 by default, up to 32 |
@@ -28,8 +28,13 @@ Design: [architecture.md](../architecture.md#14-qwen4-35b-a3b).
 
 ## Weights
 
-Qwen4-35B-A3B is served from a GGUF, named in `WEIGHTS` as llama.cpp names one, with its own engine
-library (`libqwen4.so`, `qwen4.dll`): the model is the one of the GGUF's header. The measured and tested one is
+| `WEIGHTS` | Format | Download | |
+| --- | --- | ---: | --- |
+| `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | GGUF | 37.9 GB | the profiles' weights |
+| `qwen4-nvfp4` | safetensors, NVFP4 experts | 38.7 GB | RadixArk's release: 2.7 GiB less VRAM and faster prefill, a little less accurate ([below](#the-nvfp4-release)) |
+
+The engine library is its own (`libqwen4.so`, `qwen4.dll`). A GGUF is named in `WEIGHTS` as llama.cpp names one, and the
+model is the one of its header. The measured and tested one is
 unsloth's `UD-Q4_K_XL` (24.7 GB on the GPU plus the 11.5 GB n-gram table, which stays on the SSD):
 
 ```bash
@@ -62,6 +67,41 @@ vocabulary (the same ids as Qwen3.8-27B's), with the GGUF's chat template (the c
 chat protocol), into `$HF_HOME/qjet/gguf/`. A path to the first `.gguf` file works too, with the second next to it.
 The server serves one model at a time: a profile switch (`POST /admin/engine` with `profile`) changes it with an
 engine restart.
+
+### The NVFP4 release
+
+[RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) has the routed experts in NVFP4,
+calibrated by its publisher, and the rest in BF16:
+
+```bash
+scripts/download-weights.sh --weights qwen4-nvfp4
+WEIGHTS=qwen4-nvfp4 docker compose up -d serve                                # with the profile qwen4-35b
+```
+
+- **Downloads.** The shards the engine reads (26.4 GB; not the 21 GB of its BF16 n-gram table), the DFlash 2 drafter,
+  and the n-gram table of unsloth's `UD-Q4_K_XL` (11.5 GB, without the model file). `QWEN4_PLE_TABLE` names
+  [another table](#another-n-gram-table).
+- **In one place.** The vision tower and the updated MTP layer are part of the release: no `mmproj` GGUF, and
+  `QWEN4_SPEC=mtp:3` downloads nothing more.
+- **What the engine runs.** The experts' NVFP4 values as they are; the BF16 projections in Q8_0, converted when the
+  model loads. Prompt passes of 1,024 tokens or more run the experts on FP4 tensor cores
+  (`QWEN4_MOE_FP4_MIN`), shorter ones and decoding on int8 tensor cores as a GGUF's.
+- **Compared with `UD-Q4_K_XL`**, in the same build (2026-12-28, RTX 5090 at 400 W, WSL2, the defaults):
+
+| | `qwen4-nvfp4` | `UD-Q4_K_XL` |
+| --- | ---: | ---: |
+| Weights in VRAM | **20.3 GiB** | 23.0 GiB |
+| Prefill of 16K / 32K tokens, in-process (tok/s) | **17,399 / 17,027** | 15,757 / 15,461 |
+| Time to first token, 19.5K / 73K-token prompt | **1.19 / 4.50 s** | 1.31 / 4.96 s |
+| Decode, one request: code / JSON / prose (tok/s, median of 3) | 616 / 732 / 475 | 593 / 713 / 432 |
+| Concurrent requests, total: 1 / 4 (tok/s) | 670 / 1,648 | 670 / 1,627 |
+| GSM8K, all 1,319 questions | 96.1% | 96.5% (p = 0.50) |
+| BFCL v3 tool calls, 800 cases | 82.8% | 81.5% |
+| Perplexity of text and code (28,668 tokens) | +1.7%, nearly all of it on Japanese prose | reference |
+
+- **Which to take.** The release for long prompts, or when the VRAM is short (a 1M-token context needs less host
+  RAM). The tests above do not tell their answers apart; for Japanese prose the GGUF is the safer choice.
+- **Other checkpoints in the same format** (ModelOpt's NVFP4 experts, `ORG/NAME`) run too. The BF16 original does not.
 
 ### Another n-gram table
 

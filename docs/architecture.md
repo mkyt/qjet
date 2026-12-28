@@ -25,7 +25,7 @@ Contents:
 
 ## 1. Goals
 
-- Run Qwen3.8-27B (from NVFP4 checkpoints or GGUF files) and Qwen4-35B-A3B (from GGUF files) on one RTX 5090 with
+- Run Qwen3.8-27B (from NVFP4 checkpoints or GGUF files) and Qwen4-35B-A3B (from GGUF files or an NVFP4 release) on one RTX 5090 with
   prefill and decode close to the hardware's limits (memory bandwidth for decode, tensor-core throughput at the
   power limit for prefill). Sections 2 to 13 describe Qwen3.8-27B; [§14](#14-qwen4-35b-a3b) what differs for
   Qwen4-35B-A3B.
@@ -628,7 +628,8 @@ and computes plainly.
 
 ## 14. Qwen4-35B-A3B
 
-`engine/src/models/qwen4/` (`libqwen4.so`) runs Qwen4-35B-A3B from unsloth's GGUF files. It shares the server, the
+`engine/src/models/qwen4/` (`libqwen4.so`) runs Qwen4-35B-A3B from unsloth's GGUF files or RadixArk's
+NVFP4 release. It shares the server, the
 scheduler, the memory budget, the GGUF block kernels, GDN, sampling, the grammar masks, the vision tower's loader
 (`common/mmproj.cc`) and video decoding with Qwen3.8-27B; the forward pass, the KV layout, the prefix cache and the
 drafters are its own.
@@ -653,6 +654,16 @@ embedding. The BF16 checkpoint is 113.6 GB.
 The table is the reason this model fits on a 32 GB card: in VRAM it would leave no room for a KV cache. A token
 reads only 16 of its rows, little for the SSD or for PCIe; with the table in host memory the GPU reads them with no round
 trip, which keeps decode in one CUDA graph.
+
+**The NVFP4 release** (`release.cc`). The safetensors checkpoint is shown to the loader as a set of views under the
+GGUF's tensor names, computed as they are read, so one forward pass and one loader serve both. The BF16 projections
+become Q8_0 blocks; the experts stay NVFP4, as one more block type (`GgType::kNVFP4`): 256 values are their 4-bit codes
+and 16 scales, whose unused sign bits carry the matrix's own scale. Decoding, and prompt passes under 1,024 tokens, run
+them like a GGUF's block type, on int8 tensor cores with 8-bit activations. Longer passes use FP4 tensor cores
+(`gguf_fp4.cu`), which do twice the products per cycle. An NVFP4 activation alone costs accuracy (perplexity +2.5%), so
+each activation is split into two NVFP4 terms, the second holding what the first rounded off, and the products are
+summed: the accuracy of 8-bit activations, with prefill 15% faster than theirs at 16K tokens. The tiles are built per expert as for
+the other types, and the activations are read through the tile's row map instead of being gathered first.
 
 **A 1M-token context: the KV cache in host RAM** (`QWEN4_KV_RAM_GIB`). The model's native context is 1,048,576
 tokens; its KV cache would take 12 GB. The KV pool is a set of CUDA virtual-memory arrays (a K, V, raw-key and

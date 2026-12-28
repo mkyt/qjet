@@ -1,4 +1,4 @@
-"""Qwen4-35B-A3B (libqwen4, GGUFs): Qwen's chat format, images and videos with its own reasoning efforts. Its drafter is
+"""Qwen4-35B-A3B (libqwen4: GGUFs and the NVFP4 release): Qwen's chat format, images and videos with its own reasoning efforts. Its drafter is
 the one QWEN4_SPEC names, DFlash 2 by default, on or off with SPEC."""
 
 import os
@@ -19,20 +19,22 @@ class Qwen4(Model):
     efforts = chat.QWEN4_EFFORT
 
     def engine_files(self, weights, path, gguf, spec, env):
-        # The GGUF, the vision tower of the mmproj GGUF next to it, and one drafter (the other's VRAM goes to the KV).
-        # The n-gram table: model.ple_table's file (else the engine finds the model's own).
-        from qwen27b.paths import qwen4_spec_drafts, table_path
+        # The GGUF, the vision tower of the mmproj GGUF next to it (the release: its own), and one drafter (the other's
+        # VRAM goes to the KV). The n-gram table: model.ple_table's file, else the model's own, which the engine finds;
+        # for the release, that of the tested GGUF.
+        from qwen27b.paths import QWEN4_TESTED, engine_source, qwen4_spec_drafts, table_path
 
-        if value := os.environ.get("QWEN4_PLE_TABLE"):
+        source = str(gguf) if gguf else engine_source(weights)
+        if value := os.environ.get("QWEN4_PLE_TABLE") or (None if gguf else QWEN4_TESTED):
             env["QWEN4_PLE_TABLE"] = str(table_path(value))
-        return str(gguf), qwen4_spec_drafts(gguf) or None if spec != "none" else None
+        return source, qwen4_spec_drafts(source) or None if spec != "none" else None
 
     def drafter(self, spec):
         from qwen27b.paths import QWEN4_DFLASH2
 
-        return QWEN4_DFLASH2  # (the MTP GGUF is a file of the model's repository: scripts/download_weights.py)
+        return QWEN4_DFLASH2  # (the MTP GGUF is a file of the model's repository, or in the release: scripts/download_weights.py)
 
     def has_draft(self, spec, weights):
         from qwen27b import paths
 
-        return paths.qwen4_drafts(paths.gguf_path(weights)) is not None
+        return paths.qwen4_drafts(paths.gguf_path(weights) or paths.engine_source(weights)) is not None

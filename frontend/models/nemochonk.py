@@ -31,10 +31,10 @@ class NemoChonk(Model):
         return 2048 if str(model).endswith(".gguf") else self.defaults["engine.prefill_chunk"]
 
     def engine_files(self, weights, path, gguf, spec, env):
-        from qwen27b.paths import nemochonk_source
+        from qwen27b.paths import engine_source
 
         env["NEMOCHONK_DRAFTS"] = os.environ.get("NEMOCHONK_DRAFTS") if spec != "none" else "0"
-        return nemochonk_source(weights), "mtp" if spec != "none" else None
+        return engine_source(weights), "mtp" if spec != "none" else None
 
     def has_draft(self, spec, weights):
         return True  # (the checkpoint's own)

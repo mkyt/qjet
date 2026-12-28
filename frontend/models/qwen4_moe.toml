@@ -27,6 +27,7 @@ nvfp4 = 7808
 fp16 = 22528
 
 [templates]                            # chat templates by digest
+fa5c7fb06ab489f8 = "RadixArk's NVFP4 release (measured)"
 50383841da44f207 = "unsloth's GGUF (measured)"
 
 [files]
@@ -49,6 +50,16 @@ vram_gib = 23.04                       # (measured: the layers, lm_head and toke
 decode = "669 / 729 / 411 tok/s (code / JSON / prose)"
 measured = true
 default = true
+profile = "qwen4-35b"
+
+[[checkpoints]]
+weights = "qwen4-nvfp4"
+label = "NVFP4 (RadixArk)"
+repo = "RadixArk/Qwen4-35B-A3B-NVFP4"
+format = "nvfp4"
+size_gb = 37.9                         # the shards but its BF16 n-gram table's, and the GGUF's 11.5 GB table
+vram_gib = 20.33                       # (measured: 2.71 GiB less than UD-Q4_K_XL)
+measured = true
 profile = "qwen4-35b"
 
 [[checkpoints]]

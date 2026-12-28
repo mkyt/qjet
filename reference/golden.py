@@ -141,9 +141,9 @@ def cmd_ref_nemochonk(args):
 
     from nemochonk.model import NemoChonkReference, SeqState
     from nemochonk.weights import open_weights
-    from qwen27b.paths import nemochonk_source
+    from qwen27b.paths import engine_source
 
-    ref = NemoChonkReference(open_weights(args.gguf or nemochonk_source()), device=args.device,
+    ref = NemoChonkReference(open_weights(args.gguf or engine_source("nemochonk")), device=args.device,
                              act_quant=not args.no_act_quant, kv_dtype=args.kv_dtype)
     prompts = [p for p in read_jsonl(args.prompts) if not args.max_len or len(p["ids"]) <= args.max_len]
     with torch.no_grad(), open_text(args.out, "w") as f:
@@ -166,10 +166,10 @@ def cmd_engine(args):
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "engine/python"))
     from q27lib import Engine
 
-    from qwen27b.paths import engine_target, model_type, nemochonk_source  # (no PyTorch: runs with the serving packages)
+    from qwen27b.paths import engine_target, model_type, engine_source  # (no PyTorch: runs with the serving packages)
 
     prompts = [p for p in read_jsonl(args.prompts) if not args.max_len or len(p["ids"]) <= args.max_len]
-    model = nemochonk_source(args.model) if model_type(args.model) == "nemochonk" else engine_target(args.model)
+    model = engine_source(args.model) if model_type(args.model) == "nemochonk" else engine_target(args.model)
     eng = Engine(model, max_tokens=max(len(p["ids"]) for p in prompts),
                  prefill_chunk=args.prefill_chunk, kv_dtype=args.kv_dtype)
     with open_text(args.out, "w") as f:

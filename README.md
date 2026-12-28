@@ -15,7 +15,7 @@ WSL2 and Windows.
 | Model | safetensors | GGUF | Context | Decode, one request (tok/s) | First token of a 152K-token prompt |
 | --- | :---: | :---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](docs/models/qwen3.8-27b.md) | ✅ NVFP4 | ✅ | 262,144 | 487 / 691 / 255 (NVFP4)<br>341 / 559 / 224 (GGUF) | 22.2 s (NVFP4)<br>47.7 s (GGUF) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | ❌ | ✅ | 262,144<br>1,048,576 with host RAM | 602 / 713 / 435 | 11.0 s |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | ✅ NVFP4 | ✅ | 262,144<br>1,048,576 with host RAM | 602 / 713 / 435 (GGUF) | 11.0 s (GGUF) |
 | [Muse Glimmer 1.5 30B](docs/models/muse-glimmer-1.5-30b.md) | ✅ NVFP4 | ✅ | 1,048,576 | 321 / 548 / 244 (NVFP4)<br>318 / 498 / 190 (GGUF) | 17.6 s (NVFP4)<br>44.2 s (GGUF) |
 | [NemoChonk Nano 95B A7B](docs/models/nemochonk-nano-95b-a7b.md) | ✅ MXFP4 | ✅ | 131,072<br>up to 1,048,576 | 281 / 296 / 264 (MXFP4) | 8.6 s for 69K tokens |
 

@@ -1,7 +1,7 @@
 """Download the checkpoints the server starts with into the Hugging Face cache, with the Python standard library only:
 the Windows package runs it before the server (no huggingface_hub, uv or symlinks), and it works on Linux as well.
 
-    python scripts/download_weights.py [--weights gdnfp4|nvidia|quasar|ORG/NAME[@REVISION][:QUANT]] [--no-draft] [--jobs 4]
+    python scripts/download_weights.py [--weights gdnfp4|nvidia|quasar|glimmer|nemochonk|qwen4-nvfp4|ORG/NAME[@REVISION][:QUANT]] [--no-draft] [--jobs 4]
                                        [--also nvidia|quasar|bf16|ORG/NAME[@REVISION][:QUANT]]...
 
 --weights defaults to $WEIGHTS, else gdnfp4; the draft of SPEC comes too (DSpine, or DFlash2 with SPEC=dflash2) unless --no-draft or SPEC=none. --also adds
@@ -22,6 +22,9 @@ Q4_K_M, or its only model file). Before a download its header (a few MB) is chec
     (not with VISION=off), llama.cpp's MTP GGUF of the repository with QWEN4_SPEC=mtp:D (of unsloth's repository: the
     updated one, paths.QWEN4_MTP, at its own commit), and the DFlash 2 drafter
     (paths.QWEN4_DFLASH2) unless SPEC=none.
+Qwen4-35B-A3B's NVFP4 release (--weights qwen4-nvfp4 or its repository; 26 GB, the vision tower and the MTP block are
+part of it) comes without the shards of its BF16 n-gram table (21 GB); the table is the one QWEN4_PLE_TABLE names, by
+default that of the tested GGUF (11.5 GB), and the drafter as above.
 NemoChonk Nano 95B A7B (--weights nemochonk or its repository, 63 GB; the MTP block and the vision
 tower are part of it; a GGUF of it is named like any): the release alone, or the GGUF with the repository's mmproj GGUF
 (not with VISION=off) and its MTP GGUF (not with --no-draft).
@@ -556,6 +559,12 @@ def safetensors_compat(repo, commit, snap, names, sizes, listing):
     """compat() of a repository of safetensors files: config.json says the model and the format, the engine's plan of
     the headers whether it runs (without the engine library: not checked), tokenizer.json and the template how they
     compare."""
+    if paths.INDEX in names and "config.json" in names and \
+            json.loads(small_file(repo, commit, "config.json", snap)).get("model_type") == "qwen4_moe":
+        weight_map = json.loads(small_file(repo, commit, paths.INDEX, snap))["weight_map"]
+        shards, why = paths.qwen4_shards(weight_map), paths.qwen4_problem(weight_map)
+        return {"format": "bf16" if why else "nvfp4", "family": "qwen4_moe", "ok": why is None, "why": why,
+                "bytes": sum(sizes.get(p, 0) for p in shards), "download": missing_bytes(snap, shards, sizes)}
     if repo == paths.NEMOCHONK[0]:  # (Mistral's files; the engine checks the shapes when it loads them)
         return {"format": "mxfp4", "family": "nemochonk", "ok": True, "why": None, "bytes": sum(sizes.get(p, 0) for p in names),
                 "download": missing_bytes(snap, names, sizes)}
@@ -732,6 +741,14 @@ def main():
         if main and not args.no_draft and pin:
             add((*pin, None, None))
 
+    def add_table(value):
+        """Qwen4-35B-A3B's n-gram table that a QWEN4_PLE_TABLE value names: checked (a file) or added to pins."""
+        if (table := ggufmeta.parse(value)) and table[0] == "file":
+            if not args.no_check and (why := check_table(value)):
+                fail(why)
+        elif r := table[1:] if table else (*(paths.hf_repo(value) or fail(check_table(value))), None):
+            add((r[0], r[1] or "main", "table", r[2]))
+
     for opt, w in [("--weights", args.weights)] + [("--also", a) for a in args.also]:
         spec = ggufmeta.parse(w)
         main = opt == "--weights"
@@ -786,6 +803,17 @@ def main():
         elif check == "check" and "config.json" in names:
             add_drafter(json.loads(small_file(repo, commit, "config.json", snap)).get("model_type"), main)
         gguf_ok = False
+        if check in ("check", None) and only is None and paths.INDEX in names and (
+                repo == paths.QWEN4_NVFP4[0] or check == "check" and "config.json" in names and
+                json.loads(small_file(repo, commit, "config.json", snap)).get("model_type") == "qwen4_moe"):
+            # A safetensors checkpoint of Qwen4-35B-A3B: the shards the engine reads, and a table instead of its BF16 one
+            weight_map = json.loads(small_file(repo, commit, paths.INDEX, snap))["weight_map"]
+            if not args.no_check and (why := paths.qwen4_problem(weight_map)):
+                fail(f"{repo}@{commit[:7]} cannot be served: {why}")
+            shards = paths.qwen4_shards(weight_map)
+            listing = [f for f in listing if f[0] in shards or not f[0].endswith((".safetensors", ".py"))]
+            add_table(os.environ.get("QWEN4_PLE_TABLE") or paths.QWEN4_TESTED)
+            check = None
         if check == "table":  # (Qwen4-35B-A3B's n-gram table from another repository, or another quantization's)
             try:
                 only = ggufmeta.pick_table(names, only)
@@ -817,11 +845,7 @@ def main():
             other_table = os.environ.get("QWEN4_PLE_TABLE") if model == "qwen4_moe" else None
             if other_table:  # (the n-gram table from another file: the model's second one is not needed)
                 wanted = [only]
-                if (table := ggufmeta.parse(other_table)) and table[0] == "file":
-                    if not args.no_check and (why := check_table(other_table)):
-                        fail(why)
-                elif r := table[1:] if table else (*(paths.hf_repo(other_table) or fail(check_table(other_table))), None):
-                    add((r[0], r[1] or "main", "table", r[2]))
+                add_table(other_table)
             pinned_mtp = mtp and model == "qwen4_moe" and repo == paths.QWEN4_MTP[0]
             wanted += ggufmeta.companions(names, only, mmproj=vision,
                                            mtp=not args.no_draft if model == "nemochonk" else mtp and model == "qwen4_moe" and not pinned_mtp)

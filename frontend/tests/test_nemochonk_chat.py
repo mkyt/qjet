@@ -142,7 +142,7 @@ def test_release_directory(tmp_path, monkeypatch):
     out = paths.engine_target("nemochonk")
     assert out == paths.engine_target(str(snap)) and out.parent == tmp_path / "qjet/nemochonk"  # (made once)
     assert paths.model_type("nemochonk") == paths.model_type(str(snap)) == "nemochonk"
-    assert paths.nemochonk_source() == str(snap)
+    assert paths.engine_source("nemochonk") == str(snap)
     cfg = json.loads((out / "tokenizer_config.json").read_text())
     assert cfg["bos_token"] == "<s>" and "[MODEL_SETTINGS]" in cfg["chat_template"]
     assert json.loads((out / "generation_config.json").read_text())["eos_token_id"] == 2
