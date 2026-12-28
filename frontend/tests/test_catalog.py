@@ -54,4 +54,4 @@ def test_schema_json_for_a_model():
     assert rows["model.vision"]["label"] == "Images" and not any(k.startswith("engine.video_") for k in rows)
     for fam in ("qwen4_moe", "muse_glimmer"):  # (DSpine is a drafter of Qwen3.8-27B only)
         assert {r["key"]: r for r in catalog.schema_json(fam)}["model.spec"]["choices"] == ["dflash2", "none"]
-    assert {r["key"]: r for r in catalog.schema_json("qwen4_moe")}["model.drafter"]["choices"] == ["dflash:7", "mtp:3", "none"]
+    assert {r["key"]: r for r in catalog.schema_json("qwen4_moe")}["model.drafter"]["choices"] == ["dflash:7", "mtp:5", "none"]

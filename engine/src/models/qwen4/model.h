@@ -641,7 +641,10 @@ class Qwen4Model {
   int spec_k_ = 0;               // the launched step's verify rows (0: none in flight), its drafter
   int spec_src_ = 0, spec_dd_ = -1;  // the drafted step's drafter and D (-1: not drafted)
   int32_t spec_last_ = -1;       // the last token returned (the next step's first verify token)
-  // QWEN4_SPEC_ADAPT (a single sequence's DFlash 2 steps): the verify depth of each step from the sequence's
+  // The MTP's drafts per step: at most kMtpDepth without a depth in QWEN4_SPEC, each step's by adapt_depth as DFlash
+  // 2's below; masked and batched steps take a fixed depth, kMtpFixed at most (QWEN4_SPEC_ADAPT=0: the whole depth).
+  static constexpr int kMtpDepth = 5, kMtpFixed = 3;
+  // QWEN4_SPEC_ADAPT (a single sequence's steps; DFlash 2's here): the verify depth of each step from the sequence's
   // drafts so far. Each drafted step's 7 drafts are kept until the output shows how many of them led it (L, the
   // drafts' counterfactual accept length: the sampling is keyed by position, so the output does not depend on the
   // depth); S[j] is a moving average of [L > j]. A step takes the D (0..spec_dmax_) of the most tokens per expected
@@ -681,7 +684,8 @@ class Qwen4Model {
   int64_t graph_new_ = 0;          // graph_run's eager first runs and captures (a step with one is not timed)
   bool adapt_fresh_ = false;        // the step launched ahead ran or captured a graph the first time
   int adapt_depth();                         // the next step's D (the policy above)
-  void adapt_record(const int32_t* out, int m, double now, int D);  // a step's result into ad_ and T(D)
+  // a step's result (Dd drafts, m tokens) into ad_, its time into T(D) (D -1: not timed)
+  void adapt_record(const int32_t* out, int m, double now, int D, int Dd);
   // QWEN4_SPEC_EXTEND (the 27B engine's P3-41): a single sequence's drafted step that copies its context gets up
   // to ext_max_ more verify rows after its drafts (kSpecMax rows in all): the prompt-lookup continuation of the latest
   // earlier occurrence (3..kExtMatchMax tokens) of the tokens ending at the anchor, past the drafts' positions. It is

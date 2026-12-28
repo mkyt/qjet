@@ -9,7 +9,7 @@ vram_max_tokens = 262144
 max_seqs = [1, 32]
 kv_dtypes = ["fp8", "nvfp4", "fp8k_nvfp4v", "fp16"]
 specs = ["dflash2", "none"]
-drafters = ["dflash:7", "mtp:3", "none"]   # model.drafter
+drafters = ["dflash:7", "mtp:5", "none"]   # model.drafter
 host_ram = true                        # engine.experts_ram_gib, engine.kv_ram_gib
 quality_mode = false
 # The tokenizer and chat templates a checkpoint is compared with (download_weights.py --check): digests of

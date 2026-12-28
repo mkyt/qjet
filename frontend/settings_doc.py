@@ -73,11 +73,12 @@ DETAILS = {
         "`scripts/download-weights.sh` gets DSpine"),
     "model.drafter": (
         "the drafter of the speculative steps (`spec_begin` / `spec_step`; `dflash:D` with D 1..7, `mtp:D`, `none` "
-        "for plain steps). Default: `dflash:7` when the DFlash 2 drafter is loaded, else `mtp:3`. "
-        "`Engine.spec_set_drafter` changes it at run time; the server loads only the drafter it names. Measured "
-        "(greedy, 384 tokens, one request): DFlash 2 D 7 suits structured output and code (747 JSON / 589 code tok/s), "
-        "MTP D 3 (unsloth's updated MTP GGUF of 2026-12-07) English prose (512; DFlash 2 476) and continuing a "
-        "document (629 Python, 417 English); Japanese chat is about even (437; DFlash 2 457)"),
+        "for plain steps). Default: `dflash:7` when the DFlash 2 drafter is loaded, else `mtp:5`. "
+        "`Engine.spec_set_drafter` changes it at run time; the server loads only the drafter it names. D is the most "
+        "drafts of a step: one request alone takes the depth that pays, step by step (`QWEN4_SPEC_ADAPT`), and batched "
+        "or grammar-masked MTP steps at most 3. Measured over 14 texts (one request, 320 tokens, the updated MTP layer of "
+        "2026-12-07), `mtp:5` is 8% faster than `dflash:7` at temperature 0.6 and 6% greedy (harmonic means): prose "
+        "+4–21%, DFlash 2 ahead on mathematical reasoning (902 against 750 tok/s) and greedy JSON (689 / 650)"),
     "model.vision": (
         "Image input. `host`: the vision tower's BF16 weights (0.86 GiB) stay in pinned host memory and are streamed "
         "to the GPU one layer ahead of the computation; the KV pool loses 192 tokens, small images take +13 ms (the "

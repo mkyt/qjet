@@ -25,19 +25,20 @@ void Qwen4Model::spec_set_drafter(int kind, int D) {
     Q27_CHECK(D >= 1 && D <= DF::kDraft, "spec_set_drafter: DFlash 2 D 1..7");
   }
   drop_pending();
+  if (kind != spec_kind_) ad_ = Adapt{}, adapt_off_ = 0.f;  // (the depth estimate is the drafter's)
   spec_kind_ = kind, spec_dmax_ = kind == kNoDraft ? 0 : D;
   mtp_keep_ = kind == kMtp;  // (the MTP's cells of the steps in between stay unfilled: a later switch drafts worse)
 }
 
 void Qwen4Model::spec_default_drafter() {
-  int kind = dflash_ ? kDFlash : mtp_ ? kMtp : kNoDraft, D = dflash_ ? DF::kDraft : mtp_ ? 3 : 0;
+  int kind = dflash_ ? kDFlash : mtp_ ? kMtp : kNoDraft, D = dflash_ ? DF::kDraft : mtp_ ? kMtpDepth : 0;
   if (const char* e = getenv("QWEN4_SPEC"); e && *e) {
     const std::string v = e;
     const size_t c = v.find(':');
     const std::string name = v.substr(0, c);
     kind = name == "dflash" ? kDFlash : name == "mtp" ? kMtp : name == "none" ? kNoDraft : -1;
     Q27_CHECK(kind >= 0, "QWEN4_SPEC: dflash:D, mtp:D or none");
-    D = kind == kNoDraft ? 0 : c == std::string::npos ? (kind == kDFlash ? DF::kDraft : 3) : atoi(v.c_str() + c + 1);
+    D = kind == kNoDraft ? 0 : c == std::string::npos ? (kind == kDFlash ? DF::kDraft : kMtpDepth) : atoi(v.c_str() + c + 1);
   }
   spec_set_drafter(kind, D);
   mtp_keep_ = true;  // (the low-level verify / commit / mtp_draft calls keep the MTP rows; spec_begin decides)
@@ -204,6 +205,8 @@ void Qwen4Model::spec_draft_launch(bool adapt) {
     spec_probe_ = kind == kDFlash;
     spec_dpos_ = pos_;
   }
+  // (the MTP's cells need every token, and its first draft pays almost everywhere: 1 at least)
+  if (adapt_on_ && kind == kMtp) D = std::min(D, adapt && !smp_.masked ? std::max(1, adapt_depth()) : kMtpFixed);
   if (kind == kNoDraft) D = 0;
   if (kind == kMtp) D = mtp_draft_launch(spec_last_, D);
   if (kind == kDFlash) dflash_draft_launch(spec_last_);
@@ -293,19 +296,27 @@ void Qwen4Model::ext_result(int D, int E, int m) {
 static constexpr float kAdaptPriorT[8] = {3.47f, 4.42f, 4.78f, 5.08f, 5.43f, 5.81f, 6.25f, 6.42f};
 static constexpr float kAdaptPriorS[7] = {0.6f, 0.45f, 0.35f, 0.3f, 0.25f, 0.2f, 0.15f};
 static constexpr float kAdaptAlpha = 0.1f;  // the moving average of [L > j] (per drafted step)
+// The MTP's: a pass per draft, so T(D) has another shape, and S[j] is the share of the drafts j accepted among those
+// reached (the drafts before it accepted): the drafts are the step's own, a deeper one is not known.
+static constexpr float kMtpPriorT[8] = {3.47f, 4.28f, 4.54f, 5.17f, 5.76f, 6.22f, 6.83f, 7.4f};
+static constexpr float kMtpPriorS[7] = {0.8f, 0.75f, 0.75f, 0.75f, 0.75f, 0.75f, 0.75f};
+static constexpr float kMtpAlpha = 0.05f;
 
 int Qwen4Model::adapt_depth() {
+  const bool mtp = spec_kind_ == kMtp;
+  const float* prior = mtp ? kMtpPriorT : kAdaptPriorT;
   if (!ad_.init) {
-    std::copy(std::begin(kAdaptPriorS), std::end(kAdaptPriorS), ad_.S);
+    std::copy_n(mtp ? kMtpPriorS : kAdaptPriorS, 7, ad_.S);
     ad_.init = true;
   }
   const float ram = ex_nram_ ? adapt_tau_ * adapt_rho_ : 0.f;  // (ms per verify row)
-  auto T = [&](int D) { return kAdaptPriorT[D] + adapt_off_ + ram * float(D + 1); };
+  auto T = [&](int D) { return prior[D] + adapt_off_ + ram * float(D + 1); };
   const int dmax = std::min(spec_dmax_, int(DF::kDraft));
-  float acc = 1.f, best = 1.f / T(0);
+  float acc = 1.f, best = 1.f / T(0), reach = 1.f;
   int bd = 0;
   for (int D = 1; D <= dmax; D++) {
-    acc += ad_.S[D - 1];
+    reach = mtp ? reach * ad_.S[D - 1] : ad_.S[D - 1];
+    acc += reach;
     if (acc / T(D) > best) best = acc / T(D), bd = D;
   }
   adapt_hist_[bd]++;
@@ -315,7 +326,7 @@ int Qwen4Model::adapt_depth() {
 // The step just read (anchor at pos_, not yet committed; out[0..m) at pos_ + 1 ..): its drafts kept, the kept
 // drafts compared with the tokens, the finished ones into S; the step's time (now - the previous step's sync,
 // when it was launched ahead and not a probe) into T(D).
-void Qwen4Model::adapt_record(const int32_t* out, int m, double now, int D) {
+void Qwen4Model::adapt_record(const int32_t* out, int m, double now, int D, int Dd) {
   if (spec_probe_) {
     AdaptRec r;
     std::copy(io_drafts(), io_drafts() + DF::kDraft, r.d);
@@ -348,10 +359,19 @@ void Qwen4Model::adapt_record(const int32_t* out, int m, double now, int D) {
       i++;
     }
   }
+  if (spec_src_ == kMtp && Dd >= 1 && ad_.init) {
+    const int L = std::min(m - 1, Dd), n = std::min(L + 1, Dd);  // (the drafts accepted; reached)
+    for (int j = 0; j < 7; j++) {
+      const float x = j < L ? 1.f : 0.f;
+      ad_.S[j] += j < n ? kMtpAlpha * (x - ad_.S[j]) : 0.25f * kMtpAlpha * (kMtpPriorS[j] - ad_.S[j]);
+    }
+    if (L < 8) adapt_lh_[L]++;
+  }
   const bool probe = spec_probe_ && D == 0;
   if (adapt_last_sync_ > 0.0 && !adapt_fresh_ && !probe && D >= 0 && D <= DF::kDraft) {
-    const float dt = float((now - adapt_last_sync_) * 1e3), x = dt - kAdaptPriorT[D];
-    if (x > -2.f && x < 3.f * kAdaptPriorT[D]) {  // (not a pause of the caller's)
+    const float prior = (spec_kind_ == kMtp ? kMtpPriorT : kAdaptPriorT)[D];
+    const float dt = float((now - adapt_last_sync_) * 1e3), x = dt - prior;
+    if (x > -2.f && x < 3.f * prior) {  // (not a pause of the caller's)
       if (ex_nram_)
         adapt_px_ = x, adapt_pd_ = D;  // (adapt_cost, once ex_adapt has counted the step's RAM experts)
       else
@@ -454,10 +474,10 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
   }
   // sample_launch counted all raw_m accepted tokens; undo any tokens discarded after spec_left_ / EOS / until.
   if (smp_dev() && penalized() && m < raw_m) count_tokens(counts_d_, spec_out_d_ + 1 + m, raw_m - m, -1, s_);
-  const bool adapt = adapt_on_ && spec_kind_ == kDFlash && !smp_.masked;
+  const bool adapt = adapt_on_ && spec_kind_ != kNoDraft && !smp_.masked;
   const double now = adapt ? std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count()
                            : 0.0;
-  if (adapt) adapt_record(out, m, now, E ? -1 : D);  // (an extended step's time: not a T(D))
+  if (adapt) adapt_record(out, m, now, E ? -1 : D, Dd);  // (an extended step's time: not a T(D))
   if (E) memcpy(io_drafts() + Dd, ext_tok_, size_t(E) * 4);  // (after adapt_record: a probe's drafts; for commit)
   spec_ext_ = 0;
   commit(m);

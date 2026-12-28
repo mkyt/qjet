@@ -235,7 +235,8 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n, bool expose) {
     if (pos_ >= max_tokens_) throw KvFull("qwen4: the sequence would exceed max_tokens");
     ensure_pages(pos_ + kSpecMax);  // (the draft's and the verify's cells)
   });
-  if (mtp_ && spec_kind_ == kMtp && mtp_draft_lanes(std::min(spec_dmax_, dcap), expose)) return;
+  const int mtp_d = adapt_on_ && !auto_mtp_ ? std::min(spec_dmax_, kMtpFixed) : spec_dmax_;
+  if (mtp_ && spec_kind_ == kMtp && mtp_draft_lanes(std::min(mtp_d, dcap), expose)) return;
   // DFlash 2 for every lane (none near max_tokens): the blocks in one pass (df_draft_lanes_body); else each lane's
   // drafter on its own.
   bool batch = dflash_ && spec_kind_ == kDFlash && dcap >= 1;
@@ -250,7 +251,7 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n, bool expose) {
   }();
   const int lane_dmax = (adaptive_d && batch && n > 1)
                             ? std::min(spec_dmax_, n <= 3 ? spec_dmax_ : n == 4 ? 4 : n <= 8 ? 3 : n <= 16 ? 2 : 1)
-                            : spec_dmax_;
+                            : spec_kind_ == kMtp ? mtp_d : spec_dmax_;
   if (!batch) {
     flush_conv_commit();
     flush_ssm_commit();

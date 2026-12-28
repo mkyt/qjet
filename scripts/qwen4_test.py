@@ -40,7 +40,7 @@ sys.path.insert(0, str(ROOT / "engine/python"))
 sys.path.insert(0, str(ROOT / "reference"))
 
 EOS = (248046, 248044)  # <|im_end|>, <|endoftext|>
-MODES = [("dflash", 7), ("mtp", 2), ("none", 1)]
+MODES = [("dflash", 7), ("mtp", 5), ("none", 1)]  # (mtp 5: the depth of each step chosen by the engine)
 SUITES = ("features", "mask", "cuts", "park", "ckpt", "lanes")
 
 fails = []
