@@ -13,6 +13,11 @@ http://127.0.0.1:8000, with all models.
   `ANTHROPIC_BASE_URL=http://127.0.0.1:8000`, `ANTHROPIC_MODEL=qwen3.8-27b` (or `qwen4-35b-a3b`; the same for the small / fast model),
   `CLAUDE_CODE_MAX_CONTEXT_TOKENS=262144`.
 - **Codex** (Responses API): a provider with `base_url = "http://127.0.0.1:8000/v1"` and `wire_api = "responses"`.
+- **Responses that continue one another:** `previous_response_id` puts the input and output of that response and those
+  before it, reasoning included, in front of the new `input` (`instructions` and `tools` are the request's own, as with
+  OpenAI), and an `item_reference` stands for an output item. The server keeps responses unless `store` is `false`, in
+  memory only: up to 256 MB, the least recently used ones going first, and until it stops; an id that is gone is a 400.
+  `GET` and `DELETE /v1/responses/{id}` return and forget one. `conversation` is not supported.
 - Send the previous turns' reasoning back: the chat template renders it, and the prefix cache only hits when it is there.
 - Special tokens written in messages (e.g. `<|im_start|>` in a pasted file or a tool result) are read as text, not as
   turn markers. `/v1/completions` takes them as tokens.

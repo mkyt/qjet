@@ -53,7 +53,7 @@ python3 scripts/api_test.py                  # OpenAI / Anthropic APIs: streamin
 python3 scripts/vision_api_test.py           # images and videos
 ```
 
-The integration tests under `scripts/` (`decode_consistency.py`, `multiseq_test.py`, `prefix_cache_test.py`,
+The integration tests under `scripts/` (`decode_consistency.py`, `multiseq_test.py`, `prefix_cache_test.py`, `cache_disk_test.py`,
 `needle_test.py`, `spec_sampling_test.py`, ...) each describe their use in the docstring at the top.
 
 ## Repository layout

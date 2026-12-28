@@ -744,7 +744,7 @@ def responses_messages(body):
             msgs.append({"role": "tool", "tool_call_id": it.get("call_id"),
                          "content": _response_parts(out) if isinstance(out, list) else (out or "")})
         elif kind in ("item_reference",):
-            raise ValueError("item_reference is not supported (the server stores no responses)")
+            raise ValueError(f"input.{i}: an item_reference has to be resolved first (responses_store.py)")
         else:  # hosted tool calls (web search, ...) have no counterpart here
             continue
     tools, namespaces, custom = responses_tools(body.get("tools"))

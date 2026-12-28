@@ -51,6 +51,7 @@ import config  # noqa: E402
 import diskcache  # noqa: E402
 import models  # noqa: E402
 import reconcile  # noqa: E402
+import responses_store  # noqa: E402
 import structured  # noqa: E402
 import worker  # noqa: E402
 from launch import (CONFIG_KEYS, ENGINE_ENV_DEFAULTS, Launch, default_spec_of, env_settings, gguf_check, model_dir,  # noqa: E402,F401
@@ -788,6 +789,7 @@ class Server:
         self.local = threading.local()       # the HTTP thread's request: model_gen when it started
         self.switch_lock = threading.Lock()
         self.pads = self.model.pads(tok)
+        self.responses = responses_store.Store()
 
     def set_model(self, m, resolved):
         """Serves the model of a model_setup() and its resolved settings from here on (a profile switch, with the
@@ -1283,6 +1285,9 @@ class Handler(BaseHTTPRequestHandler):
                                  "last_id": MODEL_NAME})
             else:
                 self._json(200, card)
+        elif path.startswith("/v1/responses/"):
+            r = self.srv.responses.get(path.rsplit("/", 1)[1])
+            self._json(200, r) if r else self._error(404, "no such response", "not_found")
         elif path == "/admin/concurrency":
             if not self.srv.engine.ready.is_set():
                 e = self.srv.engine.not_ready()
@@ -1329,6 +1334,17 @@ class Handler(BaseHTTPRequestHandler):
                     self._sse(HUB.tick(), "tick")
         except (BrokenPipeError, ConnectionResetError, OSError):
             pass
+
+    def do_DELETE(self):
+        path = self.path.split("?")[0].rstrip("/")
+        if not key_allowed(self.headers, path or "/"):
+            return self._unauthorized()
+        if not origin_allowed(self.headers):
+            return self._error(403, "cross-origin request (TRUSTED_ORIGINS lists origins to allow)", "permission_error")
+        rid = path.removeprefix("/v1/responses/")
+        if rid == path or not self.srv.responses.delete(rid):
+            return self._error(404, "no such response", "not_found")
+        self._json(200, {"id": rid, "object": "response", "deleted": True})
 
     def do_HEAD(self):
         self.send_response(200 if self.srv.engine.ready.is_set() or self.srv.engine.on_demand else 503)
@@ -1674,8 +1690,11 @@ class Handler(BaseHTTPRequestHandler):
     # ------------------------------------------------------------ OpenAI Responses API (Codex)
 
     def responses_api(self, body):  # (not "responses": that is the base class status table)
-        if body.get("previous_response_id"):
-            raise ApiError(400, "previous_response_id is not supported (the server stores no responses; send the input)")
+        if body.get("conversation"):
+            raise ApiError(400, "conversation is not supported (previous_response_id is, or send the whole input)")
+        previous, store = body.get("previous_response_id") or None, body.get("store") is not False
+        items, new = self.srv.responses.input(body.get("input"), previous)
+        body = dict(body, input=items)
         messages, tools, namespaces, custom = responses_messages(body)
         kwargs = responses_template_kwargs(body, self.srv.thinking_default, self.srv.efforts, self.srv.profile_kwargs)
         thinking = kwargs.get("enable_thinking", True) is not False
@@ -1697,7 +1716,7 @@ class Handler(BaseHTTPRequestHandler):
                 "model": self._model(body), "output": [], "instructions": body.get("instructions"),
                 "parallel_tool_calls": body.get("parallel_tool_calls", True), "tool_choice": body.get("tool_choice", "auto"),
                 "tools": body.get("tools") or [], "temperature": body.get("temperature"), "top_p": body.get("top_p"),
-                "reasoning": body.get("reasoning"), "store": False, "text": body.get("text"),
+                "reasoning": body.get("reasoning"), "store": store, "previous_response_id": previous, "text": body.get("text"),
                 "max_output_tokens": body.get("max_output_tokens"), "top_logprobs": body.get("top_logprobs") or 0, "usage": None, "error": None,
                 "incomplete_details": None, "metadata": body.get("metadata") or {}}
         out = ResponsesOut(self._sse if stream else None, "reasoning.encrypted_content" in (body.get("include") or []),
@@ -1723,6 +1742,8 @@ class Handler(BaseHTTPRequestHandler):
                     usage={"input_tokens": len(ids), "input_tokens_details": {"cached_tokens": gen.cached},
                            "output_tokens": gen.tokens, "output_tokens_details": {"reasoning_tokens": out.reasoning_tokens(self.srv)},
                            "total_tokens": len(ids) + gen.tokens})
+        if store:  # (before the client has it: its next request may follow at once)
+            self.srv.responses.add(dict(resp), new, previous)
         if stream:
             out.ev("response.incomplete" if done else "response.completed", response=resp)
             self.wfile.flush()

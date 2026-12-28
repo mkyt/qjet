@@ -294,6 +294,42 @@ def cancel_tests(cl):
     check("a closed non-streaming request is cancelled", metric('q27:requests_finished_total{reason="cancelled"}') > before)
 
 
+def responses_tests(cl):
+    """Responses kept by the server: previous_response_id, item_reference, GET and DELETE."""
+    base = {"max_output_tokens": room(400), "temperature": 0, "reasoning": {"effort": "low"}}
+
+    def text(r):
+        return "".join(c.get("text", "") for it in r.get("output") or [] if it["type"] == "message" for c in it["content"])
+
+    first = "My favorite color is teal. " + "Remember it, and answer in one short sentence. " * 20
+    st, a = cl.post("/v1/responses", dict(base, input=first))
+    check("responses: kept by default", st == 200 and a["store"] is True and json.loads(cl.get(f"/v1/responses/{a['id']}")[1])["id"] == a["id"],
+          json.dumps(a)[:300])
+    ask = "Which color is my favorite? One word."
+    st, b = cl.post("/v1/responses", dict(base, input=ask, previous_response_id=a["id"]))
+    check("responses: previous_response_id goes on with the conversation", st == 200 and "teal" in text(b).lower()
+          and b["previous_response_id"] == a["id"], json.dumps(b)[:400])
+    check("responses: from the prefix cache", b["usage"]["input_tokens_details"]["cached_tokens"] > a["usage"]["input_tokens"] // 2, str(b["usage"]))
+    whole = [{"role": "user", "content": first}] + a["output"] + [{"role": "user", "content": ask}]
+    refs = [whole[0]] + [{"type": "item_reference", "id": it["id"]} for it in a["output"]] + whole[-1:]
+    for name, items in (("the whole input", whole), ("item references", refs)):
+        st, c = cl.post("/v1/responses", dict(base, input=items, store=False))
+        check(f"responses: {name}: the same prompt", st == 200 and c["usage"]["input_tokens"] == b["usage"]["input_tokens"]
+              and "teal" in text(c).lower() and c["store"] is False, json.dumps(c)[:300])
+    check("responses: store false: not kept", cl.get(f"/v1/responses/{c['id']}")[0] == 404
+          and cl.post("/v1/responses", dict(base, input=ask, previous_response_id=c["id"]))[0] == 400)
+    ev = cl.stream("/v1/responses", dict(base, input="And in Japanese?", previous_response_id=b["id"]))
+    d = ev[-1][1]["response"]
+    check("responses: streamed, third turn", d["status"] in ("completed", "incomplete") and d["usage"]["input_tokens"] > b["usage"]["input_tokens"]
+          and cl.get(f"/v1/responses/{d['id']}")[0] == 200, json.dumps(d)[:300])
+    con = cl.conn()
+    con.request("DELETE", f"/v1/responses/{a['id']}")
+    ans = json.loads(con.getresponse().read())
+    con.close()
+    st, e = cl.post("/v1/responses", dict(base, input=ask, previous_response_id=b["id"]))
+    check("responses: deleted: the later ones cannot go on", ans.get("deleted") is True and st == 400 and "not found" in json.dumps(e), json.dumps(e)[:200])
+
+
 def budget_tests(cl):
     """The thinking budget: the reasoning is that of a request without one, up to the budget."""
     q = [{"role": "user", "content": "How many prime numbers are there between 100 and 150? Explain briefly."}]
@@ -605,7 +641,7 @@ def controls_tests(cl):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
-    ap.add_argument("--only", default="openai,anthropic,budget,tool_choice,strict,structured,controls,concurrency,cancel")
+    ap.add_argument("--only", default="openai,anthropic,responses,budget,tool_choice,strict,structured,controls,concurrency,cancel")
     args = ap.parse_args()
     cl = Client(args.base_url)
     st, models = cl.get("/v1/models")
@@ -614,7 +650,7 @@ def main():
     ALWAYS_THINKS = m["id"].startswith("nemochonk")
     check("/v1/models", st == 200 and m["id"] in ("qwen3.8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b", "nemochonk-nano-95b-a7b") and m["max_model_len"] > 0, f"{m['id']} {m['max_model_len']}")
     for part in args.only.split(","):
-        {"openai": openai_tests, "anthropic": anthropic_tests, "budget": budget_tests, "tool_choice": tool_choice_tests, "strict": strict_tool_tests,
+        {"openai": openai_tests, "anthropic": anthropic_tests, "responses": responses_tests, "budget": budget_tests, "tool_choice": tool_choice_tests, "strict": strict_tool_tests,
          "structured": structured_tests, "controls": controls_tests, "concurrency": concurrency_tests, "cancel": cancel_tests}[part](cl)
     print("PASS" if not FAILS else f"{len(FAILS)} FAILED: {FAILS}")
     sys.exit(1 if FAILS else 0)
