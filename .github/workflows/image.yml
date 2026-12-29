@@ -1,6 +1,6 @@
 # Builds the serving image (Dockerfile) and publishes it as ghcr.io/<owner>/qjet: `latest` and
-# `sha-<commit>` from main when the code in the image changes, `<version>`, `latest` and `sha-<commit>` from a v* tag
-# (a tagged commit's main push skips the build). No GPU is needed to compile the engine. In mkyt's repository the same
+# `sha-<commit>` from main when the code in the image changes. A v* tag builds nothing: main's image of the same code
+# gets the names `<version>` and `latest` too. No GPU is needed to compile the engine. In mkyt's repository the same
 # tags also go to ghcr.io/mkyt/qwen3-27b-5090, the name before v0.10.0 (GitHub forwards the renamed repository, not
 # its container package), so that older checkouts still update.
 name: image
@@ -12,38 +12,52 @@ on:
     paths:
       - Dockerfile
       - .dockerignore
+      - LICENSE
       - engine/**
       - frontend/**
       - reference/qwen27b/**
       - bench/draft-vocab/**
       - .github/workflows/image.yml
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Publish this v* tag from main's build (empty: build the branch)"
 
 permissions:
   contents: read
+  actions: read  # (main's runs)
   packages: write
   id-token: write  # (the attestation: a Sigstore signing certificate from the workflow's OIDC token)
   attestations: write
   artifact-metadata: write
 
 jobs:
-  # A release pushes main and its v* tag together: the tag's run builds that commit (and also tags it latest), so
-  # the run of the main push skips it instead of building the same thing twice.
-  tagged:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  # A v* tag publishes main's build of the same files (it waits for one that still runs: main and the tag may be pushed
+  # together). Without one, the tag's run builds.
+  find:
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag
     runs-on: ubuntu-24.04
     outputs:
-      found: ${{ steps.check.outputs.found }}
+      run: ${{ steps.find.outputs.run }}
+      sha: ${{ steps.find.outputs.sha }}
     steps:
-      - id: check
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: find
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          BUILD_IF_NONE: ${{ !inputs.tag }}
         run: |
-          if git ls-remote --tags "https://github.com/${{ github.repository }}" "refs/tags/v*" | grep -q "^${GITHUB_SHA}"; then
-            echo "found=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::${GITHUB_SHA} has a v* tag: its tag run builds it"
+          .github/scripts/find-build.sh image.yml "$TAG" | tee found
+          if [ "$BUILD_IF_NONE" != true ] && grep -q '^run=$' found; then
+            echo "::error::nothing to publish: run this workflow on the tag itself to build it"; exit 1
           fi
+          cat found >> "$GITHUB_OUTPUT"
   build:
-    needs: tagged
-    if: ${{ !cancelled() && needs.tagged.outputs.found != 'true' }}
+    needs: find
+    if: ${{ !cancelled() && (needs.find.result == 'skipped' || (needs.find.result == 'success' && !needs.find.outputs.run)) }}
     runs-on: ubuntu-24.04
     steps:
       # (No disk cleanup: the build stage's CUDA devel image is 3.6 GB to pull, about 10 GB unpacked, and the runner has
@@ -66,7 +80,6 @@ jobs:
           tags: |
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
             type=sha
-            type=semver,pattern={{version}}
       - id: build
         uses: docker/build-push-action@v7
         with:
@@ -83,3 +96,29 @@ jobs:
           subject-name: ghcr.io/${{ github.repository }}
           subject-digest: ${{ steps.build.outputs.digest }}
           push-to-registry: true
+  # The release's names for the image: the same digest, so its attestation holds for them
+  release:
+    needs: [find, build]
+    if: ${{ !cancelled() && needs.find.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tag the image
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          SHA: ${{ needs.find.outputs.sha || github.sha }}
+        run: |
+          images="ghcr.io/$GITHUB_REPOSITORY"
+          if [ "$GITHUB_REPOSITORY_OWNER" = mkyt ]; then images="$images ghcr.io/mkyt/qwen3-27b-5090"; fi
+          digest() { docker buildx imagetools inspect "$1" --format '{{.Manifest.Digest}}'; }
+          for i in $images; do
+            built=$(digest "$i:sha-${SHA:0:7}")
+            docker buildx imagetools create --prefer-index=false -t "$i:${TAG#v}" -t "$i:latest" "$i@$built"
+            [ "$(digest "$i:${TAG#v}")" = "$built" ] || { echo "::error::$i:${TAG#v} is not $built"; exit 1; }
+            echo "$i:${TAG#v} = sha-${SHA:0:7} ($built)" >> "$GITHUB_STEP_SUMMARY"
+          done

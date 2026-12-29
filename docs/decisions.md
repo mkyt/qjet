@@ -886,6 +886,9 @@ gate without an explicit decision, recorded below with its numbers.
 - **P6-63: no PTX and no line tables in the libraries.** PTX is for GPUs other than the one the machine code is for, and
   the engine runs on no other; line tables serve profilers (`cmake -DQJET_LINEINFO=ON`). With the shared library, the
   libraries went from 291 to 18 MB.
+- **P6-64: a release publishes the build of main.** A tag's run compiled the same code again, for 10 minutes, and what it
+  published was not the build that had been tested. It now takes main's build of the same files: the image gets the
+  version as another name, and in the Windows package only `app\VERSION` changes.
 
 ## Not done
 

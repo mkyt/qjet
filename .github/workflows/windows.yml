@@ -1,7 +1,7 @@
-# Builds the Windows package (scripts/windows/package.ps1): qjet-<version>-windows-x64.zip (v0.3.0 on a tag,
-# v0.3.0-3-g6767c0c on main after it), a workflow artifact from main when the code in it changes, and an asset of the
-# GitHub Release of a v* tag (with its SHA-256; a tagged commit's main push skips the build). The runner has no GPU: the engine compiles, the GPU tests are run
-# before tagging.
+# Builds the Windows package (scripts/windows/package.ps1): qjet-<version>-windows-x64.zip, a workflow artifact, from
+# main when the code in it changes (the version is git describe's: v0.3.0-3-g6767c0c). A v* tag builds nothing: main's
+# package of the same code gets the tag's version and becomes an asset of the GitHub Release, with its SHA-256. The
+# runner has no GPU: the engine compiles, the GPU tests are run before tagging.
 name: windows
 
 on:
@@ -16,11 +16,17 @@ on:
       - scripts/download_weights.py
       - scripts/windows/**
       - windows/tray/**
+      - config/qjet.example.toml
+      - LICENSE
       - .github/workflows/windows.yml
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Publish this v* tag from main's build (empty: build the branch)"
 
 permissions:
   contents: write  # (the Release of a tag)
+  actions: read  # (main's runs and their artifacts)
   id-token: write  # (the attestations: a Sigstore signing certificate from the workflow's OIDC token)
   attestations: write
   artifact-metadata: write
@@ -34,23 +40,32 @@ env:
   MSVC_TOOLSET: "14.44"
 
 jobs:
-  # A release pushes main and its v* tag together: the tag's run builds that commit (and also tags it latest), so
-  # the run of the main push skips it instead of building the same thing twice.
-  tagged:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+  # A v* tag publishes main's build of the same files (it waits for one that still runs: main and the tag may be pushed
+  # together). Without one, the tag's run builds.
+  find:
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag
     runs-on: ubuntu-24.04
     outputs:
-      found: ${{ steps.check.outputs.found }}
+      run: ${{ steps.find.outputs.run }}
+      sha: ${{ steps.find.outputs.sha }}
     steps:
-      - id: check
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: find
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          BUILD_IF_NONE: ${{ !inputs.tag }}
         run: |
-          if git ls-remote --tags "https://github.com/${{ github.repository }}" "refs/tags/v*" | grep -q "^${GITHUB_SHA}"; then
-            echo "found=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::${GITHUB_SHA} has a v* tag: its tag run builds it"
+          .github/scripts/find-build.sh windows.yml "$TAG" | tee found
+          if [ "$BUILD_IF_NONE" != true ] && grep -q '^run=$' found; then
+            echo "::error::nothing to publish: run this workflow on the tag itself to build it"; exit 1
           fi
+          cat found >> "$GITHUB_OUTPUT"
   package:
-    needs: tagged
-    if: ${{ !cancelled() && needs.tagged.outputs.found != 'true' }}
+    needs: find
+    if: ${{ !cancelled() && (needs.find.result == 'skipped' || (needs.find.result == 'success' && !needs.find.outputs.run)) }}
     runs-on: windows-2025
     steps:
       # (all the history and tags: git describe names the version)
@@ -134,19 +149,39 @@ jobs:
           path: |
             dist/${{ env.PKG }}.zip
             dist/${{ env.PKG }}.zip.sha256
-          retention-days: 30
-      - name: Release asset
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          retention-days: 90  # (as long as a release can take it)
+  # The package with the release's version (app\VERSION is the only file that differs from the build's), and the Release
+  release:
+    needs: [find, package]
+    if: ${{ !cancelled() && needs.find.result == 'success' && (needs.package.result == 'success' || needs.package.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+      RUN: ${{ needs.find.outputs.run || github.run_id }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: The package
         run: |
-          gh release view $env:GITHUB_REF_NAME 2>$null
-          if ($LASTEXITCODE) { gh release create $env:GITHUB_REF_NAME --verify-tag --generate-notes }
-          gh release upload $env:GITHUB_REF_NAME "dist\$env:PKG.zip" "dist\$env:PKG.zip.sha256" --clobber
+          gh run download "$RUN" --pattern 'qjet-*-windows-x64' --dir built
+          cd built/qjet-*-windows-x64
+          sha256sum -c ./*.sha256
+          gh attestation verify ./*.zip --repo "$GITHUB_REPOSITORY"
+          python3 "$GITHUB_WORKSPACE/.github/scripts/set_version.py" ./*.zip "$TAG" "$GITHUB_WORKSPACE/dist"
+          cd "$GITHUB_WORKSPACE/dist"
           # The same zip under the name before v0.10.0: update.ps1 of v0.3.x guesses that name when the GitHub API
-          # fails (it finds the zip above otherwise). (*-windows-x64.zip, so the API's pick is either; both are the same)
-          $old = "qwen3-27b-5090-$env:VERSION-windows-x64.zip"
-          Copy-Item "dist\$env:PKG.zip" "dist\$old"
-          (Get-FileHash -Algorithm SHA256 "dist\$old").Hash.ToLower() + "  $old" | Set-Content -Encoding ascii "dist\$old.sha256"
-          gh release upload $env:GITHUB_REF_NAME "dist\$old" "dist\$old.sha256" --clobber
+          # fails (it finds the other one otherwise; *-windows-x64.zip, so the API's pick is either)
+          cp "qjet-$TAG-windows-x64.zip" "qwen3-27b-5090-$TAG-windows-x64.zip"
+          for f in *.zip; do sha256sum "$f" > "$f.sha256"; done
+          cat ./*.sha256
+      - uses: actions/attest@v4
+        with:
+          subject-path: dist/qjet-${{ inputs.tag || github.ref_name }}-windows-x64.zip
+      # (gh publishes a new Release once its files are uploaded: an update never finds one without its zip)
+      - name: The Release
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* --verify-tag --title "$TAG" --generate-notes
+          fi
