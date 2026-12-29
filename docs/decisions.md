@@ -868,6 +868,24 @@ gate without an explicit decision, recorded below with its numbers.
   server that has neither what was saved nor what was tried.
 - **PC-16: the environment stays above temporary settings.** A setting has one place that decides it, so a change the
   environment would undo is refused with the variable's name.
+- **PC-12: a LoRA adapter's repository, file and strength are fields of their own.** They were one string,
+  `ORG/NAME:FILE*SCALE`. The settings file keeps that form; the configurator takes it apart, also when it is pasted whole.
+- **PC-13: the first download takes the newest version, a later one only when asked.** Publishers replace files under the
+  same name, and a newer file is usually the better one. But a model that changes by itself between two starts cannot be
+  compared with itself, so an update is a button. `@COMMIT` in the name pins a version and is optional.
+- **PC-13: an update is downloaded beside the old version and takes effect when it is complete.** Moving the
+  repository's version first left the server without its files when a download failed.
+
+## Build and package
+
+- **P6-62: the kernels for GGUF weights are compiled in five parts.** One file took 200 s on Windows, and the end of the
+  build waited for it alone. The machine code is the same.
+- **P6-63: the models' libraries share one library of common code** (`libqjet_common.so`, `qjet_common.dll`). Each carried
+  its own copy of the shared kernels. Only functions cross the boundary, since MSVC exports no variables without
+  annotations.
+- **P6-63: no PTX and no line tables in the libraries.** PTX is for GPUs other than the one the machine code is for, and
+  the engine runs on no other; line tables serve profilers (`cmake -DQJET_LINEINFO=ON`). With the shared library, the
+  libraries went from 291 to 18 MB.
 
 ## Not done
 
@@ -878,4 +896,3 @@ gate without an explicit decision, recorded below with its numbers.
 - **FP4 for P V in prefill attention** (SageAttention3 style): changes quality; not tried.
 - **Decode attention for several long requests at once.** Four requests with long contexts each are slower per
   request than the bandwidth allows ([benchmarks.md](benchmarks.md#known-weak-spots)).
-- **More than eight requests**: needs the batched GEMMs beyond 64 rows.
