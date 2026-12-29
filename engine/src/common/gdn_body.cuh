@@ -1,10 +1,34 @@
 // The delta rule of a few steps on one block (gdn.cuh).
 #pragma once
 
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <type_traits>
+
 #include "common.h"
 
 namespace q27 {
 namespace {
+
+template <class T>
+struct GdnId {
+  using type = T;
+};
+
+__device__ __forceinline__ float ssm_load(const float* p) { return *p; }
+__device__ __forceinline__ float ssm_load(const __half* p) { return __half2float(*p); }
+__device__ __forceinline__ float ssm_load(const __nv_bfloat16* p) { return __bfloat162float(*p); }
+
+__device__ __forceinline__ void ssm_store(float* p, float v) { *p = v; }
+__device__ __forceinline__ void ssm_store(__half* p, float v) { *p = __float2half_rn(v); }
+__device__ __forceinline__ void ssm_store(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
+
+template <class St>
+__device__ __forceinline__ float ssm_round(float v) {
+  if constexpr (std::is_same_v<St, __half>) return __half2float(__float2half_rn(v));
+  else if constexpr (std::is_same_v<St, __nv_bfloat16>) return __bfloat162float(__float2bfloat16_rn(v));
+  else return v;
+}
 
 // Block per (value head, 32 dv columns); thread (r, c) holds S[16r .. 16r+15][c] in registers.
 // Per token: S *= exp(g); kv = S^T k; sq = S^T q; delta = (v - kv) * beta; o = sq + delta (k.q);
@@ -15,7 +39,7 @@ constexpr int kCols = 32, kGroups = 8;
 struct GdnNow {
   __device__ __forceinline__ void operator()() const {}
 };
-template <class M, bool kOut = true>
+template <class M, bool kOut = true, class St = float>
 __device__ __forceinline__ void gdn_recurrent_steps(int h, int c0, const float* q, const float* k, const float* v,
                                                     const float* g, const float* beta, int T,
                                                     float (&S)[M::kKDim / kGroups], float* o, float (&sk)[M::kKDim],
@@ -62,28 +86,31 @@ __device__ __forceinline__ void gdn_recurrent_steps(int h, int c0, const float* 
     __syncthreads();
     float d = sdelta[c];
 #pragma unroll
-    for (int i = 0; i < kRows; i++) S[i] += sk[r * kRows + i] * d;
+    for (int i = 0; i < kRows; i++) {
+      S[i] += sk[r * kRows + i] * d;
+      if constexpr (!std::is_same_v<St, float>) S[i] = ssm_round<St>(S[i]);
+    }
   }
 }
 
 // (ready: called between the load of the state and the first use of the tokens)
-template <class M, bool kOut = true, class W = GdnNow>
+template <class M, bool kOut = true, class W = GdnNow, class St = float>
 __device__ __forceinline__ void gdn_recurrent_body(int h, int c0, const float* q, const float* k, const float* v,
-                                                   const float* g, const float* beta, int T, const float* st_in,
-                                                   float* st_out, float* o, const W& ready = W()) {
+                                                   const float* g, const float* beta, int T, const St* st_in,
+                                                   typename GdnId<St>::type* st_out, float* o, const W& ready = W()) {
   constexpr int kRows = M::kKDim / kGroups;
   int c = threadIdx.x % kCols, r = threadIdx.x / kCols;
   __shared__ float sk[M::kKDim], sq[M::kKDim], pk[kGroups][kCols], pq[kGroups][kCols], sdelta[kCols];
   float S[kRows];
-  const float* st = st_in + int64_t(h) * M::kKDim * M::kVDim;
+  const St* st = st_in + int64_t(h) * M::kKDim * M::kVDim;
 #pragma unroll
-  for (int i = 0; i < kRows; i++) S[i] = st[(r * kRows + i) * M::kVDim + c0 + c];
+  for (int i = 0; i < kRows; i++) S[i] = ssm_load(st + (r * kRows + i) * M::kVDim + c0 + c);
   ready();
-  gdn_recurrent_steps<M, kOut>(h, c0, q, k, v, g, beta, T, S, o, sk, sq, pk, pq, sdelta);
+  gdn_recurrent_steps<M, kOut, St>(h, c0, q, k, v, g, beta, T, S, o, sk, sq, pk, pq, sdelta);
   if (!st_out) return;  // (the output only: a batched step's verify, its commit replays)
-  float* so = st_out + int64_t(h) * M::kKDim * M::kVDim;
+  St* so = st_out + int64_t(h) * M::kKDim * M::kVDim;
 #pragma unroll
-  for (int i = 0; i < kRows; i++) so[(r * kRows + i) * M::kVDim + c0 + c] = S[i];
+  for (int i = 0; i < kRows; i++) ssm_store(so + (r * kRows + i) * M::kVDim + c0 + c, S[i]);
 }
 
 }  // namespace

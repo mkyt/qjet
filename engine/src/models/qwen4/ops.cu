@@ -5,8 +5,10 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <type_traits>
 #include <vector>
 
+#include "gdn_body.cuh"
 #include "kv_quant.cuh"
 #include "spec.h"
 #include "launch.cuh"
@@ -1437,6 +1439,7 @@ __global__ void gdn_out_norm_kernel(const float* o, const float* z, int ldz, con
 // the conv's weights and its history are loaded before the wait, and a token's q, k and v never leave the chip. The
 // small grid leaves most SMs to the output projection, whose weights load meanwhile.
 constexpr int kStepT = 8, kStepWarps = 16;
+template <class St>
 __global__ void __launch_bounds__(kStepWarps * 32) gdn_step_kernel(GdnStep p) {
   constexpr int K = M::kKDim, V = M::kVDim, H = M::kConvK - 1, C = 2 * K + V, kR = K / 8, kCh = 32;
   static_assert(K == 128 && V == 128);
@@ -1450,10 +1453,11 @@ __global__ void __launch_bounds__(kStepWarps * 32) gdn_step_kernel(GdnStep p) {
   const int r = warp % 8, c0 = warp / 8 * 2 * kCh + lane;  // this thread: rows 16 r .. of the columns c0, c0 + 32
   float S[2][kR];
   const int64_t base = int64_t(gh) * K * V;
+  const St* st_in = static_cast<const St*>(p.st_in) + base;
 #pragma unroll
   for (int e = 0; e < 2; e++)
 #pragma unroll
-    for (int i = 0; i < kR; i++) S[e][i] = p.st_in[base + (r * kR + i) * V + c0 + e * kCh];
+    for (int i = 0; i < kR; i++) S[e][i] = ssm_load(st_in + (r * kR + i) * V + c0 + e * kCh);
   if (j < C) {
     const int c = channel(j);
     wc[j] = *reinterpret_cast<const float4*>(p.w + c * M::kConvK);
@@ -1577,13 +1581,17 @@ __global__ void __launch_bounds__(kStepWarps * 32) gdn_step_kernel(GdnStep p) {
     for (int e = 0; e < 2; e++) {
       const float d = sdelta[c0 + e * kCh];
 #pragma unroll
-      for (int i = 0; i < kR; i++) S[e][i] += kr[i] * d;
+      for (int i = 0; i < kR; i++) {
+        S[e][i] += kr[i] * d;
+        if constexpr (!std::is_same_v<St, float>) S[e][i] = ssm_round<St>(S[e][i]);
+      }
     }
   }
+  St* st_out = static_cast<St*>(p.st_out) + base;
 #pragma unroll
   for (int e = 0; e < 2; e++)
 #pragma unroll
-    for (int i = 0; i < kR; i++) p.st_out[base + (r * kR + i) * V + c0 + e * kCh] = S[e][i];
+    for (int i = 0; i < kR; i++) ssm_store(st_out + (r * kR + i) * V + c0 + e * kCh, S[e][i]);
   // gdn_out_norm
 #pragma unroll
   for (int e = 0; e < 2; e++) {
@@ -1612,6 +1620,7 @@ __global__ void __launch_bounds__(kStepWarps * 32) gdn_step_kernel(GdnStep p) {
 // last step's accepted rows brought into the state, waits for nothing of this step: it runs while the projection before
 // this kernel does. A row's vectors are loaded all at once and stay on the chip.
 constexpr int kCb = 4;
+template <class St>
 __global__ void __launch_bounds__(256) gdn_lanes_step_kernel(GdnLanesStep p) {
   constexpr int K = M::kKDim, V = M::kVDim, H = M::kConvK - 1, kR = K / 8, C = 2 * K + 32;
   __shared__ float in[H + kStepT][C];  // the conv's inputs, its history first
@@ -1628,11 +1637,11 @@ __global__ void __launch_bounds__(256) gdn_lanes_step_kernel(GdnLanesStep p) {
   const bool inplace = T == 1;  // (a single row is always kept)
   const bool first = gh % (M::kVHeads / M::kKHeads) == 0 && cb == 0;  // (writes what the key head's CTAs share)
   auto channel = [&](int i) { return i < 2 * K ? (i / K * M::kKHeads + kh) * K + i % K : 2 * M::kKHeads * K + hv * V + c0 + i - 2 * K; };
-  float* st = D.ssm[z] + (p.L.dev ? int64_t(p.L.layer) * M::kVHeads * K * V : 0) + int64_t(gh) * K * V;
+  St* st = static_cast<St*>(D.ssm[z]) + (p.L.dev ? int64_t(p.L.layer) * M::kVHeads * K * V : 0) + int64_t(gh) * K * V;
   const int64_t coff = p.L.dev ? int64_t(p.L.layer) * M::kConvDim * H : 0;
   float S[kR];
 #pragma unroll
-  for (int i = 0; i < kR; i++) S[i] = st[(r * kR + i) * V + c0 + lane];
+  for (int i = 0; i < kR; i++) S[i] = ssm_load(st + (r * kR + i) * V + c0 + lane);
   // The steps of the delta rule on the staged rows (gdn_recurrent_steps).
   auto steps = [&]<bool kOut>(int n) {
     for (int t = 0; t < n; t++) {
@@ -1673,7 +1682,10 @@ __global__ void __launch_bounds__(256) gdn_lanes_step_kernel(GdnLanesStep p) {
       __syncthreads();
       const float d = sdelta[lane];
 #pragma unroll
-      for (int i = 0; i < kR; i++) S[i] += kr[i] * d;
+      for (int i = 0; i < kR; i++) {
+        S[i] += kr[i] * d;
+        if constexpr (!std::is_same_v<St, float>) S[i] = ssm_round<St>(S[i]);
+      }
     }
   };
   for (int t0 = 0; t0 < pm; t0 += kStepT) {
@@ -1693,7 +1705,7 @@ __global__ void __launch_bounds__(256) gdn_lanes_step_kernel(GdnLanesStep p) {
   }
   if (pm > 0 && !inplace)
 #pragma unroll
-    for (int i = 0; i < kR; i++) st[(r * kR + i) * V + c0 + lane] = S[i];
+    for (int i = 0; i < kR; i++) ssm_store(st + (r * kR + i) * V + c0 + lane, S[i]);
   for (int i = j; i < C; i += 256) {
     const int c = channel(i);
     wc[i] = *reinterpret_cast<const float4*>(p.w + c * M::kConvK);
@@ -1775,7 +1787,7 @@ __global__ void __launch_bounds__(256) gdn_lanes_step_kernel(GdnLanesStep p) {
   steps.template operator()<true>(T);
   if (inplace)
 #pragma unroll
-    for (int i = 0; i < kR; i++) st[(r * kR + i) * V + c0 + lane] = S[i];
+    for (int i = 0; i < kR; i++) ssm_store(st + (r * kR + i) * V + c0 + lane, S[i]);
 }
 
 // ---------------------------------------------------------------- sparse attention
@@ -3720,16 +3732,24 @@ void gdn_prep(const float* qkv, int ld, const float* state, float* state_out, fl
   Q27_CUDA(cudaGetLastError());
 }
 
-void gdn_lanes_step(const GdnLanesStep& p, cudaStream_t s) {
+void gdn_lanes_step(const GdnLanesStep& p, cudaStream_t s, SsmType stype) {
   if (p.L.n == 0) return;
-  launch_pdl(gdn_lanes_step_kernel, dim3(M::kVHeads, kCb, p.L.n), dim3(256), 0, s, p);
+  switch (stype) {
+    case SsmType::kF32: launch_pdl(gdn_lanes_step_kernel<float>, dim3(M::kVHeads, kCb, p.L.n), dim3(256), 0, s, p); break;
+    case SsmType::kF16: launch_pdl(gdn_lanes_step_kernel<__half>, dim3(M::kVHeads, kCb, p.L.n), dim3(256), 0, s, p); break;
+    case SsmType::kBf16: launch_pdl(gdn_lanes_step_kernel<__nv_bfloat16>, dim3(M::kVHeads, kCb, p.L.n), dim3(256), 0, s, p); break;
+  }
   Q27_CUDA(cudaGetLastError());
 }
 int gdn_lanes_step_rows() { return kStepT; }
 
-bool gdn_step(const GdnStep& p, cudaStream_t s) {
+bool gdn_step(const GdnStep& p, cudaStream_t s, SsmType stype) {
   if (p.T < 1 || p.T > kStepT) return false;
-  launch_pdl(gdn_step_kernel, dim3(M::kVHeads), dim3(kStepWarps * 32), 0, s, p);
+  switch (stype) {
+    case SsmType::kF32: launch_pdl(gdn_step_kernel<float>, dim3(M::kVHeads), dim3(kStepWarps * 32), 0, s, p); break;
+    case SsmType::kF16: launch_pdl(gdn_step_kernel<__half>, dim3(M::kVHeads), dim3(kStepWarps * 32), 0, s, p); break;
+    case SsmType::kBf16: launch_pdl(gdn_step_kernel<__nv_bfloat16>, dim3(M::kVHeads), dim3(kStepWarps * 32), 0, s, p); break;
+  }
   Q27_CUDA(cudaGetLastError());
   return true;
 }

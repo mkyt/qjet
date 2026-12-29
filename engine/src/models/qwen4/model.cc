@@ -24,20 +24,7 @@
 namespace q27 {
 
 template <class Mt>
-void gdn_recurrent_to(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
-                      int64_t in_stride, const float* st_in, float* st_out, int64_t stride, int layers, float* o,
-                      cudaStream_t s, int few = 0);
-template <class Mt>
 size_t gdn_chunk_ws_bytes(int T);
-template <class Mt>
-void gdn_chunked(const float* q, const float* k, float* v, const float* g, const float* beta, int T, int pos0,
-                 float* state, float* o, void* ws, cudaStream_t s, float* snap, int snap_row);
-template <class Mt>
-void gdn_chunked16(const bf16* q, const bf16* k, const bf16* v, const float* g, const float* beta, int T, int pos0,
-                   float* state, bf16* o, void* ws, cudaStream_t s, float* snap = nullptr, int snap_row = 0);
-template <class Mt>
-void gdn_recurrent(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
-                   float* state, float* o, cudaStream_t s);
 
 namespace {
 
@@ -99,6 +86,12 @@ Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chun
     const std::string v = e;
     Q27_CHECK(v == "fp32" || v == "bf16" || v == "fp8", "QWEN4_IDX_DTYPE: fp32, bf16 or fp8");
     idx_type_ = v == "fp32" ? qw4::IdxType::F32 : v == "bf16" ? qw4::IdxType::BF16 : qw4::IdxType::FP8;
+  }
+  if (const char* e = getenv("QWEN4_SSM_DTYPE"); e && *e) {
+    const std::string v = e;
+    Q27_CHECK(v == "fp32" || v == "fp16" || v == "bf16", "QWEN4_SSM_DTYPE: fp32, fp16 or bf16");
+    ssm_type_ = v == "fp16" ? qw4::SsmType::kF16 : v == "bf16" ? qw4::SsmType::kBf16 : qw4::SsmType::kF32;
+    if (ssm_type_ != qw4::SsmType::kF32) log("qwen4: GDN SSM state dtype %s", v.c_str());
   }
   Q27_CHECK(max_tokens_ >= 16 && chunk_ >= 1 && chunk_ <= 8192, "max_tokens >= 16, prefill_chunk 1..8192");
   max_tokens_ = (max_tokens_ + 63) / 64 * 64;
@@ -1707,7 +1700,7 @@ void Qwen4Model::alloc_buffers() {
   dtag(kPoolState, "GDN and n-gram state");
   for (int c = 0; c < 2; c++) {
     conv_all_[c] = dalloc_t<float>(GL * kConvSt);
-    ssm_all_[c] = dalloc_t<float>(GL * kSsmSt);
+    ssm_all_[c] = dalloc_t<uint8_t>(GL * ssm_layer_bytes());
     ple_hist_[c] = dalloc_t<float>(size_t(kHD) * M::kPleHist);
     ple_prev_[c] = dalloc_t<int32_t>(2);
   }
@@ -2175,7 +2168,7 @@ void Qwen4Model::reset() {
   mm_clear();
   const int c = par_;
   Q27_CUDA(cudaMemsetAsync(conv_all_[c], 0, M::kGdnLayers * kConvSt * 4, s_));
-  Q27_CUDA(cudaMemsetAsync(ssm_all_[c], 0, M::kGdnLayers * kSsmSt * 4, s_));
+  Q27_CUDA(cudaMemsetAsync(ssm_all_[c], 0, M::kGdnLayers * ssm_layer_bytes(), s_));
   Q27_CUDA(cudaMemsetAsync(ple_hist_[c], 0, size_t(kHD) * M::kPleHist * 4, s_));
   const int32_t eos[2] = {M::kPleEos, M::kPleEos};
   Q27_CUDA(cudaMemcpyAsync(ple_prev_[c], eos, 8, cudaMemcpyHostToDevice, s_));
@@ -2549,8 +2542,8 @@ void Qwen4Model::gdn(int i, int T) {
           *b = vb_[0] + (gi * V + r) * M::kVHeads;
     qw4::gdn_prep(qkvz_ + r * kGdnIn, kGdnIn, conv_st(gi, c), conv_st(gi, 1 - c), vraw_ + (gi * V + r) * M::kConvDim,
                   L.conv_w, qkvz_ + r * kGdnIn + kQkvz, kGdnIn, L.ssm_a, L.dt, k, q, kk, v, g, b, s_);
-    gdn_recurrent_to<M>(q, kk, v, g, b, k, 0, ssm_st(gi, c), lanes_on_ ? nullptr : ssm_st(gi, 1 - c), 0, 1,
-                        go_ + r * M::kVHeads * M::kVDim, s_);
+    qw4::gdn_recurrent_to(q, kk, v, g, b, k, 0, ssm_st(gi, c), lanes_on_ ? nullptr : ssm_st(gi, 1 - c), 0, 1,
+                          go_ + r * M::kVHeads * M::kVDim, ssm_type_, s_);
   };
   if (lanes_on_) {  // Single-row lanes update SSM in place. Conv is in place only for an all-anchor batch.
     qw4::GdnLanes gl{};
@@ -2571,18 +2564,19 @@ void Qwen4Model::gdn(int i, int T) {
     // history of q and k)
     if (nlanes_ > 1 && !lanes_in_place_ && lanes_.size() <= 4 && lane_max_k_ <= qw4::gdn_lanes_step_rows()) {
       qw4::gdn_lanes_step({qkvz_, kGdnIn, gl, gdn_prev_d_, vraw_ + gi * V * M::kConvDim, L.conv_w, L.ssm_a, L.dt,
-                           {vk_[0] + ko, vk_[1] + ko}, {vv_[0] + vo, vv_[1] + vo}, {vg_[0] + go, vg_[1] + go}, {vb_[0] + go, vb_[1] + go}, go_}, s_);
+                           {vk_[0] + ko, vk_[1] + ko}, {vv_[0] + vo, vv_[1] + vo}, {vg_[0] + go, vg_[1] + go}, {vb_[0] + go, vb_[1] + go}, go_}, s_, ssm_type_);
     } else if (nlanes_ > 1) {
       qw4::gdn_prep_lanes_par(qkvz_, kGdnIn, gl, lanes_in_place_ ? nullptr : vraw_ + gi * V * M::kConvDim, L.conv_w,
                               qkvz_ + kQkvz, kGdnIn, L.ssm_a, L.dt, q, vk_[0] + ko, vk_[1] + ko, vv_[0] + vo,
                               vv_[1] + vo, vg_[0] + go, vg_[1] + go, vb_[0] + go, vb_[1] + go, gdn_prev_d_, s_);
       qw4::gdn_recurrent_lanes_fused(q, vk_[0] + ko, vk_[1] + ko, vv_[0] + vo, vv_[1] + vo, vg_[0] + go, vg_[1] + go,
-                                     vb_[0] + go, vb_[1] + go, gdn_prev_d_, gl, go_, s_, lanes_in_place_);
+                                     vb_[0] + go, vb_[1] + go, gdn_prev_d_, gl, go_, s_, lanes_in_place_, ssm_type_);
     } else {
       qw4::gdn_prep_lanes(qkvz_, kGdnIn, gl, lanes_in_place_ ? nullptr : vraw_ + gi * V * M::kConvDim, L.conv_w,
                           qkvz_ + kQkvz, kGdnIn, L.ssm_a, L.dt, q, vk_[0] + ko, vv_[0] + vo, vg_[0] + go, vb_[0] + go,
                           s_);
-      qw4::gdn_recurrent_lanes(q, vk_[0] + ko, vv_[0] + vo, vg_[0] + go, vb_[0] + go, gl, go_, s_, lanes_in_place_);
+      qw4::gdn_recurrent_lanes(q, vk_[0] + ko, vv_[0] + vo, vg_[0] + go, vb_[0] + go, gl, go_, s_, lanes_in_place_,
+                               ssm_type_);
     }
   } else if (spec_) {
     static const bool step = [] {
@@ -2593,7 +2587,7 @@ void Qwen4Model::gdn(int i, int T) {
     qw4::GdnStep p{qkvz_, kGdnIn, T, conv_st(gi, c), ssm_st(gi, c), conv_st(gi, 1 - c), ssm_st(gi, 1 - c),
                    vraw_ + gi * V * M::kConvDim, vk_[0] + gi * V * M::kKHeads * M::kKDim, vv_[0] + g0 * M::kVDim,
                    vg_[0] + g0, vb_[0] + g0, L.conv_w, L.ssm_a, L.dt, L.ssm_norm, M::kEps, xq_, xds_};
-    if (step && qw4::gdn_step(p, s_)) {
+    if (step && qw4::gdn_step(p, s_, ssm_type_)) {
       mm(L.ssm_out, T, y_);
       return;
     }
@@ -2601,14 +2595,15 @@ void Qwen4Model::gdn(int i, int T) {
   } else if (T <= 4) {
     qw4::gdn_prep(qkvz_, kGdnIn, conv_st(gi, c), conv_st(gi, c), nullptr, L.conv_w, qkvz_ + kQkvz, kGdnIn, L.ssm_a,
                   L.dt, T, gq_, gk_, gv_, gg_, gbeta_, s_);
-    gdn_recurrent<M>(gq_, gk_, gv_, gg_, gbeta_, T, ssm_st(gi, c), go_, s_);
+    qw4::gdn_recurrent(gq_, gk_, gv_, gg_, gbeta_, T, ssm_st(gi, c), go_, ssm_type_, s_);
   } else if (bulk_) {  // (q, k, v and the output in BF16, in the same buffers)
     bf16 *q = reinterpret_cast<bf16*>(gq_), *k = reinterpret_cast<bf16*>(gk_), *v = reinterpret_cast<bf16*>(gv_);
     bf16* o = reinterpret_cast<bf16*>(go_);
     qw4::gdn_conv_split(z, kGdnIn, conv_st(gi, c), L.conv_w, z.at(kQkvz), kGdnIn, L.ssm_a, L.dt, T, q, k, v, gg_, gbeta_,
                         s_);
     if (snap_) qw4::gdn_conv_state(z, kGdnIn, conv_st(gi, 1 - c), snap_, s_);
-    gdn_chunked16<M>(q, k, v, gg_, gbeta_, T, pos_, ssm_st(gi, c), o, chunk_ws_, s_, snap_ ? ssm_st(gi, 1 - c) : nullptr, snap_);
+    qw4::gdn_chunked16(q, k, v, gg_, gbeta_, T, pos_, ssm_st(gi, c), o, chunk_ws_, ssm_type_, s_,
+                       snap_ ? ssm_st(gi, 1 - c) : nullptr, snap_);
     qw4::bulk_gdn_out_norm(o, z.at(M::kConvDim), kGdnIn, L.ssm_norm, T, M::kEps, bq, bqs, s_);
     bulk_y_ = bulk_mm16(L.ssm_out, bq, bqs, T, y_);
     return;
@@ -2616,7 +2611,8 @@ void Qwen4Model::gdn(int i, int T) {
     qw4::gdn_conv_split(z, kGdnIn, conv_st(gi, c), L.conv_w, z.at(kQkvz), kGdnIn, L.ssm_a, L.dt, T, gq_, gk_, gv_, gg_,
                         gbeta_, s_);
     if (snap_) qw4::gdn_conv_state(z, kGdnIn, conv_st(gi, 1 - c), snap_, s_);
-    gdn_chunked<M>(gq_, gk_, gv_, gg_, gbeta_, T, pos_, ssm_st(gi, c), go_, chunk_ws_, s_, snap_ ? ssm_st(gi, 1 - c) : nullptr, snap_);
+    qw4::gdn_chunked(gq_, gk_, gv_, gg_, gbeta_, T, pos_, ssm_st(gi, c), go_, chunk_ws_, ssm_type_, s_,
+                     snap_ ? ssm_st(gi, 1 - c) : nullptr, snap_);
   }
   qw4::gdn_out_norm(go_, qkvz_ + M::kConvDim, kGdnIn, L.ssm_norm, T, M::kEps, xq_, xds_, s_);
   mm(L.ssm_out, T, y_);
@@ -3298,8 +3294,8 @@ void Qwen4Model::commit_body(int n, bool pos) {
   if (pos)
     Q27_CUDA(cudaMemcpyAsync(pos_d_, io_cpos(), sizeof(int), cudaMemcpyHostToDevice, s_));
   qw4::gdn_conv_commit(vraw_, V, n, conv_all_[c], conv_all_[1 - c], GL, s_);
-  gdn_recurrent_to<M>(nullptr, vk_[0], vv_[0], vg_[0], vb_[0], n, V, ssm_all_[c], ssm_all_[1 - c],
-                      int64_t(kSsmSt), GL, nullptr, s_, pos ? 0 : device_sms());  // (beside a draft: few blocks)
+  qw4::gdn_recurrent_to(nullptr, vk_[0], vv_[0], vg_[0], vb_[0], n, V, ssm_all_[c], ssm_all_[1 - c],
+                        int64_t(kSsmSt), GL, nullptr, ssm_type_, s_, pos ? 0 : device_sms());  // (beside a draft: few blocks)
   qw4::ple_commit(ids_d_, n, ple_prev_[c], ple_prev_[1 - c], pkey_, ple_hist_[c], ple_hist_[1 - c], s_);
 }
 
@@ -3307,8 +3303,8 @@ void Qwen4Model::commit_body(int n, bool pos) {
 void Qwen4Model::front_commit_body(int n) {
   const int c = par_;
   qw4::gdn_conv_commit(vraw_, vrows_, n, conv_all_[c], conv_all_[1 - c], M::kPleLayer, s_);
-  gdn_recurrent_to<M>(nullptr, vk_[0], vv_[0], vg_[0], vb_[0], n, vrows_, ssm_all_[c], ssm_all_[1 - c], int64_t(kSsmSt),
-                      M::kPleLayer, nullptr, s_, device_sms());
+  qw4::gdn_recurrent_to(nullptr, vk_[0], vv_[0], vg_[0], vb_[0], n, vrows_, ssm_all_[c], ssm_all_[1 - c],
+                        int64_t(kSsmSt), M::kPleLayer, nullptr, ssm_type_, s_, device_sms());
   qw4::ple_commit(ids_d_, n, ple_prev_[c], ple_prev_[1 - c], pkey_, ple_hist_[c], ple_hist_[1 - c], s_);
 }
 
