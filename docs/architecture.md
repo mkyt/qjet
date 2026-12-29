@@ -873,11 +873,26 @@ cost does not grow with the context.
 25, 37 and 49 over the last 2,048 positions) and verifies them in one forward of 16 rows; on text that repeats the
 prompt (a file being rewritten) a lookup in the request's own tokens extends the verify by up to 16 rows
 (`GLIMMER_SPEC_EXTEND`). Every row's token is drawn with its position's key, so the output is that of plain decoding,
-greedy or sampled. Up to eight requests run batched steps, each request's rows computed as in a step of its own.
+greedy or sampled. The small kernels between the large ones (the norms with their residual adds, the preparation of the
+queries and keys) are launched while the kernel before them still runs and wait for its output on the device. A single request's step finds its kept path on
+the device, commits it (the path's KV cells, the drafter's context) and drafts the next step at once, so the host reads
+the tokens and launches the next verify while the GPU works (`GLIMMER_SPEC_CHAIN`). Up to eight requests run batched steps, each request's rows computed as in a step of its own.
 Prefill attention runs on tensor cores; with the FP8 KV cache it reads the keys and values in FP8 and multiplies in
 FP8 (`GLIMMER_ATTN_FP8`; with `fp8k_nvfp4v` the NVFP4 values are rounded to FP8 in shared memory for them, with
 `nvfp4` both are widened to BF16), and the sliding layers round their BF16 keys and values to FP8 in shared memory
 for the same MMAs (`GLIMMER_PREFILL_SWA_FP8`).
+
+**The drafter's candidates.** The drafter shares the target's LM head: 202,048 rows of 6,656, 756 MB in NVFP4, read once a
+step only to name 16 candidates a position. But the drafter's normed output rows vary in few directions: 512 of them hold
+83% of the rows' energy, and nearly all that tells one token from another. So the engine projects the head on those
+directions when it loads (64 MB in NVFP4, in place of 84 MB of rearranged block scales), ranks the whole vocabulary
+with the projected head, and multiplies only the ids that rank best by the head itself (`engine/src/drafter/draft_head.cu`:
+about 16 in each of 32 interleaved parts of the vocabulary; the candidates' logits are thus the head's own). On prompts the
+directions were not measured on, 99.2% of the true top 16 are among the best 512 of the projection. The pass takes
+0.08 ms instead of 0.49, the drafts are accepted as often, and the output cannot change: the target verifies every
+draft. The directions (`bench/draft-vocab/glimmer-basis-512.bin`, 3.4 MB; `tools/draft_basis.py`) were measured on the
+drafter's outputs for prompts in many languages; directions taken from the head's weights alone are much worse (88% of
+the top 16).
 
 **Prefill.** At 400 W the prefill is power-bound (the clock near 1.95 GHz), so it gains from doing less work rather
 than from more parallelism. The attention projections run as W4A4 GEMMs with the activations quantized to NVFP4 per

@@ -80,6 +80,10 @@ def set_engine_env(root):
     if "Q27_DRAFT_VOCAB" not in os.environ and vocab.exists():
         os.environ["Q27_DRAFT_VOCAB"] = str(vocab)
         added.append("Q27_DRAFT_VOCAB")
+    basis = root / "bench/draft-vocab/glimmer-basis-512.bin"
+    if "GLIMMER_DRAFT_BASIS" not in os.environ and basis.exists():
+        os.environ["GLIMMER_DRAFT_BASIS"] = str(basis)
+        added.append("GLIMMER_DRAFT_BASIS")
     return added
 
 

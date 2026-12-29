@@ -7,6 +7,7 @@
 #include <cuda_fp8.h>
 
 #include "kv_quant.cuh"
+#include "launch.cuh"
 #include "mma.cuh"
 #include "ops.h"
 #include "q8_1.cuh"
@@ -278,6 +279,7 @@ __global__ void __launch_bounds__(kD) qk_prep_kernel(const float* p, int ldp, co
                                                       GKv kv, float* q_out) {
   __shared__ float cs[kD];  // cos | sin of the 64 frequencies at this position
   __shared__ float xs[kD];
+  pdl_trigger();
   const int t = blockIdx.x, d = threadIdx.x;
   const int32_t* pages = kv.pages;
   int pos = *pos_dev + t;
@@ -293,6 +295,7 @@ __global__ void __launch_bounds__(kD) qk_prep_kernel(const float* p, int ldp, co
     cs[d] = float(cn);
     cs[kD / 2 + d] = float(sn);
   }
+  pdl_wait();
   __syncthreads();
   const float* row = p + int64_t(t) * ldp;
 #pragma unroll 1
@@ -1281,6 +1284,7 @@ __global__ void __launch_bounds__(256) prefill_combine_kernel(const float* gate,
 // keys: m -inf, l 0).
 __global__ void __launch_bounds__(kD) attention_combine_kernel(const float* part, const float* gate, int ldg,
                                                                int prow0, int splits, bf16* out) {
+  pdl_trigger();
   const int pr = blockIdx.x / M::kHeads, h = blockIdx.x % M::kHeads, d = threadIdx.x, t = prow0 + pr;
   const float* pp = part + (int64_t(pr) * M::kHeads + h) * kDecSplits * kDPart;
   float mx = -INFINITY;
@@ -1333,13 +1337,15 @@ template <NextNorm kTo>
 __global__ void post_add_norm_kernel(float* x, const float* y, const bf16* wp, const bf16* wn, float eps, bool offset,
                                      float input_scale, bf16* out, uint8_t* q, uint8_t* sf) {
   const int t = blockIdx.x, kb = threadIdx.x;
-  // (every load first: y, x and both norms' weights in flight together)
+  pdl_trigger();
+  // (every load first, together; x and the norms' weights while the kernel that writes y runs)
   float v[16], xv[16], wpv[16], wnv[16];
   float* o = x + int64_t(t) * M::kHidden + kb * 16;
-  load16(y + int64_t(t) * M::kHidden + kb * 16, v);
   load16(o, xv);
   load16(wp + kb * 16, wpv);
   load16(wn + kb * 16, wnv);
+  pdl_wait();
+  load16(y + int64_t(t) * M::kHidden + kb * 16, v);
   float ss = 0.f;
 #pragma unroll
   for (int j = 0; j < 16; j++) ss += v[j] * v[j];
@@ -1379,6 +1385,7 @@ __device__ __forceinline__ float as_float(bf16 x) { return __bfloat162float(x); 
 // gu [T][2 I]: the interleaved gate | up (kernels.h glu_row) before their alphas; thread per 16 outputs.
 template <class G>
 __global__ void silu_quant_kernel(const G* gu, int T, float ag, float au, float input_scale, uint8_t* q, uint8_t* sf) {
+  pdl_trigger();
   constexpr int I = M::kInter;
   const int t = blockIdx.y, kb = blockIdx.x * blockDim.x + threadIdx.x;
   if (kb >= I / 16) return;
@@ -1516,6 +1523,7 @@ __global__ void __launch_bounds__(256) gemv_tc_kernel(const uint8_t* w, const ui
   };
   const int nc = K / 128;
   if (warp < nc) load(warp);
+  pdl_trigger();
   for (int c = warp; c < nc; c += kTcSplit) {
     uint32_t b[NT][16];
     uint4 wc[RT][2];
@@ -1683,7 +1691,7 @@ void qk_prep(const float* p, int ldp, int T, const int32_t* pos_dev, bool rope, 
   if (T > 64 && !kv.rlane && !kv.tree)  // (prefill)
     qk_prep_kernel<kH><<<dim3(T, 1), kD, 0, s>>>(p, ldp, pos_dev, rope, kv, q_out);
   else
-    qk_prep_kernel<1><<<dim3(T, kH), kD, 0, s>>>(p, ldp, pos_dev, rope, kv, q_out);
+    launch_pdl(qk_prep_kernel<1>, dim3(T, kH), dim3(kD), 0, s, p, ldp, pos_dev, rope, kv, q_out);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -1784,7 +1792,7 @@ void attention_dec(const float* q, const float* gate, int ldg, int T, const int3
   }
 }
 
-__global__ void tree_compact_kv_kernel(KvPlanes kv, TreeCommit c) {
+__global__ void tree_compact_kernel(KvPlanes kv, const TreeKept* kept) {
   const int l = blockIdx.x;
   const KvType type = KvType(blockIdx.y ? kv.vtype[l] : kv.ktype[l]);
   char* base = static_cast<char*>(blockIdx.y ? kv.v[l] : kv.k[l]);
@@ -1793,25 +1801,47 @@ __global__ void tree_compact_kv_kernel(KvPlanes kv, TreeCommit c) {
   auto at = [&](int pos) {
     return reinterpret_cast<uint32_t*>(base + (int64_t(pages[pos / kPageTokens]) * kPageTokens + pos % kPageTokens) * cell);
   };
-  for (int w = threadIdx.x; w < words; w += blockDim.x)
-    for (int k = 1; k < c.m; k++)
-      if (c.path[k] != k) at(c.pos0 + k)[w] = at(c.pos0 + c.path[k])[w];
+  pdl_trigger();
+  pdl_wait();
+  const int m = kept->m, pos0 = kept->pos0;
+  for (int k = 1; k < m; k++) {
+    const int from = kept->path[k];
+    if (from == k) continue;
+    uint32_t *d = at(pos0 + k), *r = at(pos0 + from);
+    for (int w = threadIdx.x; w < words; w += blockDim.x) d[w] = r[w];
+  }
 }
 
-__global__ void tree_compact_rows_kernel(char* rows, size_t ld, int words, TreeCommit c) {
-  const int w = blockIdx.x * blockDim.x + threadIdx.x;
-  if (w >= words) return;
-  for (int k = 1; k < c.m; k++)
-    if (c.path[k] != k)
-      reinterpret_cast<uint32_t*>(rows + k * ld)[w] = reinterpret_cast<const uint32_t*>(rows + c.path[k] * ld)[w];
-}
-
-void tree_compact(const KvPlanes& kv, const TreeCommit& c, void* rows, size_t ld, size_t row_bytes, cudaStream_t s) {
-  tree_compact_kv_kernel<<<dim3(M::kLayers, 2), 128, 0, s>>>(kv, c);
+void tree_compact(const KvPlanes& kv, const TreeKept* kept, cudaStream_t s) {
+  launch_pdl(tree_compact_kernel, dim3(M::kLayers, 2), dim3(128), 0, s, kv, kept);
   Q27_CUDA(cudaGetLastError());
-  if (!rows) return;
-  const int words = int(row_bytes / 4);
-  tree_compact_rows_kernel<<<(words + 255) / 256, 256, 0, s>>>(static_cast<char*>(rows), ld, words, c);
+}
+
+// The kept path: from the root through the child whose token is its parent's draw.
+__global__ void tree_accept_kernel(const SpecTree* tree, const int32_t* tok, int T, int32_t* pos, TreeKept* kept,
+                                   int32_t* block, TreeResult* host) {
+  pdl_trigger();
+  pdl_wait();
+  const int n = min(int(tree->n), T), pos0 = *pos - T;
+  volatile TreeResult* h = host;
+  int cur = 0, m = 1, deep = 0, last = tok[0];
+  for (int i = 0; i < n; i++) deep = max(deep, int(tree->depth[i]));
+  kept->path[0] = 0, h->out[0] = last;
+  for (int c = 1; c < n; c++)  // (a child comes after its parent)
+    if (tree->depth[c] == m && tree->path[c][m - 1] == cur && tree->tok[c] == last) {
+      cur = c, last = tok[c];
+      kept->path[m] = c, h->out[m] = last, m++;
+    }
+  for (int k = m; k < kSpecDepth; k++) kept->path[k] = 0;
+  kept->m = m, kept->pos0 = pos0, *pos = pos0 + m, block[0] = last;
+  h->m = m, h->deep = deep;
+  __threadfence_system();
+  h->seq = h->seq + 1;
+}
+
+void tree_accept(const SpecTree* tree, const int32_t* tok, int T, int32_t* pos, TreeKept* kept, int32_t* block,
+                 TreeResult* host, cudaStream_t s) {
+  launch_pdl(tree_accept_kernel, dim3(1), dim3(1), 0, s, tree, tok, T, pos, kept, block, host);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -1838,14 +1868,15 @@ void tree_keys(const SpecTree* tree, const uint64_t* seed, const int32_t* pos, i
 void post_add_norm_bf16(float* x, const float* y, const bf16* wp, const bf16* wn, int T, float eps, bool offset, bf16* out,
                         cudaStream_t s) {
   if (T == 0) return;
-  post_add_norm_kernel<kToBf16><<<T, kRowThreads, 0, s>>>(x, y, wp, wn, eps, offset, 0.f, out, nullptr, nullptr);
+  launch_pdl(post_add_norm_kernel<kToBf16>, dim3(T), dim3(kRowThreads), 0, s, x, y, wp, wn, eps, offset, 0.f, out,
+             nullptr, nullptr);
   Q27_CUDA(cudaGetLastError());
 }
 
 void post_add_norm_quant(float* x, const float* y, const bf16* wp, const bf16* wn, int T, float input_scale, uint8_t* q,
                          uint8_t* sf, cudaStream_t s) {
   if (T == 0) return;
-  post_add_norm_kernel<kToFp4><<<T, kRowThreads, 0, s>>>(x, y, wp, wn, M::kEps, true, input_scale, nullptr, q, sf);
+  launch_pdl(post_add_norm_kernel<kToFp4>, dim3(T), dim3(kRowThreads), 0, s, x, y, wp, wn, M::kEps, true, input_scale, nullptr, q, sf);
   Q27_CUDA(cudaGetLastError());
 }
 

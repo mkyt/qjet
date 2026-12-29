@@ -142,8 +142,9 @@ class GlimmerModel {
   bool has_draft() const { return bool(draft_); }
   // (debug) the last drafted block's candidates [15][16] and selector lattice [15][16][16], to host
   void debug_draft_tables(int32_t* cand, float* lattice);
+  void debug_draft_hidden(bf16* rows);  // (tools/draft_basis.py) its normed output rows [16][hidden], to host
   int32_t spec_begin(const int32_t* ids, int n, const Sampling& smp, int max_new, int until, bool ignore_eos);
-  int spec_step(int32_t* out);
+  int spec_step(int32_t* out, bool ahead = true);
   void spec_draft(int32_t* chain);  // a masked step's first part: drafts it, its verify tokens (spec_step verifies)
   void spec_set_masked(int area);   // grammar masks from the sequence's next step on (-1: the running one)
   int spec_block() const { return draft_ ? kSpecBlock : 1; }
@@ -291,7 +292,13 @@ class GlimmerModel {
   int ext_max_ = 16;
   int tree_rows_ = 16;  // a single sequence's best-first verify tree (GLIMMER_SPEC_TREE, 0: chains; PU-22)
   const SpecTree* fwd_tree_ = nullptr;  // the forward is a tree verify (kv_of)
-  SpecTree* htree_ = nullptr;  // pinned: the last tree verify's tree
+  // GLIMMER_SPEC_CHAIN: a tree step drafts the next one's tree behind its commit, before the host has its tokens.
+  bool chain_on_ = true;
+  bool chained_ = false;  // the running sequence's next tree is drafted (anything else that runs on the stream clears it)
+  uint64_t chained_uid_ = 0;
+  glimmer::TreeKept* kept_ = nullptr;
+  glimmer::TreeResult *tree_res_ = nullptr, *tree_res_dev_ = nullptr;  // pinned and mapped
+  void tree_wait(int32_t seq);
   int32_t ext_tok_[kSpecMax] = {};
   // (an entry: the indexing's generation << 32 | the end; entries of an earlier generation, another sequence's or
   // before a shorter history, count as empty, so a step's rows depend on the running sequence's ids alone)

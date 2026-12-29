@@ -275,6 +275,21 @@ def test_image_tokens_default(monkeypatch, tmp_path):
             launch.set_engine_env(tmp_path)
 
 
+def test_draft_files_default(monkeypatch, tmp_path):
+    """The drafters' files of bench/draft-vocab are used when they are there and nothing else is set."""
+    env = {}
+    monkeypatch.setattr(os, "environ", env)
+    files = {"Q27_DRAFT_VOCAB": "vocab-128k.txt", "GLIMMER_DRAFT_BASIS": "glimmer-basis-512.bin"}
+    assert not set(files) & set(launch.set_engine_env(tmp_path))
+    d = tmp_path / "bench/draft-vocab"
+    d.mkdir(parents=True)
+    for name, file in files.items():
+        (d / file).write_bytes(b"")
+        assert name in launch.set_engine_env(tmp_path) and env[name] == str(d / file)
+        env[name] = "none"
+        assert name not in launch.set_engine_env(tmp_path) and env[name] == "none"
+
+
 def test_dspine_is_qwen38_27bs_only(monkeypatch):
     # Qwen4-35B-A3B and Muse Glimmer offer their own drafter or none; a dspine written before runs their drafter.
     settings = {"weights": "w", "kv_dtype": "fp8", "spec": "dspine", "vision": "host", "max_seqs": 4, "max_tokens": 32768,

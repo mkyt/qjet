@@ -112,6 +112,35 @@ inline int kernel(F&& f) {
   });
 }
 
+// The mean time (us) of run(0) .. run(iters - 1), replayed as one CUDA graph as the engine's decode steps run (no host cost
+// a launch), after a warm-up.
+template <class F>
+inline float graph_us(int iters, F&& run) {
+  for (int i = 0; i < iters; i++) run(i);
+  Q27_CUDA(cudaStreamSynchronize(ts()));
+  cudaGraph_t graph;
+  cudaGraphExec_t exec;
+  Q27_CUDA(cudaStreamBeginCapture(ts(), cudaStreamCaptureModeThreadLocal));
+  for (int i = 0; i < iters; i++) run(i);
+  Q27_CUDA(cudaStreamEndCapture(ts(), &graph));
+  Q27_CUDA(cudaGraphInstantiate(&exec, graph, 0));
+  cudaEvent_t e0, e1;
+  Q27_CUDA(cudaEventCreate(&e0));
+  Q27_CUDA(cudaEventCreate(&e1));
+  Q27_CUDA(cudaGraphLaunch(exec, ts()));
+  Q27_CUDA(cudaEventRecord(e0, ts()));
+  Q27_CUDA(cudaGraphLaunch(exec, ts()));
+  Q27_CUDA(cudaEventRecord(e1, ts()));
+  Q27_CUDA(cudaEventSynchronize(e1));
+  float ms = 0;
+  Q27_CUDA(cudaEventElapsedTime(&ms, e0, e1));
+  cudaGraphExecDestroy(exec);
+  cudaGraphDestroy(graph);
+  cudaEventDestroy(e0);
+  cudaEventDestroy(e1);
+  return 1000.f * ms / iters;
+}
+
 // A device copy of a position for the kernels that read it from device memory (one persistent slot,
 // so that repeated launches can be captured).
 struct DevInt {

@@ -100,6 +100,17 @@ class Draft {
   // The target's head as GGUF blocks (all the vocabulary's rows): the candidates from it with q8_1 activations; propose's
   // lm_* are then unused, and its aq / asf hold the q8_1 rows (int8 [rows][hidden], float2 [rows][hidden / 32]).
   void use_gg_head(const LinearGg& head);
+  // Candidates through a projection of the head (draft_head.cu) instead of the head, from a file of tools/draft_basis.py:
+  // use_basis plans it (before the pools are committed; not with a draft vocabulary or a GGUF head), basis_rows
+  // projects the head's rows r0 .. r0 + n - 1 (r0 a multiple of 128; w BF16 without the global scale, scratch [n][rank]
+  // floats and as many BF16) once its weights are loaded, and basis_head gives the head itself: packed rows, row-major block scales.
+  // propose's lm_* are then unused.
+  void use_basis(const std::string& file);
+  bool has_basis() const { return basis_rank_ > 0; }
+  void basis_rows(const bf16* w, int r0, int n, float* scratch, cudaStream_t s);
+  void basis_head(const uint8_t* w, const uint8_t* sf, float global);
+  // (tools/draft_basis.py) the last block's normed output rows, BF16 [block][hidden].
+  const bf16* hidden_rows() const { return hb_; }
   bool has_vocab() const { return !vocab_.empty(); }  // (then the target's lm_head is read only by build_vocab_head)
 
   // Draft block at positions *pos .. *pos + 7: block_ids [8] = anchor, mask x 7 (device). Writes the 7
@@ -109,6 +120,9 @@ class Draft {
                const uint8_t* lm_sf, float lm_in_scale, float lm_alpha, const SpecSampling& smp, const uint64_t* rng,
                int32_t* ids_out, uint8_t* aq, uint8_t* asf, float* logits, void* ws, size_t ws_bytes,
                const Lookup& lk, cudaStream_t s, int rows = 0);  // rows: DSpine's block rows (0: block())
+  // DFlash 2: the last propose's candidates walked again with other settings (the backbone does not run).
+  void propose_again(const int32_t* block_ids, const SpecSampling& smp, const uint64_t* rng, int32_t* ids_out,
+                     cudaStream_t s);
   // Context K/V for `rows` target rows whose BF16 features (layers 5..61) are in cap [rows][25600], at
   // positions *pos + pos_add + r; only rows < *n_dev (if n_dev) are written. More than 8 rows go through
   // the BF16 GEMM with the weights dequantized into `scratch` (BF16 slices).
@@ -208,6 +222,14 @@ class Draft {
   void gemm(int M, const DLinear& l, float* d, void* ws, size_t ws_bytes, cudaStream_t s) const;
   ActOut act() const;
   LinearGg gg_head_;  // (use_gg_head)
+  std::vector<int8_t> basis_file_;  // [rank][hidden], then a float a row (until basis_rows has read it)
+  int basis_rank_ = 0;
+  size_t basis_off_ = 0, basis_w_off_ = 0, basis_sf_off_ = 0, basis_h_off_ = 0;
+  float basis_global_ = 0.f, basis_alpha_ = 0.f;
+  const uint8_t *basis_lm_w_ = nullptr, *basis_lm_sf_ = nullptr;
+  // cand_v_ / cand_i_ of the drafter's output rows (h FP32, hb the same rows in BF16).
+  void candidates(const float* h, const bf16* hb, int T, const uint8_t* lm_w, const uint8_t* lm_sf, float lm_in_scale,
+                  float lm_alpha, uint8_t* aq, uint8_t* asf, float* logits, void* ws, size_t ws_bytes, cudaStream_t s) const;
   void head(const float* h, int T, const uint8_t* lm_w, const uint8_t* lm_sf, float lm_in_scale, float lm_alpha,
             uint8_t* aq, uint8_t* asf, float* logits, void* ws, size_t ws_bytes, cudaStream_t s) const;
 
@@ -278,6 +300,10 @@ void draft_ctx_write(const float* kv, int rows, const bf16* k_norm, const int32_
 // below its deepest node and makes the tree's GDN schedule (SpecSampling::extend). best: a zeroed match word.
 void spec_extend(SpecTree* tree, int32_t* ids_out, const int32_t* hist, const int32_t* pos, uint32_t* best, int rows,
                  cudaStream_t s);
+// The top kSelK of score's best ids by the head's own products (draft_head.cu): score [T][N], h [T][hidden], the head's
+// packed NVFP4 rows w with row-major block scales sf; vals = alpha * the products.
+void draft_head_rescore(const float* score, int T, int N, const float* h, const uint8_t* w, const uint8_t* sf, float alpha,
+                        float* vals, int32_t* ids, cudaStream_t s);
 void draft_select(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb,
                   const bf16* succ_cb, const int32_t* anchor, SpecSampling smp, const uint64_t* rng,
                   int32_t* ids_out, DraftChoice choice, float* lattice, int32_t* counter, const Lookup& lk,

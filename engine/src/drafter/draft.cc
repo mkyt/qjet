@@ -442,6 +442,85 @@ void Draft::head(const float* h, int T, const uint8_t* lm_w, const uint8_t* lm_s
              AlphaSegments::one(lm_alpha), nullptr, 0.f, logits, ws, ws_bytes, s);
 }
 
+void Draft::use_basis(const std::string& file) {
+  Q27_CHECK(vocab_.empty() && !dspine(), "a draft basis takes DFlash 2 without a draft vocabulary");
+  std::ifstream in(fs_path(file), std::ios::binary);
+  int32_t head[4] = {};
+  in.read(reinterpret_cast<char*>(head), sizeof head);
+  Q27_CHECK(in.good() && head[0] == 0x42444a51 && head[1] == 1, "not a draft basis file: " + file);  // "QJDB"
+  Q27_CHECK(head[2] >= 128 && head[2] <= 2048 && head[2] % 128 == 0 && head[3] == kHidden,
+            "draft basis: unexpected rank or hidden size: " + file);
+  const int R = head[2];
+  basis_file_.resize(size_t(R) * kHidden + size_t(R) * 4);
+  in.read(reinterpret_cast<char*>(basis_file_.data()), std::streamsize(basis_file_.size()));
+  Q27_CHECK(in.good(), "draft basis: truncated file: " + file);
+  basis_rank_ = R;
+  basis_off_ = wpool_.add("draft basis", size_t(R) * kHidden * 2);
+  basis_w_off_ = wpool_.add("draft projected head", size_t(kHeadRows) * R / 2);
+  basis_sf_off_ = wpool_.add("draft projected head scales", size_t(sf_bytes(kHeadRows, R / 16)));
+  basis_h_off_ = apool_.add("draft projected rows", size_t(std::max(block_, batch_row_budget(lanes_))) * R * 4);
+  log("draft candidates: through %d of %d directions (%s)", R, kHidden, file.c_str());
+}
+
+void Draft::basis_rows(const bf16* w, int r0, int n, float* scratch, cudaStream_t s) {
+  const int R = basis_rank_;
+  bf16* basis = wpool_.at<bf16>(basis_off_);
+  if (!basis_file_.empty()) {
+    std::vector<bf16> b(size_t(R) * kHidden);
+    const float* scale = reinterpret_cast<const float*>(basis_file_.data() + size_t(R) * kHidden);
+    for (int r = 0; r < R; r++)
+      for (int k = 0; k < kHidden; k++)
+        b[size_t(r) * kHidden + k] = __float2bfloat16(float(basis_file_[size_t(r) * kHidden + k]) * scale[r]);
+    Q27_CUDA(cudaMemcpyAsync(basis, b.data(), b.size() * 2, cudaMemcpyHostToDevice, s));
+    Q27_CUDA(cudaMemsetAsync(wpool_.at<uint8_t>(basis_sf_off_), 0, size_t(sf_bytes(kHeadRows, R / 16)), s));
+    Q27_CUDA(cudaStreamSynchronize(s));
+    basis_file_ = {};
+  }
+  Q27_CHECK(r0 % 128 == 0, "draft basis: slices start at a multiple of 128 rows");
+  n = std::min(n, kHeadRows - r0);
+  if (n <= 0) return;
+  gemm_bf16(n, R, kHidden, w, basis, 1.f, nullptr, 0.f, scratch, s);
+  bf16* p = reinterpret_cast<bf16*>(scratch + int64_t(n) * R);  // (the same values in BF16, behind them)
+  draft_round_bf16(scratch, int64_t(n) * R, p, s);
+  if (r0 == 0) {  // one global scale: the block scales' range has room for rows larger than the first slice's
+    unsigned m = 0, *dm = reinterpret_cast<unsigned*>(sel_cnt_);
+    Q27_CUDA(cudaMemsetAsync(dm, 0, 4, s));
+    amax_bf16(p, int64_t(n) * R, dm, s);
+    Q27_CUDA(cudaMemcpyAsync(&m, dm, 4, cudaMemcpyDeviceToHost, s));
+    Q27_CUDA(cudaMemsetAsync(dm, 0, 4, s));
+    Q27_CUDA(cudaStreamSynchronize(s));
+    float a;
+    std::memcpy(&a, &m, 4);
+    basis_global_ = 4.f * a / 2688.f;
+    Q27_CHECK(basis_global_ > 0.f, "draft basis: the projected head is zero");
+  }
+  quant_fp4_weight(p, n, R, basis_global_, wpool_.at<uint8_t>(basis_w_off_) + int64_t(r0) * R / 2,
+                   wpool_.at<uint8_t>(basis_sf_off_) + sf_bytes(r0, R / 16), s);
+  Q27_CUDA(cudaStreamSynchronize(s));
+}
+
+void Draft::basis_head(const uint8_t* w, const uint8_t* sf, float global) {
+  basis_lm_w_ = w, basis_lm_sf_ = sf, basis_alpha_ = global;
+}
+
+void Draft::candidates(const float* h, const bf16* hb, int T, const uint8_t* lm_w, const uint8_t* lm_sf, float lm_in_scale,
+                       float lm_alpha, uint8_t* aq, uint8_t* asf, float* logits, void* ws, size_t ws_bytes,
+                       cudaStream_t s) const {
+  if (has_basis()) {
+    const int R = basis_rank_;
+    float* p = apool_.at<float>(basis_h_off_);
+    skinny_bf16(T, R, kHidden, hb, wpool_.at<bf16>(basis_off_), 1.f, nullptr, 0.f, p, ws, ws_bytes, s);
+    quant_fp4(p, T, R, lm_in_scale, aq, asf, s);
+    skinny_fp4(T, kHeadRows, R, aq, asf, wpool_.at<uint8_t>(basis_w_off_), wpool_.at<uint8_t>(basis_sf_off_),
+               AlphaSegments::one(1.f), nullptr, 0.f, logits, ws, ws_bytes, s);
+    draft_head_rescore(logits, T, kHeadRows, h, basis_lm_w_, basis_lm_sf_, basis_alpha_, cand_v_, cand_i_, s);
+    return;
+  }
+  head(h, T, lm_w, lm_sf, lm_in_scale, lm_alpha, aq, asf, logits, ws, ws_bytes, s);
+  topk_rows(logits, T, vocab_.empty() ? kHeadRows : int(vocab_.size()), kSelK, cand_v_, cand_i_, s,
+            vocab_.empty() ? nullptr : vocab_ids_);
+}
+
 void Draft::propose(const int32_t* block_ids, const int32_t* pos, const bf16* embed, const uint8_t* lm_w,
                     const uint8_t* lm_sf, float lm_in_scale, float lm_alpha, const SpecSampling& smp,
                     const uint64_t* rng, int32_t* ids_out, uint8_t* aq, uint8_t* asf, float* logits, void* ws,
@@ -480,13 +559,18 @@ void Draft::propose(const int32_t* block_ids, const int32_t* pos, const bf16* em
   }
   // Candidates from the target head on rows 1..7 (row 0 is the anchor).
   // With a draft vocabulary, only its rows (compact head; ids mapped back in the top-k).
-  const int V = vocab_.empty() ? kHeadRows : int(vocab_.size());
-  head(h_ + kHidden, kDraft, lm_w, lm_sf, lm_in_scale, lm_alpha, aq, asf, logits, ws, ws_bytes, s);
-  topk_rows(logits, kDraft, V, kSelK, cand_v_, cand_i_, s, vocab_.empty() ? nullptr : vocab_ids_);
+  candidates(h_ + kHidden, hb_ + kHidden, kDraft, lm_w, lm_sf, lm_in_scale, lm_alpha, aq, asf, logits, ws, ws_bytes, s);
   skinny_bf16(kDraft, kSelRank, kHidden, hb_ + kHidden, static_cast<const bf16*>(hproj_.w), 1.f, nullptr, 0.f, hp_, ws,
               ws_bytes, s);
   draft_select(cand_v_, cand_i_, hp_, pred_cb_, succ_cb_, block_ids, smp, rng, ids_out, choice, lattice_, sel_cnt_, lk,
                s);
+}
+
+void Draft::propose_again(const int32_t* block_ids, const SpecSampling& smp, const uint64_t* rng, int32_t* ids_out,
+                          cudaStream_t s) {
+  Q27_CHECK(!dspine(), "draft propose_again: DFlash 2 only");
+  draft_select(cand_v_, cand_i_, hp_, pred_cb_, succ_cb_, block_ids, smp, rng, ids_out, choice, lattice_, sel_cnt_,
+               Lookup{}, s);
 }
 
 // The layer-l slice of the lanes' context rings.
@@ -533,9 +617,7 @@ void Draft::propose_lanes(const DraftLanes& lanes, const int32_t* block_ids, con
                         last ? ActOut{int(DraftQuant::kBf16), act_q_, nullptr, nullptr} : ao, last ? hb_ : nullptr, s);
   }
   // Candidates of every block row (the anchor rows' are not used; the rows do not depend on each other).
-  const int V = vocab_.empty() ? kHeadRows : int(vocab_.size());
-  head(h_, T, lm_w, lm_sf, lm_in_scale, lm_alpha, aq, asf, logits, ws, ws_bytes, s);
-  topk_rows(logits, T, V, kSelK, cand_v_, cand_i_, s, vocab_.empty() ? nullptr : vocab_ids_);
+  candidates(h_, hb_, T, lm_w, lm_sf, lm_in_scale, lm_alpha, aq, asf, logits, ws, ws_bytes, s);
   skinny_bf16(T, kSelRank, kHidden, hb_, static_cast<const bf16*>(hproj_.w), 1.f, nullptr, 0.f, hp_, ws, ws_bytes, s);
   DraftChoice ch = choice;
   ch.tree = trees, ch.src = src_lanes_;

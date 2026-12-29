@@ -85,6 +85,10 @@ int q27_debug_draft_tables(void* m, int32_t* cand, float* lattice) {
   return guard([&] { G(m)->debug_draft_tables(cand, lattice); });
 }
 
+int q27_debug_draft_hidden(void* m, void* rows) {
+  return guard([&] { G(m)->debug_draft_hidden(static_cast<bf16*>(rows)); });
+}
+
 int q27_max_tokens(void* m) { return G(m)->max_tokens(); }
 
 // Top-k next-token log-probs for every one of the n positions: out_ids / out_logp [n][k].
@@ -193,16 +197,12 @@ int q27_spec_set_masked(void* m, int area) {
   return guard([&] { G(m)->spec_set_masked(area); });
 }
 
-int q27_spec_step(void* m, int32_t* out) {
+int q27_spec_step2(void* m, int32_t* out, int ahead) {
   int n = -1;
-  if (int rc = guard([&] { n = G(m)->spec_step(out); }); rc != 0) return rc;
+  if (int rc = guard([&] { n = G(m)->spec_step(out, ahead != 0); }); rc != 0) return rc;
   return n;
 }
-
-int q27_spec_step2(void* m, int32_t* out, int ahead) {
-  (void)ahead;  // (no step is launched ahead yet)
-  return q27_spec_step(m, out);
-}
+int q27_spec_step(void* m, int32_t* out) { return q27_spec_step2(m, out, 1); }
 
 // Parking areas (MAX_SEQS - 1, GlimmerModel::seq_*) and the prefix cache (STATE_HOST_CACHE).
 int q27_park_slots(void* m) { return G(m)->park_slots(); }
@@ -316,5 +316,26 @@ int q27_mm_put(void* m, int i, const bf16* in) {
   return guard([&] { G(m)->mm_put(i, in); });
 }
 int q27_mm_dim(void*) { return GlimmerModel::M::kHidden; }
+
+// The W4A16 product of decode and verify rows (gemv_fp4_tc), out [T][rows]. us: the mean time of `iters` products in a
+// graph instead, over nbuf copies of the weights (w and sf hold them one after another; enough of them defeat L2).
+int q27t_gemv_fp4_tc(int rows, int K, int T, const uint8_t* w, const uint8_t* sf, float global, const bf16* x, float* out,
+                     int nbuf, int iters, float* us) {
+  return kernel([&] {
+    auto run = [&](int i) {
+      glimmer::Fp4Rows m;
+      m.w = w + int64_t(i % nbuf) * rows * K / 2, m.sf = sf + int64_t(i % nbuf) * rows * K / 16;
+      m.global = global, m.rows = rows, m.K = K;
+      glimmer::gemv_fp4_tc(m, x, T, out, rows, ts());
+    };
+    if (!us) return run(0);
+    *us = graph_us(iters, run);
+  });
+}
+// A drafter's candidates from approximate scores (draft_head_rescore): vals / ids [T][kSelK].
+int q27t_draft_rescore(const float* score, int T, int N, const float* h, const uint8_t* w, const uint8_t* sf, float alpha,
+                       float* vals, int32_t* ids) {
+  return kernel([&] { draft_head_rescore(score, T, N, h, w, sf, alpha, vals, ids, ts()); });
+}
 
 }  // extern "C"

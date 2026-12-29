@@ -34,6 +34,7 @@ constexpr int kQkv = (kHeads + 2 * kKvHeads) * kHeadDim;
 constexpr int kMaxK = kCtxFeatures * kHidden;
 constexpr float kRopeTheta = GD::kRopeTheta;
 constexpr float kEps = GD::kEps;
+constexpr const char* kBasisEnv = "GLIMMER_DRAFT_BASIS";  // the directions the candidates are ranked in (draft_head.cu)
 constexpr const char* kVocabEnv = "GLIMMER_DRAFT_VOCAB";  // the file of token ids it drafts from (default: all)
 // The best-first tree's scores softened, softmax(0.6 score): the selector's stated chances run high, so the nodes go to
 // alternatives near the root more and to long paths less; +2% tokens a step offline (PU-22).

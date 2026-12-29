@@ -93,6 +93,8 @@ def library_path(model_dir=None):
 LIB_PATH = None  # the library loaded (lib())
 # Draft vocabulary of the DFlash2 candidates (tools/draft_vocab.py); Q27_DRAFT_VOCAB=none: the full vocabulary.
 DRAFT_VOCAB = os.path.join(os.path.dirname(__file__), "../../bench/draft-vocab/vocab-128k.txt")
+# Directions Glimmer's drafter ranks the vocabulary in (tools/draft_basis.py); GLIMMER_DRAFT_BASIS=none: the full head.
+DRAFT_BASIS = os.path.join(os.path.dirname(__file__), "../../bench/draft-vocab/glimmer-basis-512.bin")
 
 P, I, I64, F, SZ = ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_float, ctypes.c_size_t
 SIGNATURES = {
@@ -152,6 +154,7 @@ SIGNATURES = {
     "q27_debug_kv": ([P, I, I, I, P], I),
     "q27_debug_ssm": ([P, I, P], I),
     "q27_debug_draft_tables": ([P, P, P], I),
+    "q27_debug_draft_hidden": ([P, P], I),
     "q27_forward_hidden": ([P, P, I, I, P], I),
     "q27t_skinny_bf16": ([I, I, I, P, P, P, P, SZ], I),
     "q27t_gemm_bf16": ([I, I, I, P, P, P], I),
@@ -180,6 +183,8 @@ SIGNATURES = {
     "q27_last_error": ([], ctypes.c_char_p),
     "q27_last_code": ([], I),
     "q27t_last_us": ([], F),
+    "q27t_gemv_fp4_tc": ([I, I, I, P, P, F, P, P, I, I, P], I),
+    "q27t_draft_rescore": ([P, I, I, P, P, P, F, P, P], I),
     "q27t_rmsnorm": ([P, P, I, I, F, I, P], I),
     "q27t_embed_gather": ([P, P, I, I, P], I),
     "q27t_quant_fp4": ([P, I, I, F, P, P], I),
@@ -250,7 +255,7 @@ OPTIONAL = frozenset("""
     q27_plan q27_forward_last_topk q27_mm_encode q27_mm_encode_rgb q27_mm_encode_frames q27_mm_encode_image
     q27_spec_set_block q27_spec_set_draft_rows q27_spec_stats q27_debug_kv q27_debug_ssm q27_profile_dump
     q27_verify q27_commit q27_mtp_draft q27_dflash_draft q27_spec_set_drafter
-    q27_debug_draft_tables q27_forward_hidden""".split())
+    q27_debug_draft_tables q27_debug_draft_hidden q27_forward_hidden""".split())
 
 
 def missing(path):
@@ -335,6 +340,8 @@ class Engine:
             os.environ["Q27_DRAFT_VOCAB"] = os.path.abspath(DRAFT_VOCAB)
         if os.environ.get("Q27_DRAFT_VOCAB") == "none":
             os.environ["Q27_DRAFT_VOCAB"] = ""
+        if draft and "GLIMMER_DRAFT_BASIS" not in os.environ and os.path.exists(DRAFT_BASIS):
+            os.environ["GLIMMER_DRAFT_BASIS"] = os.path.abspath(DRAFT_BASIS)
         kv = self.KV_TYPES[kv_dtype] if kv_dtype else int(bool(kv_fp8))
         if not hasattr(lib(model_dir), fn):  # (Qwen4: no memory plan)
             raise RuntimeError(f"{fn}: not in {LIB_PATH}")

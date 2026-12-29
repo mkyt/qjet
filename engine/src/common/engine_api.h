@@ -223,6 +223,7 @@ QJET_OPTIONAL(int, q27_dflash_draft, (void* m, int anchor, int32_t* drafts))
 QJET_OPTIONAL(int, q27_spec_set_drafter, (void* m, int kind, int D))
 // Muse Glimmer 1.5 30B
 QJET_OPTIONAL(int, q27_debug_draft_tables, (void* m, int32_t* cand, float* lattice))
+QJET_OPTIONAL(int, q27_debug_draft_hidden, (void* m, void* rows))
 QJET_OPTIONAL(int, q27_forward_hidden, (void* m, const int32_t* ids, int n, int layer, float* out))
 
 #ifdef QJET_ENGINE_API_DECLARE

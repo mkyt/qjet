@@ -8,6 +8,7 @@
 #include <sstream>
 
 #include "common.h"
+#include "fs.h"
 #include "kernels.h"
 #include "mmproj.h"
 
@@ -72,8 +73,12 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
     draft_ = std::make_unique<Draft>(opt_.draft_dir, dev_weights_, act_, host_, std::max(opt_.prefill_chunk, kSpecBlock),
                                      opt_.max_seqs);
     draft_lanes_ = std::max(1, batch_row_budget(opt_.max_seqs) / kSpecBlock);
-    if (!gg) o_lmsf = dev_weights_.add("lm_head block scales, swizzled (the drafter's candidates)",
-                              size_t(sf_bytes(M::kVocab, M::kHidden / 16)));
+    const std::string basis = env_path(ddims::kBasisEnv);  // (the drafter's candidates through a projected head)
+    if (!gg && !basis.empty() && basis != "none" && !draft_->has_vocab())
+      draft_->use_basis(basis);
+    else if (!gg)
+      o_lmsf = dev_weights_.add("lm_head block scales, swizzled (the drafter's candidates)",
+                                size_t(sf_bytes(M::kVocab, M::kHidden / 16)));
   }
 
   // Activations, sampling and the bookkeeping buffers (the page tables for max_tokens; MAX_TOKENS_FIT only lowers
@@ -124,7 +129,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
                o_mask = add("grammar masks", size_t(kMaskRows) * kMaskWords * 4), o_lp = add("logprobs", kMaxLanes * sizeof(Logprobs)),
                o_lpv = add("logprob scratch", kMaxTopLogprobs * 8), o_key = add("draw key", 8),
                o_smp = add("sampled", 4);
-  size_t o_cap = 0, o_vids = 0, o_bids = 0, o_vkeys = 0, o_vtok = 0, o_rng = 0, o_tree = 0, o_src = 0;
+  size_t o_cap = 0, o_vids = 0, o_bids = 0, o_vkeys = 0, o_vtok = 0, o_rng = 0, o_tree = 0, o_src = 0, o_kept = 0;
   size_t o_lio = 0, o_ldraft = 0, o_ltok = 0, o_lmap = 0, o_lkept = 0, o_lrng = 0, o_ltrees = 0;
   if (opt_.max_seqs > 1) {  // batched steps
     lio_bytes_ = sizeof(LaneIo) + size_t(2 * kMaxLanes) * max_pages_ * 4;
@@ -141,6 +146,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
     o_vids = add("verify ids", kSpecMax * 4), o_bids = add("draft block ids", kSpecBlock * 4);
     o_vkeys = add("verify draw keys", kSpecMax * 8), o_vtok = add("verify tokens", kSpecMax * 4);
     o_rng = add("selector rng", 16), o_tree = add("draft tree", sizeof(SpecTree)), o_src = add("draft source", 4);
+    o_kept = add("kept tree path", sizeof(glimmer::TreeKept));
     ring_bytes_ = 2 * draft_->ring_layers_bytes();
     for (auto& a : areas_) a.ring = add("parked drafter ring", ring_bytes_);
   }
@@ -243,12 +249,20 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
     cap_ = act_.at<bf16>(o_cap), vids_ = act_.at<int32_t>(o_vids), bids_ = act_.at<int32_t>(o_bids);
     vkeys_ = act_.at<uint64_t>(o_vkeys), vtok_ = act_.at<int32_t>(o_vtok), rng_ = act_.at<uint64_t>(o_rng);
     tree_ = act_.at<SpecTree>(o_tree), src_ = act_.at<int32_t>(o_src);
+    kept_ = act_.at<glimmer::TreeKept>(o_kept);
     if (host_.size()) host_.commit();
     draft_->bind();
     draft_->choice.tree = tree_, draft_->choice.src = src_;
     draft_->load(s_);
     if (gg) {
       draft_->use_gg_head(w_.head_g.part[0]);
+    } else if (draft_->has_basis()) {
+      for (int r0 = 0; r0 < M::kVocab; r0 += kHeadSlice) {
+        const int n = std::min(kHeadSlice, M::kVocab - r0);
+        dequant_fp4_rows(w_.lm_head, r0, n, w16_, s_);
+        draft_->basis_rows(w16_, r0, n, logits_, s_);
+      }
+      draft_->basis_head(w_.lm_head.w, w_.lm_head.sf, w_.lm_head.global);
     } else {
       lm_sfz_ = dev_weights_.at<uint8_t>(o_lmsf);
       Q27_CUDA(cudaMemsetAsync(lm_sfz_, 0, size_t(sf_bytes(M::kVocab, M::kHidden / 16)), s_));
@@ -259,7 +273,9 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
     Q27_CUDA(cudaMemsetAsync(rng_, 0, 16, s_));
     draft_->reset(s_);
     Q27_CUDA(cudaHostAlloc(&io_, kIoInts * 4, cudaHostAllocDefault));
-    Q27_CUDA(cudaHostAlloc(&htree_, sizeof(SpecTree), cudaHostAllocDefault));
+    Q27_CUDA(cudaHostAlloc(&tree_res_, sizeof(glimmer::TreeResult), cudaHostAllocMapped));
+    *tree_res_ = glimmer::TreeResult{};
+    Q27_CUDA(cudaHostGetDevicePointer(&tree_res_dev_, tree_res_, 0));
   }
   Q27_CUDA(cudaMemsetAsync(skinny_ws_, 0, kSkinnyWsBytes, s_));
   if (!gg) {
@@ -302,7 +318,7 @@ GlimmerModel::~GlimmerModel() {
   if (lp_) cudaFreeHost(lp_);
   clear_graphs();
   if (io_) cudaFreeHost(io_);
-  if (htree_) cudaFreeHost(htree_);
+  if (tree_res_) cudaFreeHost(tree_res_);
   if (lio_host_) cudaFreeHost(lio_host_);
   if (mm_host_) cudaFreeHost(mm_host_);
 }
@@ -322,6 +338,7 @@ void GlimmerModel::configure() {
   if (const char* x = getenv("GLIMMER_SPEC_EXTEND"); x && *x) ext_max_ = std::clamp(atoi(x), 0, kSpecMax - kSpecBlock);
   if (const char* x = getenv("GLIMMER_SPEC_TREE"); x && *x) tree_rows_ = std::clamp(atoi(x), 0, int(kSpecMax));
   if (tree_rows_ == 1) tree_rows_ = 0;
+  if (const char* x = getenv("GLIMMER_SPEC_CHAIN"); x && *x) chain_on_ = atoi(x) != 0;
   const char* sg = getenv("GLIMMER_SPEC_GRAPH");
   graphs_on_ = !(sg && *sg == '0');
   clear_graphs();  // (captured with the settings above)
@@ -566,6 +583,7 @@ bool GlimmerModel::post_ff(int i, int T, const bf16* next_norm) {
 }
 
 void GlimmerModel::chunk(int T, int last_layer) {
+  chained_ = false;
   embed(ids_, T, x_);
   if (mm_chunk_) put_image_rows(x_, mm_rows_, T, mm_, s_);
   bool normed = false;

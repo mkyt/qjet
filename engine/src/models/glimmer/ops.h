@@ -118,12 +118,21 @@ void set_prefill_bf16_fp8(bool on);
 void attention_dec(const float* q, const float* gate, int ldg, int T, const int32_t* pos_dev, int window, GKv kv,
                    const int32_t* lgroup_host, bf16* out, float* ws, cudaStream_t s);
 
-// A tree verify's commit (PU-22): the kept path's nodes path[0..m) (path[0] = 0, increasing) move to rows 0..m - 1.
-struct TreeCommit {
-  int8_t path[kSpecDepth];
-  int m = 0;
-  int pos0 = 0;
+// A tree verify's result, found on the device: the kept path's nodes path[0 .. m) (path[0] = 0, increasing; 0 past them),
+// which tree_compact and the drafter's context read, and the step's tokens for the host (mapped memory: seq counts the
+// results, written last).
+struct TreeKept {
+  int32_t m, pos0;  // positions pos0 .. pos0 + m - 1 (the anchor's first)
+  int32_t path[kSpecDepth];
 };
+struct TreeResult {
+  int32_t seq, m, deep;  // deep: the tree's deepest node
+  int32_t out[kSpecDepth];
+};
+// tok [T]: the token drawn after each node. *pos (the position after the T verify rows) goes to the one after the kept
+// rows, the last token to block[0] (the next draft's anchor).
+void tree_accept(const SpecTree* tree, const int32_t* tok, int T, int32_t* pos, TreeKept* kept, int32_t* block,
+                 TreeResult* host, cudaStream_t s);
 constexpr int kMaxKvLayers = M::kLayers;
 struct KvPlanes {  // every layer's cache of one sequence
   void* k[kMaxKvLayers];
@@ -131,9 +140,9 @@ struct KvPlanes {  // every layer's cache of one sequence
   const int32_t* pages[kMaxKvLayers];
   uint8_t ktype[kMaxKvLayers], vtype[kMaxKvLayers];
 };
-// Cells pos0 + path[k] -> pos0 + k of every layer's K and V, and rows path[k] -> k of rows (ld bytes apart, row_bytes
-// each; the drafter's context features). In k order per word, so a row is read before it is overwritten.
-void tree_compact(const KvPlanes& kv, const TreeCommit& c, void* rows, size_t ld, size_t row_bytes, cudaStream_t s);
+// Cells pos0 + path[k] -> pos0 + k of every layer's K and V. In k order per word, so a row is read before it is
+// overwritten.
+void tree_compact(const KvPlanes& kv, const TreeKept* kept, cudaStream_t s);
 // *p = v on the stream (the value travels in the launch).
 void set_int(int32_t* p, int v, cudaStream_t s);
 // keys[r] = sample_key(seed, pos + 1 + depth[r]) of the tree's T rows (a tree verify's draws).

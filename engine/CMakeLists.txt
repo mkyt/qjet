@@ -85,6 +85,7 @@ qjet_add_model(q27 q27 qwen38_27b
   src/models/qwen38_27b/gdn.cu
   src/models/qwen38_27b/attention.cu
   src/drafter/draft.cu  # (with the dimensions of the model's draft_dims.h)
+  src/drafter/draft_head.cu
   src/drafter/draft.cc
   src/models/qwen38_27b/model.cc
   src/models/qwen38_27b/capi.cc
@@ -141,6 +142,7 @@ qjet_add_model(glimmer glimmer glimmer
   src/models/glimmer/vision.cu
   src/models/glimmer/vision.cc
   src/drafter/draft.cu  # (with the dimensions of the model's draft_dims.h)
+  src/drafter/draft_head.cu
   src/drafter/draft.cc
 )
 
