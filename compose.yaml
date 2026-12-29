@@ -63,7 +63,7 @@ services:
       QJET_CONFIG: /config/qjet.toml
       QJET_PROFILE: ${QJET_PROFILE:-}              # the profile (frontend/profiles/, or one of config/qjet.toml)
       QJET_MMPROJ: ${QJET_MMPROJ:-}                # a GGUF's vision tower (unset: mmproj-BF16.gguf of the repository)
-      SERVED_MODEL_NAME: ${SERVED_MODEL_NAME:-}  # empty: qwen3.8-27b (the vLLM / SGLang environments' name), qwen4-35b-a3b for Qwen4-35B-A3B
+      SERVED_MODEL_NAME: ${SERVED_MODEL_NAME:-}  # the model's id in the API (empty: the profile's name)
       ENGINE_AUTOSTART: ${ENGINE_AUTOSTART:-}     # 0: the server starts with the engine stopped (no VRAM; start it at /ui) (unset: 1)
       MIN_KV_TOKENS: ${MIN_KV_TOKENS:-}           # do not start if the KV pool would hold fewer tokens (0: any size)
       VRAM_BUDGET_GIB: ${VRAM_BUDGET_GIB:-}        # empty: automatic (free memory minus WDDM_MARGIN_GIB); only lowers it

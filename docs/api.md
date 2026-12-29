@@ -6,12 +6,13 @@ http://127.0.0.1:8000, with all models.
 ## Clients
 
 - **OpenAI-compatible** (chat completions, completions, Responses): base URL `http://127.0.0.1:8000/v1`, any API key,
-  model `qwen3.8-27b` (`qwen4-35b-a3b` for Qwen4-35B-A3B; the server takes any model name and answers with the one
-  it runs; it can also [switch to the model a request names](configuration.md#switching-models-by-request)). Reasoning comes back in both `reasoning_content` and `reasoning`; `reasoning_effort` and
+  model: the name of the [profile](configuration.md#settings-files-and-profiles) in use, such as `qwen3.8-27b-nvfp4`
+  (`GET /v1/models` has it). By default the server takes any model name and answers with the model it runs; it can also
+  [switch to the model a request names](configuration.md#switching-models-by-request), and then a name it does not know is a 404. Reasoning comes back in both `reasoning_content` and `reasoning`; `reasoning_effort` and
   `chat_template_kwargs.enable_thinking` are honored.
 - **Anthropic-compatible** (messages, count_tokens), e.g. Claude Code:
-  `ANTHROPIC_BASE_URL=http://127.0.0.1:8000`, `ANTHROPIC_MODEL=qwen3.8-27b` (or `qwen4-35b-a3b`; the same for the small / fast model),
-  `CLAUDE_CODE_MAX_CONTEXT_TOKENS=262144`.
+  `ANTHROPIC_BASE_URL=http://127.0.0.1:8000`, `ANTHROPIC_MODEL=qwen3.8-27b-nvfp4` and `ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen3.8-27b-nvfp4` (the
+  small, fast model), `CLAUDE_CODE_MAX_CONTEXT_TOKENS=262144`.
 - **Codex** (Responses API): a provider with `base_url = "http://127.0.0.1:8000/v1"` and `wire_api = "responses"`.
 - **Responses that continue one another:** `previous_response_id` puts the input and output of that response and those
   before it, reasoning included, in front of the new `input` (`instructions` and `tools` are the request's own, as with

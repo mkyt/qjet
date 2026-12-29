@@ -21,37 +21,14 @@ import server  # noqa: E402
 import switching  # noqa: E402
 from test_idle_unload import Client, Hub, until  # noqa: E402
 
-SERVED = {"qwen3.8-27b": "qwen3.8-27b", "qwen3.8-27b-gguf": "qwen3.8-27b", "qwen4-35b": "qwen4-35b-a3b",
-          "qwen4-35b-1m": "qwen4-35b-a3b", "a": "qwen4-35b-a3b", "mine": "mine-api"}
-
 
 # ---------------------------------------------------------------- names
 
 
-def names(home=None):
-    return switching.Names(SERVED, home, {n for n in SERVED if n.startswith("qwen")})
-
-
-@pytest.mark.parametrize("model, current, home, want", [
-    ("qwen4-35b", "qwen3.8-27b", None, "qwen4-35b"),
-    ("qwen3.8-27b", "qwen3.8-27b", None, "qwen3.8-27b"),
-    ("claude-opus", "qwen3.8-27b", None, None),
-    ("", "qwen3.8-27b", None, None),
-    (None, "qwen3.8-27b", None, None),
-    (["x"], "qwen3.8-27b", None, None),
-    ("qwen3.8-27b", "qwen3.8-27b-gguf", None, "qwen3.8-27b-gguf"),      # (the API name of the one in use)
-    ("qwen3.8-27b", "qwen4-35b", "qwen3.8-27b-gguf", "qwen3.8-27b-gguf"),  # (... and of the file's)
-    ("qwen3.8-27b", "qwen4-35b", None, "qwen3.8-27b"),
-    ("qwen4-35b-a3b", "qwen3.8-27b", None, "qwen4-35b"),                # (shipped before the user's, shortest)
-    ("mine-api", "qwen4-35b", None, "mine"),
-])
-def test_what_a_name_means(model, current, home, want):
-    assert names(home).profile_of(model, current) == want
-
-
-def test_the_names_listed_are_those_that_switch():
-    assert names().others("qwen3.8-27b-gguf") == ["a", "mine", "qwen4-35b", "qwen4-35b-1m"]
-    assert names().others(None, "qwen3.8-27b") == ["a", "mine", "qwen3.8-27b-gguf", "qwen4-35b", "qwen4-35b-1m"]
+@pytest.mark.parametrize("model, want", [("a", "a"), ("A", "a"), ("Mine", "b"), ("mine", "b"), ("claude-local", "b"), ("Claude-Local", "b"),
+                                         ("b", None), ("claude", None), ("", None)])
+def test_what_a_name_means(model, want):
+    assert switching.Names({"a": ("a", []), "b": ("Mine", ["claude-local"])}).profile_of(model) == want
 
 
 # ---------------------------------------------------------------- the gate
@@ -270,7 +247,7 @@ def make(monkeypatch, tmp_path):
     environ["QJET_CONFIG"] = str(path)
     (tmp_path / "profiles").mkdir()
     for n in ("x", "y", "gone"):
-        (tmp_path / "profiles" / f"{n}.toml").write_text(f'[model]\nweights = "{n}-weights"\nserved_model_name = "{n}-api"\n')
+        (tmp_path / "profiles" / f"{n}.toml").write_text(f'[model]\nweights = "{n}-weights"\nserved_model_name = "{n}-api"\naliases = ["{n}"]\n')
 
     def model_dir(w):
         if w not in ("x-weights", "y-weights"):
@@ -284,7 +261,7 @@ def make(monkeypatch, tmp_path):
             raise server.SetupError(str(e)) from None
         return types.SimpleNamespace(weights=w, tok=Tok(w), launch=types.SimpleNamespace(close=lambda: None, settings={"weights": w}),
                                      cfg={"weights": w, "model_type": "fake", "env": {}}, max_tokens=4096,
-                                     model_name=environ["SERVED_MODEL_NAME"], note=None, derived=[])
+                                     note=None, derived=[])
 
     monkeypatch.setattr(server, "model_dir", model_dir)
     monkeypatch.setattr(server, "model_setup", model_setup)
@@ -327,9 +304,9 @@ def generate(srv, model):
 def test_a_request_switches_the_engine_and_the_file_stays(make):
     srv, eng, path = make("model_switch = true\nmodel_switch_idle_s = 0\n")
     text = path.read_text()
-    assert generate(srv, "x-api") == "x" and generate(srv, "anything") == "x"
+    assert generate(srv, "x-api") == "x" and generate(srv, None) == "x"
     assert generate(srv, "y") == "y" and server.MODEL_NAME == "y-api" and srv.switched == "y"
-    assert generate(srv, "y-api") == "y" and generate(srv, "anything") == "y"
+    assert generate(srv, "Y-API") == "y" and generate(srv, "") == "y"
     assert generate(srv, "x-api") == "x"
     assert eng.loads == ["x-weights", "y-weights", "x-weights"] and path.read_text() == text
 
@@ -401,11 +378,24 @@ def test_an_error_on_the_way_leaves_a_server_that_loads_again(make, monkeypatch)
     assert generate(srv, "x") == "x" and generate(srv, "y") == "y"
 
 
-def test_weights_fixed_by_the_environment_cannot_switch(make):
+def test_a_name_that_is_no_models_is_not_found(make):
+    srv, eng, path = make()
+    for name in ("anything", "qwen3_5", "claude"):
+        with pytest.raises(server.ApiError, match="Models: x-api, y-api .GET") as e:
+            generate(srv, name)
+        assert e.value.code == 404 and srv.gate.active == 0
+    path.write_text("not toml")  # (the model in use has its name whatever the files say)
+    srv._names = None
+    assert generate(srv, "x-api") == "x" and eng.loads == ["x-weights"]
+
+
+def test_with_weights_of_the_environment_names_mean_nothing(make):
     srv, eng, _ = make(WEIGHTS="x-weights")
+    assert any("requests cannot switch" in n for n in srv.resolved.notes) and srv.model_cards() == []
+    assert generate(srv, "y") == "x" and generate(srv, "anything") == "x" and eng.loads == ["x-weights"]
     with pytest.raises(server.ApiError, match="WEIGHTS in the server's environment") as e:
-        generate(srv, "y")
-    assert e.value.code == 400 and eng.loads == ["x-weights"] and generate(srv, "x") == "x"
+        srv.enter(None, profile="y", force=True)
+    assert e.value.code == 400
 
 
 def test_over_http_with_retry_after_and_the_models_list(make, monkeypatch):
@@ -425,9 +415,14 @@ def test_over_http_with_retry_after_and_the_models_list(make, monkeypatch):
 
     try:
         st, d, _ = call("GET", "/v1/models")
-        assert st == 200 and [(m["id"], m["loaded"]) for m in d["data"]] == [("x-api", True), *[
-            (m["id"], False) for m in d["data"][1:]]] and "y" in [m["id"] for m in d["data"]] and "gone" not in [m["id"] for m in d["data"]]
-        assert call("GET", "/v1/models/y")[1]["id"] == "y" and call("GET", "/v1/models/gone")[0] == 404
+        assert st == 200 and [(m["id"], m["loaded"]) for m in d["data"]] == [("x-api", True), ("y-api", False)]
+        assert [m["display_name"] for m in d["data"]] == ["fake (x)", "fake (y)"]
+        assert [call("GET", f"/v1/models/{n}")[1]["id"] for n in ("y-api", "Y", "X")] == ["y-api", "y-api", "x-api"]
+        assert call("GET", "/v1/models/gone")[0] == 404
+        st, d, _ = call("POST", "/tokenize", {"model": "z", "prompt": "ab"})
+        assert st == 404 and d["error"]["type"] == "model_not_found" and "x-api, y-api" in d["error"]["message"]
+        st, d, _ = call("POST", "/v1/messages/count_tokens", {"model": "claude-x", "messages": []})
+        assert st == 404 and d["error"]["type"] == "not_found_error"
         assert call("POST", "/tokenize", {"model": "y", "prompt": "ab"})[1]["tokens"] == [9, 9]
         assert srv.resolved.profile == "y" and until(lambda: srv.gate.active == 0)
         st, d, retry = call("POST", "/tokenize", {"model": "x", "prompt": "ab"})

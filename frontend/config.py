@@ -2,7 +2,7 @@
 
 A setting comes from, the later winning:
   1. the built-in default (by model family: Qwen3.8-27B "qwen3_5", Qwen4-35B-A3B "qwen4_moe"); in the Windows package,
-     its package.toml (the defaults of the package: `profile`, [server], and [launcher.NAME] for QJET_LAUNCHER=NAME),
+     its package.toml (the defaults of the package: [server], and [launcher.NAME] for QJET_LAUNCHER=NAME),
   2. the global settings ([server] of the user's file),
   3. the profile: a file NAME.toml, shipped in frontend/profiles/ or the user's own in profiles/ next to the user's
      file; a profile has all its settings in its file (the rest are the built-in defaults),
@@ -12,8 +12,9 @@ A setting comes from, the later winning:
 
 The user's file is QJET_CONFIG, by default config/qjet.toml in the checkout (the Windows package: qjet.toml next to
 the program), and the user's profiles are in the folder profiles/ next to it (a profile is shared as its file:
-`export` and `import`). A relative server.hf_home is from the folder of that file. Without one, and without a profile
-chosen (`profile` in it or QJET_PROFILE), the server runs on the built-in defaults, as before profiles existed.
+`export` and `import`). A relative server.hf_home is from the folder of that file. The server always runs a profile:
+the one chosen (QJET_PROFILE, or `profile` in the user's file), else the shipped one for the model and format of
+WEIGHTS, else Qwen3.8-27B's. A profile's name is also its model's id in the API (Config.ids).
 The files of older versions ([profiles.NAME] in the user's file, `extends`, a settings.ini) are rewritten by the
 updates (migrate_config.py), not read here.
 
@@ -165,7 +166,8 @@ S = Setting
 KV_DTYPES = ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16", "fp16")  # (by family: launch.choices_of, catalog kv_dtypes)
 SCHEMA = [
     # ---- global: the server and the machine
-    S("profile", "QJET_PROFILE", "str", None, "engine", "The profile the engine starts with (none: the built-in defaults)"),
+    S("profile", "QJET_PROFILE", "str", None, "engine", "The profile the engine starts with",
+      auto="the shipped one for the model and format of `WEIGHTS`, else `qwen3.8-27b-nvfp4`"),
     S("server.host", "HOST", "str", None, "server", "Address to listen on (0.0.0.0: the network; /admin has no "
       "authentication). With Docker, the address published on the host: set it in .env", auto="0.0.0.0 run directly; "
       "127.0.0.1 with Docker and the Windows package"),
@@ -216,8 +218,9 @@ SCHEMA = [
       family=QWEN4, auto="the model's own"),
     S("model.mmproj", "QJET_MMPROJ", "str", None, "engine", "A GGUF's vision tower: the mmproj GGUF file",
       auto="mmproj-BF16.gguf of the GGUF's repository"),
-    S("model.served_model_name", "SERVED_MODEL_NAME", "str", models.defaults("model.served_model_name"), "engine",
-      "The model's name in /v1/models (requests may use any name)"),
+    S("model.served_model_name", "SERVED_MODEL_NAME", "str", None, "now", "The model's id in the API: in /v1/models, "
+      "in requests and in responses", auto="the profile's name"),
+    S("model.aliases", None, "list", None, "now", "Other names requests may give the model (server.model_switch)", auto="none"),
     # ---- profile: the engine and its memory
     S("engine.kv_dtype", "KV_DTYPE", "choice", models.defaults("engine.kv_dtype"), "engine", "KV cache "
       "type (the 16-bit one is fp16 for Qwen4-35B-A3B, bf16 for Qwen3.8-27B and Muse Glimmer (its global layers' type, the "
@@ -307,6 +310,9 @@ BY_KEY = {s.key: s for s in SCHEMA}
 BY_ENV = {s.env: s for s in SCHEMA if s.env}
 SECTIONS = ("model", "engine", "scheduler", "request_defaults")  # (the tables of a profile, besides env)
 PROFILE_META = ("description",)
+# {the name of a shipped profile up to v0.16.0: today's}: read as today's in the settings, not in requests.
+RENAMED = {"qwen3.8-27b": "qwen3.8-27b-nvfp4", "qwen4-35b": "qwen4-35b-gguf", "qwen4-35b-1m": "qwen4-35b-gguf-1m",
+           "muse-glimmer-30b": "muse-glimmer-30b-nvfp4", "nemochonk-nano": "nemochonk-nano-mxfp4"}
 PROFILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 OLD_FORMAT = ("the format of an older version: run the update (scripts/serve.sh update; the Windows package: update.cmd), "
               "or frontend/migrate_config.py (Docker: docker compose run --rm serve python frontend/migrate_config.py; "
@@ -394,7 +400,7 @@ class Config:
         self.path = pathlib.Path(path) if path else user_path(self.environ)
         self.user = read_toml(self.path)
         package = PACKAGE_FILE if package is None else package  # (False: none)
-        self.package, self.package_profile = self.read_package(pathlib.Path(package) if package else None)
+        self.package = self.read_package(pathlib.Path(package) if package else None)
         self.shipped = {}
         for f in sorted(pathlib.Path(profile_dir).glob("*.toml")):
             self.shipped[f.stem] = check_profile(read_toml(f), f.stem)
@@ -421,18 +427,20 @@ class Config:
         for f in sorted(user_profile_dir(self.path).glob("*.toml")):
             if f.stem in self.shipped:
                 raise ConfigError(f"{f}: {f.stem!r} is the name of a shipped profile: rename the file (a profile of "
-                                  f"yours has a name of its own)")
+                                  f"yours has a name of its own; the update, or frontend/migrate_config.py, does it)")
             if not PROFILE_NAME.fullmatch(f.stem):
                 raise ConfigError(f"{f}: a profile's name is letters, digits, '.', '-' and '_'")
             self.users[f.stem] = check_profile(read_toml(f), str(f))
             self.files[f.stem] = f
         for name in self.shipped:
             self.files[name] = pathlib.Path(profile_dir) / f"{name}.toml"
+        if self.global_value("server.model_switch") and (clash := self.id_clash()):
+            raise ConfigError(clash)
 
     def read_package(self, path):
-        """The package's defaults: ({server key: value}, profile or None), [launcher.NAME] over [server]."""
+        """The package's defaults: {server key: value}, [launcher.NAME] over [server]."""
         data = read_toml(path) if path else {}
-        unknown = set(data) - {"profile", "server", "launcher"}
+        unknown = set(data) - {"server", "launcher"}
         if unknown:
             raise ConfigError(f"{path}: unknown key {sorted(unknown)[0]!r}")
         tables = [data.get("server") or {}]
@@ -446,7 +454,7 @@ class Config:
                 if s is None:
                     raise ConfigError(f"{path}: unknown server setting {name!r}")
                 out[name] = s.check(value, f"{path}: server.{name}")
-        return out, data.get("profile")
+        return out
 
     # ------------------------------------------------------------ profiles
 
@@ -455,24 +463,82 @@ class Config:
         v = self.environ.get(name)
         return v if v else None
 
+    def global_value(self, key):
+        """A [server] setting in effect: the environment's, the file's, the package's, or the built-in default."""
+        s = BY_KEY[key]
+        if (text := self.env_value(s.env)) is not None:
+            return s.from_env(text)
+        return self.server.get(s.name, self.package.get(s.name, s.default))
+
+    def hf_home(self):
+        """The models folder (a relative one of a file: from the folder of the user's file), or None."""
+        home = self.global_value("server.hf_home")
+        if home and not self.env_value("HF_HOME") and not os.path.isabs(os.path.expanduser(home)):
+            home = os.path.normpath(os.path.join(self.path.parent, home))
+        return home
+
+    def canonical(self, name):
+        """A profile's name today, for one of an older version (RENAMED)."""
+        return name if name in self.users or name in self.shipped else RENAMED.get(name, name)
+
+    def chosen(self):
+        """(the profile chosen by QJET_PROFILE or `profile` of the user's file, "environment" or "global"), or
+        (None, "default")."""
+        if name := self.env_value("QJET_PROFILE"):
+            return name, "environment"
+        return (self.user["profile"], "global") if self.user.get("profile") else (None, "default")
+
     def profile_name(self):
-        """The profile chosen: QJET_PROFILE, else `profile` of the user's file, else the package's; None: the built-in
-        defaults."""
-        return self.env_value("QJET_PROFILE") or self.user.get("profile") or self.package_profile or None
+        """The profile to run: the one chosen, else the shipped one for WEIGHTS of the environment, else the default
+        model's."""
+        if name := self.chosen()[0]:
+            return self.canonical(name)
+        weights = self.env_value("WEIGHTS")
+        return base_profile(weights, self.hf_home()) if weights else models.DEFAULT.facts["default_profile"]
 
     def table(self, name):
+        name = self.canonical(name)
         if name in self.users:
             return self.users[name], "user"
         if name in self.shipped:
             return self.shipped[name], "shipped"
         raise ConfigError(f"no profile {name!r}{suggest(name, self.names())} (profiles: {', '.join(self.names())})")
 
+    def ids(self):
+        """{profile: (its model's id in the API, [its aliases])}: the profile's name, unless it sets
+        model.served_model_name. SERVED_MODEL_NAME of the environment is for the profile the settings choose: every
+        profile has an id of its own."""
+        env = self.env_value("SERVED_MODEL_NAME")
+        home = self.profile_name() if env else None
+        out = {}
+        for name in self.names():
+            m = self.table(name)[0].get("model") or {}
+            out[name] = ((env if name == home else None) or m.get("served_model_name") or name, m.get("aliases") or [])
+        return out
+
+    def id_clash(self, changed=None):
+        """What to say when two profiles have a name in the API in common (ids; upper and lower case are the same),
+        else None. changed: {profile: its table} over the files'."""
+        saved, self.users = self.users, {**self.users, **(changed or {})}
+        try:
+            owner = {}
+            for profile, (own, aliases) in self.ids().items():
+                for name in (own, *aliases):
+                    other = owner.setdefault(name.casefold(), profile)
+                    if other != profile:
+                        return (f"the profiles {other} and {profile} have the same name in the API, {name!r}: with "
+                                f"server.model_switch each needs its own (model.served_model_name, model.aliases)")
+            return None
+        finally:
+            self.users = saved
+
     def names(self):
         return sorted(set(self.shipped) | set(self.users))
 
     def own_name(self, name):
-        """The profile of the user's that changes to `name` go into: itself, or for a shipped one (or none), a new
-        copy NAME-custom (custom without a profile), -2, -3... if that name is taken."""
+        """The profile of the user's that changes to `name` go into: itself, or for a shipped one a new copy
+        NAME-custom (None: custom), -2, -3... if that name is taken."""
+        name = name and self.canonical(name)
         if name in self.users:
             return name
         base = f"{name}-custom" if name else "custom"
@@ -501,14 +567,18 @@ class Config:
 
     def resolve(self, profile=None):
         """The settings of a profile (default: the chosen one) with the global settings and the environment."""
-        name = profile if profile is not None else self.profile_name()
+        chosen, chosen_by = self.chosen()
+        home_profile = self.profile_name()
+        name = home_profile if profile is None else self.canonical(profile)
+        asked = chosen if profile is None else profile  # (None: nobody chose it)
         layers = []  # (source, {key: value}, {env name: text})
         layers.append(("package", {f"server.{k}": v for k, v in self.package.items()}, {}))
         layers.append(("global", {f"server.{k}": v for k, v in self.server.items()}, {}))
-        if name:
-            data, _ = self.table(name)
-            vals = {f"{sec}.{k}": v for sec in SECTIONS for k, v in (data.get(sec) or {}).items()}
-            layers.append((f"profile {name}", vals, data.get("env") or {}))
+        data, _ = self.table(name)
+        vals = {f"{sec}.{k}": v for sec in SECTIONS for k, v in (data.get(sec) or {}).items()}
+        if asked is None:  # (the drafter that is downloaded, models' default_spec: a chosen profile's own is required)
+            vals.pop("model.spec", None)
+        layers.append((f"profile {name}", vals, data.get("env") or {}))
         values, sources, raw = {}, {}, {}
         for source, vals, env in layers:
             for k, v in vals.items():
@@ -520,16 +590,29 @@ class Config:
         for s in SCHEMA:
             if s.env and s.key != "profile" and (text := self.env_value(s.env)) is not None:
                 envset[s.key] = text
-                if sources.get(s.key, "default") not in ("default", "package") and s.from_env(text) != values[s.key]:
+                quiet = ("default", "package", f"profile {name}" if asked is None else None)  # (nobody wrote those)
+                if sources.get(s.key, "default") not in quiet and s.from_env(text) != values[s.key]:
                     shadowed.append(f"{s.key}: {s.env}={masked(s.key, text)} of the environment over "
                                     f"{masked(s.key, toml_value(values[s.key]))} of the {sources[s.key]}")
                 values[s.key], sources[s.key] = s.from_env(text), "environment"
-        home = values.get("server.hf_home")
-        if home and sources["server.hf_home"] != "environment" and not os.path.isabs(os.path.expanduser(home)):
-            values["server.hf_home"] = home = os.path.normpath(os.path.join(self.path.parent, home))  # (the file's folder)
+        home = self.hf_home()
+        if home:
+            values["server.hf_home"] = home
         weights = values.get("model.weights", BY_KEY["model.weights"].default)
         fam = family_of(weights, home)
         notes = shadowed
+        if asked and asked != name:
+            notes.append(f"profile: {asked} is called {name} now: write the new name")
+        if sources.get("model.weights") == "environment":
+            if asked is None:
+                notes.append(f"profile: none chosen: {name}, the shipped one for WEIGHTS={weights}")
+            elif (of := family_of((data.get("model") or {}).get("weights", BY_KEY["model.weights"].default), home)) != fam:
+                notes.append(f"profile: {name} is for {FAMILY_NAMES[of]}, and WEIGHTS={weights} of the environment is "
+                             f"{FAMILY_NAMES[fam]}: its settings may not suit it (without a profile chosen: "
+                             f"{base_profile(weights, home)})")
+            if values.get("server.model_switch"):
+                notes.append("server.model_switch: requests cannot switch the model, and any name is answered: WEIGHTS of "
+                             "the environment sets it for every profile (set the weights in a profile instead)")
         old = values.get("engine.kv_dtype")
         if kv := models.of(fam).renamed_kv.get(old):
             values["engine.kv_dtype"] = kv
@@ -541,10 +624,10 @@ class Config:
             elif s.families and fam not in s.families and sources[s.key] not in ("default",) and values[s.key] is not None:
                 notes.append(f"{s.key}: only for {' and '.join(FAMILY_NAMES.get(f, f) for f in s.families)} (ignored "
                              f"with {weights})")
-        values["profile"], sources["profile"] = name, ("environment" if self.env_value("QJET_PROFILE") else
-                                                       "global" if self.user.get("profile") else
-                                                       "package" if name else "default")
-        return Resolved(name, fam, values, sources, raw, envset, notes)
+        values["profile"], sources["profile"] = name, chosen_by
+        served = values["model.served_model_name"] if sources["model.served_model_name"] != "environment" or name == home_profile \
+            else (data.get("model") or {}).get("served_model_name")  # (as ids())
+        return Resolved(name, fam, values, sources, raw, envset, notes, served or name)
 
 
 SECRET_KEYS = ("server.api_key",)
@@ -558,10 +641,12 @@ def masked(key, value):
 
 
 class Resolved:
-    """The settings of one profile: values and sources by key, the family, the profile's raw variables ([env])."""
+    """The settings of one profile: values and sources by key, the family, the profile's raw variables ([env]), and
+    model_id, its model's id in the API."""
 
-    def __init__(self, profile, family, values, sources, raw_env, from_env, notes):
+    def __init__(self, profile, family, values, sources, raw_env, from_env, notes, model_id=None):
         self.profile, self.family, self.values, self.sources = profile, family, values, sources
+        self.model_id = model_id or profile
         self.raw_env, self.from_env, self.notes = raw_env, from_env, notes
 
     def __getitem__(self, key):
@@ -584,7 +669,7 @@ class Resolved:
         return out
 
     def as_json(self):
-        return {"profile": self.profile, "family": self.family, "notes": self.notes,
+        return {"profile": self.profile, "model_id": self.model_id, "family": self.family, "notes": self.notes,
                 "settings": [{"key": s.key, "value": masked(s.key, self.values[s.key]), "source": self.sources[s.key],
                               "env": s.env, "apply": s.apply} for s in SCHEMA],
                 "env": self.raw_env}
@@ -601,6 +686,8 @@ def family_of(weights, hf_home=None):
         try:
             if hf_home:
                 paths.HF_HUB = pathlib.Path(hf_home) / "hub"
+            if not (paths.gguf_path(weights) or (paths.engine_target(weights) / "config.json").is_file()):
+                return models.named(weights).family
             t = paths.model_type(weights)
             return t if t in FAMILIES else "qwen3_5"
         finally:
@@ -693,6 +780,8 @@ def write_settings(path, request):
         path.write_text("# QJet's settings (docs/configuration.md). The configurator writes the values it changes.\n",
                         encoding="utf-8", newline="")
     cfg = Config(environ={}, path=path)  # (the files only: the environment does not choose what is written)
+    profile = profile and cfg.canonical(profile)
+    check_ids(cfg, profile, values, server, request.get("save_as"))
     if values and profile:
         if profile not in cfg.users:
             new = request.get("save_as") or cfg.own_name(profile)
@@ -704,15 +793,31 @@ def write_settings(path, request):
     if profile and profile != Config(environ={}, path=path).user.get("profile"):
         set_value(path, "profile", profile)
         written.append("profile")
+    for key, value in values.items():  # (first: with server.model_switch the user's file is checked with their names)
+        set_value(path, key, value, profile)
+        written.append(key)
     for key, value in server.items():
         set_value(path, key, value)
-        written.append(key)
-    for key, value in values.items():
-        set_value(path, key, value, profile)
         written.append(key)
     keys = list(values) + list(server) + (["profile"] if "profile" in written else [])
     return {"profile": profile, "written": written, "effect": effect(keys),
             "hash": files_hash(path, profile)}
+
+
+def check_ids(cfg, profile, values, server, save_as=None):
+    """ConfigError when the files would give two profiles one name in the API, with requests switching the model, after
+    write_settings' change."""
+    on = server.get("server.model_switch", cfg.global_value("server.model_switch"))
+    names = {k.split(".")[1]: v for k, v in values.items() if k in ("model.served_model_name", "model.aliases")}
+    if not on or not (names or "server.model_switch" in server):
+        return
+    changed = {}
+    if profile and names:
+        target = profile if profile in cfg.users else save_as or cfg.own_name(profile)
+        table = cfg.table(profile)[0]
+        changed[target] = dict(table, model=dict(table.get("model") or {}, **names))
+    if clash := cfg.id_clash(changed):
+        raise ConfigError(clash)
 
 
 def apply_environ(environ=None):
@@ -880,14 +985,19 @@ def set_value(path, key, value, profile=None):
 
 
 def copy_profile(path, name, new, description=None):
-    """A profile of the user's, `new`, with the file of profile `name` (its comments too); returns its file."""
+    """A profile of the user's, `new`, with the file of profile `name` (its comments too), but its names in the API,
+    which are one profile's; returns its file."""
     cfg = Config(environ={}, path=path)
     data, _ = cfg.table(name)  # (exists)
+    name = cfg.canonical(name)
     if new in cfg.shipped or new in cfg.users:
         raise ConfigError(f"there is a profile {new!r} already")
     target = profile_path(path, new)
     text = f"# A copy of the profile {name}.\n" + read_file_text(cfg.files[name])
     text = edit_top(text, "description", description or (data.get("description") or name) + " (changed)")
+    for key in ("served_model_name", "aliases"):
+        if key in (data.get("model") or {}):
+            text = edit_text(text, ("model",), key, None)
     write_checked(target, text, check_profile_file(target))
     return target
 
@@ -919,6 +1029,8 @@ def import_profile(path, file, name=None, allow_env=False, replace=False):
         raise ConfigError(f"{name!r} is the name of a shipped profile: import it under another (--name NAME)")
     if name in cfg.users and not replace:
         raise ConfigError(f"there is a profile {name!r} of yours already ({cfg.files[name]}): --replace, or --name NAME")
+    if cfg.global_value("server.model_switch") and (clash := cfg.id_clash({name: data})):
+        raise ConfigError(clash)
     if data.get("env") and not allow_env:
         raise ConfigError(f"{file} sets variables for the engine ([env]: {', '.join(data['env'])}), which nothing "
                           f"checks: look at them, then import it with --allow-env")
@@ -929,12 +1041,13 @@ def import_profile(path, file, name=None, allow_env=False, replace=False):
 
 def is_gguf(weights):
     """Whether weights name a GGUF ("ORG/NAME:QUANT" or a .gguf file)."""
-    return ":" in str(weights or "") or str(weights or "").lower().endswith(".gguf")
+    w = str(weights or "")
+    return ":" in re.sub(r"^[A-Za-z]:[\\/]", "", w) or w.lower().endswith(".gguf")
 
 
-def base_profile(weights):
-    """The shipped profile of the model of these weights."""
-    return models.of(family_of(weights)).profile(is_gguf(weights))
+def base_profile(weights, hf_home=None):
+    """The shipped profile for the model and format of these weights."""
+    return models.of(family_of(weights, hf_home)).profile(is_gguf(weights))
 
 
 # ------------------------------------------------------------ by variable (the tray app)
@@ -957,8 +1070,8 @@ def vars_answer(cfg, profile=None):
 
 def set_vars(path, request):
     """Writes {"profile": NAME, "vars": {VARIABLE: text or null}}: `profile` chosen in the file, the global settings in
-    [server], the others in that profile (default: the chosen one; a shipped one, or none, gets a copy of the user's,
-    own_name(), which becomes the chosen one). Returns (what was written, the profile written to)."""
+    [server], the others in that profile (default: the one in use; a shipped one gets a copy of the user's, own_name(),
+    which becomes the chosen one). Returns (what was written, the profile written to)."""
     path = pathlib.Path(path)
     variables = dict(request.get("vars") or {})
     name = request.get("profile") or variables.pop("QJET_PROFILE", None)
@@ -971,13 +1084,13 @@ def set_vars(path, request):
         values[s.key] = None if text is None or text == "" else s.check(s.from_env(str(text)), var)
     written = []
     cfg = Config(path=path)
+    name = name and cfg.canonical(name)
     target = name or cfg.profile_name()
     if any(not is_global(BY_KEY[k]) for k in values):
         own = cfg.own_name(target)
         if own != target:
-            source = target or base_profile(cfg.resolve().values["model.weights"])
-            copy_profile(path, source, own)
-            written.append(f"copy of {source}")
+            copy_profile(path, target, own)
+            written.append(f"copy of {target}")
             target = name = own
     if name and name != Config(path=path).user.get("profile"):
         set_value(path, "profile", name)
@@ -1095,7 +1208,7 @@ def main(argv=None):
             cfg = Config(path=path)
             cfg.table(a.name)  # (exists)
             sys.stdout.flush()  # (the file's bytes as they are, whatever the console's encoding)
-            sys.stdout.buffer.write(cfg.files[a.name].read_bytes())
+            sys.stdout.buffer.write(cfg.files[cfg.canonical(a.name)].read_bytes())
             sys.stdout.buffer.flush()
             return 0
         if a.cmd == "import":
@@ -1144,7 +1257,7 @@ def main(argv=None):
         if a.json:
             print(json.dumps(r.as_json()))
         else:
-            print(f"profile: {r.profile or '(none: the built-in defaults)'}  model family: {r.family}  file: {cfg.path}")
+            print(f"profile: {r.profile}  id in the API: {r.model_id}  model family: {r.family}  file: {cfg.path}")
             for s in SCHEMA:
                 if s.key == "profile":
                     continue

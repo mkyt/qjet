@@ -3,7 +3,8 @@ family = "nemochonk"
 name = "NemoChonk Nano 95B A7B"
 summary = ["95B MoE (7B active), experts partly in host RAM", "8 requests at once, images", "Up to 1M tokens of context"]
 base_repos = ["mistralai/NemoChonk-Nano-95B-A7B-Preview"]
-default_profile = "nemochonk-nano"
+default_profile = "nemochonk-nano-mxfp4"
+profiles = { safetensors = "nemochonk-nano-mxfp4", gguf = "nemochonk-nano-gguf" }
 max_tokens = 1048576
 max_seqs = [1, 8]
 kv_dtypes = ["fp8", "fp8k_nvfp4v", "nvfp4"]
@@ -58,7 +59,7 @@ speeds = [[23.0, 326], [24.6, 314], [25.4, 310], [29.6, 269]]  # [GiB of experts
 measured = true
 decode = "281 / 296 / 264 tok/s (code / JSON / prose, its reasoning included)"
 default = true
-profile = "nemochonk-nano"
+profile = "nemochonk-nano-mxfp4"
 
 [[checkpoints]]
 weights = "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS"

@@ -33,6 +33,7 @@ function snippets(base, key, ctx) {
   const name = apiName(S.values, S.settings);
   return {
     "Claude Code": [`ANTHROPIC_BASE_URL=${base}`, key && `ANTHROPIC_API_KEY=${key}`, `ANTHROPIC_MODEL=${name}`,
+                    `ANTHROPIC_DEFAULT_HAIKU_MODEL=${name}`,
                     `CLAUDE_CODE_MAX_CONTEXT_TOKENS=${ctx}`].filter(Boolean).join("\n"),
     "Codex": [`[model_providers.qjet]`, `name = "QJet"`, `base_url = "${base}/v1"`, `wire_api = "responses"`,
               key && `env_key = "QJET_API_KEY"   # and set QJET_API_KEY=${key}`].filter(Boolean).join("\n"),

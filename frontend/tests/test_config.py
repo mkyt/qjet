@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "frontend"))
 sys.path.insert(0, str(ROOT / "reference"))
 
 import config  # noqa: E402
+import models  # noqa: E402
 from chat import QWEN4_EFFORT, REASONING_EFFORT, anthropic_template_kwargs, template_kwargs  # noqa: E402
 
 
@@ -33,17 +34,17 @@ QWEN4_MODEL = '[model]\nweights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL"\n'
 def test_shipped_profiles_resolve():
     c = config.Config(environ={}, path="/nonexistent/qjet.toml")
     names = c.names()
-    assert {"qwen3.8-27b", "qwen3.8-27b-gguf", "qwen4-35b", "qwen4-35b-1m", "muse-glimmer-30b",
+    assert {"qwen3.8-27b-nvfp4", "qwen3.8-27b-gguf", "qwen4-35b-gguf", "qwen4-35b-gguf-1m", "muse-glimmer-30b-nvfp4",
             "muse-glimmer-30b-gguf"} <= set(names)
     for e in c.profiles():
         assert "error" not in e, e
         assert e["description"]
-    r = c.resolve("qwen4-35b-1m")
+    r = c.resolve("qwen4-35b-gguf-1m")
     assert r.family == "qwen4_moe"
     assert r["engine.max_tokens"] == 1048576 and r["engine.kv_dtype"] == "fp8" and r["engine.max_seqs"] == 4
-    assert r.sources["engine.kv_dtype"] == r.sources["engine.max_tokens"] == "profile qwen4-35b-1m"
-    assert r["model.served_model_name"] == "qwen4-35b-a3b"  # (the family's default)
-    assert config.Config(environ={}, path="/nonexistent").resolve("qwen3.8-27b").family == "qwen3_5"
+    assert r.sources["engine.kv_dtype"] == r.sources["engine.max_tokens"] == "profile qwen4-35b-gguf-1m"
+    assert r["model.served_model_name"] is None and r.model_id == "qwen4-35b-gguf-1m"
+    assert config.Config(environ={}, path="/nonexistent").resolve("qwen3.8-27b-nvfp4").family == "qwen3_5"
 
 
 def test_qwen4s_16_bit_kv_is_fp16(tmp_path):
@@ -60,11 +61,12 @@ def test_qwen4s_16_bit_kv_is_fp16(tmp_path):
     assert r.family == "qwen3_5" and r["engine.kv_dtype"] == "bf16" and not r.notes
 
 
-def test_no_profile_is_the_built_in_defaults(tmp_path):
-    """Without a file or QJET_PROFILE nothing is set: the server runs as before profiles."""
+def test_the_default_profile_is_the_built_in_defaults(tmp_path):
+    """Without a file or QJET_PROFILE the server runs Qwen3.8-27B's profile, which has the built-in defaults."""
     r = cfg(tmp_path).resolve()
-    assert r.profile is None
-    assert all(v is None for v in r.environ().values())
+    assert r.profile == "qwen3.8-27b-nvfp4" and not r.notes
+    assert all(r.values[s.key] == s.default_for("qwen3_5") for s in config.SCHEMA if s.key not in ("profile", "model.weights"))
+    assert r["model.weights"] == "gdnfp4"
 
 
 def test_layers(tmp_path):
@@ -100,9 +102,9 @@ QWEN4_EXPERTS_ADAPT = "0"
     assert "MAX_TOKENS" not in env  # (the environment's own stays as it is)
     assert env["QWEN4_EXPERTS_ADAPT"] == "0"
     assert env["MIN_SEQ_TPS"] is None  # (a built-in default stays unset: the code has it)
-    assert c.resolve("qwen3.8-27b")["engine.max_seqs"] == 8
+    assert c.resolve("qwen3.8-27b-nvfp4")["engine.max_seqs"] == 8
     assert c.profiles()[-1]["source"] == "shipped" and [e for e in c.profiles() if e["name"] == "mine"][0]["source"] == "user"
-    assert cfg(tmp_path, text, environ={"QJET_PROFILE": "qwen3.8-27b"}).resolve().profile == "qwen3.8-27b"
+    assert cfg(tmp_path, text, environ={"QJET_PROFILE": "qwen3.8-27b-nvfp4"}).resolve().profile == "qwen3.8-27b-nvfp4"
 
 
 @pytest.mark.parametrize("text,profile,match", [
@@ -111,7 +113,7 @@ QWEN4_EXPERTS_ADAPT = "0"
     ("", "[engine]\nkv_dtype = 'fp4'\n", "one of"),
     ("", "[model]\nvision = true\n", "one of"),
     ("", "engin = {}\n", "did you mean 'engine'"),
-    ("", 'extends = "qwen4-35b"\n', "older version"),
+    ("", 'extends = "qwen4-35b-gguf"\n', "older version"),
     ("[engine]\nmax_seqs = 2\n", "", r"its own file"),
     ("[server]\nprot = 1\n", "", "did you mean 'port'"),
     ("[profiles.a.engine]\nmax_seqs = 2\n", "", r"\[profiles.NAME\] is the format of an older version"),
@@ -124,7 +126,7 @@ def test_errors_name_the_setting(tmp_path, text, profile, match):
 
 def test_a_profile_of_yours_has_a_name_of_its_own(tmp_path):
     with pytest.raises(config.ConfigError, match="name of a shipped profile"):
-        cfg(tmp_path, qwen4_35b="[engine]\nmax_seqs = 2\n")
+        cfg(tmp_path, qwen4_35b_gguf="[engine]\nmax_seqs = 2\n")
     (tmp_path / "other").mkdir()
     with pytest.raises(config.ConfigError, match="no profile 'nope'"):
         cfg(tmp_path / "other").resolve("nope")
@@ -138,15 +140,15 @@ def test_environ_switch():
     e = config.Environ(env)
     assert "KV_DTYPE" not in env
     c = config.Config(environ=dict(env), path="/nonexistent")
-    e.apply(c.resolve("qwen4-35b-1m"))
+    e.apply(c.resolve("qwen4-35b-gguf-1m"))
     assert env["QWEN4_KV_RAM_GIB"] == "12" and env["MAX_TOKENS"] == "65536" and env["KV_DTYPE"] == "fp8"
-    e.apply(c.resolve("qwen3.8-27b"))
+    e.apply(c.resolve("qwen3.8-27b-nvfp4"))
     assert "QWEN4_KV_RAM_GIB" not in env and env["KV_DTYPE"] == "nvfp4" and env["WEIGHTS"] == "gdnfp4"
     assert env["MAX_TOKENS"] == "65536" and env["PATH"] == "/bin"
     # (a switch resolves against the environment the server started with: the variables the previous profile set
     # are not the environment's own, and would otherwise win)
-    assert config.Config(environ=dict(env), path="/nonexistent").resolve("qwen4-35b")["model.weights"] == "gdnfp4"
-    r = config.Config(environ=e.own, path="/nonexistent").resolve("qwen4-35b")
+    assert config.Config(environ=dict(env), path="/nonexistent").resolve("qwen4-35b-gguf")["model.weights"] == "gdnfp4"
+    r = config.Config(environ=e.own, path="/nonexistent").resolve("qwen4-35b-gguf")
     e.apply(r)
     assert env["WEIGHTS"].startswith("unsloth/Qwen4") and env["KV_DTYPE"] == "fp8"
 
@@ -156,8 +158,8 @@ def test_set_value_keeps_comments(tmp_path):
     path.write_text("# my settings\n\n[server]\n# the port\nport = 8000\n", encoding="utf-8")
     config.set_value(path, "server.port", 8100)
     with pytest.raises(config.ConfigError, match="shipped profile"):
-        config.set_value(path, "engine.max_seqs", 2, profile="qwen4-35b")
-    config.copy_profile(path, "qwen4-35b", "mine")
+        config.set_value(path, "engine.max_seqs", 2, profile="qwen4-35b-gguf")
+    config.copy_profile(path, "qwen4-35b-gguf", "mine")
     config.set_value(path, "profile", "mine")
     config.set_value(path, "engine.max_seqs", 2, profile="mine")
     config.set_value(path, "request_defaults.chat_template_kwargs", {"enable_thinking": False}, profile="mine")
@@ -166,7 +168,7 @@ def test_set_value_keeps_comments(tmp_path):
     assert "# my settings" in text and "# the port" in text and "port = 8100" in text
     assert text.index('profile = "mine"') < text.index("[server]")
     mine = (tmp_path / "profiles/mine.toml").read_text(encoding="utf-8")
-    assert mine.startswith("# A copy of the profile qwen4-35b.") and "# The 11.5 GB n-gram table" in mine  # (comments)
+    assert mine.startswith("# A copy of the profile qwen4-35b-gguf.") and "# The 11.5 GB n-gram table" in mine  # (comments)
     assert mine.index('description = "mine, 2 at once"') < mine.index("[model]") and mine.count("max_seqs") == 1
     r = config.Config(environ={}, path=path).resolve()
     assert r.profile == "mine" and r["engine.max_seqs"] == 2 and r["engine.kv_dtype"] == "fp8"
@@ -178,7 +180,7 @@ def test_set_value_keeps_comments(tmp_path):
     with pytest.raises(config.ConfigError, match="no profile"):
         config.set_value(path, "profile", "nope")
     with pytest.raises(config.ConfigError, match="already"):
-        config.copy_profile(path, "qwen4-35b", "mine")
+        config.copy_profile(path, "qwen4-35b-gguf", "mine")
     assert config.Config(environ={}, path=path).resolve().profile == "mine"
     assert not list(tmp_path.rglob("*.tmp"))
 
@@ -187,7 +189,7 @@ def test_export_and_import(tmp_path, capsys):
     """A profile is shared as its file: export prints it, import checks it into profiles/ (an [env] only when asked)."""
     path = tmp_path / "a" / "qjet.toml"
     path.parent.mkdir()
-    config.copy_profile(path, "qwen4-35b-1m", "long")
+    config.copy_profile(path, "qwen4-35b-gguf-1m", "long")
     config.set_value(path, "engine.max_seqs", 2, profile="long")
     assert config.main(["--config", str(path), "export", "long"]) == 0
     shared = tmp_path / "long.toml"
@@ -200,7 +202,7 @@ def test_export_and_import(tmp_path, capsys):
     assert a.values == b.values and b["engine.max_seqs"] == 2 and b["engine.max_tokens"] == 1048576
     assert config.main(["--config", str(other), "import", str(shared)]) == 2  # (there is one: --replace or --name)
     assert config.main(["--config", str(other), "import", str(shared), "--name", "long2"]) == 0
-    assert config.main(["--config", str(other), "import", str(shared), "--name", "qwen4-35b"]) == 2
+    assert config.main(["--config", str(other), "import", str(shared), "--name", "qwen4-35b-gguf"]) == 2
     risky = tmp_path / "risky.toml"
     risky.write_text(QWEN4_MODEL + '[env]\nLD_PRELOAD = "/tmp/x.so"\n', encoding="utf-8")
     capsys.readouterr()
@@ -291,28 +293,28 @@ def test_docs_have_the_schema():
 def test_vars_and_set_vars_as_the_tray_app_uses_them(tmp_path):
     path = tmp_path / "qjet.toml"
     package = tmp_path / "package.toml"
-    package.write_text('profile = "qwen3.8-27b"\n[server]\nhost = "127.0.0.1"\n')
+    package.write_text('[server]\nhost = "127.0.0.1"\n')
     cfg = lambda: config.Config(environ={}, path=path, package=package)  # noqa: E731
     v = config.vars_answer(cfg())
-    assert v["profile"] == "qwen3.8-27b" and v["vars"]["QJET_PROFILE"]["value"] == "qwen3.8-27b"
-    assert v["vars"]["MAX_SEQS"] == {"value": "8", "source": "profile qwen3.8-27b", "global": False, "in_file": True}
+    assert v["profile"] == "qwen3.8-27b-nvfp4" and v["vars"]["QJET_PROFILE"]["value"] == "qwen3.8-27b-nvfp4"
+    assert v["vars"]["MAX_SEQS"] == {"value": "8", "source": "profile qwen3.8-27b-nvfp4", "global": False, "in_file": True}
     assert v["vars"]["HOST"]["source"] == "package" and not v["vars"]["HOST"]["in_file"]
-    assert any(p["name"] == "qwen4-35b" for p in v["profiles"])
-    # (the profile of the package is a shipped one: the change goes into a copy of the user's, which is chosen)
+    assert any(p["name"] == "qwen4-35b-gguf" for p in v["profiles"])
+    # (the profile in use is a shipped one: the change goes into a copy of the user's, which is chosen)
     config.PACKAGE_FILE, saved = package, config.PACKAGE_FILE
     try:
         assert config.set_vars(path, {"vars": {"MAX_SEQS": "2", "PORT": "8005", "HOST": None}}) == (
-            ["copy of qwen3.8-27b", "profile", "engine.max_seqs", "server.port", "server.host"], "qwen3.8-27b-custom")
+            ["copy of qwen3.8-27b-nvfp4", "profile", "engine.max_seqs", "server.port", "server.host"], "qwen3.8-27b-nvfp4-custom")
         r = cfg().resolve()
-        assert r.profile == "qwen3.8-27b-custom" and r["engine.max_seqs"] == 2 and r["engine.kv_dtype"] == "nvfp4"
+        assert r.profile == "qwen3.8-27b-nvfp4-custom" and r["engine.max_seqs"] == 2 and r["engine.kv_dtype"] == "nvfp4"
         assert r["server.port"] == 8005 and r.sources["server.host"] == "package"
-        assert config.set_vars(path, {"vars": {"MAX_SEQS": "3"}}) == (["engine.max_seqs"], "qwen3.8-27b-custom")
-        written, profile = config.set_vars(path, {"profile": "qwen4-35b", "vars": {"MAX_SEQS": "1"}})
-        assert written == ["copy of qwen4-35b", "profile", "engine.max_seqs"] and profile == "qwen4-35b-custom"
+        assert config.set_vars(path, {"vars": {"MAX_SEQS": "3"}}) == (["engine.max_seqs"], "qwen3.8-27b-nvfp4-custom")
+        written, profile = config.set_vars(path, {"profile": "qwen4-35b-gguf", "vars": {"MAX_SEQS": "1"}})
+        assert written == ["copy of qwen4-35b-gguf", "profile", "engine.max_seqs"] and profile == "qwen4-35b-gguf-custom"
         r = cfg().resolve()
-        assert r.profile == "qwen4-35b-custom" and r["engine.max_seqs"] == 1
-        assert config.set_vars(path, {"profile": "qwen4-35b", "vars": {"PORT": "8006"}}) == (["profile", "server.port"], "qwen4-35b")
-        assert cfg().resolve().profile == "qwen4-35b"
+        assert r.profile == "qwen4-35b-gguf-custom" and r["engine.max_seqs"] == 1
+        assert config.set_vars(path, {"profile": "qwen4-35b-gguf", "vars": {"PORT": "8006"}}) == (["profile", "server.port"], "qwen4-35b-gguf")
+        assert cfg().resolve().profile == "qwen4-35b-gguf"
         with pytest.raises(config.ConfigError):
             config.set_vars(path, {"vars": {"NOT_A_SETTING": "1"}})
     finally:
@@ -320,9 +322,9 @@ def test_vars_and_set_vars_as_the_tray_app_uses_them(tmp_path):
 
 
 def test_own_name(tmp_path):
-    c = cfg(tmp_path, qwen4_35b_custom="", mine="")
-    assert c.own_name("mine") == "mine" and c.own_name("qwen4-35b") == "qwen4-35b-custom-2"
-    assert c.own_name("qwen3.8-27b") == "qwen3.8-27b-custom" and c.own_name(None) == "custom"
+    c = cfg(tmp_path, qwen4_35b_gguf_custom="", mine="")
+    assert c.own_name("mine") == "mine" and c.own_name("qwen4-35b") == c.own_name("qwen4-35b-gguf") == "qwen4-35b-gguf-custom-2"
+    assert c.own_name("qwen3.8-27b-nvfp4") == "qwen3.8-27b-nvfp4-custom" and c.own_name(None) == "custom"
 
 
 def test_a_variable_over_the_file_is_noted(tmp_path):
@@ -350,7 +352,7 @@ def test_writing_on_windows_keeps_the_files_readable(tmp_path, monkeypatch):
 
     monkeypatch.setattr(pathlib.Path, "write_text", windows)
     path = tmp_path / "qjet.toml"
-    config.write_settings(path, {"profile": "qwen4-35b", "server": {"port": 8011}})
+    config.write_settings(path, {"profile": "qwen4-35b-gguf", "server": {"port": 8011}})
     # (a value removed that is not there: the text is written back as read, the first run's API key)
     config.write_settings(path, {"server": {"idle_unload_s": 60, "api_key": None}})
     assert b"\r" not in path.read_bytes()
@@ -359,3 +361,71 @@ def test_writing_on_windows_keeps_the_files_readable(tmp_path, monkeypatch):
     config.write_settings(path, {"server": {"port": 8012}})
     assert b"\r\r" not in path.read_bytes()
     assert config.Config(environ={}, path=path).resolve().values["server.port"] == 8012
+
+
+# ---------------------------------------------------------------- the profile without one chosen, names in the API
+
+
+@pytest.mark.parametrize("weights, profile", [
+    (None, "qwen3.8-27b-nvfp4"), ("gdnfp4", "qwen3.8-27b-nvfp4"), ("someone/Qwen3.8-27B-tuned-NVFP4", "qwen3.8-27b-nvfp4"),
+    ("unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_M", "qwen3.8-27b-gguf"), ("qwen4-nvfp4", "qwen4-35b-nvfp4"),
+    ("someone/Qwen4-35B-A3B-tuned-GGUF:Q4_K_M", "qwen4-35b-gguf"), ("D:\\models\\Qwen4-35B.gguf", "qwen4-35b-gguf"),
+    ("D:\\models\\qwen4-tuned", "qwen4-35b-nvfp4"), ("glimmer", "muse-glimmer-30b-nvfp4"), ("nemochonk", "nemochonk-nano-mxfp4"),
+    ("ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS", "nemochonk-nano-gguf")])
+def test_without_a_profile_chosen_the_weights_decide(tmp_path, weights, profile):
+    r = config.Config(environ={"WEIGHTS": weights} if weights else {}, path=tmp_path / "qjet.toml").resolve()
+    assert r.profile == r.model_id == profile and r.sources["profile"] == "default"
+    assert r["model.weights"] == (weights or "gdnfp4")  # (the weights given, the rest from the profile)
+    assert bool(weights) == any("none chosen" in n for n in r.notes)
+    assert r.sources["model.spec"] == "default"  # (the drafter that is downloaded, not the profile's)
+
+
+def test_every_shipped_profile_is_named_after_its_format():
+    c = config.Config(environ={}, path="/nonexistent")
+    for fam, m in models.BY_FAMILY.items():
+        for kind, name in m.facts["profiles"].items():
+            w = c.resolve(name)["model.weights"]
+            assert c.resolve(name).family == fam and config.is_gguf(w) == (kind == "gguf") == name.endswith("-gguf")
+            assert next(k["profile"] for k in m.facts["checkpoints"] if k["weights"] == w) == name
+        assert m.facts["default_profile"] in m.facts["profiles"].values()
+    assert all(re.search("-(nvfp4|mxfp4|gguf)(-|$)", n) for n in c.shipped)
+
+
+def test_a_chosen_profile_stays_with_other_weights_and_says_when_they_are_another_models(tmp_path):
+    env = {"QJET_PROFILE": "qwen3.8-27b-nvfp4", "WEIGHTS": "qwen4-nvfp4"}
+    r = config.Config(environ=env, path=tmp_path / "q.toml").resolve()
+    assert r.profile == "qwen3.8-27b-nvfp4" and any("qwen4-35b-nvfp4" in n for n in r.notes)
+    env["WEIGHTS"] = "someone/Qwen3.8-27B-tuned"
+    assert not any(n.startswith("profile:") for n in config.Config(environ=env, path=tmp_path / "q.toml").resolve().notes)
+
+
+def test_the_old_names_of_shipped_profiles(tmp_path):
+    c = config.Config(environ={"QJET_PROFILE": "qwen4-35b"}, path=tmp_path / "qjet.toml")
+    r = c.resolve()
+    assert r.profile == c.profile_name() == "qwen4-35b-gguf" and any("qwen4-35b is called qwen4-35b-gguf now" in n for n in r.notes)
+    assert set(config.RENAMED.values()) <= set(c.shipped) and not set(config.RENAMED) & set(c.shipped)
+    c = cfg(tmp_path, 'profile = "qwen4-35b"\n', qwen4_35b="[engine]\nmax_seqs = 3\n")  # (one of yours has it: that one)
+    assert c.resolve().profile == "qwen4-35b" and c.resolve()["engine.max_seqs"] == 3
+
+
+def test_each_profile_has_an_id_of_its_own(tmp_path):
+    own = '[model]\nserved_model_name = "Mine"\naliases = ["claude-local", "gpt"]\n'
+    c = cfg(tmp_path, 'profile = "a"\n', a=own, b="")
+    assert c.ids()["a"] == ("Mine", ["claude-local", "gpt"]) and c.ids()["b"] == ("b", [])
+    assert c.resolve("a").model_id == "Mine" and c.resolve("b").model_id == "b"
+    # (the variable: for the profile the settings choose)
+    c = config.Config(environ={"SERVED_MODEL_NAME": "env"}, path=c.path)
+    assert c.ids()["a"][0] == c.resolve().model_id == "env" and c.ids()["b"][0] == c.resolve("b").model_id == "b"
+    (tmp_path / "profiles/b.toml").write_text('[model]\nserved_model_name = "CLAUDE-local"\n')
+    config.Config(environ={}, path=c.path)  # (without switching a name chooses nothing)
+    for change in ({"QJET_MODEL_SWITCH": "1"}, None):
+        with pytest.raises(config.ConfigError, match="a and b have the same name in the API"):
+            if change:
+                config.Config(environ=change, path=c.path)
+            else:
+                config.write_settings(c.path, {"server": {"model_switch": True}})
+    config.write_settings(c.path, {"profile": "b", "values": {"model.served_model_name": None}, "server": {"model_switch": True}})
+    with pytest.raises(config.ConfigError, match="same name"):
+        config.write_settings(c.path, {"profile": "b", "values": {"model.aliases": ["mine"]}})
+    config.copy_profile(c.path, "a", "c")  # (a copy has a name of its own)
+    assert config.Config(environ={}, path=c.path).ids()["c"] == ("c", [])

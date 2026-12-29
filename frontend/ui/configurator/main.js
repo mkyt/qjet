@@ -23,7 +23,7 @@ function serverLine() {
   if (st.first_run) return "Not set up";
   if (st.error) return "Settings error";
   const s = st.server;
-  return s ? `${s.state === "qjet" ? "Server running" : "Server stopped"} · ${s.profile || "built-in defaults"} · port ${s.port}` : "";
+  return s ? `${s.state === "qjet" ? "Server running" : "Server stopped"} · ${s.profile} · port ${s.port}` : "";
 }
 
 // The settings file cannot be read: nothing to change here until it is fixed (the server keeps the last good one).

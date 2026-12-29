@@ -2,7 +2,7 @@
 
 import * as api from "./api.js";
 import {S, update} from "./store.js";
-import {defaultCheckpoint, startCheckpoint, changed, parseLora, parseTable, fullName} from "./logic.js";
+import {defaultCheckpoint, startCheckpoint, changed, presetFor, parseLora, parseTable, fullName} from "./logic.js";
 
 export const model = (family = S.family) => (S.models?.models || []).find(m => m.family === family);
 export const weights = () => S.values["model.weights"] ?? S.settings?.values?.["model.weights"] ?? defaultCheckpoint(model()).weights;
@@ -16,15 +16,29 @@ export async function loadModels() {
 // A model chosen (first run): its shipped preset, no changes.
 export async function chooseFamily(family) {
   if (family === S.family) return;
-  update({family, profile: model(family).default_profile, settings: null, values: {}, want: null});
+  const m = model(family), w = (S.st?.first_run ? startCheckpoint(m) : defaultCheckpoint(m)).weights;
+  update({family, settings: null, values: {}, want: null});
+  await fromPreset(presetFor(m, w), w);
+}
+
+// The settings of a shipped preset with these weights.
+async function fromPreset(profile, w) {
+  S.profile = profile;
   try {
-    S.settings = await api.settings(S.profile);
+    S.settings = await api.settings(profile);
   } catch (e) {
     S.settings = {error: e.message, rows: [], values: {}};
   }
-  const start = startCheckpoint(model(family));
-  if (S.st?.first_run && start !== defaultCheckpoint(model(family))) S.values = {"model.weights": start.weights};
+  const {"model.weights": _, ...values} = S.values;
+  S.values = w === S.settings.values["model.weights"] ? values : {...values, "model.weights": w};
   changed_();
+}
+
+// Other weights of the model: in the first run with the preset of their format, in Settings in the preset shown.
+export async function chooseWeights(w) {
+  const to = presetFor(model(), w);
+  if (S.st?.first_run && to !== S.profile) await fromPreset(to, w);
+  else setValue("model.weights", w);
 }
 
 // A preset to change (Settings): the saved values, no changes.
@@ -196,12 +210,12 @@ export async function watchFiles() {
   await loadPreset(!followed && profiles.some(p => p.name === S.profile) ? S.profile : null);
 }
 
-// A checkpoint from the Models view: Settings with its model's shipped preset and the checkpoint chosen (Apply saves
-// it as a preset of the user's).
+// A checkpoint from the Models view: Settings with the shipped preset for it and the checkpoint chosen (Apply saves
+// it as a preset of the user's, unless it is the shipped one's own).
 export async function useCheckpoint(family, w, show) {
   show("settings");
-  await loadPreset(model(family).default_profile);
-  setValue("model.weights", w);
+  await loadPreset(presetFor(model(family), w));
+  if (w !== S.settings?.values?.["model.weights"]) setValue("model.weights", w);
 }
 
 // The checkpoint the server runs (the chosen preset's), to mark it in lists.

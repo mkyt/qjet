@@ -37,7 +37,7 @@ script reads a checkpoint's headers first and refuses weights the engine cannot 
 | KV cache types (default first) | `nvfp4`, `fp8k_nvfp4v`, `fp8`, `bf16` | `fp8`, `nvfp4`, `fp8k_nvfp4v`, `fp16` | `fp8`, `fp8k_nvfp4v`, `nvfp4`, `bf16` | `fp8`, `fp8k_nvfp4v`, `nvfp4` |
 | [LoRA adapters](#lora-adapters) | yes | yes, but not on the routed experts | yes | no |
 | Host RAM of the PC, at least | 16 GB | 16 GB (32 GB for 1M tokens) | 16 GB | about 28 GB free for the release, 13 GB for the GGUF `IQ3_XXS` |
-| Shipped profiles | `qwen3.8-27b`, `qwen3.8-27b-gguf` | `qwen4-35b`, `qwen4-35b-1m` | `muse-glimmer-30b`, `muse-glimmer-30b-gguf` | `nemochonk-nano`, `nemochonk-nano-gguf` |
+| Shipped profiles | `qwen3.8-27b-nvfp4`, `qwen3.8-27b-gguf` | `qwen4-35b-nvfp4`, `qwen4-35b-gguf`, `qwen4-35b-gguf-1m` | `muse-glimmer-30b-nvfp4`, `muse-glimmer-30b-gguf` | `nemochonk-nano-mxfp4`, `nemochonk-nano-gguf` |
 
 Tool calls, structured output, a prefix cache and the OpenAI and Anthropic APIs work with all of them
 ([api.md](../api.md)). Speeds side by side: [benchmarks.md](../benchmarks.md#all-models).
@@ -117,8 +117,8 @@ Windows package: `profile` in `qjet.toml`, or **Settings** in the tray menu):
 | NemoChonk Nano 95B A7B, GGUF | `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS` | the GGUF, for a PC with less host RAM | 37 GB |
 
 ```bash
-scripts/download-weights.sh --profile qwen4-35b     # its weights and drafter into ./hf
-scripts/serve.sh up --profile qwen4-35b             # or profile = "qwen4-35b" in config/qjet.toml, kept for later starts
+scripts/download-weights.sh --profile qwen4-35b-gguf     # its weights and drafter into ./hf
+scripts/serve.sh up --profile qwen4-35b-gguf             # or profile = "qwen4-35b-gguf" in config/qjet.toml, kept for later starts
 # the same with a variable: WEIGHTS=unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL in .env, then
 # scripts/download-weights.sh and docker compose up -d serve (which recreates the container with it)
 ```

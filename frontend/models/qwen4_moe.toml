@@ -3,7 +3,8 @@ family = "qwen4_moe"
 name = "Qwen4-35B-A3B"
 summary = ["Fastest decode (MoE, 3B active)", "262K x 4, or 1M using host RAM", "Images and video"]
 base_repos = ["Qwen/Qwen4-35B-A3B"]
-default_profile = "qwen4-35b"
+default_profile = "qwen4-35b-gguf"
+profiles = { safetensors = "qwen4-35b-nvfp4", gguf = "qwen4-35b-gguf" }
 max_tokens = 1048576                   # past 262,144 only with KV in host RAM (engine.kv_ram_gib)
 vram_max_tokens = 262144
 max_seqs = [1, 32]
@@ -19,7 +20,7 @@ added_tokens = "79b5241ba45633e3"
 
 # KV bytes per token of each engine.kv_dtype with engine.idx_dtype = "fp8" (plan.py sizes engine.kv_ram_gib past the
 # VRAM's context from it): K and V of the 10 global layers, 2 heads x 256 (10,240 values; NVFP4 4.5 bits a value) and
-# about 2 KB of indexer keys. fp8's 12 KiB makes 1M tokens the shipped qwen4-35b-1m's 12 GiB.
+# about 2 KB of indexer keys. fp8's 12 KiB makes 1M tokens the shipped qwen4-35b-gguf-1m's 12 GiB.
 [kv_bytes_per_token]
 fp8 = 12288
 fp8k_nvfp4v = 10048
@@ -51,7 +52,7 @@ decode = "669 / 729 / 411 tok/s (code / JSON / prose)"
 measured = true
 tested = "85a51187d937d87d799be9a10fa30732ee31432c"
 default = true
-profile = "qwen4-35b"
+profile = "qwen4-35b-gguf"
 
 [[checkpoints]]
 weights = "qwen4-nvfp4"
@@ -61,7 +62,7 @@ format = "nvfp4"
 size_gb = 37.9                         # the shards but its BF16 n-gram table's, and the GGUF's 11.5 GB table
 vram_gib = 20.33                       # (measured: 2.71 GiB less than UD-Q4_K_XL)
 measured = true
-profile = "qwen4-35b"
+profile = "qwen4-35b-nvfp4"
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ1_S"

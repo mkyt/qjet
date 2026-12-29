@@ -5,6 +5,9 @@ and update.cmd of the Windows package). It does nothing when there is nothing to
     qjet.toml, with all its settings: what it took from another through `extends` is written out. A profile of a
     shipped profile's name (which changed the shipped one) becomes NAME-custom, and `profile` follows it. The tables
     leave qjet.toml; the old file stays as qjet.toml.old.
+  - The shipped profiles' names of v0.16.0 and before (qwen3.8-27b, qwen4-35b, ...): `profile` of qjet.toml gets
+    today's (config.RENAMED). A profile of yours with a name that is a shipped one's now becomes NAME-custom, and
+    `profile` follows it.
   - --legacy FILE, when there is no qjet.toml: a qjet.toml from the variables of a settings.ini (the Windows package
     before v0.11.0) or an .env, with a profile `custom` (a copy of the shipped profile of their model, with their
     values) that it chooses. Variables the settings do not know go to the profile's [env].
@@ -161,7 +164,8 @@ def from_profile_tables(path):
     users = data.get("profiles")
     if not isinstance(users, dict):
         return []
-    shipped = {f.stem: config.read_toml(f) for f in sorted(config.PROFILE_DIR.glob("*.toml"))}
+    shipped = shipped_profiles()
+    shipped.update({old: shipped[new] for old, new in config.RENAMED.items()})  # (the names it had then)
     existing = {f.stem for f in config.user_profile_dir(path).glob("*.toml")}
     taken = set(shipped) | existing | set(users)
     files, renamed = {}, {}
@@ -199,14 +203,43 @@ def from_profile_tables(path):
     return out
 
 
+def shipped_profiles():
+    return {f.stem: config.read_toml(f) for f in sorted(config.PROFILE_DIR.glob("*.toml"))}
+
+
+def from_old_names(path):
+    """Today's names of the shipped profiles (v0.16.0 and before had others): `profile` of the file, and the user's
+    profiles whose name is a shipped one's now."""
+    path = pathlib.Path(path)
+    chosen = config.read_toml(path).get("profile")
+    shipped, folder = set(shipped_profiles()), config.user_profile_dir(path)
+    own = {f.stem for f in folder.glob("*.toml")}
+    out, new_name = [], None if chosen in own else config.RENAMED.get(chosen)
+    for name in sorted(own & shipped):
+        new, n = f"{name}-custom", 1
+        while new in own or new in shipped:
+            n += 1
+            new = f"{name}-custom-{n}"
+        own.add(new)
+        (folder / f"{name}.toml").rename(folder / f"{new}.toml")
+        out.append(f"{folder / name}.toml: {name} is the name of a shipped profile now: yours is {new}")
+        if chosen == name:
+            new_name = new
+    if new_name:
+        config.write_checked(path, config.edit_top(config.read_file_text(path), "profile", new_name),
+                             lambda tmp: config.Config(environ={}, path=tmp))
+        out.append(f"{path}: the profile {chosen} is {new_name} now")
+    return out
+
+
 def migrate(path, legacy=None):
     """Rewrites what there is to rewrite; returns lines that say what it did (none: nothing to do)."""
     path = pathlib.Path(path)
     if not path.exists():
         if legacy and pathlib.Path(legacy).is_file():
             return from_variables(path, read_env_file(legacy), pathlib.Path(legacy).name)
-        return []
-    return from_profile_tables(path)
+        return from_old_names(path)
+    return from_profile_tables(path) + from_old_names(path)
 
 
 def main(argv=None):

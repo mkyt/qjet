@@ -30,7 +30,7 @@ def resolve(tmp_path, text="", launcher="start", **env):
 
 def test_the_package_defaults(tmp_path):
     r = resolve(tmp_path)
-    assert r.profile == "qwen3.8-27b" and r.sources["profile"] == "package"
+    assert r.profile == "qwen3.8-27b-nvfp4" and r.sources["profile"] == "default"
     assert r["server.host"] == "127.0.0.1" and r.sources["server.host"] == "package"
     assert r["server.hf_home"] == os.path.join(str(tmp_path), "huggingface")  # (from the folder of qjet.toml)
     assert r["server.engine_autostart"] is True and r["server.idle_unload_s"] == 0
@@ -44,5 +44,5 @@ def test_qjet_toml_and_the_environment_win_over_the_package(tmp_path):
     assert r["server.idle_unload_s"] == 60 and r.sources["server.idle_unload_s"] == "global"
     assert r["server.port"] == 8002 and sp.settings_notes(r) == ["PORT=8002 from the environment (over qjet.toml)"]
     assert r["server.hf_home"] == "D:/hf" or os.path.isabs(r["server.hf_home"])
-    r = resolve(tmp_path, 'profile = "qwen4-35b"\n')
-    assert r.profile == "qwen4-35b" and r.sources["profile"] == "global"
+    r = resolve(tmp_path, 'profile = "qwen4-35b-gguf"\n')
+    assert r.profile == "qwen4-35b-gguf" and r.sources["profile"] == "global"

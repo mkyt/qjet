@@ -11,9 +11,8 @@ from models.base import Model, pair_key
 class MuseGlimmer(Model):
     family = "muse_glimmer"
     name_pattern = "glimmer"
-    gguf_profile = "muse-glimmer-30b-gguf"
     # KV: FP8 for its global layers (KL to SGLang as BF16's, NVFP4 +10%), with which 1M tokens fit with 8 requests.
-    defaults = {"model.spec": None, "model.vision": "host", "model.served_model_name": "muse-glimmer-1.5-30b",
+    defaults = {"model.spec": None, "model.vision": "host",
                 "engine.kv_dtype": "fp8", "engine.max_tokens": 1048576, "engine.max_seqs": 8, "request_defaults.top_k": 64}
     marks = glimmer_chat.GLIMMER_MARKS
     efforts = glimmer_chat.GLIMMER_EFFORT

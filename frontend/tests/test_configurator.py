@@ -24,47 +24,47 @@ import configurator  # noqa: E402
 
 def test_first_run_writes_the_file(tmp_path):
     path = tmp_path / "qjet.toml"
-    out = configurator.save(path, {"profile": "qwen4-35b", "server": {"host": "0.0.0.0", "port": 8001,
+    out = configurator.save(path, {"profile": "qwen4-35b-gguf", "server": {"host": "0.0.0.0", "port": 8001,
                                                                       "hf_home": str(tmp_path / "hf"), "api_key": "k-1"}})
     cfg = config.Config(environ={}, path=path)
     r = cfg.resolve()
-    assert r.profile == "qwen4-35b" and r["server.port"] == 8001 and r["server.api_key"] == "k-1"
-    assert out["effect"] == "server" and out["profile"] == "qwen4-35b"
+    assert r.profile == "qwen4-35b-gguf" and r["server.port"] == 8001 and r["server.api_key"] == "k-1"
+    assert out["effect"] == "server" and out["profile"] == "qwen4-35b-gguf"
 
 
 def test_a_shipped_preset_is_copied(tmp_path):
     path = tmp_path / "qjet.toml"
-    out = configurator.save(path, {"profile": "qwen4-35b", "values": {"engine.max_tokens": 131072},
-                                   "save_as": "qwen4-35b-mine"})
-    assert out["profile"] == "qwen4-35b-mine" and out["effect"] == "engine"
+    out = configurator.save(path, {"profile": "qwen4-35b-gguf", "values": {"engine.max_tokens": 131072},
+                                   "save_as": "qwen4-35b-gguf-mine"})
+    assert out["profile"] == "qwen4-35b-gguf-mine" and out["effect"] == "engine"
     cfg = config.Config(environ={}, path=path)
-    assert cfg.profile_name() == "qwen4-35b-mine" and cfg.resolve()["engine.max_tokens"] == 131072
+    assert cfg.profile_name() == "qwen4-35b-gguf-mine" and cfg.resolve()["engine.max_tokens"] == 131072
     # (then the user's own preset is changed in place)
-    configurator.save(path, {"profile": "qwen4-35b-mine", "values": {"engine.max_seqs": 2}})
+    configurator.save(path, {"profile": "qwen4-35b-gguf-mine", "values": {"engine.max_seqs": 2}})
     assert config.Config(environ={}, path=path).resolve()["engine.max_seqs"] == 2
 
 
 def test_a_change_by_hand_is_not_overwritten(tmp_path):
     path = tmp_path / "qjet.toml"
-    configurator.save(path, {"profile": "qwen3.8-27b"})
-    base = configurator.files_hash(path, "qwen3.8-27b")
+    configurator.save(path, {"profile": "qwen3.8-27b-nvfp4"})
+    base = configurator.files_hash(path, "qwen3.8-27b-nvfp4")
     path.write_text(path.read_text() + "\n[server]\nport = 8002\n")
     with pytest.raises(config.ConfigError, match="changed since"):
-        configurator.save(path, {"profile": "qwen3.8-27b", "server": {"port": 8003}, "base": base})
+        configurator.save(path, {"profile": "qwen3.8-27b-nvfp4", "server": {"port": 8003}, "base": base})
     assert config.Config(environ={}, path=path).resolve()["server.port"] == 8002
 
 
 def test_bad_values_write_nothing(tmp_path):
     path = tmp_path / "qjet.toml"
     with pytest.raises(config.ConfigError):
-        configurator.save(path, {"profile": "qwen3.8-27b", "values": {"engine.max_seqs": 99}})
+        configurator.save(path, {"profile": "qwen3.8-27b-nvfp4", "values": {"engine.max_seqs": 99}})
     assert not (tmp_path / "profiles").exists()
 
 
 def test_settings_env(tmp_path):
-    env = configurator.settings_env(tmp_path / "q.toml", "qwen4-35b", {"model.drafter": "mtp:3", "model.vision": "off",
+    env = configurator.settings_env(tmp_path / "q.toml", "qwen4-35b-gguf", {"model.drafter": "mtp:3", "model.vision": "off",
                                                                      "server.port": 1}, tmp_path / "hf")
-    assert env["QJET_PROFILE"] == "qwen4-35b" and env["QWEN4_SPEC"] == "mtp:3" and env["VISION"] == "off"
+    assert env["QJET_PROFILE"] == "qwen4-35b-gguf" and env["QWEN4_SPEC"] == "mtp:3" and env["VISION"] == "off"
     assert env["HF_HOME"] == str(tmp_path / "hf") and "PORT" not in env or env.get("PORT") != "1"
 
 
@@ -218,7 +218,7 @@ def test_a_loaded_server_does_not_count_against_the_estimate(monkeypatch, tmp_pa
     app = configurator.App(tmp_path / "qjet.toml")
     for loaded in (True, False):
         monkeypatch.setattr(configurator, "engine_loaded", lambda port, loaded=loaded: loaded)
-        app.post("/api/plan", {"profile": "nemochonk-nano", "values": {}})
+        app.post("/api/plan", {"profile": "nemochonk-nano-mxfp4", "values": {}})
         assert (asked["device"] is not None and asked["device"][0] > 30 << 30) == loaded
 
 

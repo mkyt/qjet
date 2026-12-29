@@ -99,7 +99,7 @@ def test_the_preset_in_use_is_refused(hub, tmp_path):
     repo(hub, GGUF_REPO, {"Qwen3.8-27B-UD-Q4_K_XL.gguf": 100})
     path = tmp_path / "qjet.toml"
     weights = f"{GGUF_REPO}:UD-Q4_K_XL"
-    configurator.save(path, {"profile": "qwen3.8-27b", "values": {"model.weights": weights}, "save_as": "mine",
+    configurator.save(path, {"profile": "qwen3.8-27b-nvfp4", "values": {"model.weights": weights}, "save_as": "mine",
                              "server": {"hf_home": str(hub.parent)}})
     cfg = config.Config(environ={}, path=path)
     out = configurator.remove_checkpoint(cfg, weights, hub.parent, dry=False)

@@ -60,24 +60,25 @@ docker compose logs -f serve                # wait for "engine ready"; the log s
 
 ```bash
 curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model": "qwen3.8-27b", "messages": [{"role": "user", "content": "Hello!"}]}'
+  -d '{"model": "qwen3.8-27b-nvfp4", "messages": [{"role": "user", "content": "Hello!"}]}'
 ```
 
 Another model, by its profile:
 
 ```bash
-scripts/download-weights.sh --profile qwen4-35b
-scripts/serve.sh up --profile qwen4-35b
+scripts/download-weights.sh --profile qwen4-35b-gguf
+scripts/serve.sh up --profile qwen4-35b-gguf
 ```
 
 | Profile | Model and weights | Download |
 | --- | --- | ---: |
-| `qwen3.8-27b` (the default settings) | Qwen3.8-27B, safetensors NVFP4 (`gdnfp4`) | 23 GB |
+| `qwen3.8-27b-nvfp4` (the default settings) | Qwen3.8-27B, safetensors NVFP4 (`gdnfp4`) | 23 GB |
 | `qwen3.8-27b-gguf` | Qwen3.8-27B, GGUF `UD-Q4_K_XL` | 22.7 GB |
-| `qwen4-35b`, `qwen4-35b-1m` | Qwen4-35B-A3B, GGUF `UD-Q4_K_XL` | 37.9 GB |
-| `muse-glimmer-30b` | Muse Glimmer 1.5 30B, safetensors NVFP4 | 19.3 GB |
+| `qwen4-35b-nvfp4` | Qwen4-35B-A3B, safetensors NVFP4 (RadixArk) | 37.9 GB |
+| `qwen4-35b-gguf`, `qwen4-35b-gguf-1m` | Qwen4-35B-A3B, GGUF `UD-Q4_K_XL` | 37.9 GB |
+| `muse-glimmer-30b-nvfp4` | Muse Glimmer 1.5 30B, safetensors NVFP4 | 19.3 GB |
 | `muse-glimmer-30b-gguf` | Muse Glimmer 1.5 30B, GGUF `UD-Q4_K_XL` | 21.4 GB |
-| `nemochonk-nano` | NemoChonk Nano 95B A7B, safetensors MXFP4 | 63 GB |
+| `nemochonk-nano-mxfp4` | NemoChonk Nano 95B A7B, safetensors MXFP4 | 63 GB |
 | `nemochonk-nano-gguf` | NemoChonk Nano 95B A7B, GGUF `IQ3_XXS` | 37 GB |
 
 Other quantizations and fine-tunes: [Downloads](docs/models/README.md#downloads).

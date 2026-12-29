@@ -64,7 +64,7 @@ from chat import (MARKS, REASONING_EFFORT, STOP_REASON, AnthropicError,  # noqa:
                   openai_call, parse_output, parse_tool_calls, responses_messages, responses_template_kwargs,
                   split_reasoning, template_kwargs, thinking_signature, tool_choice_of, tool_schemas)
 
-MODEL_NAME = os.environ.get("SERVED_MODEL_NAME") or "qwen3.8-27b"
+MODEL_NAME = "qjet"  # the id of the model in use (config.Resolved.model_id)
 # The defaults of a request's options: generation_config.json of the checkpoint (sampling), else the profile's
 # [request_defaults] (Server.defaults).
 DEFAULTS = {s.name: s.default_for("qwen3_5") for s in config.SCHEMA if s.section == "request_defaults"}
@@ -812,9 +812,9 @@ def abilities_of(model, vision):
             "reasoning_efforts": [e for e in ("low", "medium", "high", "xhigh", "max") if model.efforts.get(e) == e]}
 
 
-def model_card(name, max_tokens, abilities):
-    """A model of /v1/models (OpenAI's and Anthropic's fields)."""
-    return {"id": name, "object": "model", "type": "model", "display_name": name, "created": int(START_TIME),
+def model_card(name, shown, max_tokens, abilities):
+    """A model of /v1/models (OpenAI's and Anthropic's fields). shown: its name for people."""
+    return {"id": name, "object": "model", "type": "model", "display_name": shown, "created": int(START_TIME),
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(START_TIME)), "owned_by": "local",
             "max_model_len": max_tokens, **abilities}
 
@@ -854,7 +854,7 @@ class Server:
         self.pads = models.of(m.cfg["model_type"]).pads(m.tok)  # (the engine still has the old configuration)
         self.launch, self.max_tokens_conf, self.resolved, self.derived = m.launch, m.max_tokens, resolved, m.derived
         self.defaults = dict(DEFAULTS, **{k: v for k, v in resolved.request_defaults().items() if v is not None})
-        MODEL_NAME = m.model_name
+        MODEL_NAME = resolved.model_id
         self.model_gen += 1
 
     def switch_profile(self, name, action):
@@ -895,7 +895,7 @@ class Server:
         self.launch.close()
         self.set_model(m, resolved)
         eng.cfg, eng.model_gen, eng.info = m.cfg, self.model_gen, {}
-        HUB.add_log("admin", None, f"profile {name}: {m.weights} ({m.model_name})", level="warn")
+        HUB.add_log("admin", None, f"profile {name}: {m.weights}", level="warn")
         if m.note:
             HUB.add_log("admin", None, m.note, level="warn")
         log(f"settings: profile {name}" + "".join(f"; {n}" for n in resolved.notes))
@@ -962,8 +962,7 @@ class Server:
                             entries[name] = cfg.resolve(name)
                         except config.ConfigError:  # (a profile with an error: not offered)
                             pass
-                    served = {n: r.values["model.served_model_name"] for n, r in entries.items()}
-                    names = switching.Names(served, cfg.profile_name(), set(cfg.shipped))
+                    names = switching.Names({n: i for n, i in cfg.ids().items() if n in entries})
                 except config.ConfigError:  # (the file has an error: the last names)
                     if self._names is None:
                         return switching.Names({}), {}
@@ -972,15 +971,15 @@ class Server:
             return self._names[1:]
 
     def enter(self, model, profile=None, force=False):
-        """Counts a request in as a user of the model, first switching to the model it names (server.model_switch) or,
-        for POST /admin/engine, to `profile`; gate.leave() ends it. ApiError 503 with Retry-After while the model
-        that is loaded is in use."""
+        """Counts a request in as a user of the model, first switching to the model it names (switches()) or, for POST
+        /admin/engine, to `profile`; gate.leave() ends it. ApiError 404 for a name that is no model's, and 503 with
+        Retry-After while the model that is loaded is in use."""
         current = lambda: self.resolved.profile if self.resolved else None  # noqa: E731
         if profile is not None:
             want = lambda _: profile  # noqa: E731
-        elif self.setting("server.model_switch") and isinstance(model, str) and model:
-            names = self.names()[0]
-            want = lambda now: names.profile_of(model, now, MODEL_NAME if now == current() else None)  # noqa: E731
+        elif self.switches() and isinstance(model, str) and model:
+            to = self.named(model)
+            want = lambda _: to  # noqa: E731
         else:
             want = lambda _: None  # noqa: E731
         hold = 0.0 if self.engine.on_demand == "unloaded" else float(self.setting("server.model_switch_idle_s") or 0)
@@ -989,10 +988,24 @@ class Server:
         except switching.Busy as e:
             raise ApiError(503, str(e), "overloaded_error", e.retry_after) from None
 
+    def switches(self):
+        """Whether requests name the model they want: server.model_switch, unless the environment's WEIGHTS sets the
+        model of every profile (config.resolve notes it)."""
+        return bool(self.setting("server.model_switch")) and self.resolved.sources.get("model.weights") != "environment"
+
+    def named(self, model):
+        """The profile whose model a request names; ApiError 404 with the names there are."""
+        if model.casefold() == MODEL_NAME.casefold():  # (also while the settings files have an error)
+            return self.resolved.profile
+        if (to := self.names()[0].profile_of(model)) is not None:
+            return to
+        there = ", ".join([MODEL_NAME, *(c["id"] for c in self.model_cards())])
+        raise ApiError(404, f"no model {model!r} here. Models: {there} (GET /v1/models)", "model_not_found")
+
     def model_cards(self):
         """The other profiles' models for /v1/models, while requests can switch to them: those whose weights are
         downloaded (checked again every 10 s)."""
-        if not self.setting("server.model_switch"):
+        if not self.switches():
             return []
         names, entries = self.names()
         now = self.resolved.profile
@@ -1001,13 +1014,14 @@ class Server:
         if cached and cached[0] == (now, MODEL_NAME) and time.monotonic() - cached[1] < 10:
             return cached[2]
         out = []
-        for name in names.others(now, MODEL_NAME):
+        for name in sorted(p for p in names.ids if p != now):
             v, model = entries[name].values, models.of(entries[name].family)
             try:
                 model_dir(v["model.weights"])
             except (FileNotFoundError, ValueError):
                 continue
-            out.append(dict(model_card(name, v["engine.max_tokens"], abilities_of(model, v["model.vision"])), loaded=False))
+            out.append(dict(model_card(names.ids[name], f"{model.name} ({name})", v["engine.max_tokens"],
+                                       abilities_of(model, v["model.vision"])), loaded=False))
         with self.names_lock:
             self._cards = ((now, MODEL_NAME), time.monotonic(), out)
         return out
@@ -1401,7 +1415,7 @@ class Handler(BaseHTTPRequestHandler):
     def _error(self, code, msg, kind="invalid_request_error", retry_after=None):
         headers = {"Retry-After": str(retry_after)} if retry_after else None
         if self.path.split("?")[0].startswith("/v1/messages"):
-            kind = {"invalid_request_error": "invalid_request_error", "not_found": "not_found_error"}.get(kind, kind)
+            kind = {"invalid_request_error": "invalid_request_error", "not_found": "not_found_error", "model_not_found": "not_found_error"}.get(kind, kind)
             if code == 503:
                 kind = "overloaded_error"
             self._json(code, {"type": "error", "error": {"type": kind, "message": msg}}, headers)
@@ -1423,7 +1437,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.flush()
 
     def _model(self, body):
-        m = body.get("model")
+        """The model's name in a response: its id, or what the request calls it while names mean nothing."""
+        m = None if self.srv.switches() else body.get("model")
         return m if isinstance(m, str) and m else MODEL_NAME
 
     def _unauthorized(self):
@@ -1453,15 +1468,23 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         elif path == "/v1/models" or path.startswith("/v1/models/"):
             others = self.srv.model_cards()
-            card = model_card(MODEL_NAME, self.srv.max_tokens, self.srv.abilities)
-            if self.srv.setting("server.model_switch"):
+            r = self.srv.resolved
+            card = model_card(MODEL_NAME, f"{self.srv.model.name} ({r.profile})" if r else MODEL_NAME, self.srv.max_tokens, self.srv.abilities)
+            if self.srv.switches():
                 card["loaded"] = self.srv.engine.ready.is_set()
             cards = [card, *others]  # (the model in use first)
             if path == "/v1/models":
                 return self._json(200, {"object": "list", "data": cards, "has_more": False, "first_id": cards[0]["id"],
                                         "last_id": cards[-1]["id"]})
-            one = next((c for c in cards if c["id"] == path.removeprefix("/v1/models/")), None)
-            self._json(200, one) if one else self._error(404, "not found", "not_found")
+            asked = urllib.parse.unquote(path.removeprefix("/v1/models/"))
+            if self.srv.switches():  # (an alias too)
+                try:
+                    to = self.srv.named(asked)
+                except ApiError as e:
+                    return self._error(e.code, str(e), e.kind)
+                asked = MODEL_NAME if to == r.profile else self.srv.names()[0].ids[to]
+            one = next((c for c in cards if c["id"].casefold() == asked.casefold()), None)
+            self._json(200, one) if one else self._error(404, f"no model {asked!r} here (GET /v1/models)", "model_not_found")
         elif path.startswith("/v1/responses/"):
             r = self.srv.responses.get(path.rsplit("/", 1)[1])
             self._json(200, r) if r else self._error(404, "no such response", "not_found")
@@ -1961,6 +1984,8 @@ class Handler(BaseHTTPRequestHandler):
         running = eng.cfg.get("settings") if eng.state() != "stopped" else None
         return {"state": eng.state(), "unloaded": eng.on_demand == "unloaded", "idle_unload_s": eng.idle_unload,
                 "profile": self.srv.resolved.profile if self.srv.resolved else None, "switched": self.srv.switched,
+                "profile_note": next((n.removeprefix("profile: ") for n in (self.srv.resolved.notes if self.srv.resolved else ())
+                                      if n.startswith("profile: ")), None),
                 "model_switch": bool(self.srv.setting("server.model_switch")),
                 "model_switch_idle_s": self.srv.setting("server.model_switch_idle_s"),
                 **self.profile_info(),
@@ -1979,8 +2004,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.headers.get_content_type() != "application/json":
             raise ApiError(415, "send the settings as JSON (Content-Type: application/json)")
         path = config.user_path(self.srv.environ.own)
-        if body.get("values") and not body.get("profile") and self.srv.resolved:  # (no profile: a copy of the model's)
-            body = dict(body, profile=config.base_profile(self.srv.resolved.values["model.weights"]))
+        if body.get("values") and not body.get("profile") and self.srv.resolved:
+            body = dict(body, profile=self.srv.resolved.profile)
         try:
             out = config.write_settings(path, body)
         except (config.ConfigError, OSError) as e:
@@ -2256,9 +2281,8 @@ def model_setup(cli=None):
             os.environ.pop(k, None)
         raise SetupError(str(e)) from None
     note = None if spec_set else model.spec_note(spec)
-    name = env("SERVED_MODEL_NAME") or model.defaults["model.served_model_name"]
     return types.SimpleNamespace(weights=weights, tok=tok, launch=launch, cfg=cfg, max_tokens=max_tokens,
-                                 model_name=name, note=note, derived=derived)
+                                 note=note, derived=derived)
 
 
 def setup_from_copy(args, environ, error, from_copy):
@@ -2286,11 +2310,10 @@ SCHEDULER_DEFAULTS = {"admit_kv": True, "kv_reserve": 4096, "min_seq_tps": 0.0} 
 
 def follow_settings(srv, http_server, args, from_copy):
     """Applies changes of the settings files while the server runs (reconcile.py)."""
-    global API_KEY
     engine = srv.engine
 
     def apply_now(new, keys):
-        global API_KEY
+        global API_KEY, MODEL_NAME
         srv.environ.apply(new)
         API_KEY = new.values.get("server.api_key") or None
         idle = float(new.values.get("server.idle_unload_s") or 0)
@@ -2305,6 +2328,7 @@ def follow_settings(srv, http_server, args, from_copy):
             engine.cfg.update(sched)
         srv.defaults = dict(DEFAULTS, **{k: v for k, v in new.request_defaults().items() if v is not None})
         srv.resolved = new
+        MODEL_NAME = new.model_id
 
     def switch(new):
         srv.switch_profile(new.profile, "save" if engine.state() == "stopped" else "restart")
@@ -2406,7 +2430,7 @@ def main():
     except SetupError as e:
         m = setup_from_copy(args, environ, e, from_copy)
         resolved, from_copy = m.resolved, True
-    MODEL_NAME = m.model_name
+    MODEL_NAME = resolved.model_id
     launch = m.launch
     HUB.start()
     if m.note:
@@ -2418,7 +2442,7 @@ def main():
     Handler.srv = Server(engine, m.tok, m.max_tokens, launch)
     Handler.srv.environ, Handler.srv.resolved, Handler.srv.derived = environ, resolved, m.derived
     Handler.srv.defaults = dict(DEFAULTS, **{k: v for k, v in resolved.request_defaults().items() if v is not None})
-    log(f"settings: {f'profile {resolved.profile}' if resolved.profile else 'no profile (the built-in defaults)'}, "
+    log(f"settings: profile {resolved.profile}, "
         f"file {config.user_path()}" + "".join(f"; {n}" for n in resolved.notes))
     server = HTTPServer((args.host, args.port), Handler)
 

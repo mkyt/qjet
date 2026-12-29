@@ -20,7 +20,7 @@ Contents: [Specification](#specification) · [Weights](#weights) · [How it runs
 | Speculative decoding | DFlash 2, 15 tokens a step |
 | Images and videos | yes |
 | Host RAM | at least 16 GB (about 6 GB pinned) |
-| Profiles | `muse-glimmer-30b` (NVFP4), `muse-glimmer-30b-gguf` |
+| Profiles | `muse-glimmer-30b-nvfp4` (NVFP4), `muse-glimmer-30b-gguf` |
 
 Design: [architecture.md](../architecture.md#15-muse-glimmer-15-30b).
 
@@ -37,7 +37,7 @@ Design: [architecture.md](../architecture.md#15-muse-glimmer-15-30b).
 
 ```bash
 scripts/download-weights.sh --weights glimmer   # the checkpoint and its DFlash 2 drafter, into ./hf
-QJET_PROFILE=muse-glimmer-30b docker compose up -d serve
+QJET_PROFILE=muse-glimmer-30b-nvfp4 docker compose up -d serve
 ```
 
 The checkpoint is 17.4 GB and its drafter 1.9 GB. `WEIGHTS=ORG/NAME` names another quantized (NVFP4) safetensors
@@ -186,7 +186,7 @@ weights on the tensor cores.
 
 ### Detailed runs
 
-`WEIGHTS=glimmer` (meta-models' NVFP4 checkpoint, `QJET_PROFILE=muse-glimmer-30b`) with its defaults: the global
+`WEIGHTS=glimmer` (meta-models' NVFP4 checkpoint, `QJET_PROFILE=muse-glimmer-30b-nvfp4`) with its defaults: the global
 layers' KV cache in FP8, its DFlash 2 drafter with the lookup extension, `MAX_SEQS=8`, `MAX_TOKENS=1048576`,
 `VISION=host`. Measured on 2026-12-20 on v0.13.0 (the serve image built from the tag), the same GPU, power limit, host and
 scripts as above. The Qwen3.8-27B column repeats the 2026-12-28 runs of `gdnfp4` with DSpine. Glimmer's tokenizer
@@ -264,7 +264,7 @@ plain decoding of each request alone (`scripts/glimmer_test.py`).
 
 ```bash
 scripts/download-weights.sh --weights glimmer
-QJET_PROFILE=muse-glimmer-30b docker compose up -d serve
+QJET_PROFILE=muse-glimmer-30b-nvfp4 docker compose up -d serve
 uv run scripts/bench_agentic.py --label decode --scenarios decode --decode-reps 3
 uv run scripts/bench_concurrent.py --label concurrent --prompts reason --concurrency 1,4,8 --max-tokens 4096 --reps 2 \
   --extra-body '{"temperature":1.0,"top_p":0.95,"top_k":64,"presence_penalty":0}'

@@ -27,7 +27,7 @@ def test_completions_stream_api_error_stays_valid_sse(monkeypatch):
 
     monkeypatch.setattr(server, "Generation", FailingGen)
     srv_obj = types.SimpleNamespace(
-        engine=types.SimpleNamespace(on_demand="ok", refused=None),
+        engine=types.SimpleNamespace(on_demand="ok", refused=None), resolved=None, switches=lambda: False,
         local=threading.local(),
         enter=lambda _model: None,
         gate=server.switching.Gate(),

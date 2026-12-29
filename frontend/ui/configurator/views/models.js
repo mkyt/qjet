@@ -6,6 +6,7 @@ import * as api from "../api.js";
 import {pill, loading, progress, banner, fitPill, fitWhy} from "../components.js";
 import {startDownload, pollDownloads, askRemove, confirmRemove, useCheckpoint, inUse} from "../actions.js";
 import {gb} from "../format.js";
+import {presetFor} from "../logic.js";
 
 // The row's Remove, or while it is asked: what it deletes and the presets that use it, to confirm.
 function removeControls(weights) {
@@ -44,7 +45,7 @@ function checkpointRow(m, c) {
     ${fitWhy(c.fit)}
     ${removePanel(c.weights)}</div>
     <div class="act">${c.present ? html`${pill("ok", "in this folder")} ${use(m, c.weights)} ${removeControls(c.weights)}`
-      : html`<button class="btn" @click=${() => startDownload(c.label, m.default_profile, {"model.weights": c.weights})}>Download</button>`}</div></div>`;
+      : html`<button class="btn" @click=${() => startDownload(c.label, presetFor(m, c.weights), {"model.weights": c.weights})}>Download</button>`}</div></div>`;
 }
 
 export function modelsView(show) {

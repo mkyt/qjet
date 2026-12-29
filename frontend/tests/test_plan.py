@@ -57,8 +57,8 @@ def test_want_both_ways():
 
 
 def test_the_shipped_1m_preset_is_what_you_want_of_1m():
-    # qwen4-35b-1m's host RAM values come out of the context and the KV's bytes per token.
-    with open(ROOT / "frontend/profiles/qwen4-35b-1m.toml", "rb") as f:
+    # qwen4-35b-gguf-1m's host RAM values come out of the context and the KV's bytes per token.
+    with open(ROOT / "frontend/profiles/qwen4-35b-gguf-1m.toml", "rb") as f:
         shipped = tomllib.load(f)["engine"]
     values = {"engine.max_tokens": 262144, "engine.max_seqs": 4, "engine.kv_dtype": "fp8"}
     changes = plan.want_change(Q4, values, "ctx", 1048576)

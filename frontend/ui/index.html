@@ -669,7 +669,7 @@ async function loadLaunch(resetForm) {
     const d = await r.json();
     L.saved = d.settings; L.running = d.running; L.weights = d.weights || {}; L.eng = d.state; L.idle = d.idle_unload_s;
     L.sw = d.model_switch ? d.model_switch_idle_s : null; L.switched = d.switched;
-    L.profile = d.profile; L.profiles = d.profiles || []; L.families = d.families || {}; L.quality = d.quality_mode !== false; L.file = d.file; L.watch = d.settings_state || null; L.keys = d.config_keys || {};
+    L.profile = d.profile; L.why = d.profile_note || ""; L.profiles = d.profiles || []; L.families = d.families || {}; L.quality = d.quality_mode !== false; L.file = d.file; L.watch = d.settings_state || null; L.keys = d.config_keys || {};
     if (resetForm || !L.form) L.form = { ...d.settings };
   } catch (e) { L.err = String(e); }
   replan();
@@ -720,7 +720,7 @@ function profileRow() {
     b.addEventListener("click", () => switchProfile(p.name));
     row.append(b);
   }
-  if (!L.profile) row.append(el("span", { class: "muted", style: "font-size:12px;align-self:center" }, "none chosen: the built-in defaults and the variables"));
+  if (L.why) row.append(el("span", { class: "muted", style: "font-size:12px;align-self:center" }, L.why));
   return row;
 }
 // A Hugging Face repository's weights ("org/name" or "org/name@commit"): the name, then the org and the commit.

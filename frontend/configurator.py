@@ -257,7 +257,7 @@ def remove_checkpoint(cfg, weights, folder, dry=True, kind="weights"):
         with hub(folder):
             same = weights == r.values["model.weights"] or same_version(weights, r.values["model.weights"])
         if kind == "weights" and same and used.resolve() == folder.resolve():
-            return {"error": f"{weights} is what the preset in use ({r.profile or 'the defaults'}) runs; "
+            return {"error": f"{weights} is what the preset in use ({r.profile}) runs; "
                              "choose another preset in Settings first", "presets": presets}
     except (config.ConfigError, OSError):
         pass
@@ -725,8 +725,8 @@ class App:
             return {"models": out, "profiles": profiles, "chosen": cfg.profile_name()}
         if route == "/api/settings":
             cfg = self.config()
-            profile = q.get("profile") or cfg.profile_name()
-            r = cfg.resolve(profile)
+            r = cfg.resolve(q.get("profile") or None)
+            profile = r.profile
             values = {k: v for k, v in r.values.items() if k != "server.api_key"}
             values["server.api_key"] = "set" if r.values.get("server.api_key") else None
             env, notes = self.env_fixed(r)

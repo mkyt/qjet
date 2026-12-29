@@ -44,9 +44,15 @@ test("repositories", () => {
 });
 
 test("the API name and the checkpoint a first run starts with", () => {
-  const rows = [{key: "model.served_model_name", default: "nemochonk-nano-95b-a7b"}];
-  assert.equal(L.apiName({}, {values: {}, rows}), "nemochonk-nano-95b-a7b");
-  assert.equal(L.apiName({}, {values: {"model.served_model_name": "mine"}, rows}), "mine");
+  const settings = {profile: "a-gguf", own_name: "a-gguf-custom", values: {x: 1}};
+  assert.equal(L.apiName({x: 1}, settings), "a-gguf");
+  assert.equal(L.apiName({x: 2}, settings), "a-gguf-custom");  // (saved as the user's own)
+  assert.equal(L.apiName({x: 2}, {...settings, values: {"model.served_model_name": "mine"}}), "mine");
+  const m = {checkpoints: [{weights: "nv", profile: "a-nvfp4"}, {weights: "o/m-GGUF:Q4", profile: "a-gguf"}],
+             profiles: {safetensors: "a-nvfp4", gguf: "a-gguf"}};
+  for (const [w, p] of [["nv", "a-nvfp4"], ["o/m-GGUF@abc:Q4", "a-gguf"], ["x/y:Q8", "a-gguf"], ["x/y", "a-nvfp4"],
+                        ["C:\\m\\y.gguf", "a-gguf"], ["C:\\m\\y", "a-nvfp4"]]) assert.equal(L.presetFor(m, w), p);
+  assert.deepEqual(L.parse({kind: "list"}, "a, b,,"), ["a", "b"]);
   assert.equal(L.apiName({}, null), "qjet");
   const c = (weights, ok, more) => ({weights, fit: ok == null ? null : {ok}, ...more});
   const start = checkpoints => L.startCheckpoint({checkpoints}).weights;

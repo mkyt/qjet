@@ -37,6 +37,7 @@ export function effect(keys, rows, base = "now") {
 export function parse(row, text) {
   if (text === "" || text == null) return null;
   if (row.kind === "bool") return text === "true";
+  if (row.kind === "list") return text.split(",").map(s => s.trim()).filter(Boolean);
   if (row.kind === "int") return Number.isNaN(parseInt(text, 10)) ? null : parseInt(text, 10);
   if (row.kind === "float") return Number.isNaN(parseFloat(text)) ? null : parseFloat(text);
   return text;
@@ -46,10 +47,15 @@ export function parse(row, text) {
 export const repoOf = text => String(text ?? "").trim().replace(/^https?:\/\/(www\.)?(hf\.co|huggingface\.co)\//, "")
   .replace(/\/(tree|blob)\/.*$/, "").replace(/\/+$/, "");
 
-// The model's name in an API request (Claude Code's ANTHROPIC_MODEL and so on): the preset's, else the model's default
-// (the settings' row of model.served_model_name).
+// The model's id in the API (Claude Code's ANTHROPIC_MODEL and so on): the preset's own, else the name of the preset
+// the changes are saved as.
 export const apiName = (changes, settings) => valueOf("model.served_model_name", changes, settings?.values)
-  || settings?.rows?.find(r => r.key === "model.served_model_name")?.default || "qjet";
+  || (Object.keys(changed(changes, settings?.values)).length ? settings?.own_name : settings?.profile) || "qjet";
+
+// The shipped preset for weights of a model: the known checkpoint's, else that of their format (config.is_gguf).
+export const presetFor = (model, weights) =>
+  model.checkpoints.find(c => c.weights === unpinned(weights))?.profile
+  || model.profiles[/:|\.gguf$/i.test(String(weights).replace(/^[a-z]:[\\/]/i, "")) ? "gguf" : "safetensors"];
 
 // The checkpoint the first run starts with: the default one, or where this PC has too little memory for it (fit: only
 // models whose experts are split have one) the first listed that runs here. A checkpoint in the folder goes first.

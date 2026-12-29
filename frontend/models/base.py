@@ -38,7 +38,6 @@ class Model:
     name_pattern = None    # what its weights are called, for weights that are not downloaded
     defaults = {}          # {setting key: built-in default} where the models differ (config.SCHEMA)
     visions = ("host", "fp8", "bf16", "off")  # the values of VISION, as the pages list them
-    gguf_profile = None    # the shipped profile of its GGUFs, when not default_profile
     renamed_kv = {}        # {a KV_DTYPE value of an older version: today's}
     extra_weights = ()     # weights offered beside the profile's own
     # Who sizes its memory before a start: the engine library ("engine", q27lib.Engine.plan), moe_plan.py ("split"), or
@@ -71,8 +70,8 @@ class Model:
         return bool(self.name_pattern and re.search(self.name_pattern, weights or "", re.I))
 
     def profile(self, gguf):
-        """The shipped profile its weights start from."""
-        return gguf and self.gguf_profile or self.facts["default_profile"]
+        """The shipped profile weights of this format run with when none is chosen."""
+        return self.facts["profiles"]["gguf" if gguf else "safetensors"]
 
     def default_spec(self, downloaded):
         """SPEC when unset. downloaded(pin): whether a checkpoint of qwen27b.paths is there."""

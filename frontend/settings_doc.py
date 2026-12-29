@@ -117,7 +117,12 @@ DETAILS = {
         "the first `mmproj*.gguf` by name next to the model GGUF or in its parent directory (unsloth's "
         "`mmproj-BF16.gguf` at the repository's root)"),
     "model.served_model_name": (
-        "Name in `/v1/models` (requests may use any model name)"),
+        "The model's id: in `/v1/models`, in requests and in responses. Default: the profile's name. With "
+        "`server.model_switch` each profile needs its own; upper and lower case are the same. The variable is for the "
+        "profile the settings choose, not for the others"),
+    "model.aliases": (
+        "Other names a request may give this model with `server.model_switch`, for clients that send a fixed name, such as "
+        "`[\"claude-opus-4-8\"]`; the response has the id. Each is one profile's"),
     "engine.kv_dtype": (
         "`nvfp4`, `fp8k_nvfp4v`, `fp8` or a 16-bit type: `bf16`, for Qwen4-35B-A3B `fp16`. Qwen4-35B-A3B (its "
         "sparse-attention KV; no BF16: `bf16`, the name of `fp16` up to v0.15.0, is read as `fp16` with a note in the log): its quality gate against llama.cpp (KL of prefill / decode tail) is 0.050 / 0.029 "

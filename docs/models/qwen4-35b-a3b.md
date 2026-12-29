@@ -22,7 +22,7 @@ Contents: [Specification](#specification) · [Weights](#weights) ([the NVFP4 rel
 | Speculative decoding | DFlash 2 (default) or MTP (`QWEN4_SPEC=mtp:5`) |
 | Images and videos | yes |
 | Host RAM | at least 16 GB; 32 GB for 1M tokens or `QWEN4_PLE_IO=ram` |
-| Profiles | `qwen4-35b`, `qwen4-35b-1m` |
+| Profiles | `qwen4-35b-nvfp4`, `qwen4-35b-gguf`, `qwen4-35b-gguf-1m` |
 
 Design: [architecture.md](../architecture.md#14-qwen4-35b-a3b).
 
@@ -74,8 +74,8 @@ engine restart.
 calibrated by its publisher, and the rest in BF16:
 
 ```bash
-scripts/download-weights.sh --weights qwen4-nvfp4
-WEIGHTS=qwen4-nvfp4 docker compose up -d serve                                # with the profile qwen4-35b
+scripts/download-weights.sh --profile qwen4-35b-nvfp4
+QJET_PROFILE=qwen4-35b-nvfp4 docker compose up -d serve
 ```
 
 - **Downloads.** The shards the engine reads (26.4 GB; not the 21 GB of its BF16 n-gram table), the DFlash 2 drafter,
@@ -180,8 +180,8 @@ and `scripts/concurrency_api_test.py` (second turns after other requests, images
 ## A 1M-token context
 
 Qwen4-35B-A3B's native context is 1,048,576 tokens. Its sparse attention reads only 2,048 cells of the context per
-token and layer, so the KV cache does not have to be on the card: with the shipped profile `qwen4-35b-1m`
-(`scripts/serve.sh up --profile qwen4-35b-1m`, or `profile = "qwen4-35b-1m"` in `config/qjet.toml`), which sets
+token and layer, so the KV cache does not have to be on the card: with the shipped profile `qwen4-35b-gguf-1m`
+(`scripts/serve.sh up --profile qwen4-35b-gguf-1m`, or `profile = "qwen4-35b-gguf-1m"` in `config/qjet.toml`), which sets
 
 ```toml
 [engine]

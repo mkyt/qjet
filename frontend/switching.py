@@ -9,31 +9,16 @@ import time
 
 
 class Names:
-    """What the model name of a request means. served: {profile: the name its model has in the API
-    (model.served_model_name)}; home: the profile of the settings file; shipped: the shipped profiles' names."""
+    """What the model name of a request means. ids: {profile: (its model's id, [its aliases])} (config.Config.ids: no
+    name is two profiles')."""
 
-    def __init__(self, served, home=None, shipped=()):
-        self.served, self.home, self.shipped = served, home, shipped
+    def __init__(self, ids):
+        self.ids = {profile: own for profile, (own, _) in ids.items()}
+        self.profiles = {name.casefold(): profile for profile, (own, aliases) in ids.items() for name in (own, *aliases)}
 
-    def profile_of(self, model, current, current_name=None):
-        """The profile a request's `model` means while `current` is in use; None: no profile's name, so the model in
-        use answers (clients that send a name of their own go on working). An API name several profiles share means the
-        one in use, else the settings file's, else the profile of that name, else the shipped one with the shortest
-        name: a client set up for the file's profile never loads another profile of the same model."""
-        if not isinstance(model, str) or not model:
-            return None
-        if model == current or model == (current_name or self.served.get(current)):
-            return current
-        if self.home and self.served.get(self.home) == model:
-            return self.home
-        if model in self.served:
-            return model
-        same = [p for p, name in self.served.items() if name == model]
-        return min(same, key=lambda p: (p not in self.shipped, len(p), p)) if same else None
-
-    def others(self, current, current_name=None):
-        """The profiles a request can name while `current` is in use (for /v1/models)."""
-        return [p for p in sorted(self.served) if p != current and self.profile_of(p, current, current_name) == p]
+    def profile_of(self, model):
+        """The profile whose id or alias `model` is (upper and lower case are the same), else None."""
+        return self.profiles.get(model.casefold())
 
 
 class Busy(Exception):

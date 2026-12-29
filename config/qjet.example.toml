@@ -5,12 +5,13 @@
 #   python frontend/config.py list       the profiles        python frontend/config.py show   the settings in effect
 
 # The profile the engine starts with: one shipped in frontend/profiles/ or one of yours in profiles/ (below). Without
-# one, the server runs on the built-in defaults (Qwen3.8-27B NVFP4, as WEIGHTS and the other variables say).
-#   qwen3.8-27b       Qwen3.8-27B NVFP4 (gdnfp4), DSpine, 262K context, 8 requests at once
-#   qwen3.8-27b-gguf  Qwen3.8-27B GGUF (unsloth UD-Q4_K_XL)
-#   qwen4-35b         Qwen4-35B-A3B GGUF (unsloth UD-Q4_K_XL), DFlash 2, 262K context, 4 requests at once
-#   qwen4-35b-1m      Qwen4-35B-A3B with a 1,048,576-token context (KV and some experts in host RAM)
-#profile = "qwen3.8-27b"
+# one, the server runs the shipped profile for the model and format of WEIGHTS, or without WEIGHTS qwen3.8-27b-nvfp4.
+#   qwen3.8-27b-nvfp4  Qwen3.8-27B NVFP4 (gdnfp4), DSpine, 262K context, 8 requests at once
+#   qwen3.8-27b-gguf   Qwen3.8-27B GGUF (unsloth UD-Q4_K_XL)
+#   qwen4-35b-nvfp4    Qwen4-35B-A3B NVFP4 (RadixArk), DFlash 2, 262K context, 4 requests at once
+#   qwen4-35b-gguf     Qwen4-35B-A3B GGUF (unsloth UD-Q4_K_XL), DFlash 2, 262K context, 4 requests at once
+#   qwen4-35b-gguf-1m  Qwen4-35B-A3B with a 1,048,576-token context (KV and some experts in host RAM)
+#profile = "qwen3.8-27b-nvfp4"
 
 [server]
 # The address and port (Docker: HOST and PORT in .env, which publish the container's port).
@@ -27,6 +28,6 @@
 # frontend/profiles/ (description, then [model], [engine], [scheduler], [request_defaults], [env]). A profile has all
 # its settings in its file; the rest are the built-in defaults. An update does not touch profiles/.
 #
-#   python frontend/config.py copy qwen4-35b agents    profiles/agents.toml from a shipped profile, to change
+#   python frontend/config.py copy qwen4-35b-gguf agents    profiles/agents.toml from a shipped profile, to change
 #   python frontend/config.py export agents            a profile's file, to share it
 #   python frontend/config.py import agents.toml       someone's profile into profiles/ (checked first)

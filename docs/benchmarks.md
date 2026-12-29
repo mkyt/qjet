@@ -28,7 +28,7 @@ Prefill is power-bound at 400 W: the FP4 / FP8 GEMMs and attention all run at th
 ## All models
 
 The numbers the README shows, measured on 2026-12-29 on v0.16.0 (the serving image built from the release's engine),
-each model's shipped profile (`qwen3.8-27b`, `qwen4-35b`, `muse-glimmer-30b`), the same GPU, power limit and host as
+each model's shipped profile (`qwen3.8-27b-nvfp4`, `qwen4-35b-gguf`, `muse-glimmer-30b-nvfp4`), the same GPU, power limit and host as
 above. Decode is the mean of ten runs, the concurrent sums of two, each long prompt ran once. The sampling is the same
 for all (temperature 1.0, top-p 0.95, top-k 20, no seed); Qwen4-35B-A3B ran with `MAX_SEQS=8`. The column of the
 Qwen3.8-27B GGUF is from v0.14.0 (2026-12-23; decode the median of three runs).

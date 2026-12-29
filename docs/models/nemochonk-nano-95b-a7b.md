@@ -21,7 +21,7 @@ Contents: [Specification](#specification) · [Weights](#weights) · [How it runs
 | Speculative decoding | MTP, up to 3 tokens a step, and lookup |
 | Images and videos | images only |
 | Host RAM | about 28 GB free for the release, about 13 GB for the GGUF `IQ3_XXS` ([What fits](#what-fits)) |
-| Profiles | `nemochonk-nano`, `nemochonk-nano-gguf` |
+| Profiles | `nemochonk-nano-mxfp4`, `nemochonk-nano-gguf` |
 
 Design: [architecture.md](../architecture.md#16-nemochonk-nano-95b-a7b).
 
@@ -34,14 +34,14 @@ Design: [architecture.md](../architecture.md#16-nemochonk-nano-95b-a7b).
 | `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:QUANT` | GGUF | 27–53 GB | `UD-IQ2_XXS`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `UD-Q3_K_XL`, `UD-Q4_K_XL` (speed not measured) |
 
 NemoChonk Nano 95B A7B (Mistral 5 Nano, preview) has its own engine library (`libnemochonk.so`). `WEIGHTS=nemochonk` (or
-the profile `nemochonk-nano`) serves Mistral's release, 63 GB: the routed experts in MXFP4, the other matrices in FP8.
+the profile `nemochonk-nano-mxfp4`) serves Mistral's release, 63 GB: the routed experts in MXFP4, the other matrices in FP8.
 A GGUF of the model is named like any (`ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS`; also those in
 several files), with its images' tower from the repository's `mmproj*.gguf`. Images as mistral_common 2.0 prepares them (at
 most 1540 pixels a side, a token per 28 x 28 pixels and one per line); no videos.
 
 ```bash
 scripts/download-weights.sh --weights nemochonk
-QJET_PROFILE=nemochonk-nano docker compose up -d serve
+QJET_PROFILE=nemochonk-nano-mxfp4 docker compose up -d serve
 ```
 
 ## How it runs
@@ -116,7 +116,7 @@ at `/health` and in the answer to requests (503), with what to change.
 
 ## Speed
 
-`WEIGHTS=nemochonk` (Mistral's release, `QJET_PROFILE=nemochonk-nano`) with its defaults: FP8 KV cache, MTP drafts and
+`WEIGHTS=nemochonk` (Mistral's release, `QJET_PROFILE=nemochonk-nano-mxfp4`) with its defaults: FP8 KV cache, MTP drafts and
 lookup, `MAX_SEQS=8`, `MAX_TOKENS=131072`. Measured on 2026-12-27 on the code before v0.15.0 (GSM8K at an earlier
 commit), the same GPU and 400 W power limit. WSL2 has 40 GB of RAM (Core Ultra 9 285K, DDR5-4800): 21.7 GiB of the
 experts are in VRAM, 24.6 GiB in host memory, and prompts run in passes of 16,384 tokens.
@@ -191,7 +191,7 @@ been measured on such a PC.
 
 ```bash
 scripts/download-weights.sh --weights nemochonk
-QJET_PROFILE=nemochonk-nano docker compose up -d serve
+QJET_PROFILE=nemochonk-nano-mxfp4 docker compose up -d serve
 X='{"chat_template_kwargs":{"enable_thinking":true}}'
 uv run scripts/bench_agentic.py --label decode --scenarios decode --decode-reps 3 --extra-body "$X"
 uv run scripts/bench_concurrent.py --label concurrent --prompts reason --concurrency 1,4,8 --max-tokens 4096

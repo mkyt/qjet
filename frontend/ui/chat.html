@@ -199,8 +199,7 @@ details.think .tb { white-space: pre-wrap; font-size: 13px; overflow-wrap: anywh
 const $ = (id) => document.getElementById(id);
 const KEY = "q27chat.v1", PREF = "q27chat.prefs";
 const CONV = KEY + ".c.", CURRENT = KEY + ".current";
-const MODEL_FALLBACK = "qwen3.8-27b";
-let model = MODEL_FALLBACK;
+let model = "";  // (the id of the model in use, from /v1/models; without one the server takes the model in use)
 // The server's root, also behind a reverse proxy that serves it under a prefix (/chat or /chat/ -> /).
 const BASE = location.pathname.replace(/chat\/?$/, "");
 

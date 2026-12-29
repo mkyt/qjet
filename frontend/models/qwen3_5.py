@@ -5,8 +5,7 @@ from models.base import Model
 
 class Qwen38(Model):
     family = "qwen3_5"
-    gguf_profile = "qwen3.8-27b-gguf"
-    defaults = {"model.spec": None, "model.vision": "host", "model.served_model_name": "qwen3.8-27b",
+    defaults = {"model.spec": None, "model.vision": "host",
                 "engine.kv_dtype": "nvfp4", "engine.max_tokens": 262144, "engine.max_seqs": 8, "engine.prefill_chunk": 2048,
                 "request_defaults.top_k": 20}
 

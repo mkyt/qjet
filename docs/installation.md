@@ -149,7 +149,7 @@ qjet-v0.16.0-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
 Or run `start.cmd`, which keeps the server in a console window and loads the engine at once. The first start downloads
 the weights (23 GB for the default, into the folder; an interrupted download resumes), then the server listens on
 http://127.0.0.1:8000 and the browser opens its stats page. For another model, choose its profile (`profile =
-"qwen4-35b"` in `qjet.toml`, copied from `qjet.example.toml`, or **Settings** in the tray menu) before the start; its
+"qwen4-35b-gguf"` in `qjet.toml`, copied from `qjet.example.toml`, or **Settings** in the tray menu) before the start; its
 weights are downloaded then. `update.cmd` rewrites the settings of an older package (`settings.ini`, or the profile
 tables of v0.11.0) into the files of the new one.
 

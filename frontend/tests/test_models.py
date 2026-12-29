@@ -16,7 +16,7 @@ import launch  # noqa: E402
 import models  # noqa: E402
 import q27lib  # noqa: E402
 
-ALWAYS = ("model.spec", "model.vision", "model.served_model_name", "engine.kv_dtype", "engine.max_tokens", "engine.max_seqs")
+ALWAYS = ("model.spec", "model.vision", "engine.kv_dtype", "engine.max_tokens", "engine.max_seqs")
 
 
 def test_every_engine_library_has_an_adapter():

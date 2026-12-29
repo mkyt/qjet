@@ -11,10 +11,9 @@ from models.base import Model
 class NemoChonk(Model):
     family = "nemochonk"
     name_pattern = "nemochonk"
-    gguf_profile = "nemochonk-nano-gguf"
     # KV: FP8, what the release is trained for. Context: its KV takes VRAM from the experts, and they RAM from a PC with
     # 32 GB for the server. Prefill: a pass reads the experts in host memory once, so the longest one.
-    defaults = {"model.spec": "mtp", "model.vision": "disk", "model.served_model_name": "nemochonk-nano-95b-a7b",
+    defaults = {"model.spec": "mtp", "model.vision": "disk",
                 "engine.kv_dtype": "fp8", "engine.max_tokens": 131072, "engine.max_seqs": 8, "engine.prefill_chunk": 16384,
                 "request_defaults.top_k": 0}
     visions = ("disk", "host", "off")

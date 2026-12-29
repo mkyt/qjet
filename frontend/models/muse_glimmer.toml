@@ -3,7 +3,8 @@ family = "muse_glimmer"
 name = "Muse Glimmer 1.5 30B"
 summary = ["1M context in VRAM", "8 requests at once, images and video", "Fastest long prompts"]
 base_repos = ["meta-models/Muse-Glimmer-1.5-30B"]
-default_profile = "muse-glimmer-30b"
+default_profile = "muse-glimmer-30b-nvfp4"
+profiles = { safetensors = "muse-glimmer-30b-nvfp4", gguf = "muse-glimmer-30b-gguf" }
 max_tokens = 1048576
 max_seqs = [1, 16]
 kv_dtypes = ["fp8", "fp8k_nvfp4v", "nvfp4", "bf16"]
@@ -31,7 +32,7 @@ size_gb = 17.4
 decode = "339 / 591 / 231 tok/s (code / JSON / prose)"
 measured = true
 default = true
-profile = "muse-glimmer-30b"
+profile = "muse-glimmer-30b-nvfp4"
 
 [[checkpoints]]
 weights = "unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL"

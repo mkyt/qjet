@@ -49,10 +49,12 @@ export function control(row, value, change) {
       min=${row.lo ?? nothing} max=${row.hi ?? nothing} step=${row.kind === "int" ? 1 : "any"} @change=${set}>
       ${row.unit ? html`<span class="why">${row.unit}</span>` : nothing}`;
   }
-  if (row.kind === "table" || row.kind === "list") {
+  if (row.kind === "table") {
     return html`<span class="muted small">${JSON.stringify(value ?? null)} (edit the settings file)</span>`;
   }
-  return html`<input type="text" class="wide" .value=${live(String(v))} placeholder=${row.default ?? row.auto ?? ""} @change=${set}>`;
+  const list = row.kind === "list";
+  return html`<input type="text" class="wide" .value=${live(list ? (value || []).join(", ") : String(v))}
+    placeholder=${row.default ?? row.auto ?? ""} @change=${set}>${list ? html` <span class="why">separated by commas</span>` : nothing}`;
 }
 
 // Settings in groups: rows [{key, label, group, ...}], values by key, source(key) the text under a label; special:

@@ -59,7 +59,7 @@ def test_profile_tables_of_v0110_become_files(tmp_path):
     r = c.resolve()
     # (the profile that changed the shipped one is a copy of the user's, chosen as the shipped one was)
     assert r.profile == "qwen4-35b-custom" and r["engine.max_seqs"] == 2 and r["engine.kv_dtype"] == "fp8"
-    assert r.values == {**c.resolve("qwen4-35b").values, "engine.max_seqs": 2, "profile": "qwen4-35b-custom"}
+    assert r.values == {**c.resolve("qwen4-35b-gguf").values, "engine.max_seqs": 2, "profile": "qwen4-35b-custom"}
     long = c.resolve("long")
     assert long["engine.max_seqs"] == 2 and long["engine.max_tokens"] == 524288  # (it extended the user's qwen4-35b)
     a = c.resolve("agents")
@@ -89,3 +89,20 @@ def test_an_older_package_settings_ini_becomes_qjet_toml(tmp_path):
     assert r["engine.kv_dtype"] == "fp8" and r["engine.experts_adapt"] == "0" and r.raw_env == {"Q27_NO_GRAPH": "1"}
     assert r["server.hf_home"] == "D:\\weights" or r["server.hf_home"].endswith("D:\\weights")
     assert migrate_config.migrate(tmp_path / "other.toml", tmp_path / "missing.ini") == []
+
+
+def test_the_names_of_v0160_become_todays(tmp_path):
+    path = tmp_path / "qjet.toml"
+    path.write_text('# mine\nprofile = "qwen4-35b-1m"  # long\n[server]\nport = 8100\n', encoding="utf-8")
+    assert "qwen4-35b-1m is qwen4-35b-gguf-1m now" in migrate_config.migrate(path)[0]
+    assert 'profile = "qwen4-35b-gguf-1m"' in path.read_text() and "# mine" in path.read_text() and "port = 8100" in path.read_text()
+    assert migrate_config.migrate(path) == []
+    # A profile of the user's with a name that is a shipped one's now.
+    (tmp_path / "profiles").mkdir()
+    (tmp_path / "profiles/qwen4-35b-nvfp4.toml").write_text("[engine]\nmax_seqs = 3\n")
+    path.write_text('profile = "qwen4-35b-nvfp4"\n')
+    with pytest.raises(config.ConfigError, match="migrate_config"):
+        config.Config(environ={}, path=path)
+    assert len(migrate_config.migrate(path)) == 2 and migrate_config.migrate(path) == []
+    r = config.Config(environ={}, path=path).resolve()
+    assert r.profile == "qwen4-35b-nvfp4-custom" and r["engine.max_seqs"] == 3

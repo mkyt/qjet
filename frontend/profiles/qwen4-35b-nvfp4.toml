@@ -1,0 +1,15 @@
+# Qwen4-35B-A3B from RadixArk's NVFP4 release with its DFlash 2 drafter: the full 262K context with 4 requests at once.
+# The n-gram table is the tested GGUF's (11.5 GB), read from the SSD as needed.
+description = "Qwen4-35B-A3B NVFP4 (RadixArk), DFlash 2, 262K context, 4 requests at once"
+
+[model]
+weights = "qwen4-nvfp4"
+spec = "dflash2"
+vision = "host"
+
+[engine]
+kv_dtype = "fp8"
+max_tokens = 262144
+max_seqs = 4
+idx_dtype = "fp8"
+ple_io = "ssd"

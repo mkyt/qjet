@@ -9,7 +9,7 @@ import * as api from "../api.js";
 import {pill, banner, loading, details, fitPill, fitWhy} from "../components.js";
 import {gb, grouped, oneLine} from "../format.js";
 import {defaultCheckpoint, repoOf, unpinned} from "../logic.js";
-import {setValue, weights, version} from "../actions.js";
+import {setValue, chooseWeights, weights, version} from "../actions.js";
 import {versionLine} from "./versions.js";
 
 const checks = {};  // weights -> /api/check, or {loading}
@@ -22,7 +22,7 @@ function row(name, meta, action, chosen, more) {
 
 function choose(w) {
   return w === weights() ? html`<span class="selected">✓ Selected</span>`
-    : html`<button class="btn" @click=${() => setValue("model.weights", w)}>Choose</button>`;
+    : html`<button class="btn" @click=${() => chooseWeights(w)}>Choose</button>`;
 }
 
 // The checkpoint the settings use, always in sight: its name, what is known of it, and whether it changed here.

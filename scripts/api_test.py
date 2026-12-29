@@ -649,7 +649,7 @@ def main():
     m = json.loads(models)["data"][0]
     global ALWAYS_THINKS
     ALWAYS_THINKS = m["id"].startswith("nemochonk")
-    check("/v1/models", st == 200 and m["id"] in ("qwen3.8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b", "nemochonk-nano-95b-a7b") and m["max_model_len"] > 0, f"{m['id']} {m['max_model_len']}")
+    check("/v1/models", st == 200 and m["id"] and m["display_name"] and m["max_model_len"] > 0, f"{m['id']} {m['max_model_len']}")
     for part in args.only.split(","):
         {"openai": openai_tests, "anthropic": anthropic_tests, "responses": responses_tests, "budget": budget_tests, "tool_choice": tool_choice_tests, "strict": strict_tool_tests,
          "structured": structured_tests, "controls": controls_tests, "concurrency": concurrency_tests, "cancel": cancel_tests}[part](cl)

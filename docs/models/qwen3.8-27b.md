@@ -19,7 +19,7 @@ Contents: [Specification](#specification) · [Weights](#weights) · [How it runs
 | Speculative decoding | DSpine (default) or DFlash2 (`SPEC=dflash2`) |
 | Images and videos | yes |
 | Host RAM | at least 16 GB (about 8 GB pinned) |
-| Profiles | `qwen3.8-27b` (NVFP4, the default settings), `qwen3.8-27b-gguf` |
+| Profiles | `qwen3.8-27b-nvfp4` (NVFP4, the default settings), `qwen3.8-27b-gguf` |
 
 Settings: [configuration.md](../configuration.md#profile-settings). Design: [architecture.md](../architecture.md), sections 2 to 13.
 

@@ -37,7 +37,7 @@ class Fake:
                 "log": lambda text, level: self.logs.append((level, text))}
 
 
-def setup(tmp_path, text='profile = "qwen3.8-27b"\n'):
+def setup(tmp_path, text='profile = "qwen3.8-27b-nvfp4"\n'):
     path = tmp_path / "qjet.toml"
     path.write_text(text, encoding="utf-8")
     fake = Fake(path)
@@ -67,9 +67,9 @@ def test_now_engine_server(tmp_path):
     settle(rec, 10)
     assert fake.calls == [("now", ["server.api_key", "server.idle_unload_s"])]
     assert key not in str(fake.logs) and "...XYZW" in str(fake.logs)  # (masked)
-    config.write_settings(path, {"profile": "qwen4-35b"})
+    config.write_settings(path, {"profile": "qwen4-35b-gguf"})
     settle(rec, 20)
-    assert ("switch", "qwen4-35b") in fake.calls and fake.calls[-1][0] == "now"  # (then the "now" ones of the change)
+    assert ("switch", "qwen4-35b-gguf") in fake.calls and fake.calls[-1][0] == "now"  # (then the "now" ones of the change)
     config.write_settings(path, {"server": {"port": 8011}})
     settle(rec, 30)
     assert fake.calls[-1] == ("restart", "restarting")
@@ -80,20 +80,20 @@ def test_now_engine_server(tmp_path):
 def test_restarts_wait_for_requests(tmp_path):
     path, fake, rec = setup(tmp_path)
     fake.busy = True
-    config.write_settings(path, {"profile": "qwen4-35b"})
+    config.write_settings(path, {"profile": "qwen4-35b-gguf"})
     settle(rec, 10)
     assert rec.pending == "engine" and fake.calls == []
     fake.busy = False
     rec.poll(now=12)
-    assert ("switch", "qwen4-35b") in fake.calls and rec.pending is None
+    assert ("switch", "qwen4-35b-gguf") in fake.calls and rec.pending is None
 
 
 def test_a_bad_file_is_not_applied(tmp_path):
     path, fake, rec = setup(tmp_path)
-    path.write_text('profile = "qwen3.8-27b"\n[server]\nport = "x"\n', encoding="utf-8")
+    path.write_text('profile = "qwen3.8-27b-nvfp4"\n[server]\nport = "x"\n', encoding="utf-8")
     settle(rec, 10)
     assert fake.calls == [] and rec.error and "port" in rec.error
-    path.write_text('profile = "qwen3.8-27b"\n[server]\nidle_unload_s = 5\n', encoding="utf-8")
+    path.write_text('profile = "qwen3.8-27b-nvfp4"\n[server]\nidle_unload_s = 5\n', encoding="utf-8")
     settle(rec, 20)
     assert rec.error is None and fake.calls == [("now", ["server.idle_unload_s"])]
 
@@ -101,23 +101,23 @@ def test_a_bad_file_is_not_applied(tmp_path):
 def test_waiting_for_files(tmp_path):
     path, fake, rec = setup(tmp_path)
     fake.refuse = "WEIGHTS=x: not downloaded"
-    config.write_settings(path, {"profile": "qwen4-35b"})
+    config.write_settings(path, {"profile": "qwen4-35b-gguf"})
     settle(rec, 10)
     assert rec.waiting and rec.waiting[1] == fake.refuse and fake.calls == []
     fake.refuse = None
     rec.poll(now=12)  # (not yet: tried again after RETRY_S)
     assert fake.calls == []
     rec.poll(now=12 + reconcile.RETRY_S)
-    assert ("switch", "qwen4-35b") in fake.calls and rec.waiting is None
+    assert ("switch", "qwen4-35b-gguf") in fake.calls and rec.waiting is None
 
 
 def test_last_good_copy(tmp_path):
     path, fake, rec = setup(tmp_path)
-    config.write_settings(path, {"profile": "qwen3.8-27b", "values": {"engine.max_seqs": 2}})
+    config.write_settings(path, {"profile": "qwen3.8-27b-nvfp4", "values": {"engine.max_seqs": 2}})
     settle(rec, 10)
     good = reconcile.last_good(path)
-    assert good is not None and 'profile = "qwen3.8-27b-custom"' in good.read_text()
-    assert (good.parent / "profiles" / "qwen3.8-27b-custom.toml").is_file()
+    assert good is not None and 'profile = "qwen3.8-27b-nvfp4-custom"' in good.read_text()
+    assert (good.parent / "profiles" / "qwen3.8-27b-nvfp4-custom.toml").is_file()
     assert config.Config(environ={}, path=good).resolve().values["engine.max_seqs"] == 2
 
 
@@ -139,7 +139,7 @@ def test_environment_wins_over_the_file(tmp_path):
     # A variable of the server's environment fixes a setting: a change of it in the file does nothing, the log says
     # so once, and the state file lists the setting (the configurator marks its row).
     path = tmp_path / "qjet.toml"
-    path.write_text('profile = "qwen3.8-27b"\n', encoding="utf-8")
+    path.write_text('profile = "qwen3.8-27b-nvfp4"\n', encoding="utf-8")
     own = {"QJET_CONFIG": str(path), "MAX_SEQS": "8"}  # (the shipped preset's value: nothing shadowed yet)
     fake = Fake(path)
     fake.resolved = config.Config(environ=own, path=path).resolve()
@@ -148,7 +148,7 @@ def test_environment_wins_over_the_file(tmp_path):
     state = json.loads((reconcile.state_dir(path) / "qjet.state.json").read_text())
     assert {"key": "engine.max_seqs", "env": "MAX_SEQS", "value": 8} in state["settings"]["env"]
     assert state["settings"]["shadowed"] == []
-    config.write_settings(path, {"profile": "qwen3.8-27b", "values": {"engine.max_seqs": 4}, "save_as": "mine"})
+    config.write_settings(path, {"profile": "qwen3.8-27b-nvfp4", "values": {"engine.max_seqs": 4}, "save_as": "mine"})
     settle(rec, 10)
     shadowed = [t for lvl, t in fake.logs if "environment wins" in t]
     assert len(shadowed) == 1 and "MAX_SEQS=8" in shadowed[0] and "over 4" in shadowed[0]

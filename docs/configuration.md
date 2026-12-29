@@ -14,13 +14,14 @@ profile is shared as its file ([Sharing a profile](#sharing-a-profile)).
 
 | Profile (`frontend/profiles/`) | What it serves |
 | --- | --- |
-| `qwen3.8-27b` | Qwen3.8-27B NVFP4 (`gdnfp4`), DSpine, 262K context, 8 requests at once (the built-in defaults) |
+| `qwen3.8-27b-nvfp4` | Qwen3.8-27B NVFP4 (`gdnfp4`), DSpine, 262K context, 8 requests at once (the built-in defaults) |
 | `qwen3.8-27b-gguf` | Qwen3.8-27B from unsloth's GGUF `UD-Q4_K_XL` ([GGUF files](models/qwen3.8-27b.md#gguf-files)) |
-| `qwen4-35b` | Qwen4-35B-A3B from unsloth's GGUF `UD-Q4_K_XL`, DFlash 2, 262K context, 4 requests at once ([Qwen4-35B-A3B](models/qwen4-35b-a3b.md)) |
-| `qwen4-35b-1m` | Qwen4-35B-A3B as `qwen4-35b`, with the 1,048,576-token context: 12 GiB of the KV and 3 GiB of experts in pinned host RAM |
-| `muse-glimmer-30b` | Muse Glimmer 1.5 30B NVFP4 (`WEIGHTS=glimmer`, meta-models' checkpoint), FP8 KV (global layers), 1M context, 8 requests at once (batched steps), speculative decoding with its DFlash 2 drafter, images and video (vision tower in pinned host memory) |
+| `qwen4-35b-nvfp4` | Qwen4-35B-A3B from RadixArk's NVFP4 release (`WEIGHTS=qwen4-nvfp4`), with the settings of `qwen4-35b-gguf` ([The NVFP4 release](models/qwen4-35b-a3b.md#the-nvfp4-release)) |
+| `qwen4-35b-gguf` | Qwen4-35B-A3B from unsloth's GGUF `UD-Q4_K_XL`, DFlash 2, 262K context, 4 requests at once ([Qwen4-35B-A3B](models/qwen4-35b-a3b.md)) |
+| `qwen4-35b-gguf-1m` | Qwen4-35B-A3B as `qwen4-35b-gguf`, with the 1,048,576-token context: 12 GiB of the KV and 3 GiB of experts in pinned host RAM |
+| `muse-glimmer-30b-nvfp4` | Muse Glimmer 1.5 30B NVFP4 (`WEIGHTS=glimmer`, meta-models' checkpoint), FP8 KV (global layers), 1M context, 8 requests at once (batched steps), speculative decoding with its DFlash 2 drafter, images and video (vision tower in pinned host memory) |
 | `muse-glimmer-30b-gguf` | The same model and settings from unsloth's GGUF `UD-Q4_K_XL` ([GGUF files](models/muse-glimmer-1.5-30b.md#gguf-files)) |
-| `nemochonk-nano` | NemoChonk Nano 95B A7B (`WEIGHTS=nemochonk`, Mistral's release), its MTP block, FP8 KV, 128K context, 8 requests at once, the experts the VRAM does not hold in pinned host RAM; images ([NemoChonk Nano](models/nemochonk-nano-95b-a7b.md)) |
+| `nemochonk-nano-mxfp4` | NemoChonk Nano 95B A7B (`WEIGHTS=nemochonk`, Mistral's release), its MTP block, FP8 KV, 128K context, 8 requests at once, the experts the VRAM does not hold in pinned host RAM; images ([NemoChonk Nano](models/nemochonk-nano-95b-a7b.md)) |
 | `nemochonk-nano-gguf` | The same model from ISTA-DASLab's GGUF `IQ3_XXS`, for a PC with less RAM: about 9 GiB of experts in host RAM instead of 25, about half the decode speed |
 
 - **The file**: `QJET_CONFIG`, by default `config/qjet.toml` (Docker mounts `config/` at `/config`; the Windows
@@ -31,10 +32,14 @@ profile is shared as its file ([Sharing a profile](#sharing-a-profile)).
   top, then the tables `[model]`, `[engine]`, `[scheduler]`, `[request_defaults]` and `[env]`. A profile has all its
   settings in its file: what it does not set is the built-in default, never another profile's (so a profile means the
   same on every machine and after updates). The name of the file is the profile's, and it cannot be a shipped one's:
-  to change a shipped profile, copy it (`config.py copy qwen4-35b mine`). An update does not touch `profiles/`.
-- **The profile** the engine starts with: `profile = "NAME"` at the top of the file, or `QJET_PROFILE`. Without one,
-  the server runs on the built-in defaults and the variables, as before profiles existed (the Windows package chooses
-  `qwen3.8-27b`, the same settings).
+  to change a shipped profile, copy it (`config.py copy qwen4-35b-gguf mine`). An update does not touch `profiles/`.
+- **The profile** the engine starts with: `QJET_PROFILE`, or `profile = "NAME"` at the top of the file. Without one, the
+  weights decide: `WEIGHTS=ORG/NAME` runs with the shipped profile for its model and format (`-nvfp4` or `-mxfp4` for
+  safetensors, `-gguf`), so a fine-tune gets the right settings; without `WEIGHTS` it is `qwen3.8-27b-nvfp4`. The log
+  says which one. To keep a fine-tune, give it a profile of its own: a copy with its `weights`.
+- **Old names.** Up to v0.16.0 `qwen3.8-27b-nvfp4`, `qwen4-35b-gguf`, `qwen4-35b-gguf-1m`, `muse-glimmer-30b-nvfp4` and
+  `nemochonk-nano-mxfp4` were called `qwen3.8-27b`, `qwen4-35b`, `qwen4-35b-1m`, `muse-glimmer-30b` and `nemochonk-nano`.
+  The settings still take those, and the update writes the new ones into `qjet.toml`.
 - **Order**, the later winning: the built-in default (some depend on the model: the next tables; the Windows package
   adds its own, [below](#windows-package)) → the global settings → the profile → a variable
   of the environment that is set and not empty (`.env` with Docker) → for `[request_defaults]`, the request's own
@@ -65,7 +70,7 @@ idle_unload_s = 1800
 ```
 
 ```toml
-# config/profiles/agents.toml (python3 frontend/config.py copy qwen4-35b agents, then changed)
+# config/profiles/agents.toml (python3 frontend/config.py copy qwen4-35b-gguf agents, then changed)
 description = "Qwen4-35B-A3B, 8 requests at once, no reasoning by default"
 
 [model]
@@ -126,7 +131,7 @@ The top level and `[server]` of the file: the server and the machine, the same w
 
 | Key | Variable | Default | Takes effect | Meaning |
 | --- | --- | --- | --- | --- |
-| `profile` | `QJET_PROFILE` | unset | engine restart | The profile the engine starts with (none: the built-in defaults) |
+| `profile` | `QJET_PROFILE` | the shipped one for the model and format of `WEIGHTS`, else `qwen3.8-27b-nvfp4` | engine restart | The profile the engine starts with |
 | `host` | `HOST` | 0.0.0.0 run directly; 127.0.0.1 with Docker and the Windows package | server restart | Address to listen on. `0.0.0.0`: the network ([Using it from other machines](#using-it-from-other-machines)). With Docker, the address published on the host: the server in the container always listens on all its addresses |
 | `port` | `PORT` | `8000` | server restart | Port of the API and the web UI. With Docker, the port published on the host; in the container it stays 8000 |
 | `hf_home` | `HF_HOME` | the Hugging Face default; Windows package: huggingface in its folder | server restart | Hugging Face cache the weights are downloaded to and loaded from (Docker: ./hf, a symlink moves it) |
@@ -158,7 +163,8 @@ The tables of a profile's file (`[model]` and so on; the top level has `descript
 | `lora` | `QJET_LORA` | all but NemoChonk | none | engine restart | LoRA adapters ([LoRA adapters](models/README.md#lora-adapters)), computed beside the quantized weights: `ORG/NAME[@REVISION]` of a Hugging Face repository, with `:FOLDER` or `:FILE` when it has several, the folder of a PEFT adapter (`adapter_config.json`, `adapter_model.safetensors`) or a `.gguf` adapter. `*SCALE` after one multiplies its effect (`org/adapter*0.5`); several are separated by commas and add up. They apply to every request, and take VRAM from the KV pool. The download script and the Windows package fetch them with the model |
 | `ple_table` | `QWEN4_PLE_TABLE` | Qwen4-35B-A3B | the model's own | engine restart | the file Qwen4-35B-A3B's n-gram table (per-layer token embedding, PLE: 160 million rows of 128) is taken from instead of the model's own, to run a small quantization of the model with a finer table, or a model published without one ([Another n-gram table](models/qwen4-35b-a3b.md#another-n-gram-table)). `ORG/NAME[@REVISION]:QUANT`: a repository of tables (`banyohavlusu23/Qwen4-35B-A3B-PLE-Q8_0-GGUF:Q8_0`), or the table of a model's quantization (`unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K`); without `:QUANT`, the repository's only one. Or the path of a `.gguf` file. Types: IQ4_NL, Q5_0, Q5_1, Q8_0, F16 and BF16. The download script and the Windows package fetch it with the model, and leave out a model's own table in a second file |
 | `mmproj` | `QJET_MMPROJ` | both (GGUF weights) | mmproj-BF16.gguf of the GGUF's repository | engine restart | A GGUF of any model: the mmproj GGUF of the vision tower (images and videos; `VISION`), BF16. Default: the first `mmproj*.gguf` by name next to the model GGUF or in its parent directory (unsloth's `mmproj-BF16.gguf` at the repository's root) |
-| `served_model_name` | `SERVED_MODEL_NAME` | both | Qwen3.8-27B `"qwen3.8-27b"`; Qwen4-35B-A3B `"qwen4-35b-a3b"`; Muse Glimmer 1.5 30B `"muse-glimmer-1.5-30b"`; NemoChonk Nano 95B A7B `"nemochonk-nano-95b-a7b"` | engine restart | Name in `/v1/models` (requests may use any model name) |
+| `served_model_name` | `SERVED_MODEL_NAME` | both | the profile's name | at once (admin API) | The model's id: in `/v1/models`, in requests and in responses. Default: the profile's name. With `server.model_switch` each profile needs its own; upper and lower case are the same. The variable is for the profile the settings choose, not for the others |
+| `aliases` |  | both | none | at once (admin API) | Other names a request may give this model with `server.model_switch`, for clients that send a fixed name, such as `["claude-opus-4-8"]`; the response has the id. Each is one profile's |
 
 ### `[engine]`: memory and the engine
 
@@ -527,12 +533,15 @@ A model in use is not taken away. The request gets **503** with a `Retry-After` 
 
 A model that was [unloaded when idle](#unloading-when-idle) is not in use: the switch happens at once.
 
-- **Names.** `GET /v1/models` lists what a request can name: the model in use first, then the other profiles whose weights
-  are downloaded (`loaded` tells them apart). The names are the profiles', shipped and yours. A model's own API name
-  (`served_model_name`) works too. When several profiles share one, it means the profile in use, else the settings file's,
-  else the profile of that name. So `qwen3.8-27b` stays on `qwen3.8-27b-gguf` or on your `qwen3.8-27b-custom` while that
-  is in use, and `GET /v1/models` leaves the profile out; a `served_model_name` of its own in your profile tells them apart.
-- **Any other name** is answered by the model in use, so clients that send a fixed name go on working.
+- **Names.** Each profile, shipped or yours, has one id: its name, or its `served_model_name` if it sets one. The id is
+  what `GET /v1/models` lists (the model in use first, then the other profiles whose weights are downloaded; `loaded`
+  tells them apart), what a request sends and what the response says, whichever model is loaded. Upper and lower case
+  are the same.
+- **Other names of your own**: `aliases = ["claude-opus-4-8"]` in a profile's `[model]`, for clients that send a fixed name.
+  An id or alias that two profiles have is an error in the settings.
+- **A name that is no model's** gets **404** with the ids there are, so a typing error does not reach another model. A
+  request without `model` is answered by the model in use. Claude Code sends another name for its small tasks: set
+  `ANTHROPIC_DEFAULT_HAIKU_MODEL` as well as `ANTHROPIC_MODEL`.
 - **While a model loads**, requests for it wait, and requests for another one get 503.
 - **When it cannot be served**: weights that are not downloaded or a profile with an error give 400 before anything is
   unloaded. If the load itself fails (too little VRAM), the model before is loaded again and the request gets 503 with
@@ -540,8 +549,9 @@ A model that was [unloaded when idle](#unloading-when-idle) is not in use: the s
 - **The settings file stays as it is.** The server starts with the file's profile after a restart. Choosing another profile
   in the settings, or any on the stats page (also the one the file has), ends the switch.
 - An engine stopped by hand (the stats page, `POST /admin/engine`) stays stopped: requests get 503.
-- `WEIGHTS` in the environment fixes the model for every profile, so a switch gives 400. `QJET_PROFILE` only chooses the
-  first one.
+- `WEIGHTS` in the environment fixes the model for every profile, so requests cannot switch: their `model` is ignored,
+  and the log says so at the start. Put the weights in a profile instead. `QJET_PROFILE` only chooses the first one, and
+  `SERVED_MODEL_NAME` is the id of that one.
 - `/v1/messages/count_tokens`, `/tokenize` and `/detokenize` follow the same rules, since they need the model's tokenizer.
 
 Both settings are on the stats page (**Switch models by request**) and in the configurator, and apply at once. From a script:
@@ -551,7 +561,7 @@ curl -s -X POST localhost:8000/admin/settings -H 'Content-Type: application/json
   -d '{"server": {"model_switch": true, "model_switch_idle_s": 60}}'
 # load a profile now, with model_switch on or off ("force": true also while requests run: they fail with 503)
 curl -s -X POST localhost:8000/admin/engine -H 'Content-Type: application/json' \
-  -d '{"action": "switch", "profile": "qwen4-35b"}'
+  -d '{"action": "switch", "profile": "qwen4-35b-gguf"}'
 ```
 
 ### Too little VRAM
@@ -725,14 +735,14 @@ then stays when a later version changes the default): the server's settings unde
 chosen profile if it is one of yours (a shipped one is copied to `profiles\NAME-custom.toml` first, which becomes the
 chosen profile). Comments and other lines stay.
 
-Under `qjet.toml` are the package's defaults, `app\package.toml`: the profile `qwen3.8-27b`, `server.host`
+Under `qjet.toml` are the package's defaults, `app\package.toml`: `server.host`
 `127.0.0.1`, `server.hf_home` `huggingface`, and for the tray app (`QJET_LAUNCHER=tray`, which it sets)
 `engine_autostart = false` and `idle_unload_s = 1800`.
 
 `update.cmd` rewrites the settings of older packages (`app\frontend\migrate_config.py`): a `settings.ini` (before
 v0.11.0) becomes `qjet.toml`, its variables going to `[server]` and to a profile `custom` (the shipped profile of its
-model with its values), and the `[profiles.NAME]` tables of v0.11.0 become files in `profiles\` ([Settings files and
-profiles](#settings-files-and-profiles)). `settings.ini` is not read. After an update by hand, run
+model with its values), the `[profiles.NAME]` tables of v0.11.0 become files in `profiles\` ([Settings files and
+profiles](#settings-files-and-profiles)), and `profile` gets the shipped profiles' names of today. `settings.ini` is not read. After an update by hand, run
 `python\python.exe app\frontend\migrate_config.py --config qjet.toml --legacy settings.ini` in the folder.
 
 `server.hf_home` is the exception to the order: a `HF_HOME` of the environment is not used, so that a variable of the
@@ -740,7 +750,7 @@ whole PC does not move the weights out of the folder. To share an existing cache
 example the one earlier versions downloaded to:
 
 ```toml
-profile = "qwen4-35b"
+profile = "qwen4-35b-gguf"
 
 [server]
 hf_home = 'C:\Users\me\.cache\huggingface'

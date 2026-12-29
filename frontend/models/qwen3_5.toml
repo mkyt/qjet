@@ -4,7 +4,8 @@ family = "qwen3_5"
 name = "Qwen3.8-27B"
 summary = ["Dense 27B, images and video", "262K context, 8 requests at once"]
 base_repos = ["Qwen/Qwen3.8-27B"]      # Hugging Face's model tree: derivatives are found from these
-default_profile = "qwen3.8-27b"
+default_profile = "qwen3.8-27b-nvfp4"
+profiles = { safetensors = "qwen3.8-27b-nvfp4", gguf = "qwen3.8-27b-gguf" }
 max_tokens = 262144
 max_seqs = [1, 16]
 kv_dtypes = ["nvfp4", "fp8k_nvfp4v", "fp8", "bf16"]
@@ -34,6 +35,7 @@ quality = "golden KL 0.043 to BF16"
 decode = "492 / 696 / 257 tok/s (code / JSON / prose)"
 measured = true
 default = true
+profile = "qwen3.8-27b-nvfp4"
 
 [[checkpoints]]
 weights = "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL"
