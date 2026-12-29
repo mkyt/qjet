@@ -246,28 +246,30 @@ def _nemochonk_calls(tools, args):
     return ways, "".join(f"args_{i}: {_json_rule(s or {'type': 'object'})}\n" for i, (_, s) in enumerate(tools))
 
 
-def glimmer_calls(marks, tools, single=False):
-    """(the right side of a rule, its rules) for Muse Glimmer's messages to tools: notes to the user or itself first, then
-    one or more calls (single: one). marks: the ids of <|start|>, <|message|>, <|eom|>."""
+def glimmer_calls(marks, tools, single=False, notes=True):
+    """(the right side of a rule, its rules) for Muse Glimmer's messages to tools: (notes) notes to the user or itself
+    first, then one or more calls (single: one). marks: the ids of <|start|>, <|message|>, <|eom|>."""
     start, message, eom = marks
     ways, rules = call_rules(
         tools, lambda n: f'<atem:function_calls>\n<atem:invoke name="{html.escape(n, quote=True)}">\n',
         "</atem:invoke>\n</atem:function_calls>", lambda n: f'<atem:parameter name="{html.escape(n, quote=True)}">',
         "</atem:parameter>\n")
     to = " | ".join(f"{_lit('assistant to=' + n)} <[{message}]> call_{i}" for i, (n, _) in enumerate(tools))
-    rules += (f"one_call: <[{start}]> ({to})\n"
-              + f'note: <[{start}]> ("assistant to=commentary" | "assistant to=self") <[{message}]> /(.|\\n)*/ <[{eom}]>\n')
-    return "note* one_call" + ("" if single else f" (<[{eom}]> one_call)*"), rules
+    rules += f"one_call: <[{start}]> ({to})\n"
+    if notes:
+        rules += f'note: <[{start}]> ("assistant to=commentary" | "assistant to=self") <[{message}]> /(.|\\n)*/ <[{eom}]>\n'
+    return ("note* " if notes else "") + "one_call" + ("" if single else f" (<[{eom}]> one_call)*"), rules
 
 
 def glimmer_strict_grammar(marks, tools, single=False, may_answer=False):
-    """The grammar of Muse Glimmer's messages after the reasoning with strict tools: calls, or (may_answer) an answer."""
+    """The grammar of Muse Glimmer's messages after the reasoning with strict tools: calls, or (may_answer) notes, then
+    calls or an answer. A required call comes at once, as in glimmer_calls_grammar: a model that would rather refuse
+    repeats its note until max_tokens."""
     start, message, _ = marks
-    out, rules = glimmer_calls(marks, tools, single)
+    out, rules = glimmer_calls(marks, tools, single, notes=may_answer)
     if may_answer:
+        rules += f'calls: {out}\nanswer: <[{start}]> "assistant to=user" <[{message}]> /(.|\\n)*/\n'
         out = "calls | note* answer"
-        calls, _ = glimmer_calls(marks, tools, single)
-        rules += f'calls: {calls}\nanswer: <[{start}]> "assistant to=user" <[{message}]> /(.|\\n)*/\n'
     return checked(f"start: {out}\n{rules}")
 
 

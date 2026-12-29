@@ -303,7 +303,7 @@ def kvfull(eng, tok, args, KvFull):
             out += eng.spec_step(ahead=False)
         print(f"ok   {case_name(v)}: resumed from {cached} cached tokens, finished at {len(out)}", flush=True)
         eng.reset()
-    print(f"{fulls} KvFull", flush=True)
+    print(f"{fulls} KvFull" + ("" if fulls else ": FAIL, the sequences fit in the pool (a larger --gen)"), flush=True)
     return ok
 
 
@@ -372,7 +372,8 @@ def bench(eng, tok, args):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("part", choices=["check", "kvfull", "bench"])
-    ap.add_argument("--gen", type=int, default=400, help="check: tokens per sequence")
+    ap.add_argument("--gen", type=int, default=0, help="check / kvfull: tokens per sequence (default 400 / 600: kvfull's must "
+                    "overfill its pool)")
     ap.add_argument("--seqs", type=int, default=4, help="check / kvfull: sequences (2..8)")
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--penalties", action="store_true", help="check / kvfull: samplings with min_p and penalties")
@@ -397,6 +398,7 @@ def main():
     ap.add_argument("--profile", action="store_true", help="bench: per-op GPU time of the steps (Q27_PROFILE=1)")
     ap.add_argument("--out", default="", help="bench: result JSON (default bench/results/<UTC time>-custom-p6-10-batch.json)")
     args = ap.parse_args()
+    args.gen = args.gen or (600 if args.part == "kvfull" else 400)
     lanes_max = max(int(x) for x in args.lanes.split(",")) if args.part == "bench" else args.seqs
     os.environ.setdefault("MAX_SEQS", str(8 if args.widths or args.rule else max(4, lanes_max)))
     if args.part == "kvfull":  # (a pool of 2,112 tokens: four sequences of --gen 600 do not fit; 512 per sequence)

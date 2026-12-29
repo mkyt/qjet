@@ -6,8 +6,8 @@
 2. images with text at once: two image requests and two text requests sent together give the text each gives alone
    (each alone twice first, so that all of them resume from the same prefix-cache checkpoints).
    (Skipped with --no-images, e.g. a server started with VISION=off.)
-Both compare tokens of a request alone and in a batch: start the server with engine.deterministic on
-(Q27_DETERMINISTIC=1), since by default a request alone verifies best-first trees and batched steps chains.
+Part 2 compares a request alone and in a batch: Qwen3.8-27B needs engine.deterministic on (Q27_DETERMINISTIC=1), since by
+default a request alone verifies best-first trees and batched steps chains (without it a difference is a SKIP).
 
     python3 scripts/concurrency_api_test.py [--base-url http://127.0.0.1:8000]   # (standard library only)
 """
@@ -36,8 +36,16 @@ def main():
     ap.add_argument("--no-images", action="store_true", help="skip the image part (a server without the vision tower)")
     args = ap.parse_args()
 
+    def get(path):
+        with urllib.request.urlopen(args.base_url + path, timeout=60) as r:
+            return json.loads(r.read())
+
+    model, conf = get("/v1/models")["data"][0]["id"], get("/admin/config")
+    # (Qwen3.8-27B: a request alone verifies best-first trees and batched steps chains, unless engine.deterministic is on)
+    same_alone = conf.get("family") != "qwen3_5" or any(e["key"] == "engine.deterministic" and e["value"] for e in conf.get("settings", []))
+
     def chat(messages, n=64):
-        body = json.dumps({"model": "x", "messages": messages, "temperature": 0, "max_tokens": n,
+        body = json.dumps({"model": model, "messages": messages, "temperature": 0, "max_tokens": n,
                            "chat_template_kwargs": {"enable_thinking": False}}).encode()
         req = urllib.request.Request(args.base_url + "/v1/chat/completions", body,
                                      {"Content-Type": "application/json"})
@@ -81,6 +89,9 @@ def main():
         with ThreadPoolExecutor(len(reqs)) as ex:
             together = list(ex.map(ask, reqs))
         for i, (a, b) in enumerate(zip(alone, together)):
+            if a != b and not same_alone:
+                print(f"SKIP request {i} together == alone: needs engine.deterministic (Q27_DETERMINISTIC=1) with this model")
+                continue
             check(a == b, f"request {i} ({'image' if 'image_url' in str(reqs[i]) else 'text'}) together == alone"
                   + ("" if a == b else f"\n   alone:    {a[:200]!r}\n   together: {b[:200]!r}"))
     print("ALL OK" if ok else "FAILED")

@@ -52,13 +52,15 @@ def same(a, b):
 async def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--base-url", default="http://127.0.0.1:8000")
-    ap.add_argument("--model", default="qwen3.8-27b")
+    ap.add_argument("--model", default="", help="default: the model the server has loaded")
     ap.add_argument("--label", required=True)
     ap.add_argument("--n", type=int, default=300)
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--concurrency", type=int, default=4)
     ap.add_argument("--max-tokens", type=int, default=4096)  # 1024 cut 8 of 300 (long self-checks, not loops)
     args = ap.parse_args()
+    if not args.model:
+        args.model = httpx.get(args.base_url.rstrip("/") + "/v1/models", timeout=60).raise_for_status().json()["data"][0]["id"]
 
     rows = load(args.n, args.seed)
     sem = asyncio.Semaphore(args.concurrency)

@@ -14,8 +14,8 @@ message.output_text.logprobs, plain and streamed), and biased requests next to a
 alone.
 Server: requests run at once give the same greedy text as one at a time (switching sequences is exact), a
 closed connection cancels its request, /v1/models and /metrics.
-The checks that compare a request alone with requests at once need engine.deterministic on for Qwen3.8-27B
-(Q27_DETERMINISTIC=1): by default a request alone verifies best-first trees and batched steps chains.
+The checks that compare a request alone with requests at once are skipped for Qwen3.8-27B unless engine.deterministic is
+on (Q27_DETERMINISTIC=1): by default a request alone verifies best-first trees and batched steps chains.
 
     python3 scripts/api_test.py [--base-url http://127.0.0.1:8000] [--only concurrency]
 """
@@ -36,6 +36,8 @@ TOOLS = [{"type": "function", "function": {
 A_TOOLS = [{"name": "read_file", "description": "Read a UTF-8 text file from the workspace.",
             "input_schema": TOOLS[0]["function"]["parameters"]}]
 FAILS = []
+MODEL = "x"  # the id of the model in use (main): with server.model_switch on, another name is a 404
+SAME_ALONE = True  # a request gives the same text alone and among others (main)
 ALWAYS_THINKS = False  # a model that reasons with enable_thinking false too (main): room for the reasoning, a forced
 #                        call after it by the grammar
 
@@ -50,6 +52,13 @@ def check(name, ok, detail=""):
     if not ok:
         FAILS.append(name)
     return ok
+
+
+def check_same_alone(name, alone, together, detail):
+    if alone != together and not SAME_ALONE:
+        print(f"[SKIP] {name} -- needs engine.deterministic (Q27_DETERMINISTIC=1) with this model", flush=True)
+    else:
+        check(name, alone == together, detail)
 
 
 class Client:
@@ -113,7 +122,7 @@ def timings_ok(t, usage):
 
 def openai_tests(cl):
     msgs = [{"role": "user", "content": "Read src/main.py and tell me what it prints. Plan briefly, then use the tool."}]
-    ev = cl.stream("/v1/chat/completions", {"model": "qwen3.8-27b", "messages": msgs, "tools": TOOLS,
+    ev = cl.stream("/v1/chat/completions", {"model": MODEL, "messages": msgs, "tools": TOOLS,
                                             "max_tokens": 1024, "temperature": 0,
                                             "stream_options": {"include_usage": True}})
     calls = [tc for _, e in ev for ch in e.get("choices", []) for tc in ch["delta"].get("tool_calls", [])]
@@ -134,7 +143,7 @@ def openai_tests(cl):
           "timings" in ev[-1][1] and ev[-1][1]["choices"][0]["finish_reason"] is not None
           and sum("timings" in e for _, e in ev) == 1, json.dumps(ev[-1][1])[:300])
 
-    st, r = cl.post("/v1/chat/completions", {"model": "x", "messages": [{"role": "user", "content": "Count from 1 to 20, comma separated."}],
+    st, r = cl.post("/v1/chat/completions", {"model": MODEL, "messages": [{"role": "user", "content": "Count from 1 to 20, comma separated."}],
                                              "max_tokens": room(200), "temperature": 0, "stop": ["7"],
                                              "chat_template_kwargs": {"enable_thinking": False}})
     content = r["choices"][0]["message"]["content"] if st == 200 else r
@@ -151,7 +160,7 @@ def openai_tests(cl):
 
 
 def anthropic_tests(cl):
-    base = {"model": "claude-sonnet-4-5", "max_tokens": 2048, "temperature": 0}
+    base = {"model": MODEL, "max_tokens": 2048, "temperature": 0}
     st, r = cl.post("/v1/messages", dict(base, messages=[{"role": "user", "content": "What is 17 * 23? Answer with the number only."}],
                                          thinking={"type": "disabled"}), {"anthropic-version": "2023-06-01"})
     text = "".join(b.get("text", "") for b in r.get("content", [])) if st == 200 else ""
@@ -159,7 +168,7 @@ def anthropic_tests(cl):
           and r["type"] == "message" and not any(b["type"] == "thinking" for b in r["content"])
           and r["usage"]["output_tokens"] > 0, json.dumps(r)[:300])
 
-    st, n = cl.post("/v1/messages/count_tokens", {"model": "x", "messages": [{"role": "user", "content": "What is 17 * 23? Answer with the number only."}],
+    st, n = cl.post("/v1/messages/count_tokens", {"model": MODEL, "messages": [{"role": "user", "content": "What is 17 * 23? Answer with the number only."}],
                                                   "thinking": {"type": "disabled"}})
     u = r.get("usage", {})
     check("anthropic: count_tokens = input + cache read of the message", st == 200 and
@@ -213,7 +222,7 @@ def anthropic_tests(cl):
     check("anthropic: stop_sequences", st == 200 and r["stop_reason"] == "stop_sequence" and r["stop_sequence"] == "7,"
           and "7," not in text, f"{text!r} {r.get('stop_reason')}")
 
-    st, r = cl.post("/v1/messages", {"model": "x", "messages": [{"role": "user", "content": "x"}]})
+    st, r = cl.post("/v1/messages", {"model": MODEL, "messages": [{"role": "user", "content": "x"}]})
     check("anthropic: missing max_tokens gives 400 in the Anthropic error format",
           st == 400 and r.get("type") == "error" and r["error"]["type"] == "invalid_request_error", str(r))
 
@@ -244,9 +253,9 @@ def concurrency_tests(cl):
     wall = time.time() - t0
     same = [a[0] == b[0] for a, b in zip(seq, par)]
     tokens = sum(x[1] for x in par)
-    check("4 requests at once give the same greedy text as one at a time", all(same),
-          f"{same}; {tokens} tokens in {wall:.2f} s at once ({tokens / wall:.0f} tok/s) vs "
-          f"{sum(x[2] for x in seq):.2f} s one at a time")
+    check_same_alone("4 requests at once give the same greedy text as one at a time", [a[0] for a in seq], [b[0] for b in par],
+                     f"{same}; {tokens} tokens in {wall:.2f} s at once ({tokens / wall:.0f} tok/s) vs "
+                     f"{sum(x[2] for x in seq):.2f} s one at a time")
     # Eight at once: four run, four wait.
     with cf.ThreadPoolExecutor(8) as ex:
         res = list(ex.map(lambda p: one(cl, p, 64), PROMPTS * 2))
@@ -266,7 +275,7 @@ def cancel_tests(cl):
         return got["n"] < 20  # close the connection after 20 chunks
 
     cl.stream("/v1/chat/completions", {"messages": [{"role": "user", "content": "Write a very long story about a robot."}],
-                                       "max_tokens": 4000,  # (reasoning streamed, where a model reasons whatever is asked)
+                                       "max_tokens": 4000, "ignore_eos": True,  # (reasoning streamed, where a model reasons whatever is asked)
                                        "chat_template_kwargs": {"enable_thinking": ALWAYS_THINKS}}, on_event)
     for _ in range(40):
         time.sleep(0.25)
@@ -279,7 +288,7 @@ def cancel_tests(cl):
     c = cl.conn(timeout=2)
     before = metric('q27:requests_finished_total{reason="cancelled"}')
     c.request("POST", "/v1/chat/completions", json.dumps({"messages": [{"role": "user", "content": "Write a very long story."}],
-                                                          "max_tokens": 4000,
+                                                          "max_tokens": 4000, "ignore_eos": True,
                                                           "chat_template_kwargs": {"enable_thinking": False}}),
               {"Content-Type": "application/json"})
     try:
@@ -432,7 +441,7 @@ def tool_choice_tests(cl):
 
     a_tools = A_TOOLS + [{"name": "list_dir", "description": "List a directory.",
                           "input_schema": tools[1]["function"]["parameters"]}]
-    base = {"model": "x", "max_tokens": 2048, "temperature": 0, "messages": q, "tools": a_tools}
+    base = {"model": MODEL, "max_tokens": 2048, "temperature": 0, "messages": q, "tools": a_tools}
     st, r = cl.post("/v1/messages", dict(base, tool_choice={"type": "any"}, thinking={"type": "enabled", "budget_tokens": 1024}))
     blocks = r.get("content", []) if st == 200 else []
     check("tool_choice: anthropic any, thinking on: thinking then tool_use",
@@ -481,7 +490,7 @@ def strict_tool_tests(cl):
         # (with auto the model may refuse in text instead; a call that is made must follow the schema)
         check(f"strict tools: openai {what}: the calls follow the schema ({len(calls)} calls)",
               st == 200 and all(map(follows, calls)) and (bool(calls) or what.startswith("auto")), json.dumps(r)[:500])
-    st, r = cl.post("/v1/messages", {"model": "x", "max_tokens": 4096, "temperature": 0, "messages": q, "tool_choice": {"type": "any"},
+    st, r = cl.post("/v1/messages", {"model": MODEL, "max_tokens": 4096, "temperature": 0, "messages": q, "tool_choice": {"type": "any"},
                                      "tools": [{"name": "set_level", "description": desc, "strict": True, "input_schema": schema}]})
     uses = [b["input"] for b in r.get("content", []) if b["type"] == "tool_use"] if st == 200 else []
     check("strict tools: anthropic any", bool(uses) and all(map(follows, uses)), json.dumps(r)[:500])
@@ -518,19 +527,23 @@ def structured_tests(cl):
         check(f"structured: openai json_schema, thinking {'on' if thinking else 'off'}",
               st == 200 and fits(msg.get("content")) and r["choices"][0]["finish_reason"] == "stop"
               and (bool(msg.get("reasoning_content")) == thinking), json.dumps(r)[:400])
-    ev = cl.stream("/v1/chat/completions", {"messages": q, "response_format": {"type": "json_object"}, "max_tokens": 1024,
+    # (json_object is for a prompt that asks for JSON, as OpenAI says: without that a model may fill it with whitespace)
+    asked = [{"role": "user", "content": q[0]["content"] + " Answer as a JSON object."}]
+    ev = cl.stream("/v1/chat/completions", {"messages": asked, "response_format": {"type": "json_object"}, "max_tokens": 4096,
                                             "temperature": 0.7, "seed": 3, "chat_template_kwargs": {"enable_thinking": False}})
     text = "".join(c["delta"].get("content") or "" for _, e in ev for c in e.get("choices", []))
     try:
         good = isinstance(json.loads(text), dict)
     except ValueError:
         good = False
-    check("structured: openai json_object, stream, sampled: a JSON object", good, text[:300])
+    ends = [c["finish_reason"] for _, e in ev for c in e.get("choices", []) if c.get("finish_reason")]
+    check("structured: openai json_object, stream, sampled: a JSON object", good, f"{ends} {len(ev)} events {text[:300]}")
     q2 = [{"role": "user", "content": "Is Kyoto the capital of Japan? Explain."}]
     # (a budget: greedy reasoning can repeat itself until max_tokens, and then there is no answer to look at)
     st, r = cl.post("/v1/chat/completions", {"messages": q2, "structured_outputs": {"choice": ["yes", "no"]}, "max_tokens": 2048,
                                              "temperature": 0, "thinking_token_budget": 1024})
-    check("structured: vllm choice", st == 200 and r["choices"][0]["message"]["content"] in ("yes", "no"), json.dumps(r)[:300])
+    check("structured: vllm choice", st == 200 and r["choices"][0]["message"]["content"] in ("yes", "no"),
+          json.dumps(r)[:300] + " ... " + json.dumps(r)[-700:])
     st, r = cl.post("/v1/completions", {"prompt": "The date of the Meiji Restoration was", "max_tokens": 32, "temperature": 0,
                                         "structured_outputs": {"regex": " [0-9]{4}-[0-9]{2}-[0-9]{2}"}})
     text = r["choices"][0]["text"] if st == 200 else ""
@@ -539,7 +552,7 @@ def structured_tests(cl):
                                       "text": {"format": {"type": "json_schema", "name": "city", "schema": schema}}})
     out = [c["text"] for it in r.get("output", []) if it["type"] == "message" for c in it["content"]] if st == 200 else []
     check("structured: responses text.format", st == 200 and len(out) == 1 and fits(out[0]), json.dumps(r)[:400])
-    st, r = cl.post("/v1/messages", {"model": "x", "max_tokens": 4096, "temperature": 0, "messages": q,
+    st, r = cl.post("/v1/messages", {"model": MODEL, "max_tokens": 4096, "temperature": 0, "messages": q,
                                      "output_config": {"format": {"type": "json_schema", "schema": schema}}})
     texts = [b["text"] for b in r.get("content", []) if b["type"] == "text"] if st == 200 else []
     check("structured: anthropic output_config.format", st == 200 and len(texts) == 1 and fits(texts[0]), json.dumps(r)[:400])
@@ -568,8 +581,8 @@ def structured_tests(cl):
     alone = [text_of(b) for b in bodies]
     with cf.ThreadPoolExecutor(len(bodies)) as ex:
         together = list(ex.map(text_of, bodies))
-    check("structured: 3 masked + 1 free at once give the text of each alone", alone == together,
-          json.dumps([a[:80] for a in alone]) + " vs " + json.dumps([t[:80] for t in together]))
+    check_same_alone("structured: 3 masked + 1 free at once give the text of each alone", alone, together,
+                     json.dumps([a[:80] for a in alone]) + " vs " + json.dumps([t[:80] for t in together]))
 
 
 def controls_tests(cl):
@@ -635,8 +648,8 @@ def controls_tests(cl):
     alone = [text_of(b) for b in bodies]
     with cf.ThreadPoolExecutor(len(bodies)) as ex:
         together = list(ex.map(text_of, bodies))
-    check("controls: 3 biased + 1 free at once give the text of each alone", alone == together,
-          json.dumps([a[:80] for a in alone]) + " vs " + json.dumps([t[:80] for t in together]))
+    check_same_alone("controls: 3 biased + 1 free at once give the text of each alone", alone, together,
+                     json.dumps([a[:80] for a in alone]) + " vs " + json.dumps([t[:80] for t in together]))
 
 
 def main():
@@ -647,7 +660,12 @@ def main():
     cl = Client(args.base_url)
     st, models = cl.get("/v1/models")
     m = json.loads(models)["data"][0]
-    global ALWAYS_THINKS
+    global MODEL, SAME_ALONE, ALWAYS_THINKS
+    MODEL = m["id"]
+    st, conf = cl.get("/admin/config")
+    if st == 200:
+        conf = json.loads(conf)
+        SAME_ALONE = conf.get("family") != "qwen3_5" or any(e["key"] == "engine.deterministic" and e["value"] for e in conf.get("settings", []))
     ALWAYS_THINKS = m["id"].startswith("nemochonk")
     check("/v1/models", st == 200 and m["id"] and m["display_name"] and m["max_model_len"] > 0, f"{m['id']} {m['max_model_len']}")
     for part in args.only.split(","):

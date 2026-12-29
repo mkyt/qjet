@@ -157,7 +157,8 @@ class Soak:
         self.system = ("You are a coding agent working in a Python repository. Use the tools to inspect files and "
                        "run commands, then answer briefly.\n\nRepository overview:\n" + filler(rng, 8000))
         st, models = self.cl.get("/v1/models")
-        self.context = json.loads(models)["data"][0]["max_model_len"] if st == 200 else 262144
+        m = json.loads(models)["data"][0] if st == 200 else {}
+        self.context, self.model = m.get("max_model_len", 262144), m.get("id", "x")
         self.images = [data_url("chart.png"), data_url("astronaut.jpg")]
 
     def record(self, kind, ok, **kw):
@@ -173,7 +174,7 @@ class Soak:
                 {"role": "user", "content": f"Task {rng.randrange(10**6)}: find where `{rng.choice(WORDS)}_"
                                             f"{rng.choice(WORDS)}` is defined and summarize what it does."}]
         for turn in range(rng.randint(2, 5)):
-            st, sec = stream_chat(self.cl, {"model": "x", "messages": msgs, "tools": TOOLS, "max_tokens": 1024,
+            st, sec = stream_chat(self.cl, {"model": self.model, "messages": msgs, "tools": TOOLS, "max_tokens": 1024,
                                             "temperature": 1.0, "top_p": 0.95, "top_k": 20})
             u = st["usage"] or {}
             ok = st["finish"] in ("stop", "tool_calls", "length") and u.get("completion_tokens", 0) > 0
@@ -190,7 +191,7 @@ class Soak:
                 msgs.append({"role": "tool", "tool_call_id": c["id"], "content": filler(rng, rng.randint(200, 2500))})
 
     def anthropic(self, rng):
-        body = {"model": "claude-x", "max_tokens": 800, "system": self.system[:20000],
+        body = {"model": self.model, "max_tokens": 800, "system": self.system[:20000],
                 "messages": [{"role": "user", "content": f"In about {rng.randint(3, 8)} sentences, explain how a "
                                                          f"{rng.choice(WORDS)} {rng.choice(WORDS)} could be cached."}],
                 "thinking": {"type": "enabled", "budget_tokens": 512} if rng.random() < 0.5 else {"type": "disabled"}}
@@ -201,7 +202,7 @@ class Soak:
         self.record("anthropic", names[-1:] == ["message_stop"] and out > 0, sec=round(time.time() - t0, 2), out=out)
 
     def responses(self, rng):
-        body = {"model": "x", "instructions": "Answer concisely.", "max_output_tokens": 800, "stream": True,
+        body = {"model": self.model, "instructions": "Answer concisely.", "max_output_tokens": 800, "stream": True,
                 "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text":
                           f"List {rng.randint(3, 7)} pitfalls of {rng.choice(WORDS)} {rng.choice(WORDS)} handling."}]}],
                 "reasoning": {"effort": rng.choice(["low", "medium"])}}
@@ -217,7 +218,7 @@ class Soak:
         content = (filler(rng, rng.randint(16000, 40000)) + "\n\nSummarize the above.") if long_prompt else \
             f"Write a long story about a {rng.choice(WORDS)} named {rng.choice(WORDS)}."
         after = rng.uniform(0.3, 4.0)
-        st, sec = stream_chat(self.cl, {"model": "x", "messages": [{"role": "user", "content": content}],
+        st, sec = stream_chat(self.cl, {"model": self.model, "messages": [{"role": "user", "content": content}],
                                         "max_tokens": 4000}, stop_after=after)
         self.record("cancel", True, long=long_prompt, after=round(after, 2), got_text=bool(st["text"] or st["reasoning"]))
 
@@ -229,7 +230,7 @@ class Soak:
         lines = doc.split("\n")
         lines.insert(pos, f"secret_code = {key}")
         content = "\n".join(lines) + "\n\nWhat is the value of secret_code? Answer with the number only."
-        st, sec = stream_chat(self.cl, {"model": "x", "messages": [{"role": "user", "content": content}],
+        st, sec = stream_chat(self.cl, {"model": self.model, "messages": [{"role": "user", "content": content}],
                                         "max_tokens": 64, "temperature": 0,
                                         "chat_template_kwargs": {"enable_thinking": False}})
         u = st["usage"] or {}
@@ -241,7 +242,7 @@ class Soak:
     def image(self, rng):
         k = rng.randrange(2)
         q = ["Which month has the highest value in this chart? Answer briefly.", "What is in this picture? One sentence."][k]
-        st, sec = stream_chat(self.cl, {"model": "x", "max_tokens": 200, "temperature": 0,
+        st, sec = stream_chat(self.cl, {"model": self.model, "max_tokens": 200, "temperature": 0,
                                         "chat_template_kwargs": {"enable_thinking": False},
                                         "messages": [{"role": "user", "content": [
                                             {"type": "image_url", "image_url": {"url": self.images[k]}},
@@ -306,7 +307,7 @@ class Soak:
             st, models = self.cl.get("/v1/models")
             full_tokens = int(0.95 * json.loads(models)["data"][0]["max_model_len"]) if st == 200 else 0
         if full_tokens:
-            st, sec = stream_chat(self.cl, {"model": "x", "max_tokens": 16, "temperature": 0,
+            st, sec = stream_chat(self.cl, {"model": self.model, "max_tokens": 16, "temperature": 0,
                                             "chat_template_kwargs": {"enable_thinking": False},
                                             "messages": [{"role": "user", "content": filler(random.Random(3), full_tokens)
                                                           + "\n\nSay OK."}]})
@@ -359,11 +360,12 @@ class Soak:
 
 def longbatch(args):
     cl = Client(args.base_url)
+    model = json.loads(cl.get("/v1/models")[1])["data"][0]["id"]
     rng = random.Random(7)
 
     def body(i):
         doc = filler(random.Random(100 + i), args.long_tokens)
-        return {"model": "x", "max_tokens": args.gen, "temperature": 1.0, "top_p": 0.95, "top_k": 20,
+        return {"model": model, "max_tokens": args.gen, "temperature": 1.0, "top_p": 0.95, "top_k": 20,
                 "chat_template_kwargs": {"enable_thinking": False},
                 "messages": [{"role": "user", "content": doc + "\n\nRewrite the code above as clean, documented "
                                                                "Python, step by step, at length."}]}

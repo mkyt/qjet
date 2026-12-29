@@ -270,7 +270,7 @@ def main():
     g = sub.add_parser("gen")
     g.add_argument("--label", required=True)
     g.add_argument("--base-url", default="http://127.0.0.1:8000")
-    g.add_argument("--model", default="qwen3.8-27b")
+    g.add_argument("--model", default="", help="default: the model the server has loaded")
     g.add_argument("--categories", nargs="*", default=list(CATEGORIES), choices=CATEGORIES)
     g.add_argument("--concurrency", type=int, default=4)
     g.add_argument("--max-tokens", type=int, default=1024)
@@ -284,6 +284,8 @@ def main():
     c.add_argument("a")
     c.add_argument("b")
     args = ap.parse_args()
+    if getattr(args, "model", None) == "":
+        args.model = httpx.get(args.base_url.rstrip("/") + "/v1/models", timeout=60).raise_for_status().json()["data"][0]["id"]
     asyncio.run(gen(args)) if args.cmd == "gen" else compare(args)
 
 

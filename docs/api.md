@@ -66,7 +66,8 @@ tokens the format does not allow at each step: OpenAI chat `response_format` (`j
 whether or not `strict` is set), the Responses API's `text.format`, vLLM's `structured_outputs` (`json`, `regex`,
 `choice`, `grammar` in Lark or GBNF; chat and completions) and Anthropic's `output_config.format` (or
 `output_format`). With thinking on, the format applies after the reasoning; with tools and `tool_choice: auto` the
-model may call a tool instead. A format that cannot be compiled is a 400. Grammars by
+model may call a tool instead. Ask for the format in the prompt too (OpenAI requires it with `json_object`): a small
+model that does not expect JSON may fill it with whitespace. A format that cannot be compiled is a 400. Grammars by
 [llguidance](https://github.com/guidance-ai/llguidance); a speculative step then costs about 0.35 ms (2.5%) more.
 
 ## Tool choice
@@ -84,8 +85,8 @@ parameter schema, by the grammars of structured output: declared parameters only
 schema's order, each with a value of its schema. The request's other tools may be called with any arguments, but only by
 their names. It works with every `tool_choice`; with `parallel_tool_calls: false` (Anthropic
 `disable_parallel_tool_use`) the answer ends after one call. Text and reasoning before a call are free and cost nothing:
-the grammar starts at the call (Muse Glimmer: at the end of the reasoning). Without `strict: true` the arguments are the
-model's own, as before.
+the grammar starts at the call (Muse Glimmer: at the end of the reasoning; a required call then comes at once, with no
+note before it). Without `strict: true` the arguments are the model's own, as before.
 
 A top-level string parameter is written as plain text: its `enum`, `const` and `pattern` are enforced, its length and
 `format` are not, and a union of a string and other types takes any text. (NemoChonk Nano writes its arguments as one

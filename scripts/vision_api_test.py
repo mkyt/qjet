@@ -7,7 +7,8 @@
 4. two images in one message; 5. a non-data URL -> HTTP 400;
 6. the video bench/vision/colors.mp4 (red, green, blue for 3 s each; ffmpeg's lavfi colors and a drawbox moving
    right) -> the colors in order, the change near 3 s (3 or 4 s: the model sees a time per second); 7. an image
-   and the video in one message; 8. bytes that are not a video -> HTTP 400.
+   and the video in one message; 8. bytes that are not a video -> HTTP 400. A model without video input
+   (NemoChonk): 6 is a 400 that says so, 7 and 8 are left out.
 
     python3 scripts/vision_api_test.py [--base-url http://127.0.0.1:8000] [--no-video]   # (standard library only)
 """
@@ -50,10 +51,12 @@ def main():
                 raise RuntimeError(f"HTTP {self.status_code}: {self.body[:500]}")
 
     with urllib.request.urlopen(args.base_url + "/v1/models", timeout=60) as r:
-        room = 600 if "nemochonk" in json.load(r)["data"][0]["id"] else 0  # (NemoChonk always reasons)
+        model = json.load(r)["data"][0]["id"]
+    nemochonk = "nemochonk" in model
+    room, takes_video = 600 if nemochonk else 0, not nemochonk  # (it always reasons, and takes images only)
 
     def chat(messages, max_tokens=64):
-        body = json.dumps({"model": "qwen3.8-27b", "messages": messages, "temperature": 0, "max_tokens": max_tokens + room,
+        body = json.dumps({"model": model, "messages": messages, "temperature": 0, "max_tokens": max_tokens + room,
                            "chat_template_kwargs": off}).encode()
         req = urllib.request.Request(args.base_url + "/v1/chat/completions", body, {"Content-Type": "application/json"})
         try:
@@ -125,6 +128,9 @@ def main():
     video = {"type": "video_url", "video_url": {"url": data_url("colors.mp4")}}
     r = chat([{"role": "user", "content": [video, {"type": "text", "text":
                "List the background colors in the order they appear, and when the first change happens. Briefly."}]}], 96)
+    if not takes_video:
+        check(r.status_code == 400 and "video" in r.body.decode(), f"a video is rejected with 400 and says so ({r.status_code})")
+        sys.exit(0 if ok else 1)
     r.raise_for_status()
     a6 = r.json()["choices"][0]["message"]["content"]
     print(f"video: {a6!r} {r.json()['usage']}")

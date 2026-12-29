@@ -150,11 +150,12 @@ def test_glimmer():
     _, _, calls = parse_glimmer(good, True, TOOLS)
     assert calls == [{"name": "edit", "arguments": {"path": "a.py", "line": 3}}]
     g, _ = grammar("muse_glimmer", ("required", None))
-    assert accepts(g, good) and not accepts(g, "<|start|>assistant to=user<|message|>Hi")
+    assert accepts(g, good) and accepts(g, good + "<|eom|>" + good) and not accepts(g, "<|start|>assistant to=user<|message|>Hi")
+    assert not accepts(g, note + good)  # (a model that would rather refuse repeats its note until max_tokens)
     g, _ = grammar("muse_glimmer", ("named", "edit"))
-    assert accepts(g, good) and not accepts(g, good + "<|eom|>" + good)
+    assert accepts(g, good) and not accepts(g, good + "<|eom|>" + good) and not accepts(g, note + good)
     g, _ = grammar("muse_glimmer", spec=("json", None))
-    assert accepts(g, good) and accepts(g, '<|start|>assistant to=user<|message|>{"a": 1}') and not accepts(g, glimmer("edit"))
+    assert accepts(g, good) and accepts(g, note + good) and accepts(g, '<|start|>assistant to=user<|message|>{"a": 1}') and not accepts(g, glimmer("edit"))
 
 
 @pytest.mark.parametrize("schema", [

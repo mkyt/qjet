@@ -358,7 +358,7 @@ def main():
     g = sub.add_parser("gen")
     g.add_argument("--label", required=True)
     g.add_argument("--base-url", default="http://127.0.0.1:8000")
-    g.add_argument("--model", default="qwen3.8-27b")
+    g.add_argument("--model", default="", help="default: the model the server has loaded")
     g.add_argument("--seed", type=int, default=0)
     g.add_argument("--tasks", nargs="*", choices=list(COUNTS), help="default: all")
     g.add_argument("--n", type=int, help="items per task (probe); default: the fixed set sizes")
@@ -378,6 +378,8 @@ def main():
     c.add_argument("a")
     c.add_argument("b")
     args = ap.parse_args()
+    if getattr(args, "model", None) == "":
+        args.model = httpx.get(args.base_url.rstrip("/") + "/v1/models", timeout=60).raise_for_status().json()["data"][0]["id"]
     {"gen": cmd_gen, "judge": cmd_judge, "summary": lambda a: summarize(a.results), "compare": cmd_compare}[args.cmd](args)
 
 
