@@ -3799,16 +3799,19 @@ void kv_dispatch(KvType t, F&& f) {
   }
 }
 
+// (a function, not a lambda in kv_store's: MSVC does not take KF and VF there)
+template <int KF, int VF>
+void kv_store_t(const float* k, FMat v, int ldv, const Rows& R, uint8_t* kc, uint8_t* vc, cudaStream_t s) {
+  by_type(v, [&](auto* p) {
+    launch_pdl(kv_store_kernel<KF, VF, std::decay_t<decltype(*p)>>, dim3(R.rows(), M::kKvHeads), dim3(M::kHeadDim), 0,
+               s, k, p, ldv, R, kc, vc);
+  });
+}
+
 void kv_store(const float* k, FMat v, int ldv, const Rows& R, uint8_t* kc, uint8_t* vc, KvType kv,
               cudaStream_t s) {
-  const int T = R.rows();
-  if (T == 0) return;
-  kv_dispatch(kv, [&](auto KF, auto VF) {
-    by_type(v, [&](auto* p) {
-      launch_pdl(kv_store_kernel<KF, VF, std::decay_t<decltype(*p)>>, dim3(T, M::kKvHeads), dim3(M::kHeadDim), 0, s, k,
-                 p, ldv, R, kc, vc);
-    });
-  });
+  if (R.rows() == 0) return;
+  kv_dispatch(kv, [&](auto KF, auto VF) { kv_store_t<KF, VF>(k, v, ldv, R, kc, vc, s); });
   Q27_CUDA(cudaGetLastError());
 }
 

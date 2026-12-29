@@ -630,17 +630,23 @@ __global__ void row_consts_kernel(const uint8_t* w, int N, int chunks, __half2* 
   out[r] = __floats2half2_rn(kDev * 1.002f * sqrtf(sqrtf(s4)), kDev * 1.002f * mx);
 }
 
+template <int kG, bool kRough>
+void screen_rows_smem() {  // (once; not a lambda in topk_many's: MSVC does not take kG there)
+  static const bool set = [] {
+    Q27_CUDA(cudaFuncSetAttribute(screen_rows_kernel<kG, kRough>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                  RowsPlan<kG, kRough>::kBytes));
+    return true;
+  }();
+  (void)set;
+}
+
 template <bool kRough>
 void topk_many(const ScreenRows& p, cudaStream_t s) {
   const int G = (p.M + 7) / 8;
   auto run = [&](auto g) {
     constexpr int kG = decltype(g)::value;
     using P = RowsPlan<kG, kRough>;
-    static const bool set = [] {
-      Q27_CUDA(cudaFuncSetAttribute(screen_rows_kernel<kG, kRough>, cudaFuncAttributeMaxDynamicSharedMemorySize, P::kBytes));
-      return true;
-    }();
-    (void)set;
+    screen_rows_smem<kG, kRough>();
     const int C = std::min(device_sms() / 2, (p.N / 16 + P::kW - 1) / P::kW);
     launch_pdl(screen_rows_kernel<kG, kRough>, dim3(2 * C), dim3(P::kW * 32), P::kBytes, s, p);
   };
