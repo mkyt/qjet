@@ -258,7 +258,9 @@ class CheckpointList {
 // both ends, as a chunk of 64 tokens or fewer runs on other kernels. Rounded down to multiples of 64: the prefill cuts
 // its chunks there, so nearby positions (some depend on earlier requests) cut at the same place, and a prefill resumed
 // there matches one that ran through.
-inline std::vector<int32_t> checkpoint_plan(const int32_t* at, int nat, int cached, int n, int interval) {
+// chunk > 0 (the tokens of a prefill pass, a multiple of 64): the multiples count from `cached`, in whole passes, so that
+// they fall where a pass ends anyway.
+inline std::vector<int32_t> checkpoint_plan(const int32_t* at, int nat, int cached, int n, int interval, int chunk = 0) {
   constexpr int kGrain = 64, kMultiples = 4;
   std::vector<int32_t> plan;
   for (int i = 0; i < nat; i++)
@@ -266,8 +268,11 @@ inline std::vector<int32_t> checkpoint_plan(const int32_t* at, int nat, int cach
   std::vector<int32_t> fixed = plan;
   fixed.push_back(cached);
   fixed.push_back(n);
+  const bool passes = chunk > 0 && chunk % kGrain == 0 && cached % kGrain == 0;
+  const int from = passes ? cached : 0;
+  if (interval > 0 && passes) interval = std::max(1, (interval + chunk / 2) / chunk) * chunk;
   if (interval > 0)
-    for (int p = (n - 1) / interval * interval, k = 0; p > cached && k < kMultiples; p -= interval, k++)
+    for (int p = from + (n - 1 - from) / interval * interval, k = 0; p > cached && k < kMultiples; p -= interval, k++)
       if (std::all_of(fixed.begin(), fixed.end(), [&](int32_t q) { return std::abs(q - p) > kGrain; })) plan.push_back(p);
   std::sort(plan.begin(), plan.end());
   plan.erase(std::unique(plan.begin(), plan.end()), plan.end());

@@ -497,22 +497,31 @@ void gg_moe_grouped(GgType type, int A, int experts, int N, int K, const int8_t*
 // x [rows][K] (ld apart; K 512 or 2048) as codes q [rows][terms][K / 2] (in that file's nibble order), scales sf
 // [rows][terms][K / 16] and a scale per row g; terms: 1, or 2 (the second the quantization of what the first leaves:
 // about q8_1's accuracy). silu_mul_quant_moe_fp4: of silu(gate) * up. The tile table is for gg_moe_fp4_tile_rows(terms)
-// rows, gg_moe_fp4_tiles entries. map: the activation row of each assignment row (null: its own). BF16 x, gate, up and d:
-// for the same passes, half the traffic of the outputs.
+// rows, gg_moe_fp4_tiles entries. map: the activation row of each assignment row (null: its own).
 void quant_moe_fp4(int terms, const float* x, int64_t ld, int rows, int K, uint8_t* q, uint8_t* sf, float* g, cudaStream_t s);
 void quant_moe_fp4(int terms, const bf16* x, int64_t ld, int rows, int K, uint8_t* q, uint8_t* sf, float* g, cudaStream_t s);
 void silu_mul_quant_moe_fp4(int terms, const float* gate, const float* up, int64_t ld, int rows, int K, uint8_t* q, uint8_t* sf,
-                             float* g, cudaStream_t s);
-void silu_mul_quant_moe_fp4(int terms, const bf16* gate, const bf16* up, int64_t ld, int rows, int K, uint8_t* q, uint8_t* sf,
                              float* g, cudaStream_t s);
 int gg_moe_fp4_tile_rows(int terms);
 int gg_moe_fp4_tiles(int terms, int A, int experts);
 void gg_moe_grouped_fp4(int terms, int A, int experts, int N, int K, const uint8_t* q, const uint8_t* sf, const float* g,
                         const int32_t* map, const int4* tiles, const uint8_t* w, float* d, cudaStream_t s,
                         const uint8_t* const* tw = nullptr);
-void gg_moe_grouped_fp4(int terms, int A, int experts, int N, int K, const uint8_t* q, const uint8_t* sf, const float* g,
-                        const int32_t* map, const int4* tiles, const uint8_t* w, bf16* d, cudaStream_t s,
-                        const uint8_t* const* tw = nullptr);
+// A long pass's MoE in two kernels. gg_moe_fp4_glu: silu(gate) * up of the assignments' rows, already as FP4 rows qo, so
+// of N values with their parts' scales (part [A][N / 128], gguf_fp4.cu, Fp4Glu). gg_moe_fp4_sum: the down projection of
+// those rows (512 values) and the tokens' weighted sums over their experts, sums [T][N / 2] in 16-bit fixed point in the
+// token's step (Fp4Sum: word (n / 32) * 16 + n % 16, the high half where n / 16 is odd). wnorm: the experts' largest row
+// norms (gg_moe_fp4_norms, once a matrix); eids, slot, ew [T][topk]: the routes, their rows and weights; map: a row's token;
+// f, shift [T * topk]: scratch.
+void gg_moe_fp4_norms(int experts, int N, int K, const uint8_t* w, float* norm, cudaStream_t s,
+                      const uint8_t* const* tw = nullptr);
+void gg_moe_fp4_glu(int terms, int A, int experts, int N, int K, const uint8_t* q, const uint8_t* sf, const float* g,
+                    const int32_t* map, const int4* tiles, const uint8_t* gate, const uint8_t* up, uint8_t* qo, uint8_t* so,
+                    float2* part, cudaStream_t s, const uint8_t* const* tg = nullptr, const uint8_t* const* tu = nullptr);
+void gg_moe_fp4_sum(int terms, int T, int topk, int experts, int N, const uint8_t* q, const uint8_t* sf, const float2* part,
+                    const int32_t* eids, const int32_t* slot, const float* ew, const int32_t* map, const int4* tiles,
+                    const uint8_t* w, const float* wnorm, float* f, uint32_t* shift, float* step, int32_t* sums,
+                    cudaStream_t s, const uint8_t* const* tw = nullptr);
 // kNVFP4 experts for few tokens on FP16 tensor cores (gguf_tile.cu): a CTA an expert and its assignments (tiles of 8), a
 // token's values the same in any batch. x: the tokens' FP32 rows [T][K]; h: FP16 [A][I] = silu(gate . x) * (up . x);
 // y [A][N]. tiles null: A <= 64, assignment a is token a / topk's with expert eids[a], h and y in that order; else
@@ -564,13 +573,14 @@ void gdn_recurrent(const float* q, const float* k, const float* v, const float* 
                    float* state, float* o, cudaStream_t s);
 // The same in chunks of 64 positions with tensor cores (gdn.cu; bf16 operands, fp32 state). pos0: the
 // position of token 0 (chunks sit at multiples of 64, so prefills cut at multiples of 64 match uncut
-// ones bit for bit). v is overwritten. ws: gdn_chunk_ws_bytes(T) bytes.
+// ones bit for bit). v is overwritten. ws: gdn_chunk_ws_bytes(T) bytes. snap (models of 32 value heads): the state after
+// the first snap_row tokens too (pos0 + snap_row a multiple of 64): a checkpoint inside the call.
 constexpr int kGdnChunk = 64;
 template <class M>
 size_t gdn_chunk_ws_bytes(int T);
 template <class M>
 void gdn_chunked(const float* q, const float* k, float* v, const float* g, const float* beta, int T, int pos0,
-                 float* state, float* o, void* ws, cudaStream_t s);
+                 float* state, float* o, void* ws, cudaStream_t s, float* snap = nullptr, int snap_row = 0);
 // Decode (one token), same results as linear_bf16_pair + gdn_prep + gdn_recurrent + gdn_gated_norm:
 // gdn_decode_prep: conv (+ state shift), q / k l2norm, a / b from the normed hidden state h [5120];
 // gdn_decode: g, beta, the delta rule on `state`, gated RMSNorm with z into out (+ FP8 copy q8).

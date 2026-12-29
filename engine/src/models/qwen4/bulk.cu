@@ -85,16 +85,18 @@ __device__ __forceinline__ void block_sums(float (&v)[M::kHc]) {
 }
 
 struct BulkMoe {
-  const void* ey;  // the experts' outputs [A][kD]
+  const float* ey;  // the experts' outputs [A][kD]
   const int32_t* slot;
   const float *w, *sg;
   int sgld;
+  const int32_t* sums;  // (kMoeSum) gg_moe_fp4_sum's, in steps of step
+  const float* step;
 };
-enum { kRead, kDense, kMoe };  // nothing to add (h from fp32) | y | the MoE's sum (y: the shared expert's output)
+enum { kRead, kDense, kMoe, kMoeSum };  // nothing to add (h from fp32) | y | the MoE's sum (y: the shared expert's output)
 
 // Block per token: h += 2 sigmoid(lo[kHcRank + k] / kHc) * y in every stream k, then the next read's RMSNorm (rinv,
 // w) and its values as an int8 row of kHD.
-template <int kKind, typename Y = float, typename E = float>
+template <int kKind, typename Y = float>
 __global__ void __launch_bounds__(kT) bulk_combine_kernel(const float* h32, bf16* h, const Y* y, BulkMoe my,
                                                           const float* lo, int ld, const float* w, float eps,
                                                           float* rinv, int8_t* q, float* qs) {
@@ -104,6 +106,17 @@ __global__ void __launch_bounds__(kT) bulk_combine_kernel(const float* h32, bf16
   const int i0 = threadIdx.x * 8;
   float yv[8] = {};
   if constexpr (kKind != kRead) load8(y + t * kD + i0, yv);
+  if constexpr (kKind == kMoeSum) {
+    const float g = sigmoidf(my.sg[t * my.sgld]), st = my.step[t];
+    const int4* at = reinterpret_cast<const int4*>(my.sums + t * (kD / 2) + i0 / 32 * 16 + i0 % 16);
+    const int4 a = at[0], b = at[1];
+    const int w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+#pragma unroll
+    for (int j = 0; j < 8; j++) {
+      const int lo = int(int16_t(w[j] & 0xffff));
+      yv[j] = fmaf(st, float(i0 / 16 % 2 ? (w[j] - lo) >> 16 : lo), yv[j] * g);
+    }
+  }
   if constexpr (kKind == kMoe) {
     const float g = sigmoidf(my.sg[t * my.sgld]);
 #pragma unroll
@@ -112,7 +125,7 @@ __global__ void __launch_bounds__(kT) bulk_combine_kernel(const float* h32, bf16
     for (int e = 0; e < M::kExpertsUsed; e++) {
       const float we = my.w[t * M::kExpertsUsed + e];
       float ev[8];
-      load8(static_cast<const E*>(my.ey) + int64_t(my.slot[t * M::kExpertsUsed + e]) * kD + i0, ev);
+      load8(my.ey + int64_t(my.slot[t * M::kExpertsUsed + e]) * kD + i0, ev);
 #pragma unroll
       for (int j = 0; j < 8; j++) yv[j] += we * ev[j];
     }
@@ -399,14 +412,21 @@ void bulk_combine(bf16* h, FMat y, const float* lo, int ld, int T, const float* 
   });
   Q27_CUDA(cudaGetLastError());
 }
-void bulk_combine_moe(bf16* h, FMat ey, const int32_t* slot, const float* ew, FMat sh, const float* sg, int sgld,
+void bulk_combine_moe(bf16* h, const float* ey, const int32_t* slot, const float* ew, FMat sh, const float* sg, int sgld,
                       const float* lo, int ld, int T, const float* w, float eps, float* rinv, int8_t* q, float* qs,
                       cudaStream_t s) {
   by_type(sh, [&](auto* p) {
-    by_type(ey, [&](auto* e) {
-      launch_pdl(bulk_combine_kernel<kMoe, std::decay_t<decltype(*p)>, std::decay_t<decltype(*e)>>, dim3(T), dim3(kT), 0,
-                 s, nullptr, h, p, BulkMoe{e, slot, ew, sg, sgld}, lo, ld, w, eps, rinv, q, qs);
-    });
+    launch_pdl(bulk_combine_kernel<kMoe, std::decay_t<decltype(*p)>>, dim3(T), dim3(kT), 0, s, nullptr, h, p,
+               BulkMoe{ey, slot, ew, sg, sgld}, lo, ld, w, eps, rinv, q, qs);
+  });
+  Q27_CUDA(cudaGetLastError());
+}
+void bulk_combine_moe_sum(bf16* h, const int32_t* sums, const float* step, FMat sh, const float* sg, int sgld,
+                          const float* lo, int ld, int T, const float* w, float eps, float* rinv, int8_t* q, float* qs,
+                          cudaStream_t s) {
+  by_type(sh, [&](auto* p) {
+    launch_pdl(bulk_combine_kernel<kMoeSum, std::decay_t<decltype(*p)>>, dim3(T), dim3(kT), 0, s, nullptr, h, p,
+               BulkMoe{nullptr, nullptr, nullptr, sg, sgld, sums, step}, lo, ld, w, eps, rinv, q, qs);
   });
   Q27_CUDA(cudaGetLastError());
 }

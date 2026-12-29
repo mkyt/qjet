@@ -71,6 +71,8 @@ void Qwen4Model::alloc_areas() {
     return host_alloc_optional(area_bytes_, cudaHostAllocDefault, "another prefix cache slot (STATE_HOST_CACHE)");
   });
   if (const char* ci = getenv("CHECKPOINT_INTERVAL"); ci && *ci) ckpt_interval_ = std::max(0, atoi(ci)) / 64 * 64;
+  if (const char* e = getenv("QWEN4_SNAP"); e && *e) snap_on_ = atoi(e) != 0;
+  if (const char* e = getenv("QJET_GDN_CHUNK"); e && *e && atoi(e) == 1) snap_on_ = false;  // (its kernel keeps no such state)
   if (ckpt_slots_.max())
     log("qwen4: prefix cache of %d checkpoints of %.1f MiB (STATE_HOST_CACHE %.1f GiB)", ckpt_slots_.max(),
         area_bytes_ / 1048576.0, gib);
@@ -480,19 +482,60 @@ int Qwen4Model::prefix_begin(const int32_t* ids, int n, const int32_t* at, int n
   }
   spec_k_ = 0, spec_dd_ = -1, spec_last_ = -1;
   const int cached = pos_;
-  if (ckpt_slots_.max()) plan_ = checkpoint_plan(at, nat, cached, n, ckpt_interval_);
+  if (ckpt_slots_.max()) plan_ = checkpoint_plan(at, nat, cached, n, ckpt_interval_, chunk_);
   return cached;
 }
 
 int Qwen4Model::prefill_cut(int T, bool last) const {
+  // Without a planned checkpoint: up to a multiple of 64 positions (where later checkpoints can be).
+  if (const int t = (pos_ + T) / 64 * 64 - pos_; !last && t > 0) T = t;
+  int first = 0;
+  for (int32_t p : plan_) {
+    if (p <= pos_) continue;
+    const int r = p - pos_;
+    if (r > T) break;
+    if (first) return snap_ok(first, r) ? r : first;
+    first = r;
+  }
+  return first && first < T && !snap_ok(first, T) ? first : T;
+}
+
+// Whether a chunk of T tokens can keep the state after its first r ones as well (snap_row), so that a checkpoint near the
+// end of a prompt does not cost a pass of its own (every expert's weights read again, ~20 ms). The recurrent states
+// go to copy 1 - par_, which a prefill does not use; the drafter's window before row r must be among the rows it keeps.
+bool Qwen4Model::snap_ok(int r, int T) const {
+  return snap_on_ && r >= 16 && T > r && !mtp_ && mm_spans_.empty() && (!dflash_ || T <= df_rows_ || T - r <= kSnapTail);
+}
+
+// The row of a chunk of T tokens from pos_ where a planned checkpoint lies inside it (0: none).
+int Qwen4Model::snap_row(int T) const {
   for (int32_t p : plan_)
-    if (p > pos_) {
-      if (p - pos_ <= T) return p - pos_;
-      break;
-    }
-  // Otherwise end at a multiple of 64 positions (where later checkpoints can be).
-  const int t = (pos_ + T) / 64 * 64 - pos_;
-  return last || t <= 0 ? T : t;
+    if (p > pos_) return p < pos_ + T && stop_ < 0 && hist_.size() == size_t(pos_) && snap_ok(p - pos_, T) ? p - pos_ : 0;
+  return 0;
+}
+
+// After the run of a chunk of T tokens with snap_: the checkpoint after its first snap_ tokens, and the drafter's context
+// (its ring as of the checkpoint, saved, then the rest).
+void Qwen4Model::snap_save(const int32_t* ids, int T) {
+  const int r = snap_, kept = std::min(T, df_rows_), r0 = r - (T - kept);  // (row r in df_taps_)
+  if (dflash_) {
+    const int n = std::min(r0, int(DF::kWindow));
+    df_ctx(n, r0 - n, T - r);
+  }
+  SeqHost h, copy;  // (a copy of the host state: swapped out and back)
+  seq_exchange(h);
+  copy = h;
+  seq_exchange(h);
+  copy.hist.insert(copy.hist.end(), ids, ids + r);
+  copy.pos += r;
+  copy.plan.clear();
+  par_ ^= 1;
+  save_ckpt(nullptr, copy);
+  par_ ^= 1;
+  if (dflash_) {
+    const int n = std::min(T - r, int(DF::kWindow));
+    df_ctx(n, kept - n);
+  }
 }
 
 void Qwen4Model::prefill_done() {

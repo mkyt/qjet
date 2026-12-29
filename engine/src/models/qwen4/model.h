@@ -460,8 +460,10 @@ class Qwen4Model {
   void mm(const LinearGg& l, const int8_t* a, const float2* ds, int T, float* d, cudaStream_t st = nullptr);
   void mm(const LinearGg& l, int T, float* d) { mm(l, xq_, xds_, T, d); }
 
-  // One chunk; leaves the mixed hidden states in x_ (and as q8_1 in xq_): of every row, or at least of the last ones.
-  void forward(const int32_t* ids, int T, bool all_rows = false);
+  // One chunk; leaves the mixed hidden states in x_ (and as q8_1 in xq_) of every row, of the last one (at row out_row_)
+  // or of none.
+  enum class Out { kNone, kLast, kAll };
+  void forward(const int32_t* ids, int T, Out out = Out::kLast);
   void run(int T);                          // forward's device work (ids_d_ in place; advances pos_d_ only)
   void decode_body(int k);
   bool decode_graph(int32_t id, int k, int32_t* ti, float* tl);
@@ -705,6 +707,7 @@ class Qwen4Model {
   void ple(const Layer& L, int T);
   void gdn(int i, int T);
   void qsa(const Layer& L, State& S, const int* pos, int T, const qw4::Rows* batch = nullptr);
+  void bulk_keys(const Layer& L, State& S, const int* pos, int T);  // (qsa's stores alone)
   void moe(const Layer& L, int T, int layer = -1);  // (layer: the routing statistics' row; -1 the MTP's)
   void moe_out(const int32_t* slot, int T, int layer);  // the MoE's residual update (+ rms_quant with next_norm_)
   void moe_one_out(int layer, bool sh_lora);  // (one token: from ym_)
@@ -937,9 +940,9 @@ class Qwen4Model {
                                                 // its variants: dflash.cc)
   void df_alloc();
   void df_tap(int i, int T);  // in run(): layer i's attention input as a context feature (the last df_rows_ rows)
-  void df_ctx(int n);
+  void df_ctx(int n, int r0 = 0, int back = 0);
   void df_ctx_proj(int n, cudaStream_t st = nullptr);
-  void df_ctx_store(int r0, int n);         // the context of n kept rows (positions *pos_d_ - n ..)
+  void df_ctx_store(int r0, int n, int back = 0);  // the context of n kept rows (positions *pos_d_ - back - n ..)
   void df_draft_body(bool chained = false);
   int df_draft_lanes_body(int nd);    // (lanes.cc's batched step: every lane's block)
   // Vision
@@ -1006,6 +1009,7 @@ class Qwen4Model {
   void ple_hint(const int32_t* ids, int n);
   qw4::PleIds ple_ids_{};
   int* pos_d_ = nullptr;            // pos_ on the device (the kernels read the position from here)
+  int* pos_last_d_ = nullptr;       // the position of a bulk pass's last row (its last layer, run)
   // Parking areas (seqs.cc)
   struct Region {
     void* p;
@@ -1080,7 +1084,14 @@ class Qwen4Model {
   struct DiskMeta;
   void load_ckpt(const DiskEntry& e);  // into a checkpoint, unless there is no room for it
   int ckpt_count() const { return ckpts_.size(); }
-  int prefill_cut(int T, bool last) const;  // a chunk's length from pos_ (T at most): up to the next planned checkpoint
+  int prefill_cut(int T, bool last) const;  // a chunk's length from pos_ (T at most), given the planned checkpoints
+  // A planned checkpoint inside a chunk (seqs.cc).
+  static constexpr int kSnapTail = 128;  // rows after it at most, when the chunk is longer than df_rows_
+  bool snap_on_ = true;                  // QWEN4_SNAP=0: a chunk ends at every checkpoint
+  int snap_ = 0;                         // the running chunk's row of the checkpoint inside it
+  bool snap_ok(int r, int T) const;
+  int snap_row(int T) const;
+  void snap_save(const int32_t* ids, int T);
   void prefill_done();                     // after a prefill chunk: the planned checkpoint at pos_, if any
   void mtp_trim();  // the MTP's kept rows of a prompt chunk but its last one run now (at most kSpecMax kept)
   // The paged KV: the attention layers' (and the MTP's) K / V, indexer keys and pooled groups live in a pool of
@@ -1138,8 +1149,10 @@ class Qwen4Model {
   int moe_vec_max_ = kMoeVecMax;
   // Passes of at least bulk_min_ tokens (QWEN4_BULK_MIN; 0: never): the BF16 residual and block-scaled int8 products of bulk.cu.
   int bulk_min_ = 1024;
-  bool bulk_ = false, ey_bf16_ = false;  // (inside such a layer; the experts' outputs in BF16)
-  bool all_rows_ = false;                 // such a pass's output for every row (else for its last ones)
+  bool bulk_ = false;  // (inside such a layer)
+  Out out_ = Out::kLast;                  // the rows a pass's output is for
+  bool cut_ = false;                      // a bulk pass whose last layer runs for that row only (run)
+  int out_row_ = 0;                       // where a pass for its last row left it in x_ / xq_ / xds_
   qw4::FMat bulk_y_, bulk_sh_;            // the sub-layer's output, the shared expert's
   bf16* bulk_h_ = nullptr;
   int8_t* bulk_w_ = nullptr;  // the matrix of the product at hand as int8 rows (gg_q8_to_i8b), its scales
@@ -1148,6 +1161,10 @@ class Qwen4Model {
   void bulk_mm(const LinearGg& l, const int8_t* q, const float* qs, int T, float* d);
   qw4::FMat bulk_mm16(const LinearGg& l, const int8_t* q, const float* qs, int T, float* d);
   void bulk_pre(const Layer& L, bool attn, int T);
+  float* esum_ = nullptr;  // set: the MoE's output is the tokens' sums in ey_, in these steps (gg_moe_fp4_sum)
+  float* ex_dnorm_ = nullptr;    // [kLayers][kExperts]
+  bool ex_dnorm_ok_[M::kLayers] = {};
+  const float* down_norms(int layer, const uint8_t* const* td);
   int moe_fp4_terms_ = 2;  // QWEN4_MOE_FP4_TERMS: the terms of the activations of NVFP4 experts on FP4 tensor cores
   bool rowwise() const { return lanes_on_ || spec_; }  // (a verify: every row as a decode step's arithmetic)
   float *rlog_ = nullptr, *ew_ = nullptr, *shg_ = nullptr, *sh_ = nullptr,

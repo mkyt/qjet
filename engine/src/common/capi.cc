@@ -230,9 +230,24 @@ int q27t_gemm_gg(int type, int M, int N, int K, const int8_t* a, const float2* d
 int q27t_quant_moe_fp4(int terms, const float* x, int64_t ld, int rows, int K, uint8_t* q, uint8_t* sf, float* g) {
   return kernel([&] { quant_moe_fp4(terms, x, ld, rows, K, q, sf, g, ts()); });
 }
+int q27t_gemm_gg_split(int type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, float* d, float* ws,
+                       size_t ws_bytes) {
+  return kernel([&] { gemm_gg_split(GgType(type), M, N, K, a, ds, w, nullptr, 0.f, d, ws, ws_bytes, ts()); });
+}
 int q27t_gg_moe_grouped_fp4(int terms, int A, int experts, int N, int K, const uint8_t* q, const uint8_t* sf, const float* g,
                             const int32_t* map, const int4* tiles, const uint8_t* w, float* d) {
   return kernel([&] { gg_moe_grouped_fp4(terms, A, experts, N, K, q, sf, g, map, tiles, w, d, ts()); });
+}
+// A long pass's routed experts: silu(gate) * up as FP4 rows, then the tokens' sums.
+int q27t_gg_moe_fp4_sum(int terms, int T, int topk, int experts, int N, int I, const uint8_t* q, const uint8_t* sf,
+                        const float* g, const int32_t* eids, const int32_t* slot, const float* ew, const int32_t* map,
+                        const int4* tiles, const uint8_t* gate, const uint8_t* up, const uint8_t* down, uint8_t* hq,
+                        uint8_t* hs, float2* part, float* wnorm, float* f, uint32_t* shift, float* step, int32_t* sums) {
+  return kernel([&] {
+    gg_moe_fp4_glu(terms, T * topk, experts, I, N, q, sf, g, map, tiles, gate, up, hq, hs, part, ts());
+    gg_moe_fp4_norms(experts, N, I, down, wnorm, ts());
+    gg_moe_fp4_sum(terms, T, topk, experts, N, hq, hs, part, eids, slot, ew, map, tiles, down, wnorm, f, shift, step, sums, ts());
+  });
 }
 // gate / up and down one after the other (they run as a pair), or with ew the weighted sum of one token's 8 experts.
 int q27t_gg_moe_tile(int A, int topk, int experts, int I, int N, const float* x, const int32_t* eids, const int4* tiles,

@@ -156,8 +156,8 @@ DETAILS = {
         "area in use; the pool is that plus the parking areas (P7-13)"),
     "engine.prefill_chunk": (
         "Prefill chunk in tokens (Qwen3.8-27B: 8,192 is only 2.5% faster at 32K and needs 4x the activations, P5-4). "
-        "Qwen4-35B-A3B: 8,192 is 2-3% faster than 4,096 for 0.9 GiB more VRAM; beside other requests, or with images, "
-        "it runs 2,048 at a time. "
+        "Qwen4-35B-A3B: 4,096 takes 4% more energy a token than 5,376, and at the power limit that much more time; "
+        "6,784 takes 1% less for 0.3 GiB more VRAM; beside other requests, or with images, it runs 2,048 at a time. "
         "NemoChonk Nano: the most tokens of a pass, in which every expert in host memory is copied to the GPU once at "
         "most; the engine halves it while host memory is short (the log says so), and a prompt with images, or beside "
         "other requests, runs 4,096 at a time"),

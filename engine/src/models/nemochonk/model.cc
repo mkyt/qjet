@@ -13,7 +13,7 @@ template <class Mt>
 size_t gdn_chunk_ws_bytes(int T);
 template <class Mt>
 void gdn_chunked(const float* q, const float* k, float* v, const float* g, const float* beta, int T, int pos0,
-                 float* state, float* o, void* ws, cudaStream_t s);
+                 float* state, float* o, void* ws, cudaStream_t s, float* snap, int snap_row);
 template <class Mt>
 void gdn_recurrent(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
                    float* state, float* o, cudaStream_t s);

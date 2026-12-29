@@ -13,7 +13,7 @@ class Qwen4(Model):
     # KV: FP8 passes its quality gate (about FP16's KL against llama.cpp, NVFP4 +35%). 4 requests: each beyond the first
     # has a parking area of about 87 MiB taken from the KV.
     defaults = {"model.spec": "dflash2", "model.vision": "host", "model.served_model_name": "qwen4-35b-a3b",
-                "engine.kv_dtype": "fp8", "engine.max_tokens": 262144, "engine.max_seqs": 4, "engine.prefill_chunk": 4096,
+                "engine.kv_dtype": "fp8", "engine.max_tokens": 262144, "engine.max_seqs": 4, "engine.prefill_chunk": 5376,
                 "request_defaults.top_k": 20}
     renamed_kv = {"bf16": "fp16"}  # (what fp16 was called up to v0.15.0)
     planner = None

@@ -16,7 +16,8 @@ Suites (--suites, comma-separated; default all except wide and adaptive):
             batched) == decoding without a drafter; a reply that copies the text before an image (the lookup extension
             must stop at the image's ids; needs VISION=host, else skipped)
   bulk      long prompt passes (QWEN4_BULK_MIN) against the short passes' arithmetic on two texts: the mean negative
-            log-likelihood within 0.03 (loads the model twice, without drafters)
+            log-likelihood within 0.03 (loads the model twice, without drafters); a pass that computes its last row's
+            output only == one that computes every row's; a checkpoint inside a pass == one between two passes
   lanes     batched steps (spec_step_lanes) over four sequences, in subsets and with swaps == each alone, logprobs too
   wide      32 workers with MTP at 64 / 96 / 128 verification rows against plain decoding (opt-in)
   adaptive  32 workers with adaptive MTP and varying depth caps against plain decoding (opt-in)
@@ -628,6 +629,45 @@ def suite_lanes(eng, n, modes=(("dflash", 7), ("mtp", 3), ("none", 1)), b_kw=Non
 kv_ram = any(float(os.environ.get(v) or 0) > 0 for v in ("QJET_KV_RAM_GIB", "QWEN4_KV_RAM_GIB"))
 
 
+def apart(got, want):
+    """The largest difference of a row's likeliest token's logprob, and the mean over the rows."""
+    d = [abs(dict(g).get(w[0][0], w[0][1] - 9) - w[0][1]) for g, w in zip(got, want)]
+    return max(d), sum(d) / len(d)
+
+
+def bulk_last_row(eng, *texts):
+    """forward_last_topk computes only what later tokens and the last row need of a long pass's last layer."""
+    for ids in texts:
+        for n in (1024, 2048, 3500):
+            runs = []
+            for last in (False, True):
+                eng.reset()
+                first = eng.forward_last_topk(ids[:n], 20) if last else eng.forward_topk(ids[:n], 20)[-1]
+                runs.append([first] + [eng.forward_topk([t], 20)[0] for t in ids[n:n + 24]])
+            most, mean = apart(runs[1], runs[0])
+            check(mean < 0.02 and most < 0.2, f"bulk: the last row alone, {n} tokens and 24 steps: {mean:.4f} (at most {most:.3f})")
+
+
+def bulk_checkpoint(eng, ids, other):
+    """A checkpoint 40 .. 1500 tokens before the end of a prompt, inside its last pass: a prompt that goes on from there
+    differently gives what it gives after a pass that ends there."""
+    for n, back in ((1900, 60), (1900, 1000), (3900, 100), (3900, 1500)):
+        p = (n - back) // 64 * 64
+        first, turn = [5000 + n + back] + ids[1:n], other[:256]
+        eng.reset()
+        done = eng.prefix_begin(first, at=[p])
+        eng.forward_last_topk(first[done:])
+        cached = eng.prefix_begin(first[:p] + turn)
+        got = eng.forward_topk(turn, 20) if cached == p else []
+        eng.reset()
+        eng.forward_topk(first[:min(p, 2048)], 1)
+        if p > 2048:
+            eng.forward_topk(first[2048:p], 1)
+        want = eng.forward_topk(turn, 20)
+        most, mean = apart(got, want) if got else (9, 9)
+        check(cached == p and mean < 0.05, f"bulk: a checkpoint at {p} of {n} resumed at {cached}: {mean:.4f} (at most {most:.3f})")
+
+
 def suite_bulk(model, kv_dtype):
     from q27lib import Engine
 
@@ -641,6 +681,9 @@ def suite_bulk(model, kv_dtype):
             eng.reset()
             rows = [dict(r) for r in eng.forward_topk(ids, 20)]
             nll[least, name] = -np.mean([r.get(t, min(r.values()) - 2) for r, t in zip(rows, ids[1:])])
+        if least != "0":
+            bulk_last_row(eng, texts["en-prose-4096"], texts["code-cpp-4096"])
+            bulk_checkpoint(eng, texts["en-prose-4096"], texts["code-cpp-4096"])
         eng.close()
     del os.environ["QWEN4_BULK_MIN"]
     for name in ("code-cpp-4096", "en-prose-4096"):

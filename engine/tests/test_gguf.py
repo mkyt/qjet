@@ -141,6 +141,23 @@ def test_gemm_gg_matches_reference(name, N, K):
     assert torch.equal(run_many(name, w, q[128:], ds[128:], N, K), full[128:])
 
 
+@pytest.mark.parametrize("name,N,K,Ms", [
+    ("Q8_0", 288, 8192, (65, 700, 1024, 3584)), ("Q8_0", 1024, 2048, (300, 1100)), ("Q6_K", 288, 8192, (129, 3584))])
+def test_gemm_gg_split_matches_whole(name, N, K, Ms):
+    """Products of few tiles run in parts along K (gg_many_splits), summed after: the whole product's values but for the
+    order of the sums, at every row."""
+    w = tiled(name, random_rows(name, N, K, seed=9), N, K)
+    q, ds = q8_1(torch.randn(max(Ms), K, device=dev))
+    ws = torch.empty(WS * 2, dtype=torch.uint8, device=dev)
+    for M in Ms:
+        want = run_many(name, w, q[:M], ds[:M], N, K)
+        for _ in range(3):
+            d = torch.empty(M, N, device=dev)
+            call("q27t_gemm_gg_split", TYPE_IDS[name], M, N, K, q, ds, w, d, ws, WS * 2)
+            err = (d - want).abs().max(1).values
+            assert err.max() <= 1e-5 * want.abs().max(), (M, int(err.argmax()), float(err.max()))
+
+
 def test_gemm_gg_residual_in_place():
     N, K, M = 128, 1024, 130
     raw = random_rows("IQ4_XS", N, K)
@@ -214,7 +231,7 @@ def test_moe_grouped_fp4(N, K, terms):
     tiles = []
     for e in range(E):
         rows = np.flatnonzero(eids == e)
-        tiles += [(e, m, rows[-1] + 1, 0) for m in range(rows[0], rows[-1] + 1, 128 // terms)] if len(rows) else []
+        tiles += [(e, m, rows[-1] + 1, 0) for m in range(rows[0], rows[-1] + 1, 128)] if len(rows) else []
     n = lib().q27t_gg_moe_fp4_tiles(terms, A, E)
     assert len(tiles) <= n
     tiles += [(-1, 0, 0, 0)] * (n - len(tiles))
@@ -226,6 +243,66 @@ def test_moe_grouped_fp4(N, K, terms):
     scale = torch.stack([W[e].abs() @ a[i].abs() for i, e in enumerate(eids)])
     err = ((d.double().cpu() - ref).abs() / scale.clamp(min=1e-9)).max().item()
     assert err < 1e-5, err
+
+
+@pytest.mark.parametrize("terms", [1, 2])
+def test_moe_fp4_sum(terms):
+    """A long pass's MoE: silu(gate) * up as FP4 rows and the tokens' weighted sums over their experts in fixed point,
+    against FP64 on the decoded rows; no overflow, and the same bits every time and wherever a token's rows stand among
+    their expert's."""
+    E, T, top, N, I = 7, 300, 4, 512, 512
+    rng = np.random.default_rng(11)
+    raws = [random_rows("NVFP4", E * I, N, seed=s) for s in (3, 4, 5)]
+    Wg, Wu, Wd = (dequantize(r, "NVFP4").double().view(E, I, N).to(dev) for r in raws)
+    wg, wu, wd = (tiled("NVFP4", r, E * I, N) for r in raws)
+    eids = np.stack([rng.permutation(E)[:top] if t % 3 else np.arange(top) for t in range(T)]).astype(np.int32)
+    ew = torch.rand(T, top, device=dev) * torch.exp(torch.randn(T, 1, device=dev))
+    x = torch.randn(T, N, device=dev) * torch.exp(torch.randn(T, 1, device=dev)) / (Wg.abs().amax().float() * 20)
+    x[5], ew[6] = 0, 0  # (a token whose rows are zero, one whose weights are)
+    new = lambda *s, t=torch.float32: torch.empty(*s, dtype=t, device=dev)  # noqa: E731
+    put = lambda a: torch.from_numpy(np.ascontiguousarray(a, np.int32)).to(dev)  # noqa: E731
+    A = T * top
+    q, sf, g = new(T, terms, N // 2, t=torch.uint8), new(T, terms, N // 16, t=torch.uint8), new(T)
+    call("q27t_quant_moe_fp4", terms, x, N, T, N, q, sf, g)
+    xq = sum(fp4_rows(q[:, z], sf[:, z], g, N) for z in range(terms)).to(dev)
+    flat, first = eids.reshape(-1), None
+    for seed in (None, None, 1, 2):
+        order = np.argsort(flat, kind="stable") if seed is None else np.lexsort((np.random.default_rng(seed).random(A), flat))
+        slot = np.empty(A, np.int32)
+        slot[order] = np.arange(A, dtype=np.int32)
+        tiles = []
+        for e in range(E):
+            r = np.flatnonzero(flat[order] == e)
+            tiles += [(e, m, r[-1] + 1, 0) for m in range(r[0], r[-1] + 1, 128)]
+        tiles += [(-1, 0, 0, 0)] * (lib().q27t_gg_moe_fp4_tiles(terms, A, E) - len(tiles))
+        hq, hs, part = new(A, terms, I // 2, t=torch.uint8), new(A, terms, I // 16, t=torch.uint8), new(A, I // 128, 2)
+        wnorm, f, shift, step = new(E), new(A), new(A, t=torch.int32), new(T)
+        sums = torch.full((T, N // 2), 12345, dtype=torch.int32, device=dev)
+        call("q27t_gg_moe_fp4_sum", terms, T, top, E, N, I, q, sf, g, put(eids), put(slot), ew, put(order // top),
+             put(np.array(tiles)), wg, wu, wd, hq, hs, part, wnorm, f, shift, step, sums)
+        lo = (sums + 32768) % 65536 - 32768
+        got = torch.stack([lo.view(T, -1, 16), ((sums - lo) >> 16).view(T, -1, 16)], 2).reshape(T, N)
+        if first is not None:
+            assert torch.equal(got, first[0]) and torch.equal(step, first[1])
+            continue
+        first = got, step.clone()
+        torch.testing.assert_close(wnorm.double(), Wd.norm(dim=2).amax(1), rtol=1e-5, atol=0)
+        s = part[..., 0].double()
+        assert torch.equal(torch.exp2(torch.log2(s[s > 0]).round()), s[s > 0])
+        one = torch.ones(A, device=dev)
+        h = sum(fp4_rows(hq[:, z], hs[:, z], one, I) for z in range(terms)).to(dev) * s.repeat_interleave(128, 1)
+        t_of, e_of = put(order // top).long(), put(flat[order]).long()
+        a, b = (torch.stack([(W[e_of[i]] @ xq[t_of[i]]) for i in range(A)]) for W in (Wg, Wu))
+        want = torch.sigmoid(a) * a * b
+        err = (h - want).norm(dim=1) / want.norm(dim=1).clamp(min=1e-30)
+        assert err.max() < (0.13 if terms == 1 else 0.017), err.max()
+        torch.testing.assert_close(part[..., 1].double().sum(1), want.square().sum(1), rtol=1e-4, atol=1e-30)
+        r = h[put(slot).long()].view(T, top, I)
+        want = torch.stack([sum(ew[t, j].double() * (Wd[eids[t, j]] @ r[t, j]) for j in range(top)) for t in range(T)])
+        err = (got * step.double()[:, None] - want).abs() / step.double()[:, None]
+        assert err.max() < top / 2 + 0.5, err.max()
+        assert got.abs().max() <= 32767 and got[5].abs().max() == 0 and got[6].abs().max() == 0
+        print("largest output in steps, median over the tokens:", got.abs().amax(1).median().item())
 
 
 def test_moe_tile():

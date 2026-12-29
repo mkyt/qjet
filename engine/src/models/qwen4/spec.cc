@@ -127,11 +127,11 @@ int32_t Qwen4Model::sample_next(const int32_t* ids, int n) {
     int T = 0;
     for (int c0 = 0; c0 < n; c0 += T) {
       T = prefill_cut(std::min(chunk_, n - c0), n - c0 <= chunk_);
-      forward(ids + c0, T);
+      forward(ids + c0, T, c0 + T < n ? Out::kNone : Out::kLast);
       if (c0 + T < n) prefill_done();  // (not after the last chunk: its logits are read below)
     }
     constexpr int D = M::kHidden;
-    mm(lm_head_, xq_ + size_t(T - 1) * D, xds_ + size_t(T - 1) * D / 32, 1, logits_);
+    mm(lm_head_, xq_ + size_t(out_row_) * D, xds_ + size_t(out_row_) * D / 32, 1, logits_);
     sample_launch(1, nullptr, 0, pos_);
     Q27_CUDA(cudaStreamSynchronize(s_));
   }

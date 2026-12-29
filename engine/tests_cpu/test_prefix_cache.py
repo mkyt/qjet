@@ -98,6 +98,10 @@ int plan() {
   CHECK((of({}, 0, 60000, 8192) == V{32768, 40960, 49152, 57344}));  // (the last four)
   CHECK((of({}, 8192, 24576, 8192) == V{16384}));                     // (never an end)
   CHECK((of({16384 + 70, 8192 + 130}, 0, 24576 + 64, 8192) == V{8192, 8320, 16448}));  // (more than 64 from the others)
+  // In whole passes from the restored prefix (Qwen4): the interval rounded to them.
+  CHECK((checkpoint_plan(nullptr, 0, 0, 40000, 8192, 5376) == V{10752, 21504, 32256}));
+  CHECK((checkpoint_plan(nullptr, 0, 640, 24000, 8192, 4096) == V{640 + 8192, 640 + 16384}));
+  CHECK((checkpoint_plan(nullptr, 0, 0, 20000, 1024, 5376) == V{5376, 10752, 16128}));
   return 0;
 }
 

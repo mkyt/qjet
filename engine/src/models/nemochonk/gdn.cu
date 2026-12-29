@@ -9,7 +9,7 @@ template void gdn_recurrent<NemoChonk95B>(const float*, const float*, const floa
                                           float*, float*, cudaStream_t);
 template size_t gdn_chunk_ws_bytes<NemoChonk95B>(int);
 template void gdn_chunked<NemoChonk95B>(const float*, const float*, float*, const float*, const float*, int, int,
-                                        float*, float*, void*, cudaStream_t);
+                                        float*, float*, void*, cudaStream_t, float*, int);
 
 namespace nc {
 namespace {

@@ -761,10 +761,9 @@ experts, set the time. Passes of 1,024 tokens or more therefore run everything e
 - The dense products keep 8-bit integers but take one scale per 128 values of both operands instead of 32: a block's
   sum of products is exact, and is converted and scaled once per 128 values, so the tensor cores run near their full
   int8 rate. The Q8_0 weights stay the only copy: each matrix is converted right before its product (about 3 ms of a
-  4,096-token pass, 25 MB of scratch).
+  pass, 25 MB of scratch).
 - The residual is BF16 from the second layer on, and so is what the kernels hand to each other: each sub-layer's input
-  and output, the projections, the recurrent layers' q, k, v and output, the experts' values. An adapter's product
-  stays in FP32. The combine of one sub-layer, the norm of the next one's read and its quantization are one kernel per
+  and output, the projections, the recurrent layers' q, k, v and output. An adapter's product stays in FP32. The combine of one sub-layer, the norm of the next one's read and its quantization are one kernel per
   token.
 - The indexer scores a tile of 64 tokens by 128 groups on BF16 tensor cores, and each token's 512 groups are selected by
   the scores as FP16 codes, with two histogram passes.
@@ -773,11 +772,26 @@ experts, set the time. Passes of 1,024 tokens or more therefore run everything e
 - The n-gram rows of the whole prompt are read ahead in order into a ring, by four kernel-AIO queues, so a pass finds
   its rows in memory also when the SSD has never read them.
 
-The first layer, which adds the n-gram embedding, and the output keep the arithmetic of the shorter passes. The output is
-computed for the last 32 rows only, unless a call asks for the logits of every token.
+- The NVFP4 release's routed experts take two kernels a layer. A tile of up to 128 rows of one expert runs gate and up
+  together and writes silu(gate) * up as NVFP4 rows; the next one runs the down projection and adds each row, times its
+  routing weight, straight into its token's sum. The sums are 16-bit fixed point, two outputs in a word, added by bulk
+  atomic reductions. A token's step comes from a bound on its outputs (the norms of its rows times the largest row norm
+  of its experts' matrices), so a sum cannot overflow and does not depend on the order of the additions. Before, the
+  experts' outputs were written in full, 8 rows of 2,048 a token, and read again.
+- The recurrence over blocks of 64 tokens runs a GPU core per value head and 32 columns of its state, which stays in
+  registers for the whole pass. The core's 4 warps split a block's products by the key dimension, so the slowest one
+  does half as many as before.
+
+At 400 W such a pass is limited by power, not by any one unit: what makes it faster is less energy a token (fewer bytes
+through DRAM and L2, fewer conversions), while a shorter stall changes nothing.
+
+The first layer, which adds the n-gram embedding, keeps the arithmetic of the shorter passes. In the last layer only the
+keys and values matter to later tokens, so its attention output and its experts are computed for the last row alone, as a
+decode step, and only in a prompt's last pass (the MTP drafter, or a call that asks for the logits of every token, needs
+them all).
 
 The n-gram layer, the recurrent layers, the attention and the experts never run at the same time, so their work buffers
-share one allocation: about 0.24 MiB of VRAM per token of the prefill chunk. The server's default chunk is 4,096 tokens;
+share one allocation: about 0.24 MiB of VRAM per token of the prefill chunk. The server's default chunk is 5,376 tokens;
 beside other requests a prompt advances 2,048 at a time, so they wait no longer for their next tokens.
 
 **A 1M-token context: the KV cache in host RAM** (`QWEN4_KV_RAM_GIB`). The model's native context is 1,048,576

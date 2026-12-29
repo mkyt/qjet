@@ -178,7 +178,7 @@ void Qwen4Model::load_dflash(const std::string& dir) {
 }
 
 void Qwen4Model::df_alloc() {
-  df_rows_ = std::max(int(kSpecMax), std::min(chunk_, DF::kWindow));
+  df_rows_ = std::max(int(kSpecMax), std::min(chunk_, DF::kWindow + kSnapTail));
   const size_t ring_bytes = size_t(DF::kLayers) * DF::kRing * DF::kKvHeads * DF::kHeadDim * df_ring_elem_bytes();
   df_ring_k_ = dalloc(ring_bytes);
   df_ring_v_ = dalloc(ring_bytes);
@@ -243,24 +243,24 @@ void Qwen4Model::df_ctx_proj(int n, cudaStream_t st) {
   df_mm(df_ctx_kv_, df_ctx_, kD, n, df_kv_, stream);
 }
 
-void Qwen4Model::df_ctx_store(int r0, int n) {
+void Qwen4Model::df_ctx_store(int r0, int n, int back) {
   if (n <= 0) return;
   constexpr int KV = DF::kLayers * DF::kKv;
   const size_t ring_bytes = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim * df_ring_elem_bytes();
   for (int l = 0; l < DF::kLayers; l++)
     qw4::df_qk(df_kv_ + size_t(r0) * KV + l * DF::kKv, KV, 0, 0, DF::kKvHeads * DF::kHeadDim, nullptr, df_l_[l].k_norm,
-               pos_d_, -n, n, nullptr, static_cast<char*>(df_ring_k_) + l * ring_bytes,
+               pos_d_, -back - n, n, nullptr, static_cast<char*>(df_ring_k_) + l * ring_bytes,
                static_cast<char*>(df_ring_v_) + l * ring_bytes, s_, df_ring_type_);
 }
 
-// The first n rows of df_taps_ at positions *pos_d_ - n .. *pos_d_ - 1: fc, hidden_norm, every layer's k / v, the
-// keys' norm and RoPE, into the rings.
-void Qwen4Model::df_ctx(int n) {
+// n rows of df_taps_ from row r0 on, at positions *pos_d_ - back - n .. *pos_d_ - back - 1: fc, hidden_norm, every
+// layer's k / v, the keys' norm and RoPE, into the rings.
+void Qwen4Model::df_ctx(int n, int r0, int back) {
   if (n <= 0) return;
-  df_mm(df_fc_, df_taps_ + size_t(lrow_) * DF::kCtxIn, DF::kCtxIn, n, df_ctx_);  // (a lane: its rows)
+  df_mm(df_fc_, df_taps_ + size_t(lrow_ + r0) * DF::kCtxIn, DF::kCtxIn, n, df_ctx_);  // (a lane: its rows)
   qw4::df_rms_rows(df_ctx_, kD, n, kD, df_hnorm_, DF::kEps, df_ctx_, s_);
   df_mm(df_ctx_kv_, df_ctx_, kD, n, df_kv_);
-  df_ctx_store(0, n);
+  df_ctx_store(0, n, back);
 }
 
 // The block [anchor (from h_io_), mask x 7] at *pos_d_ .. through the drafter, the candidates and the walk -> df_out_.

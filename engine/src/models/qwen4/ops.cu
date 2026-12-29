@@ -3513,6 +3513,14 @@ template void gdn_conv_split(FMat, int, float*, const float*, FMat, int, const f
 template void gdn_conv_split(FMat, int, float*, const float*, FMat, int, const float*, const float*, int, bf16*, bf16*,
                              bf16*, float*, float*, cudaStream_t);
 
+void gdn_conv_state(FMat qkv, int ld, float* state, int T, cudaStream_t s) {
+  by_type(qkv, [&](auto* p) {
+    using E = std::decay_t<decltype(*p)>;
+    launch_pdl(gdn_state_kernel<E>, dim3(blocks(M::kConvDim, 256)), dim3(256), 0, s, p, ld, state, T);
+  });
+  Q27_CUDA(cudaGetLastError());
+}
+
 void gdn_prep(const float* qkv, int ld, const float* state, float* state_out, float* raw, const float* w,
               const float* ba, int ldb, const float* a, const float* dt, int T, float* q, float* k, float* v, float* g,
               float* beta, cudaStream_t s) {

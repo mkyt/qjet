@@ -226,6 +226,8 @@ void gdn_prep_lanes_par(const float* qkv, int ld, const GdnLanes& L, float* raw,
                         float* g0, float* g1, float* b0, float* b1, const GdnPrev* prev, cudaStream_t s);
 void gdn_recurrent_lanes(const float* q, const float* k, const float* v, const float* g, const float* beta,
                          const GdnLanes& L, float* o, cudaStream_t s, bool inplace = false);
+// The conv state after the first T >= 3 rows of qkv (a checkpoint inside a prefill's chunk).
+void gdn_conv_state(FMat qkv, int ld, float* state, int T, cudaStream_t s);
 // Speculative verify: the conv states of `layers` layers after n of their raw inputs raw [layer][rs][kConvDim]
 // (gdn_prep's raw): out = the last 3 of [in | raw[0 .. n)], in / out [layer][kConvDim][3].
 void gdn_conv_commit(const float* raw, int rs, int n, const float* in, float* out, int layers, cudaStream_t s);
@@ -341,9 +343,13 @@ void bulk_read(const float* h32, bf16* h, int T, const float* w, float eps, floa
                cudaStream_t s);
 void bulk_combine(bf16* h, FMat y, const float* lo, int ld, int T, const float* w, float eps, float* rinv, int8_t* q,
                   float* qs, cudaStream_t s);
-void bulk_combine_moe(bf16* h, FMat ey, const int32_t* slot, const float* ew, FMat sh, const float* sg, int sgld,
+void bulk_combine_moe(bf16* h, const float* ey, const int32_t* slot, const float* ew, FMat sh, const float* sg, int sgld,
                       const float* lo, int ld, int T, const float* w, float eps, float* rinv, int8_t* q, float* qs,
                       cudaStream_t s);
+// The same from the tokens' sums over their experts (gg_moe_fp4_sum).
+void bulk_combine_moe_sum(bf16* h, const int32_t* sums, const float* step, FMat sh, const float* sg, int sgld,
+                          const float* lo, int ld, int T, const float* w, float eps, float* rinv, int8_t* q, float* qs,
+                          cudaStream_t s);
 void bulk_act(const float* lo, int ld, int T, int8_t* q, float* qs, cudaStream_t s);
 void bulk_up_mix(const int8_t* a, const float* as, const int8_t* wt, const float* ws, const bf16* h, const float* rinv,
                  const float* w, int T, bf16* x, cudaStream_t s);
