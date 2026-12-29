@@ -1,15 +1,21 @@
 cmake_minimum_required(VERSION 3.28)
 project(qwen38_engine LANGUAGES CXX CUDA)
 
-# sm_120a: arch-specific features (block-scaled FP4 MMA) are only available on the "a" target.
-set(CMAKE_CUDA_ARCHITECTURES 120a)
+# sm_120a: arch-specific features (block-scaled FP4 MMA) are only available on the "a" target. "-real": machine code
+# only. The PTX would be of no use, as code for an "a" target runs on no other architecture.
+set(CMAKE_CUDA_ARCHITECTURES 120a-real)
 set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
-set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -lineinfo --expt-relaxed-constexpr")
+# The strongest compression of the device code. With no PTX and no line table a library takes 12 MB instead of 70-77.
+set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr --compress-mode=size")
+option(QJET_LINEINFO "Source lines in the device code, for profilers and cuobjdump (the machine code is the same)" OFF)
+if(QJET_LINEINFO)
+  set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} -lineinfo")
+endif()
 if(MSVC)
   # CCCL needs the conforming preprocessor; the CUDA headers are UTF-8 (cl defaults to the ANSI code page).
   set(Q27_MSVC_FLAGS /utf-8 /Zc:preprocessor /Zc:__cplusplus /D_CRT_SECURE_NO_WARNINGS)
@@ -45,6 +51,10 @@ add_library(qjet_common OBJECT
   src/common/skinny.cu
   src/common/skinny_a4x2.cu
   src/common/gguf.cu
+  src/common/gguf_skinny.cu
+  src/common/gguf_stream_a.cu
+  src/common/gguf_stream_b.cu
+  src/common/gguf_moe.cu
   src/common/gguf_fp4.cu
   src/common/gguf_tile.cu
   src/common/head_screen.cu
@@ -91,6 +101,25 @@ qjet_add_model(q27 q27 qwen38_27b
   src/models/qwen38_27b/capi.cc
 )
 
+# Muse Glimmer 1.5 30B (config.json model_type muse_glimmer): libglimmer.so / glimmer.dll.
+# (Before the other two, so that its drafter, one of the longest files, does not compile alone at the end of the build.)
+qjet_add_model(glimmer glimmer glimmer
+  src/models/glimmer/ops.cu
+  src/models/glimmer/norm.cu
+  src/models/glimmer/weights.cc
+  src/models/glimmer/gguf.cc
+  src/models/glimmer/model.cc
+  src/models/glimmer/seqs.cc
+  src/models/glimmer/spec.cc
+  src/models/glimmer/lanes.cc
+  src/models/glimmer/capi.cc
+  src/models/glimmer/vision.cu
+  src/models/glimmer/vision.cc
+  src/drafter/draft.cu  # (with the dimensions of the model's draft_dims.h)
+  src/drafter/draft_head.cu
+  src/drafter/draft.cc
+)
+
 # Qwen4 (GGUF architecture qwen4exp; config.json model_type qwen4_moe): libqwen4.so / qwen4.dll.
 qjet_add_model(qwen4 qwen4 qwen4
   src/models/qwen4/ops.cu
@@ -127,22 +156,3 @@ qjet_add_model(nemochonk nemochonk nemochonk
   src/models/nemochonk/spec.cc
   src/models/nemochonk/capi.cc
 )
-
-# Muse Glimmer 1.5 30B (config.json model_type muse_glimmer): libglimmer.so / glimmer.dll.
-qjet_add_model(glimmer glimmer glimmer
-  src/models/glimmer/ops.cu
-  src/models/glimmer/norm.cu
-  src/models/glimmer/weights.cc
-  src/models/glimmer/gguf.cc
-  src/models/glimmer/model.cc
-  src/models/glimmer/seqs.cc
-  src/models/glimmer/spec.cc
-  src/models/glimmer/lanes.cc
-  src/models/glimmer/capi.cc
-  src/models/glimmer/vision.cu
-  src/models/glimmer/vision.cc
-  src/drafter/draft.cu  # (with the dimensions of the model's draft_dims.h)
-  src/drafter/draft_head.cu
-  src/drafter/draft.cc
-)
-

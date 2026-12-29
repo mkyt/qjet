@@ -346,7 +346,7 @@ void skinny_fp4_scaled(int M, int N, int K, const uint8_t* a, const uint8_t* a_s
 void skinny_bf16(int M, int N, int K, const bf16* a, const bf16* w, float alpha, const float* c, float beta, float* d,
                  void* ws, size_t ws_bytes, cudaStream_t s);
 
-// ---------------------------------------------------------------- GGUF block weights (gguf.cu, Phase G)
+// ---------------------------------------------------------------- GGUF block weights (gguf*.cu, Phase G)
 
 // The ggml types of the supported blocks (their ggml type ids), and kNVFP4 (not a ggml type: an id of ours past theirs):
 // E2M1 values with an E4M3 scale per 16 and an fp32 scale per matrix. Its 256 values "in the file": 128 bytes of codes
@@ -357,10 +357,14 @@ enum class GgType : int {
   kNVFP4 = 200
 };
 // Every supported type, for switches: X(type) per type.
-#define Q27_GG_TYPES(X)                                                                                              \
+// _A and _B: halves of them that take about as long to compile (gguf_stream.cuh).
+#define Q27_GG_TYPES_A(X)                                                                                            \
   X(GgType::kQ4_0) X(GgType::kQ4_1) X(GgType::kQ8_0) X(GgType::kQ2K) X(GgType::kQ3K) X(GgType::kQ4K) X(GgType::kQ5K) \
-  X(GgType::kQ6K) X(GgType::kIQ2XXS) X(GgType::kIQ2XS) X(GgType::kIQ3XXS) X(GgType::kIQ1S) X(GgType::kIQ4NL)       \
-  X(GgType::kIQ3S) X(GgType::kIQ2S) X(GgType::kIQ4XS) X(GgType::kIQ1M) X(GgType::kNVFP4)
+  X(GgType::kQ6K) X(GgType::kIQ2XXS)
+#define Q27_GG_TYPES_B(X)                                                                                         \
+  X(GgType::kIQ2XS) X(GgType::kIQ3XXS) X(GgType::kIQ1S) X(GgType::kIQ4NL) X(GgType::kIQ3S) X(GgType::kIQ2S)       \
+  X(GgType::kIQ4XS) X(GgType::kIQ1M) X(GgType::kNVFP4)
+#define Q27_GG_TYPES(X) Q27_GG_TYPES_A(X) Q27_GG_TYPES_B(X)
 bool gg_supported(int ggml_type);
 // Bytes of a row's 256 values in the tiled layout (gguf.cu): padded to words, the blocks of 32 (Q8_0, IQ4_NL, Q4_0,
 // Q4_1) with the 8 blocks' scales first, the i-quants with their f16 scale moved after the codes.

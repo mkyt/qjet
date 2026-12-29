@@ -45,6 +45,9 @@ docker compose --profile dev run --rm dev-cpu bash -c 'cd reference && pytest -q
 docker compose --profile dev run --rm dev bash -c 'cmake -S engine -B /build/engine -G Ninja && cmake --build /build/engine && cd engine/tests && python -m pytest -q'   # kernels against PyTorch (GPU, about 3 min)
 ```
 
+`cmake -DQJET_LINEINFO=ON` adds the source lines to the device code, for a profiler or `cuobjdump`; the machine code is the
+same, and a library takes several times the space.
+
 End-to-end checks against a running server (`docker compose up -d serve`; `--build` to test a change), from the host (standard library only):
 
 ```bash

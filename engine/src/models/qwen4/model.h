@@ -1,4 +1,4 @@
-// Qwen4-35B-A3B runner, first version: one sequence, the GGUF weights on the device (GEMMs of common/gguf.cu
+// Qwen4-35B-A3B runner, first version: one sequence, the GGUF weights on the device (GEMMs of common/gguf*.cu
 // with q8_1 activations, as llama.cpp), the n-gram table in mapped pinned host memory, f16 KV, no CUDA Graph.
 // The computation is reference/qwen4/model.py's.
 #pragma once

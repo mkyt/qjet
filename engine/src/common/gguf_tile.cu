@@ -1,7 +1,7 @@
 // Routed experts in NVFP4 (GgType::kNVFP4, gguf.cu's tiles) for few tokens (decode, verify, batched steps) on tensor
 // cores: a CTA takes one expert and all of its (up to 8) assignments, reads and decodes each weight once, and
 // multiplies in FP16 (m16n8k16, FP32 sums). A weight (E2M1 code x E4M3 scale) is exact in FP16, the activations are the
-// FP32 rows rounded to FP16: finer than the q8_1 rows of gguf.cu's gg_moe_*.
+// FP32 rows rounded to FP16: finer than the q8_1 rows of gguf_moe.cu's gg_moe_*.
 //
 // An output's arithmetic: every 64 inputs are 4 products of 16 (thread c of a quad holds the inputs 16 c .. 16 c + 15 of
 // the 64, product m its inputs 4 m .. 4 m + 3), added to 4 FP32 sums, one a product; at the end (s0 + s1) + (s2 + s3),

@@ -1,4 +1,4 @@
-// NemoChonk's own kernels (ops.cu) around the matrix products (mx.h, common/gguf.cu): the 3-stream residual, the GDP
+// NemoChonk's own kernels (ops.cu) around the matrix products (mx.h, common/gguf*.cu): the 3-stream residual, the GDP
 // layer's pre / post processing around the shared delta-rule kernels, sparse attention with its KV cache and indexer, MoE
 // routing. fp32 arithmetic, written to match reference/nemochonk/model.py.
 #pragma once

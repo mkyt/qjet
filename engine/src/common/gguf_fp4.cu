@@ -1,6 +1,6 @@
 // Routed experts in NVFP4 (GgType::kNVFP4, gguf.cu's tiles) on NVFP4 activations: one FP4 tensor core MMA per 64
-// input values, for long prompt passes. (Few tokens and short passes run gguf.cu's kernels on q8_1 activations: less
-// rounding of the activations, and there the weights' reads set the time, not the products.)
+// input values, for long prompt passes. (Few tokens and short passes run gguf_moe.cu's kernels on q8_1 activations:
+// less rounding of the activations, and there the weights' reads set the time, not the products.)
 //
 // Activations (quant_moe_fp4): a row has one fp32 scale (its largest value at the block scale 256), an E4M3 scale per
 // 16 values and E2M1 codes, in the order of the weights' tiles (gg_rearrange), which is the MMA's: in 8 values, byte i
