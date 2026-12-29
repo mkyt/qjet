@@ -700,7 +700,15 @@ the same alone, in a verify of any depth and in a batch.
 
 The depth of a DFlash 2 step is chosen after its draft: the drafter's own probability of each draft, corrected by how
 often drafts of that probability were accepted so far, gives the expected tokens of each depth, and the depth with
-the most tokens per millisecond is verified (`QWEN4_SPEC_CONF`).
+the most tokens per millisecond is verified (`QWEN4_SPEC_CONF`). A batched step does the same over all its requests: each
+drafts up to 7 tokens, the drafts of all requests are ordered by the probability that the run reaches them, and the step
+verifies the best of them, as many as give the most tokens per millisecond. So a request copying text gets 8 rows while
+one writing prose gets 2.
+
+Steps of 9 to 64 rows (several requests) read their weights as one stream too. The products of the dense layers run one block
+per SM that stays on its range of inputs, with the activations staged once, and the experts' two products take their tiles
+from a list one after another through rings in shared memory. With a block per tile, every block fills and drains
+its own ring, and the last ones leave DRAM idle.
 
 Around the layers of a step:
 

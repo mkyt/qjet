@@ -447,7 +447,7 @@ void df_lanes_rows(const int32_t* lids, int B, const int32_t* drafts, int nd, co
                    cudaStream_t s);
 void df_select_lanes(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb,
                      const bf16* succ_cb, const int32_t* ids, int B, int n, int nd, float* lattice, int32_t* out,
-                     cudaStream_t s, int lead = 0);
+                     float* conf, cudaStream_t s, int lead = 0);
 struct PleRowsLanes {
   int n = 0;
   int r0[kMaxLanes], k[kMaxLanes];
@@ -515,6 +515,20 @@ struct GdnPrev {
   int32_t r0[kMaxLanes];
   int32_t m[kMaxLanes];  // 0: no pending SSM commit for this lane
 };
+// gdn_prep_lanes_par and gdn_recurrent_lanes_fused in one kernel (every lane's k at most gdn_lanes_step_rows();
+// L.conv_out not L.conv).
+struct GdnLanesStep {
+  const float* x;  // [R][ld]: q | k | v | z | beta | alpha
+  int ld;
+  GdnLanes L;
+  const GdnPrev* prev;
+  float* raw;
+  const float *w, *a, *dt;
+  float *k[2], *v[2], *g[2], *beta[2];       // by parity
+  float* o;
+};
+void gdn_lanes_step(const GdnLanesStep& p, cudaStream_t s);
+int gdn_lanes_step_rows();
 void gdn_recurrent_lanes_fused(const float* q, const float* k0, const float* k1, const float* v0, const float* v1,
                                const float* g0, const float* g1, const float* b0, const float* b1, const GdnPrev* prev,
                                const GdnLanes& L, float* o, cudaStream_t s, bool inplace = false);

@@ -2580,7 +2580,12 @@ void Qwen4Model::gdn(int i, int T) {
     const size_t V = size_t(vrows_);
     float* q = vq_ + gi * V * M::kKHeads * M::kKDim;
     const size_t ko = gi * V * M::kKHeads * M::kKDim, vo = gi * V * M::kVHeads * M::kVDim, go = gi * V * M::kVHeads;
-    if (nlanes_ > 1) {
+    // (one kernel while its blocks all run at once: 128 a lane, three an SM. Not in place: its blocks share the conv's
+    // history of q and k)
+    if (nlanes_ > 1 && !lanes_in_place_ && lanes_.size() <= 4 && lane_max_k_ <= qw4::gdn_lanes_step_rows()) {
+      qw4::gdn_lanes_step({qkvz_, kGdnIn, gl, gdn_prev_d_, vraw_ + gi * V * M::kConvDim, L.conv_w, L.ssm_a, L.dt,
+                           {vk_[0] + ko, vk_[1] + ko}, {vv_[0] + vo, vv_[1] + vo}, {vg_[0] + go, vg_[1] + go}, {vb_[0] + go, vb_[1] + go}, go_}, s_);
+    } else if (nlanes_ > 1) {
       qw4::gdn_prep_lanes_par(qkvz_, kGdnIn, gl, lanes_in_place_ ? nullptr : vraw_ + gi * V * M::kConvDim, L.conv_w,
                               qkvz_ + kQkvz, kGdnIn, L.ssm_a, L.dt, q, vk_[0] + ko, vk_[1] + ko, vv_[0] + vo,
                               vv_[1] + vo, vg_[0] + go, vg_[1] + go, vb_[0] + go, vb_[1] + go, gdn_prev_d_, s_);

@@ -98,6 +98,8 @@ void Qwen4Model::alloc_areas() {
   lane_anc_h_ = static_cast<int32_t*>(pinned(size_t(L) * sizeof(int32_t)));
   lane_anc_d_ = dalloc_t<int32_t>(L);
   lane_drafts_h_ = static_cast<int32_t*>(pinned(size_t(L) * kSpecMax * sizeof(int32_t)));
+  lane_conf_h_ = static_cast<float*>(pinned(size_t(L) * kSpecMax * sizeof(float)));
+  lane_ids_h_ = static_cast<int32_t*>(pinned(size_t(batch_rows_) * sizeof(int32_t)));
   for (int z = 0; z < L; z++) {
     lane_pt_d_.push_back(dalloc_t<int>(tab));
     lane_pt_h_.push_back(static_cast<int*>(pinned(size_t(tab) * sizeof(int))));

@@ -211,7 +211,7 @@ void Qwen4Model::df_alloc() {
   df_ci_ = dalloc_t<int32_t>(ND * DF::kSelK);
   df_lat_ = dalloc_t<float>(size_t(nlanes_) * DF::kDraft * DF::kSelK * DF::kSelK);
   df_out_ = dalloc_t<int32_t>(ND);
-  df_conf_ = dalloc_t<float>(DF::kDraft);
+  df_conf_ = dalloc_t<float>(ND);
   Q27_CUDA(cudaHostAlloc(&df_conf_h_, DF::kDraft * sizeof(float), cudaHostAllocDefault));
   host_allocs_.push_back(df_conf_h_);
   Q27_CUDA(cudaHostAlloc(&chain_h_, sizeof(ChainOut), cudaHostAllocMapped));
@@ -368,7 +368,7 @@ int Qwen4Model::df_draft_lanes_body(int nd) {
   qw4::df_top16(logits_, n * ND, head.out, df_cv_, df_ci_, df_ws_, s_);
   qw4::linear_bf16w(df_hn_, kD, df_hproj_, n * ND, DF::kSelRank, kD, df_hp_, ws, wsb, s_, true);
   qw4::df_select_lanes(df_cv_, df_ci_, df_hp_, df_pred_ - lead * DF::kSelRank, df_succ_ - lead * DF::kSelRank, df_lids_, B,
-                       n, ND, df_lat_, df_out_, s_, lead);
+                       n, ND, df_lat_, df_out_, df_conf_, s_, lead);
   return B;
 }
 

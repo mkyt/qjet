@@ -253,6 +253,10 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n, bool expose) {
   const int lane_dmax = (adaptive_d && batch && n > 1)
                             ? std::min(spec_dmax_, n <= 3 ? spec_dmax_ : n == 4 ? 4 : n <= 8 ? 3 : n <= 16 ? 2 : 1)
                             : spec_kind_ == kMtp ? mtp_d : spec_dmax_;
+  // With the depths chosen after the draft (lanes_share), as many drafts a lane as the drafter's time pays for.
+  const bool share = batch && adaptive_d && adapt_on_ && conf_on_ && n > 1;
+  const int nshare = std::min({spec_dmax_, int(DF::kDraft), kMaxBatchRows / n, 7});
+  lane_conf_nd_ = 0;
   if (!batch) {
     flush_conv_commit();
     flush_ssm_commit();
@@ -265,7 +269,8 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n, bool expose) {
       h_io_[0] = spec_last_;  // (the anchor; the drafters set it too)
       lane_anc_h_[z] = spec_last_;
       if (batch) {
-        l.src = kDFlash, l.D = std::min({lane_dmax, dcap, max_tokens_ - pos_ - 1});
+        l.src = kDFlash, l.D = share ? std::min({nshare, kLaneSlot - 1, max_tokens_ - pos_ - 1})
+                                      : std::min({lane_dmax, dcap, max_tokens_ - pos_ - 1});
         max_d = std::max(max_d, l.D);
       } else {
         const int dmax = spec_dmax_;
@@ -312,7 +317,7 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n, bool expose) {
   const int nd = std::clamp(max_d, 1, DF::kDraft);
   // With dfdesc_d_, DFlash 2 draft graphs are area- and per-lane-D-invariant: one graph per (n, nd).
   dv_full_lanes();
-  std::vector<int> key = {-2, n, nd, dv_full_};
+  std::vector<int> key = {-2, n, nd, dv_full_, share};
   if (dfdesc_d_) {
     DfDraftDesc& dd = *dfdesc_h_;
     dd = {};
@@ -334,6 +339,11 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n, bool expose) {
     if (dfdesc_d_) Q27_CUDA(cudaMemcpyAsync(dfdesc_d_, dfdesc_h_, sizeof(DfDraftDesc), cudaMemcpyHostToDevice, s_));
     const int B = df_draft_lanes_body(nd);
     qw4::DfLaneRows L{};
+    if (share) {
+      Q27_CUDA(cudaMemcpyAsync(lane_conf_h_, df_conf_, size_t(n) * nd * sizeof(float), cudaMemcpyDeviceToHost, s_));
+      Q27_CUDA(cudaMemcpyAsync(lane_drafts_h_, df_out_, size_t(n) * nd * 4, cudaMemcpyDeviceToHost, s_));
+      return;
+    }
     if (dfdesc_d_) {
       L.dev = &dfdesc_d_->rows;
     } else {
@@ -343,6 +353,54 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n, bool expose) {
     Q27_CUDA(cudaMemcpyAsync(lane_drafts_h_, df_out_, size_t(n) * nd * 4, cudaMemcpyDeviceToHost, s_));
   });
   lane_staged_nd_ = nd;
+  if (share) lanes_share(nd, rows);
+}
+
+// The verify rows of a batched step, shared among its lanes by the drafts' confidence: a lane's draft j is the
+// output with the product of its drafts' rates up to j (conf_rate: learned from the drafts verified), so the rows
+// taken are the likeliest ones over all lanes, as many as give the most tokens per expected time. The depth of a lane
+// is then its own (0 to nd), and does not change its tokens. The host waits for the drafts. The row count is
+// rounded up (to a likely draft more), for few verify graphs.
+void Qwen4Model::lanes_share(int nd, int rows) {
+  Q27_CUDA(cudaStreamSynchronize(s_));
+  const int n = int(lanes_.size());
+  // (ms of a step: a least-squares fit over 16..48 rows of 2..16 lanes, RTX 5090; a RAM expert's time by the rows)
+  constexpr float kT0 = 4.25f, kRow = 0.21f;
+  const float row = kRow + (ex_nram_ ? adapt_tau_ * adapt_rho_ : 0.f);
+  struct Row { float p; int z; };
+  Row cand[kMaxLanes * DF::kDraft];
+  int nc = 0;
+  for (int z = 0; z < n; z++) {
+    float reach = 1.f;
+    for (int j = 0; j < lanes_[z].D; j++) {
+      reach *= conf_rate(lane_conf_h_[z * nd + j]);
+      cand[nc++] = {reach, z};
+    }
+    lanes_[z].D = 0;
+  }
+  // (a lane's reach falls with j and equal ones are interchangeable: the first rows of the order are prefixes)
+  std::stable_sort(cand, cand + nc, [](const Row& a, const Row& b) { return a.p > b.p; });
+  nc = std::min(nc, rows - n);
+  float acc = float(n), best = acc / (kT0 + row * float(n));
+  int take = 0;
+  for (int i = 0; i < nc; i++) {
+    acc += cand[i].p;
+    const float v = acc / (kT0 + row * float(n + i + 1));
+    if (v > best) best = v, take = i + 1;
+  }
+  const int unit = n <= 4 ? 2 : 4;
+  take = std::min(nc, (n + take + unit - 1) / unit * unit - n);
+  for (int i = 0; i < take; i++) lanes_[cand[i].z].D++;
+  int r0 = 0;
+  for (int z = 0; z < n; z++) {
+    Lane& l = lanes_[z];
+    l.r0 = r0, l.k = l.D + 1;
+    lane_ids_h_[r0] = lane_anc_h_[z];
+    std::copy_n(lane_drafts_h_ + z * nd, l.D, lane_ids_h_ + r0 + 1);
+    r0 += l.k;
+  }
+  Q27_CUDA(cudaMemcpyAsync(ids_d_, lane_ids_h_, size_t(r0) * 4, cudaMemcpyHostToDevice, s_));
+  lane_conf_nd_ = nd;
 }
 
 // The staged drafts (after a sync) to each lane's io_drafts(): the commit's tokens.
@@ -492,6 +550,7 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
   // Populate area-invariant per-step device descriptor (vdesc_d_) and GDN prev descriptor (gdn_prev_d_).
   lane_max_k_ = 0;
   for (const Lane& l : lanes_) lane_max_k_ = std::max(lane_max_k_, l.k);
+  if (lane_conf_nd_) lane_max_k_ = lane_max_k_ <= 4 ? 4 : 8;  // (a grid size: few values, few graphs)
   if (vdesc_d_) {
     VerifyDesc& vd = *vdesc_h_;
     vd = {};
@@ -634,6 +693,8 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
       m = na + 1;
     }
     const int raw_m = m;
+    if (lane_conf_nd_ && !smp_.masked)
+      for (int j = 0; j < std::min(m, l.D); j++) conf_seen(lane_conf_h_[z * lane_conf_nd_ + j], j < m - 1);
     m = std::min(m, spec_left_);
     bool eos = false;
     for (int i = 0; i < m; i++) {

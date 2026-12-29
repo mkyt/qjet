@@ -27,7 +27,7 @@ struct TileParams {
   const float* x;               // gate / up: the tokens' rows [T][K]
   __half* h;                    // [A][I]: gate / up writes silu(gate) * up, down reads it
   const int32_t* eids;          // [A] (tiles null)
-  const int4* tiles;            // (or null) {expert, first row, the expert's end row, 0}, expert -1: none
+  const int4* tiles;            // (or null) {expert, first row, the expert's end row, tiles in all}, expert -1: none
   const int32_t* map;           // with tiles: the token of a grouped row
   const uint8_t *w0, *w1;
   int64_t ebytes;
@@ -513,6 +513,194 @@ __global__ void __launch_bounds__(kDfWarps * 32, 1) flow_down_kernel(TileParams 
   }
 }
 
+// ---- more than 64 assignments, with moe_group's table: the same, a job after the other through the block's rings, so
+// that DRAM always has the next weights to read. (tile_gate_up_kernel's blocks each fill and drain their own; the more of
+// them there are the longer each load takes, and the kernel's last ones leave DRAM idle.)
+
+// gate / up. A job: kSgRows gate and the same up rows of a tile's expert. Block b takes the jobs b, b + blocks, ..
+constexpr int kSgRows = 32, kSgThreads = kSgRows * 4, kSgSlot = kSgRows / 8 * kGrp, kSgARow = 256 * 2 + 16;
+constexpr int kSgSlots = 2;  // chunks of weights in the ring (3 and 4: slower)
+constexpr int kSgSmem = kSgSlots * kSgSlot + 2 * kTk * kSgARow;
+
+struct GuJob {
+  bool live;
+  int y, n, first;               // its first grouped row, the rows, the first output
+  const uint8_t *wg, *wu;
+  const float4* x[kTk * 64 / kSgThreads];  // this thread's part of the tokens' rows
+};
+
+__global__ void __launch_bounds__(kSgThreads) stream_gate_up_kernel(TileParams p) {
+  extern __shared__ __align__(16) uint8_t smem[];
+  pdl_wait();
+  pdl_trigger();  // (after the wait: down reads the table before its own)
+  constexpr int kMine = kTk * 64 / kSgThreads, kCh = 8, kS = kSgSlots;
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, g = lane / 4, c = lane % 4;
+  const int parts = p.rows / kSgRows, jobs = __ldcg(&p.tiles[0].w) * parts;
+  const uint32_t sbase = uint32_t(__cvta_generic_to_shared(smem));
+  uint8_t* act = smem + kS * kSgSlot;
+  // A job's description in three loads, each from the one before: spread over the steps of the job ahead of it.
+  int4 tl = make_int4(-1, 0, 0, 0);
+  int job = blockIdx.x, row[kMine];
+  auto fetch1 = [&](GuJob& j) {
+    j.live = job < jobs;
+    j.first = job % parts * kSgRows;
+    if (j.live) tl = __ldcg(p.tiles + job / parts);
+    job += gridDim.x;
+  };
+  auto fetch2 = [&](GuJob& j) {
+    if (!j.live) return;
+    j.y = tl.y, j.n = min(tl.z - tl.y, kTk);
+    j.wg = p.t0 ? p.t0[tl.x] : p.w0 + tl.x * p.ebytes;
+    j.wu = p.t0 ? p.t1[tl.x] : p.w1 + tl.x * p.ebytes;
+#pragma unroll
+    for (int i = 0; i < kMine; i++) {
+      const int k = (tid + i * kSgThreads) / 64;
+      row[i] = k < j.n ? p.map[j.y + k] : -1;
+    }
+  };
+  auto fetch3 = [&](GuJob& j) {
+#pragma unroll
+    for (int i = 0; i < kMine; i++)
+      j.x[i] = j.live && row[i] >= 0 ? reinterpret_cast<const float4*>(p.x + int64_t(row[i]) * p.K) + tid % 64 : nullptr;
+    const int64_t off = int64_t(j.first) * kCh * kU;
+    if (j.live) j.wg += off, j.wu += off;
+  };
+  auto issue = [&](const GuJob& j, int ch, int slot) {
+    if (j.live) {
+      const uint32_t dst = sbase + slot * kSgSlot;
+      for (int i = tid; i < kSgSlot / 16; i += kSgThreads) {
+        const int grp = i / kU, piece = i % kU, half = kSgRows / 16;
+        cp_async16z(dst + 16 * i, (grp < half ? j.wg : j.wu) + (int64_t(grp % half) * kCh + ch) * kGrp + 16 * piece, true);
+      }
+    }
+    cp_commit();
+  };
+  float4 next[kMine];
+  auto load = [&](const GuJob& j, int ch) {
+#pragma unroll
+    for (int i = 0; i < kMine; i++) next[i] = j.x[i] ? j.x[i][64 * ch] : make_float4(0.f, 0.f, 0.f, 0.f);
+  };
+  auto store = [&](int slot) {
+#pragma unroll
+    for (int i = 0; i < kMine; i++) {
+      __half2* d = reinterpret_cast<__half2*>(act + slot * kTk * kSgARow + (tid + i * kSgThreads) / 64 * kSgARow) + 2 * (tid % 64);
+      d[0] = __floats2half2_rn(next[i].x, next[i].y), d[1] = __floats2half2_rn(next[i].z, next[i].w);
+    }
+  };
+  GuJob cur, nxt;
+  fetch1(cur), fetch2(cur), fetch3(cur);
+  nxt = cur, nxt.live = false;
+#pragma unroll
+  for (int i = 0; i < kS - 1; i++) issue(cur, i, i);
+  load(cur, 0);
+  store(0);
+  load(cur, 1);
+  int slot = 0;
+  while (cur.live) {
+    float acc[4][4] = {};
+    float sg = 0.f, su = 0.f;
+#pragma unroll 1
+    for (int ch = 0; ch < kCh; ch++) {
+      cp_wait<kS - 2>();
+      __syncthreads();  // (chunk ch is in; the slots written below were read in the step before)
+      store((ch + 1) % 2);
+      if (ch == 1) fetch1(nxt);
+      if (ch == 2) fetch2(nxt);
+      if (ch == 4) fetch3(nxt);
+      load(ch + 2 < kCh ? cur : nxt, (ch + 2) % kCh);
+      issue(ch + kS - 1 < kCh ? cur : nxt, (ch + kS - 1) % kCh, (slot + kS - 1) % kS);
+      const uint8_t* ws = smem + slot * kSgSlot;
+      const uint8_t *ua = ws + (8 * warp + g) * kU, *ub = ua + kSgRows * kU;
+      if (ch == 0) sg = unit_scale(ua), su = unit_scale(ub);
+#pragma unroll
+      for (int s = 0; s < 4; s++) step_mma(ua, ub, act + (ch % 2) * kTk * kSgARow, kSgARow, 0, s, acc);
+      slot = slot + 1 == kS ? 0 : slot + 1;
+    }
+#pragma unroll
+    for (int k = 0; k < 2; k++) {
+      const int j = 2 * c + k;
+      if (j >= cur.n) continue;
+      const float ga = sum4(acc, k) * sg, up = sum4(acc, 2 + k) * su;
+      p.h[int64_t(cur.y + j) * p.rows + cur.first + 8 * warp + g] = __float2half_rn(ga / (1.f + expf(-ga)) * up);
+    }
+    cur = nxt;
+  }
+  cp_wait<0>();
+}
+
+// down. An item: 16 outputs of a tile's expert, a warp's (K = 512: two chunks). A block's items lie next to each other;
+// it takes them in rounds of at most two tiles, whose rows it stages.
+__global__ void __launch_bounds__(kDfWarps * 32, 1) stream_down_kernel(TileParams p) {
+  extern __shared__ __align__(16) uint8_t smem[];
+  pdl_trigger();
+  const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, g = lane / 4, c = lane % 4;
+  const int blocks = p.rows / 16;
+  const int64_t items = int64_t(__ldcg(&p.tiles[0].w)) * blocks;
+  const int first = int(items * blockIdx.x / gridDim.x), end = int(items * (blockIdx.x + 1) / gridDim.x);
+  uint8_t* act = smem + kDfWarps * kDfSlots * kGrp;
+  uint8_t* ring = smem + warp * kDfSlots * kGrp;
+  const uint32_t ringa = uint32_t(__cvta_generic_to_shared(ring));
+  bool waited = false;
+  for (int i0 = first, i1; i0 < end; i0 = i1) {
+    const int k0 = i0 / blocks;
+    i1 = min(end, (k0 + 2) * blocks);
+    const int k1 = (i1 - 1) / blocks;
+    const int4 ta = __ldcg(p.tiles + k0), tb = __ldcg(p.tiles + k1);
+    const int na = min(ta.z - ta.y, kTk), nb = min(tb.z - tb.y, kTk);
+    const uint8_t *wa = p.t0 ? p.t0[ta.x] : p.w0 + ta.x * p.ebytes, *wb = p.t0 ? p.t0[tb.x] : p.w0 + tb.x * p.ebytes;
+    const int mine = (i1 - i0 - warp + kDfWarps - 1) / kDfWarps, steps = max(mine, 0) * 2;  // (a step: a chunk)
+    auto issue = [&](int s) {
+      if (s < steps) {
+        const int it = i0 + warp + (s / 2) * kDfWarps;
+        const uint8_t* src = (it / blocks == k0 ? wa : wb) + (int64_t(it % blocks) * 2 + s % 2) * kGrp;
+        const uint32_t dst = ringa + (s % kDfSlots) * kGrp;
+        for (int i = lane; i < kU; i += 32) cp_async16z(dst + 16 * i, src + 16 * i, true);
+      }
+      cp_commit();
+    };
+#pragma unroll
+    for (int s = 0; s < kDfSlots - 1; s++) issue(s);
+    if (!waited) pdl_wait();
+    waited = true;
+    for (int i = tid; i < 2 * kTk * (kDnK / 8); i += kDfWarps * 32) {
+      const int j = i / (kDnK / 8), at = i % (kDnK / 8), k = j % kTk;
+      const bool a = j < kTk;
+      if (k < (a ? na : nb) && (a || k1 != k0))
+        reinterpret_cast<uint4*>(act + j * kDnStride)[at] =
+            reinterpret_cast<const uint4*>(p.h + int64_t((a ? ta.y : tb.y) + k) * kDnK)[at];
+    }
+    __syncthreads();
+    float acc[4][4] = {};
+    float sc = 0.f;
+#pragma unroll 1
+    for (int s = 0; s < steps; s++) {
+      cp_wait<kDfSlots - 2>();
+      __syncwarp();
+      issue(s + kDfSlots - 1);
+      const int it = i0 + warp + (s / 2) * kDfWarps, ch = s % 2;
+      const bool a = it / blocks == k0;
+      const uint8_t* ua = ring + (s % kDfSlots) * kGrp + g * kU;
+      if (ch == 0) sc = unit_scale(ua);
+#pragma unroll
+      for (int u = 0; u < 4; u++) step_mma(ua, ua + 8 * kU, act + (a ? 0 : kTk * kDnStride), kDnStride, ch, u, acc);
+      if (ch == 1) {
+#pragma unroll
+        for (int k = 0; k < 2; k++) {
+          const int j = 2 * c + k;
+          if (j < (a ? na : nb)) {
+            float* y = p.y + int64_t((a ? ta.y : tb.y) + j) * p.rows + 16 * (it % blocks) + g;
+            y[0] = sum4(acc, k) * sc, y[8] = sum4(acc, 2 + k) * sc;
+          }
+        }
+#pragma unroll
+        for (int m = 0; m < 4; m++) acc[m][0] = acc[m][1] = acc[m][2] = acc[m][3] = 0.f;
+      }
+    }
+    cp_wait<0>();
+    __syncthreads();
+  }
+}
+
 bool flow_on() {
   static const bool on = [] {
     const char* e = qjet_env("QJET_MOE_FLOW");
@@ -548,6 +736,13 @@ void gg_moe_tile_gate_up(int A, int topk, int experts, int I, int K, const float
     Q27_CUDA(cudaGetLastError());
     return;
   }
+  if (tiles && flow_on()) {
+    static const bool fs = (smem_limit(stream_gate_up_kernel, kSgSmem), true);
+    (void)fs;
+    launch_pdl(stream_gate_up_kernel, dim3(unsigned(device_sms() * 2)), dim3(kSgThreads), size_t(kSgSmem), s, p);
+    Q27_CUDA(cudaGetLastError());
+    return;
+  }
   const unsigned n = unsigned(tiles ? gg_moe_tiles16(A, experts) : std::min(A, experts));
   launch_pdl(tile_gate_up_kernel, dim3(unsigned(I / kHalf), n), dim3(kGuThreads), size_t(kGuSmem), s, p);
 }
@@ -564,6 +759,13 @@ void gg_moe_tile_down(int A, int experts, int N, int K, const void* h, const int
     static const bool fs = (smem_limit(flow_down_kernel, 98 * 1024), true);
     (void)fs;
     launch_pdl(flow_down_kernel, dim3(unsigned(device_sms())), dim3(kDfWarps * 32), size_t(kDfSmem), s, p);
+    Q27_CUDA(cudaGetLastError());
+    return;
+  }
+  if (tiles && flow_on()) {
+    static const bool fs = (smem_limit(stream_down_kernel, 98 * 1024), true);
+    (void)fs;
+    launch_pdl(stream_down_kernel, dim3(unsigned(device_sms())), dim3(kDfWarps * 32), size_t(kDfSmem), s, p);
     Q27_CUDA(cudaGetLastError());
     return;
   }

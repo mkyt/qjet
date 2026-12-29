@@ -301,11 +301,14 @@ __device__ __forceinline__ void warp_sums(float* v, int lane) {
 // a CTA instead of once an output): warp w takes the K quarter [w K / 4, (w + 1) K / 4), lanes 8 values apart. An
 // (output, token)'s arithmetic does not depend on kO or kT (the same expression in the same K order, the same sum of
 // the warps).
-template <class W, int kT, int kO>
-__global__ void __launch_bounds__(128) gemv_kernel(const float* x, int64_t ldx, const W* w, int N, int K, float* y) {
+// Grid y: with more than kGemvMax tokens, blocks of kT of them (rows past the last one: its copies, not stored).
+template <class W, int kT, int kO, bool kBlocks>
+__global__ void __launch_bounds__(128) gemv_kernel(const float* x, int64_t ldx, const W* w, int T, int N, int K, float* y) {
   pdl_trigger();
   pdl_wait();
   const int n0 = blockIdx.x * kO, warp = threadIdx.x / 32, lane = threadIdx.x % 32, kq = K / 4;
+  const int t0 = blockIdx.y * kT;
+  if (kBlocks) x += t0 * ldx, y += int64_t(t0) * N, T -= t0;
   float acc[kO][kT] = {};
   for (int k = warp * kq + lane * 8; k < (warp + 1) * kq; k += 256) {
     float wv[kO][8];
@@ -314,8 +317,8 @@ __global__ void __launch_bounds__(128) gemv_kernel(const float* x, int64_t ldx, 
       if (n0 + o < N) wload<W>(w, int64_t(n0 + o) * K + k, wv[o]);
 #pragma unroll
     for (int t = 0; t < kT; t++) {
-      const float4 a = *reinterpret_cast<const float4*>(x + t * ldx + k);
-      const float4 b = *reinterpret_cast<const float4*>(x + t * ldx + k + 4);
+      const float* xt = x + (kBlocks ? min(t, T - 1) : t) * ldx + k;
+      const float4 a = *reinterpret_cast<const float4*>(xt), b = *reinterpret_cast<const float4*>(xt + 4);
 #pragma unroll
       for (int o = 0; o < kO; o++)
         acc[o][t] += wv[o][0] * a.x + wv[o][1] * a.y + wv[o][2] * a.z + wv[o][3] * a.w + wv[o][4] * b.x +
@@ -344,7 +347,7 @@ __global__ void __launch_bounds__(128) gemv_kernel(const float* x, int64_t ldx, 
   __syncthreads();
   for (int i = threadIdx.x; i < kO * kT; i += blockDim.x) {
     const int o = i / kT, t = i % kT;
-    if (n0 + o < N) y[int64_t(t) * N + n0 + o] = red[0][o][t] + red[1][o][t] + red[2][o][t] + red[3][o][t];
+    if (n0 + o < N && (!kBlocks || t < T)) y[int64_t(t) * N + n0 + o] = red[0][o][t] + red[1][o][t] + red[2][o][t] + red[3][o][t];
   }
 }
 
@@ -353,29 +356,23 @@ void linear_launch(const float* x, int64_t ldx, const W* w, int T, int N, int K,
                    cudaStream_t s, bool gemv) {
   if (T == 0) return;
   if ((T <= kGemvRows || gemv) && K % 1024 == 0 && ldx % 4 == 0) {
-    // (up to kGemvRows tokens as gemv calls of at most kGemvMax rows: every row the same arithmetic as one token's,
-    // so a speculative verify block gives a decode step's results; gemv: any T, in calls of up to 32 rows)
-    for (int t0 = 0; t0 < T;) {
-      const float* xt = x + t0 * ldx;
-      float* yt = y + int64_t(t0) * N;
-      const int n = gemv && T - t0 >= 32 ? 32
-                  : gemv && T - t0 == 24 ? 24
-                  : gemv && T - t0 >= 16 ? 16
-                                         : std::min(kGemvMax, T - t0);
-      switch (n) {
-#define Q4_GEMV(TT, KO)                                                                                      \
-  case TT: {                                                                                                 \
-    constexpr int kO = KO;                                                                                   \
-    launch_pdl(gemv_kernel<W, TT, kO>, dim3((N + kO - 1) / kO), dim3(128), 0, s, xt, ldx, w, N, K, yt);      \
-  } break;
-        Q4_GEMV(1, 1) Q4_GEMV(2, 1) Q4_GEMV(3, kGemvOuts) Q4_GEMV(4, kGemvOuts) Q4_GEMV(5, kGemvOuts)
-        Q4_GEMV(6, kGemvOuts) Q4_GEMV(7, kGemvOuts) Q4_GEMV(8, kGemvOuts) Q4_GEMV(16, kGemvOuts)
-        Q4_GEMV(24, 2) Q4_GEMV(32, kGemvOuts)
-#undef Q4_GEMV
-      }
-      Q27_CUDA(cudaGetLastError());
-      t0 += n;
+    // (every row the same arithmetic as one token's, so a speculative verify block gives a decode step's results)
+#define Q4_GEMV(TT, KO, BL)                                                                                          \
+  {                                                                                                                  \
+    constexpr int kO = KO;                                                                                           \
+    launch_pdl(gemv_kernel<W, TT, kO, BL>, dim3((N + kO - 1) / kO, blocks(T, TT)), dim3(128), 0, s, x, ldx, w, T, N, K, y); \
+  }
+    if (T > kGemvMax) {
+      Q4_GEMV(16, 4, true)
+    } else switch (T) {
+#define Q4_GEMV_CASE(TT, KO) \
+  case TT: Q4_GEMV(TT, KO, false) break;
+      Q4_GEMV_CASE(1, 1) Q4_GEMV_CASE(2, 1) Q4_GEMV_CASE(3, kGemvOuts) Q4_GEMV_CASE(4, kGemvOuts)
+      Q4_GEMV_CASE(5, kGemvOuts) Q4_GEMV_CASE(6, kGemvOuts) Q4_GEMV_CASE(7, kGemvOuts) Q4_GEMV_CASE(8, kGemvOuts)
+#undef Q4_GEMV_CASE
     }
+#undef Q4_GEMV
+    Q27_CUDA(cudaGetLastError());
   } else {
     Q27_CHECK(K % kLinBK == 0 && ldx % 4 == 0, "linear: K a multiple of 16, ldx of 4");
     const int ctas = blocks(N, kLinBN) * blocks(T, kLinBM);
@@ -1511,6 +1508,177 @@ __global__ void __launch_bounds__(kStepWarps * 32) gdn_step_kernel(GdnStep p) {
     const int64_t i = int64_t(t) * M::kVHeads * V + hv * V + n % 4 * 32 + lane;
     q8_1_warp(x[e] * inv * wn[e] * sigmoidf(z[e]), p.q + i, p.ds + i / 32);
   }
+}
+
+// gdn_prep_lanes_par and gdn_recurrent_lanes_fused in one kernel, for lanes of up to kStepT rows: the same operations in
+// the same order. A CTA: 32 columns of a value head's state (kCb of a head), a lane. What a batched step does first, the
+// last step's accepted rows brought into the state, waits for nothing of this step: it runs while the projection before
+// this kernel does. A row's vectors are loaded all at once and stay on the chip.
+constexpr int kCb = 4;
+__global__ void __launch_bounds__(256) gdn_lanes_step_kernel(GdnLanesStep p) {
+  constexpr int K = M::kKDim, V = M::kVDim, H = M::kConvK - 1, kR = K / 8, C = 2 * K + 32;
+  __shared__ float in[H + kStepT][C];  // the conv's inputs, its history first
+  __shared__ float4 wc[C];
+  __shared__ __align__(16) float sq[kStepT][K], sk[kStepT][K];
+  __shared__ float sv[kStepT][32], pk[8][32], pq[8][32], red[kStepT][8], sdelta[32], decay[kStepT], beta[kStepT];
+  const int j = threadIdx.x, r = j / 32, lane = j % 32;
+  const int gh = blockIdx.x, kh = gh / (M::kVHeads / M::kKHeads), hv = kh + gh % (M::kVHeads / M::kKHeads) * M::kKHeads;
+  const int cb = blockIdx.y, c0 = 32 * cb, z = blockIdx.z;
+  const GdnLanes& D = p.L.dev ? *p.L.dev : p.L;
+  const int64_t row = D.r0[z];
+  const int T = D.k[z], cur = p.prev->cur_par, old = p.prev->prev_par, pm = p.prev->m[z];
+  const int64_t pr = p.prev->r0[z];
+  const bool inplace = T == 1;  // (a single row is always kept)
+  const bool first = gh % (M::kVHeads / M::kKHeads) == 0 && cb == 0;  // (writes what the key head's CTAs share)
+  auto channel = [&](int i) { return i < 2 * K ? (i / K * M::kKHeads + kh) * K + i % K : 2 * M::kKHeads * K + hv * V + c0 + i - 2 * K; };
+  float* st = D.ssm[z] + (p.L.dev ? int64_t(p.L.layer) * M::kVHeads * K * V : 0) + int64_t(gh) * K * V;
+  const int64_t coff = p.L.dev ? int64_t(p.L.layer) * M::kConvDim * H : 0;
+  float S[kR];
+#pragma unroll
+  for (int i = 0; i < kR; i++) S[i] = st[(r * kR + i) * V + c0 + lane];
+  // The steps of the delta rule on the staged rows (gdn_recurrent_steps).
+  auto steps = [&]<bool kOut>(int n) {
+    for (int t = 0; t < n; t++) {
+      const float dc = decay[t];
+      float ak = 0.f, aq = 0.f, kr[kR];
+#pragma unroll
+      for (int b = 0; b < kR / 4; b++) {
+        const float4 k4 = reinterpret_cast<const float4*>(sk[t] + r * kR)[b];
+        const float4 q4 = kOut ? reinterpret_cast<const float4*>(sq[t] + r * kR)[b] : k4;
+        const float kv[4] = {k4.x, k4.y, k4.z, k4.w}, qv[4] = {q4.x, q4.y, q4.z, q4.w};
+#pragma unroll
+        for (int u = 0; u < 4; u++) {
+          kr[4 * b + u] = kv[u];
+          S[4 * b + u] *= dc;
+          ak += S[4 * b + u] * kv[u];
+          if constexpr (kOut) aq += S[4 * b + u] * qv[u];
+        }
+      }
+      pk[r][lane] = ak;
+      if constexpr (kOut) pq[r][lane] = aq;
+      __syncthreads();
+      if (r == 0) {
+        float kv = 0.f, qv = 0.f, kq = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; i++) {
+          kv += pk[i][lane];
+          if constexpr (kOut) qv += pq[i][lane];
+        }
+        if constexpr (kOut) {
+#pragma unroll
+          for (int i = 0; i < K / 32; i++) kq += sk[t][lane + 32 * i] * sq[t][lane + 32 * i];
+          for (int o = 16; o > 0; o >>= 1) kq += __shfl_xor_sync(0xffffffffu, kq, o);
+        }
+        const float d = (sv[t][lane] - kv) * beta[t];
+        sdelta[lane] = d;
+        if constexpr (kOut) p.o[((row + t) * M::kVHeads + gh) * V + c0 + lane] = qv + d * kq;
+      }
+      __syncthreads();
+      const float d = sdelta[lane];
+#pragma unroll
+      for (int i = 0; i < kR; i++) S[i] += kr[i] * d;
+    }
+  };
+  for (int t0 = 0; t0 < pm; t0 += kStepT) {
+    const int n = min(pm - t0, kStepT);
+    __syncthreads();
+    const float *kp = p.k[old] + ((pr + t0) * M::kKHeads + kh) * K, *vp = p.v[old] + ((pr + t0) * M::kVHeads + gh) * V + c0;
+    for (int i = j; i < n * K / 4; i += 256)
+      *reinterpret_cast<float4*>(sk[i / (K / 4)] + i % (K / 4) * 4) =
+          *reinterpret_cast<const float4*>(kp + int64_t(i / (K / 4)) * M::kKHeads * K + i % (K / 4) * 4);
+    if (j < n * 32) sv[j / 32][j % 32] = vp[int64_t(j / 32) * M::kVHeads * V + j % 32];
+    if (j < n) {
+      const int64_t at = (pr + t0 + j) * M::kVHeads + gh;
+      decay[j] = expf(p.g[old][at]), beta[j] = p.beta[old][at];
+    }
+    __syncthreads();
+    steps.template operator()<false>(n);
+  }
+  if (pm > 0 && !inplace)
+#pragma unroll
+    for (int i = 0; i < kR; i++) st[(r * kR + i) * V + c0 + lane] = S[i];
+  for (int i = j; i < C; i += 256) {
+    const int c = channel(i);
+    wc[i] = *reinterpret_cast<const float4*>(p.w + c * M::kConvK);
+#pragma unroll
+    for (int e = 0; e < H; e++) in[e][i] = D.conv[z][coff + c * H + e];
+  }
+  const float a = p.a[hv], dt = p.dt[hv];
+  pdl_trigger();
+  pdl_wait();
+  __syncthreads();
+  const float* xr = p.x + row * p.ld;
+  constexpr int kItems = kStepT * C / 256;
+  for (int i = j; i < C; i += 256) {
+    const int c = channel(i);
+    float x[kStepT];
+#pragma unroll
+    for (int t = 0; t < kStepT; t++) x[t] = t < T ? xr[int64_t(t) * p.ld + c] : 0.f;
+#pragma unroll
+    for (int t = 0; t < kStepT; t++) in[H + t][i] = x[t];
+  }
+  if (j < T) {
+    const float* bt = xr + int64_t(j) * p.ld + M::kConvDim + M::kVHeads * V;
+    const float bv = bt[hv], xa = bt[M::kVHeads + hv] + dt;
+    const float sp = xa > 20.f ? xa : log1pf(expf(xa));
+    const float g = sp * a, be = sigmoidf(bv);
+    decay[j] = expf(g), beta[j] = be;
+    if (cb == 0) {
+      const int64_t at = (row + j) * M::kVHeads + gh;
+      p.g[cur][at] = g, p.beta[cur][at] = be;
+    }
+  }
+  __syncthreads();
+  // conv + SiLU; q and k normalized
+  float x[kItems];
+#pragma unroll
+  for (int m = 0; m < kItems; m++) {
+    const int n = m * 256 + j, t = n / C, i = n % C;
+    if (t >= T) continue;
+    const float hist[H] = {in[t][i], in[t + 1][i], in[t + 2][i]};
+    const float4 w4 = wc[i];
+    const float w[M::kConvK] = {w4.x, w4.y, w4.z, w4.w};
+    const float now = in[t + H][i];
+    if (first || i >= 2 * K) p.raw[(row + t) * M::kConvDim + channel(i)] = now;
+    float acc = 0.f;
+#pragma unroll
+    for (int u = 0; u < H; u++) acc += w[u] * hist[u];
+    acc += w[H] * now;
+    x[m] = siluf(acc);
+    if (i >= 2 * K) {
+      sv[t][i - 2 * K] = x[m];
+      p.v[cur][((row + t) * M::kVHeads + gh) * V + c0 + i - 2 * K] = x[m];
+    } else {
+      const float s = warp_sum(x[m] * x[m]);
+      if (lane == 0) red[t][i / 32] = s;
+    }
+  }
+  for (int i = j; i < C; i += 256)
+    if (first || i >= 2 * K) {
+      const int c = channel(i);
+#pragma unroll
+      for (int e = 0; e < H; e++) D.conv_out[z][coff + c * H + e] = in[T + e][i];
+    }
+  __syncthreads();
+#pragma unroll
+  for (int m = 0; m < kItems; m++) {
+    const int n = m * 256 + j, t = n / C, i = n % C;
+    if (t >= T || i >= 2 * K) continue;
+    const float* rr = red[t] + i / K * 4;
+    const float ss = rr[0] + rr[1] + rr[2] + rr[3];
+    const float y = x[m] * rsqrtf(ss + 1e-6f);
+    if (i >= K) {
+      sk[t][i - K] = y;
+      if (first) p.k[cur][((row + t) * M::kKHeads + kh) * K + i - K] = y;
+    } else {
+      sq[t][i] = y * rsqrtf(float(K));
+    }
+  }
+  __syncthreads();
+  steps.template operator()<true>(T);
+  if (inplace)
+#pragma unroll
+    for (int i = 0; i < kR; i++) st[(r * kR + i) * V + c0 + lane] = S[i];
 }
 
 // ---------------------------------------------------------------- sparse attention
@@ -2693,6 +2861,7 @@ __global__ void __launch_bounds__(kGroupThreads) moe_group_kernel(const int32_t*
   pdl_wait();
   extern __shared__ int sh[];  // [E] counts, [E] offsets, [E] tile offsets
   int *cnt = sh, *off = sh + E, *toff = sh + 2 * E;
+  int count = 0;  // (the tiles: in every tile's w)
   for (int e = threadIdx.x; e < E; e += blockDim.x) cnt[e] = 0;
   __syncthreads();
   for (int a = threadIdx.x; a < A; a += blockDim.x) slot[a] = atomicAdd(&cnt[eids[a]], 1);
@@ -2724,8 +2893,9 @@ __global__ void __launch_bounds__(kGroupThreads) moe_group_kernel(const int32_t*
     }
     __syncthreads();
     if (e < E) off[e] = wsum[w].x + o - c, toff[e] = wsum[w].y + to - tc;
+    count = total.y;
     for (int i = total.y + threadIdx.x; i < max_tiles; i += blockDim.x) tiles[i] = make_int4(-1, 0, 0, 0);
-  } else if (threadIdx.x == 0) {  // (a serial scan)
+  } else if (threadIdx.x == 0) {  // (a serial scan; no count)
     int o = 0, to = 0;
     for (int e = 0; e < E; e++) {
       off[e] = o, toff[e] = to;
@@ -2736,7 +2906,7 @@ __global__ void __launch_bounds__(kGroupThreads) moe_group_kernel(const int32_t*
   __syncthreads();
   for (int e = threadIdx.x; e < E; e += blockDim.x)
     for (int j = 0, r = 0; r < cnt[e]; j++, r += tile_rows)
-      tiles[toff[e] + j] = make_int4(e, off[e] + r, off[e] + cnt[e], 0);
+      tiles[toff[e] + j] = make_int4(e, off[e] + r, off[e] + cnt[e], count);
   for (int a = threadIdx.x; a < A; a += blockDim.x) {
     const int r = off[eids[a]] + slot[a];
     slot[a] = r;
@@ -3215,6 +3385,13 @@ void gdn_prep(const float* qkv, int ld, const float* state, float* state_out, fl
              ldb, a, dt, T, q, k, v, g, beta);
   Q27_CUDA(cudaGetLastError());
 }
+
+void gdn_lanes_step(const GdnLanesStep& p, cudaStream_t s) {
+  if (p.L.n == 0) return;
+  launch_pdl(gdn_lanes_step_kernel, dim3(M::kVHeads, kCb, p.L.n), dim3(256), 0, s, p);
+  Q27_CUDA(cudaGetLastError());
+}
+int gdn_lanes_step_rows() { return kStepT; }
 
 bool gdn_step(const GdnStep& p, cudaStream_t s) {
   if (p.T < 1 || p.T > kStepT) return false;
@@ -4451,7 +4628,7 @@ __global__ void __launch_bounds__(256) df_lattice_lanes_kernel(const float* cand
 }
 
 __global__ void df_walk_lanes_kernel(const float* lattice, const int32_t* cand_i, int32_t* out, int nd,
-                                     int lead) {
+                                     int lead, float* conf) {
   pdl_trigger();
   pdl_wait();
   constexpr int K = DF::kSelK;
@@ -4462,7 +4639,8 @@ __global__ void df_walk_lanes_kernel(const float* lattice, const int32_t* cand_i
   int32_t* o = out + c0;
   int prev = 0;
   for (int e = 0; e < nd; e++) {
-    float v = lane < K ? lat[(e * K + prev) * K + lane] : -INFINITY;
+    const float own = lane < K ? lat[(e * K + prev) * K + lane] : -INFINITY;
+    float v = own;
     int idx = lane;
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
@@ -4475,17 +4653,19 @@ __global__ void df_walk_lanes_kernel(const float* lattice, const int32_t* cand_i
       const int32_t id = ci[e * K + prev];
       o[e] = lead ? window_id(id, lead) : id;
     }
+    const float sum = warp_sum(expf(own - v));
+    if (lane == 0) conf[c0 + e] = 1.f / sum;
   }
 }
 
 void df_select_lanes(const float* cand_v, const int32_t* cand_i, const float* hp, const bf16* pred_cb,
                      const bf16* succ_cb, const int32_t* ids, int B, int n, int nd, float* lattice, int32_t* out,
-                     cudaStream_t s, int lead) {
+                     float* conf, cudaStream_t s, int lead) {
   if (n <= 0 || nd <= 0) return;
   launch_pdl(df_lattice_lanes_kernel, dim3(nd, n), dim3(256), 0, s, cand_v, cand_i, hp, pred_cb, succ_cb, ids, B, nd,
              lattice, lead);
   Q27_CUDA(cudaGetLastError());
-  launch_pdl(df_walk_lanes_kernel, dim3(n), dim3(32), 0, s, lattice, cand_i, out, nd, lead);
+  launch_pdl(df_walk_lanes_kernel, dim3(n), dim3(32), 0, s, lattice, cand_i, out, nd, lead, conf);
   Q27_CUDA(cudaGetLastError());
 }
 

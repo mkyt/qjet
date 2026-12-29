@@ -231,6 +231,14 @@ gate without an explicit decision, recorded below with its numbers.
 - **Trees for Qwen4-35B-A3B: not built.** From the drafts recorded at every position of nine texts, a best-first tree of up to
   8 rows would accept 0.1 to 0.2 tokens more a step: prose +4%, code and JSON 0, +1.5% on average with a tree's rows as cheap as
   a chain's, and nothing if it makes a step 0.1 ms longer. Its GDN layers would need a state per branch.
+- **PM-87: the verify rows of a batched step go where they are likeliest to be accepted.** The depths of Qwen4-35B-A3B's batched
+  steps were fixed by the number of requests (7 drafts each up to 3 requests, 3 from 5 on). Now every request drafts 7, and
+  the step verifies the drafts with the highest probability of being reached, over all requests, as many as give the most
+  tokens per expected time. The host waits for the drafts, 0.15 ms: 6 to 9% more tokens/s with 2 to 16 requests, and
+  the same tokens. Row counts are rounded to 2 or 4, so that a few dozen graphs cover all steps.
+  - With several requests the GPU runs at its 400 W, 500 MHz below its highest clock: work that disappears makes a step
+    shorter, idle time that disappears mostly lowers the clock. Joining the experts' two products into one kernel, with a
+    counter per tile instead of a wait between them, changed nothing for that reason. Not kept.
 - **No MTP head.** In SGLang on the same GPU, MTP beat DFlash2 only on Japanese prose (+17%).
 - **The draft's sampling temperature stays 1.0.** Drawing the draft's walk at 0.7, 0.4 or argmax did not raise
   acceptance beyond noise (argmax lowered it).

@@ -273,6 +273,7 @@ def test_moe_tile():
     for e in range(E):
         r = np.flatnonzero(flat[order] == e)
         tiles += [(e, m, r[-1] + 1, 0) for m in range(r[0], r[-1] + 1, 8)] if len(r) else []
+    tiles = [(*t[:3], len(tiles)) for t in tiles]
     tiles += [(-1, 0, 0, 0)] * (lib().q27t_gg_moe_tiles16(len(flat), E) - len(tiles))
     h2, y2 = run(list(range(T)), (torch.tensor(np.array(tiles, dtype=np.int32), device=dev),
                                   torch.from_numpy((order // top).astype(np.int32)).to(dev)))

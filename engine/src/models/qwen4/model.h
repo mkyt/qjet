@@ -549,6 +549,12 @@ class Qwen4Model {
   // nd a lane: lanes_unstage copies them to each lane's io_drafts() after the step's sync; 0: none staged).
   int32_t *lane_anc_h_ = nullptr, *lane_anc_d_ = nullptr, *lane_drafts_h_ = nullptr;
   int lane_staged_nd_ = 0;
+  // Batched DFlash 2 steps share their verify rows among the lanes by the drafts' confidence (lanes_share): the
+  // drafts' shares (pinned, nd a lane, as lane_drafts_h_; conf_nd_: of the step under way, 0: fixed depths).
+  float* lane_conf_h_ = nullptr;
+  int32_t* lane_ids_h_ = nullptr;  // pinned [batch_rows_]: the shared step's tokens
+  int lane_conf_nd_ = 0;
+  void lanes_share(int nd, int rows);
   void lanes_unstage();
   std::vector<int*> lane_pt_d_, lane_pt_h_, lane_io_;  // per slot: page table (device, pinned), h_io_ (pinned)
   int32_t* lane_out_d_ = nullptr;   // [kMaxLanes][1 + kSpecMax]: the sampler's results
