@@ -590,6 +590,10 @@ Responses API (for Codex), and Anthropic messages and count_tokens (for Claude C
   process: it holds all the VRAM, the server none.
 - `/chat` is a chat page (`frontend/ui/chat.html`, one file with no external resources) that calls
   `/v1/chat/completions` from the same origin and keeps conversations in the browser's `localStorage`.
+- Settings: the configurator (`frontend/configurator.py`, a program of its own) writes the files, and the server only reads
+  them. `frontend/reconcile.py` polls them and applies a change at once, by an engine restart or by a server restart, the
+  last two when no request runs. The changes of the stats page and of `POST /admin/settings` take the same way as values
+  over the files', kept in memory (`config.Environ.temporary`) until the files change or the server restarts.
 - Start settings (`frontend/launch.py`): an engine can start with other weights, KV type, draft, vision tower,
   `MAX_SEQS`, `MAX_TOKENS` or VRAM budget. What each leaves for the context comes from the engine's own memory
   planner: `q27_plan` runs the constructor's planning (the pools, `MAX_TOKENS_FIT`, the KV pool) for a given free

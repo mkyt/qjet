@@ -131,9 +131,9 @@ profile of `config/qjet.toml` (or `QJET_PROFILE`), with `WEIGHTS` and `SPEC` of 
   downloads anything, the script reads the checkpoint's headers (a few MB) and refuses weights the engine cannot run,
   so a wrong name fails in seconds rather than after 20 GB. `--dry-run` lists the files without downloading them.
 - **Where the weights go.** `./hf` is a Hugging Face cache (`hub/models--<org>--<name>/`), so it can be shared with
-  other tools; make it a symlink first to keep the weights on another disk. Several models can be there at once: the
-  stats page switches among the downloaded weights of the model the server started with, and to another model with
-  its profile (an engine restart).
+  other tools; make it a symlink first to keep the weights on another disk. Several models can be there at once: choose
+  one in the configurator. The stats page switches too, until the server restarts: among the downloaded weights of the
+  model in use, and to another model with its profile (an engine restart).
 - **Other GGUF files.** A GGUF is named as llama.cpp's `-hf` names it: `ORG/NAME:QUANT`, `ORG/NAME@REVISION:QUANT`, or
   a path to a `.gguf` file. Every unsloth quantization of Qwen3.8-27B runs except `UD-Q8_K_XL`, and fine-tunes of it
   as GGUF too; of Muse Glimmer 1.5 30B, every one that fits except `BF16` and `NVFP4` (`Q8_0`, 29.6 GB, leaves no room

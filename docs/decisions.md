@@ -19,6 +19,7 @@ development:
 | Q | Weights with more NVFP4 layers (`gdnfp4`) |
 | U | Muse Glimmer 1.5 30B |
 | N | NemoChonk Nano 95B A7B |
+| C | Settings and profiles, switching models |
 
 Unless noted, numbers are at a 400 W power limit with the configuration of the time; [benchmarks.md](benchmarks.md)
 has the current ones. "Bit-identical" means the outputs were compared bit for bit, not within a tolerance.
@@ -26,7 +27,8 @@ has the current ones. "Bit-identical" means the outputs were compared bit for bi
 Contents: [Foundations](#foundations) · [Quality gates](#quality-gates) · [Decode](#decode) · [Speculative decoding](#speculative-decoding) ·
 [Prefix cache and KV pages](#prefix-cache-and-kv-pages) · [KV cache precision](#kv-cache-precision) ·
 [Prefill](#prefill) · [Vision](#vision) · [Weights](#weights) · [Serving and concurrency](#serving-and-concurrency) ·
-[Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) · [NemoChonk Nano 95B A7B](#nemochonk-nano-95b-a7b) · [Not done](#not-done)
+[Muse Glimmer 1.5 30B](#muse-glimmer-15-30b) · [NemoChonk Nano 95B A7B](#nemochonk-nano-95b-a7b) ·
+[Switching models by request](#switching-models-by-request) · [Settings](#settings) · [Not done](#not-done)
 
 ## Foundations
 
@@ -853,9 +855,19 @@ gate without an explicit decision, recorded below with its numbers.
   request and drops its prefix cache, so the server refuses with 503 and `Retry-After`, which clients retry by
   themselves. In use means a request between its acceptance and the end of its response, or 30 s after the last one: an
   agent is idle for its tools' time between two requests, and two agents would otherwise reload 20 GB at every turn.
-- **PC-11: only names the server knows switch.** Many clients send a fixed or invented model name, and got the running
-  model before; they still do.
+- **PC-14: a name the server does not know is a 404 while requests can switch the model.** At first such a request got the
+  running model, as it does with switching off; a typing error then went to another model unnoticed.
 - **PC-11: the settings file is not written.** A client's request should not change what the server starts with.
+
+## Settings
+
+- **PC-16: only the configurator writes the settings files.** Up to v0.16.0 the stats page and the admin API wrote them
+  too, so trying a setting changed what the server starts with, and a change to a shipped profile needed a copy and a name
+  for it in two places. Now what they change is the running server's only.
+- **PC-16: a change of the files ends all temporary settings.** Keeping those the change does not touch would leave a
+  server that has neither what was saved nor what was tried.
+- **PC-16: the environment stays above temporary settings.** A setting has one place that decides it, so a change the
+  environment would undo is refused with the variable's name.
 
 ## Not done
 

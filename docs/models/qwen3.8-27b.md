@@ -53,9 +53,9 @@ KB), so a checkpoint it cannot serve (weight-only NVFP4A16, mixed precisions, ot
 refused with the tensor at fault rather than after 20 GB. The checks need the engine library: they run in the
 Windows package and in the `dev` container (`docker compose --profile dev run --rm dev-cpu python
 scripts/download_weights.py ...`, which writes to `./hf`), and are skipped with a note from a plain host Python. A
-BF16 `lm_head` is quantized to NVFP4 at load. Downloaded checkpoints also appear among the start settings of the
-stats page and `POST /admin/engine`, if their tokenizer has the vocabulary of the profile's model; prompts are then
-rendered with their own chat template.
+BF16 `lm_head` is quantized to NVFP4 at load. To serve a downloaded checkpoint, choose it in the configurator, which saves
+it as a preset of yours. It is also among the start settings of the stats page, to try it until the server restarts, if
+its tokenizer has the vocabulary of the profile's model. Prompts are rendered with its own chat template.
 
 Swift-1.5 passes the API and image tests. The DFlash2 draft, trained on the original model, keeps its acceptance on
 it (4.13 tokens per verify step against 4.10 with gdnfp4); it decodes 298 / 1,300–1,324 tok/s (one / eight requests)
@@ -88,9 +88,9 @@ afterwards). Weight-only checkpoints
 fault (GGUF files: [below](#gguf-files)). `scripts/download_weights.py` runs the engine's checks on the safetensors headers before it downloads anything
 (it needs the engine library, `QJET_LIB`).
 
-The stats page lists the downloaded checkpoints of the model under the start settings. The server keeps the tokenizer
-of the weights it started with, so it starts an engine only on weights whose tokenizer has the same ids (vocabulary,
-merges, added tokens); for a checkpoint with another one, start the server with `WEIGHTS` set to it. A
+The stats page lists the downloaded checkpoints of the model under the start settings. There the server keeps the
+tokenizer of the profile in use, so it takes only weights whose tokenizer has the same ids (vocabulary, merges, added
+tokens); a checkpoint with another one needs a profile of its own (the configurator makes it), which brings its tokenizer. A
 `tokenizer.json` that another transformers version rewrote (e.g. Huihui's abliterated checkpoint: another
 pre-tokenizer pattern) counts as the same, and the server keeps its own. Prompts are rendered with the chat template
 of the weights the engine runs (e.g. unsloth's, which merges several system messages and takes conversations without

@@ -32,7 +32,8 @@ profile is shared as its file ([Sharing a profile](#sharing-a-profile)).
   top, then the tables `[model]`, `[engine]`, `[scheduler]`, `[request_defaults]` and `[env]`. A profile has all its
   settings in its file: what it does not set is the built-in default, never another profile's (so a profile means the
   same on every machine and after updates). The name of the file is the profile's, and it cannot be a shipped one's:
-  to change a shipped profile, copy it (`config.py copy qwen4-35b-gguf mine`). An update does not touch `profiles/`.
+  the configurator saves changes to a shipped profile as a new one, which you name (by hand: `config.py copy
+  qwen4-35b-gguf mine`). An update does not touch `profiles/`.
 - **The profile** the engine starts with: `QJET_PROFILE`, or `profile = "NAME"` at the top of the file. Without one, the
   weights decide: `WEIGHTS=ORG/NAME` runs with the shipped profile for its model and format (`-nvfp4` or `-mxfp4` for
   safetensors, `-gguf`), so a fine-tune gets the right settings; without `WEIGHTS` it is `qwen3.8-27b-nvfp4`. The log
@@ -229,8 +230,9 @@ The tables of a profile's file (`[model]` and so on; the top level has `descript
 ## How settings work
 
 **The settings live in the files; the server follows them and never writes them.** The configurator changes `qjet.toml`
-and the profiles' files (an editor and `config.py set` do too), and the running server applies the change by itself (it reads the files every second, and takes a change when they have stayed the same for a second, so a half-saved file
-is not read). What a change takes depends on the setting (the "Applies" column of the tables above):
+and the profiles' files (you can too, with an editor or `config.py set`), and the running server applies the change by
+itself (it reads the files every second, and takes a change when they have stayed the same for a second, so a half-saved
+file is not read). What a change takes depends on the setting (the "Applies" column of the tables above):
 
 - **At once**: the API key, the unload when idle, the scheduler's admission settings and the request defaults.
 - **The engine restarts**: another profile, and the engine's settings (weights, KV cache, context, requests at once,
@@ -605,12 +607,12 @@ requests finish. All of these are for the running server only ([Temporary settin
 
 | Setting | Variable | Values |
 | --- | --- | --- |
-| `weights` | `WEIGHTS` | `gdnfp4`, `nvidia`, `quasar` (those downloaded), or the model directory the service started with |
+| `weights` | `WEIGHTS` | The downloaded checkpoints of the profile's model (Qwen3.8-27B: `gdnfp4`, `nvidia`, `quasar` and others) |
 | `kv_dtype` | `KV_DTYPE` | `nvfp4`, `fp8k_nvfp4v`, `fp8`, `bf16` (Qwen4-35B-A3B: `fp16`) |
-| `spec` | `SPEC` | `dspine`, `dflash2`, `none` |
-| `vision` | `VISION` | `host`, `fp8`, `bf16`, `off` |
-| `max_seqs` | `MAX_SEQS` | 1 to 16 |
-| `max_tokens` | `MAX_TOKENS` | 2,048 to 262,144 (lowered to what the budget holds, `MAX_TOKENS_FIT`) |
+| `spec` | `SPEC` | `dspine`, `dflash2`, `mtp`, `none` (those the model has) |
+| `vision` | `VISION` | `disk`, `host`, `fp8`, `bf16`, `off` (those the model has) |
+| `max_seqs` | `MAX_SEQS` | 1 to 16 (Qwen4-35B-A3B 32, NemoChonk Nano 8) |
+| `max_tokens` | `MAX_TOKENS` | 2,048 to 262,144, with the models other than Qwen3.8-27B to 1,048,576 (lowered to what the budget holds, `MAX_TOKENS_FIT`) |
 | `vram_budget_gib` | `VRAM_BUDGET_GIB` | `null` (automatic) or 4 GiB up to the automatic budget |
 | `act_a4x2` | `Q27_ACT_A4X2` | `off` (empty / `0`, the default), `decode` (`2`), `all` (`1`): the quality mode, speed for accuracy ([`act_a4x2`](#engine-memory-and-the-engine)). The variable takes the names or the numbers |
 
@@ -755,11 +757,12 @@ you can write to, not Program Files. The exception is the start at logon, a valu
 The settings are those of [Settings files and profiles](#settings-files-and-profiles), in `qjet.toml` next to the
 program: the tray app's configurator writes it (the first run asks for the models folder and the model), or copy
 `qjet.example.toml` to `qjet.toml`. The running server follows
-the file ([How settings work](#how-settings-work)); the log says which settings the environment overrides. The stats
-page writes its changes into the file too. Both write only what you changed (also a value equal to the default, which
-then stays when a later version changes the default): the server's settings under `[server]`, the others into the
-chosen profile if it is one of yours (a shipped one stays as it is: the changes go into a new one,
-`profiles\NAME.toml`, which you name and which becomes the chosen profile; the name is also the model's in the API). Comments and other lines stay.
+the file ([How settings work](#how-settings-work)); the log says which settings the environment overrides. The
+configurator writes only what you changed (also a value equal to the default, which then stays when a later version
+changes the default): the server's settings under `[server]`, the others into the chosen profile if it is one of yours (a
+shipped one stays as it is: the changes go into a new one, `profiles\NAME.toml`, which you name and which becomes the
+chosen profile; the name is also the model's in the API). Comments and other lines stay. The stats page writes nothing:
+its changes are [temporary](#temporary-settings).
 
 Under `qjet.toml` are the package's defaults, `app\package.toml`: `server.host`
 `127.0.0.1`, `server.hf_home` `huggingface`, and for the tray app (`QJET_LAUNCHER=tray`, which it sets)
@@ -832,7 +835,8 @@ a token that every request must send, so other pages in the browser cannot use i
   and API key, and **Start**.
 - **Settings**: the preset in use or another one, the same choices, the server's settings, and every setting with where
   its value comes from (a setting an environment variable fixes, of the configurator or of the running server, says
-  so). The choices this PC or these weights cannot take are off, with the reason (Qwen3.8-27B's context is at most
+  so). Changes to a shipped preset are saved as a new one, which you name; **Rename** gives one of yours another name. When
+  the running server has [temporary settings](#temporary-settings), the page lists them; **Apply** ends them. The choices this PC or these weights cannot take are off, with the reason (Qwen3.8-27B's context is at most
   262,144 tokens; Qwen4-35B-A3B's 1M keeps the KV cache in host RAM, sized from the KV's bytes per token: 12 GiB in
   FP8, and a PC with too little RAM cannot take it; NemoChonk Nano's contexts say how many of its experts they move to
   host RAM). While the server has a model loaded, the estimate is for the VRAM it frees. **Apply** says first what it takes (at once, an engine restart, a server restart). A change

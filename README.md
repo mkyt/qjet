@@ -94,9 +94,11 @@ rights, and as fast as under WSL2. More: [Windows (native)](docs/installation.md
 - **Clients.** OpenAI-compatible: `http://127.0.0.1:8000/v1`, any API key. Claude Code:
   `ANTHROPIC_BASE_URL=http://127.0.0.1:8000`. Codex: the same `/v1` with `wire_api = "responses"`
   ([API and clients](docs/api.md)).
-- **In the browser.** `/ui` shows the speed and the VRAM and changes the settings; `/chat` is a simple chat page.
-- **Settings.** `config/qjet.toml` (Windows: `qjet.toml` next to the program), or `scripts/configurator.sh` for a page
-  that writes it ([Configuration](docs/configuration.md)). The server accepts connections from this PC only until you
+- **In the browser.** `/ui` shows the speed and the VRAM, and tries other settings or another model until the server
+  restarts; `/chat` is a simple chat page.
+- **Settings.** The configurator (`scripts/configurator.sh`; Windows: **Settings** in the tray menu) writes them into
+  `config/qjet.toml` (Windows: `qjet.toml` next to the program), and the running server applies them
+  ([Configuration](docs/configuration.md)). The server accepts connections from this PC only until you
   [open it](docs/configuration.md#using-it-from-other-machines).
 
 ## Updating

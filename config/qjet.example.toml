@@ -1,6 +1,8 @@
 # QJet settings. Copy this file to qjet.toml (Docker and a checkout: config/qjet.toml; the Windows package: qjet.toml
 # next to qjet-tray.exe) and change what you need; an update does not touch qjet.toml. All keys and their defaults:
 # docs/configuration.md. A variable of the environment (.env with Docker) wins over this file.
+# Instead of editing by hand: the configurator writes this file (scripts/configurator.sh; Windows: Settings in the tray
+# menu). The running server applies a change of it by itself.
 #
 #   python frontend/config.py list       the profiles        python frontend/config.py show   the settings in effect
 

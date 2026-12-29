@@ -106,9 +106,11 @@ bytes, which can end inside a character (its `token` then shows U+FFFD). Not for
 http://127.0.0.1:8000/ui shows the server live: GPU utilization and power, VRAM by owner (weights, KV cache, state,
 activations, CUDA runtime), each running request's context and prefill / decode speed, and a log of the requests
 with their prefix-cache hits. The page also stops the engine to free the VRAM (the server stays up) and starts or
-restarts it with other settings (weights, KV cache type, speculative decoding, vision tower, requests at once,
-context limit, VRAM budget), showing for every choice the context it leaves before anything is loaded
-([docs/configuration.md](configuration.md#start-settings)).
+restarts it with another profile or other settings (weights, KV cache type, speculative decoding, vision tower, requests
+at once, context limit, VRAM budget), showing for every choice the context it leaves before anything is loaded
+([docs/configuration.md](configuration.md#start-settings)). Those last until the server restarts or the settings files
+change ([Temporary settings](configuration.md#temporary-settings)); the
+[configurator](configuration.md#configurator) sets them for good.
 
 ## Chat page
 
