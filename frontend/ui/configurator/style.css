@@ -113,7 +113,7 @@ th { color: var(--dimmed); font-weight: 600; font-size: 11.5px; }
 .num { width: 140px; }
 .port { width: 100px; }
 .key { width: 320px; }
-.name { width: 180px; }
+.name { width: 260px; }
 .spread { justify-content: space-between; margin-top: 6px; }
 .nowrap { flex-wrap: nowrap; }
 .tags { gap: 6px; margin-top: 5px; }

@@ -2,11 +2,19 @@
 
 import * as api from "./api.js";
 import {S, update} from "./store.js";
-import {defaultCheckpoint, startCheckpoint, changed, presetFor, parseLora, parseTable, fullName} from "./logic.js";
+import {defaultCheckpoint, startCheckpoint, changed, needsName, nameFor, presetFor, presetNameProblem, parseLora, parseTable, fullName} from "./logic.js";
 
 export const model = (family = S.family) => (S.models?.models || []).find(m => m.family === family);
 export const weights = () => S.values["model.weights"] ?? S.settings?.values?.["model.weights"] ?? defaultCheckpoint(model()).weights;
 export const pending = () => changed(S.values, S.settings?.values);
+
+// The name of the new preset the changes are saved as: {needed, problem (null: a good name), suggested}. A preset of other
+// weights has a name to offer, theirs; changed settings do not say what they are for.
+export function newPreset() {
+  if (!needsName(S.values, S.settings)) return {needed: false, problem: null};
+  const taken = (S.models?.profiles || []).map(p => p.name), w = pending()["model.weights"];
+  return {needed: true, problem: presetNameProblem(S.ui.saveAs, taken), suggested: w ? nameFor(w, taken) : null};
+}
 
 export async function loadModels() {
   S.models = await api.models(S.folder);
@@ -17,6 +25,7 @@ export async function loadModels() {
 export async function chooseFamily(family) {
   if (family === S.family) return;
   const m = model(family), w = (S.st?.first_run ? startCheckpoint(m) : defaultCheckpoint(m)).weights;
+  S.ui.saveAs = "";
   update({family, settings: null, values: {}, want: null});
   await fromPreset(presetFor(m, w), w);
 }
@@ -44,6 +53,7 @@ export async function chooseWeights(w) {
 // A preset to change (Settings): the saved values, no changes.
 export async function loadPreset(profile) {
   S.ui.stale = false;
+  S.ui.saveAs = "";
   update({settings: null, values: {}, serverChanges: {}, want: null});
   const [models, settings] = await Promise.all([api.models(S.folder), api.settings(profile).catch(e => ({error: e.message}))]);
   update({models, settings, profile: settings.profile, family: settings.family});

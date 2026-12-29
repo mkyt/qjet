@@ -8,10 +8,11 @@ import * as api from "../api.js";
 import {pill, banner, loading, option, details, hardware, needs, estimate, fitPill, fitWhy, progress, settingGroups} from "../components.js";
 import {gb} from "../format.js";
 import {defaultCheckpoint, startCheckpoint, sizeRange, requiresMet} from "../logic.js";
-import {model, pending, chooseFamily, loadModels, setValue, weights, startDownload, job} from "../actions.js";
+import {model, pending, newPreset, loadPreset, chooseFamily, loadModels, setValue, weights, startDownload, job} from "../actions.js";
 import {wantBlock} from "./want.js";
 import {others, current} from "./others.js";
 import {EXTRAS} from "./extras.js";
+import {presetName} from "./name.js";
 import {ready, enterReady} from "./ready.js";
 
 const STEPS = ["Where to keep models", "Model", "Download", "Ready"];
@@ -94,12 +95,9 @@ function stepModel() {
       <div class="row chosen"><b>${m.name}</b> ${needs(S.files, S.rate)}</div>${current(m)}${smaller(m)}
       ${details(S.ui.customOpen, open => { S.ui.customOpen = open; }, "Customize", "context, requests, images, and this model's settings", html`
         ${wantBlock(m)}${estimate(S.plan)}
-        ${details(S.ui.modelSettingsOpen, open => { S.ui.modelSettingsOpen = open; }, `${m.name} settings`, null, modelSettings())}
-        <p class="small muted tight">Changes are saved as your preset <b>${saveAs()}</b>.</p>`)}
-      ${others(m)}` : nothing}`;
+        ${details(S.ui.modelSettingsOpen, open => { S.ui.modelSettingsOpen = open; }, `${m.name} settings`, null, modelSettings())}`)}
+      ${others(m)}${presetName()}` : nothing}`;
 }
-
-const saveAs = () => S.settings?.own_name || `${S.profile}-custom`;
 
 // ------------------------------------------------------------ 3. the download
 
@@ -142,12 +140,13 @@ async function next() {
 
 async function start() {
   const request = {
-    profile: S.profile, values: pending(), save_as: saveAs(),
+    profile: S.profile, values: pending(), save_as: newPreset().needed ? S.ui.saveAs : undefined,
     server: {host: S.ui.host, port: S.ui.port, hf_home: S.folder, api_key: S.ui.key},
   };
   try {
-    await api.save(request);
+    const {profile} = await api.save(request);
     S.st = await api.state();
+    await loadPreset(profile);  // (what is saved, for Settings: no changes are left)
     ui({saved: true, error: null});
   } catch (e) {
     ui({error: e.message});
@@ -165,8 +164,9 @@ function footer(show) {
     note = "Nothing is downloaded until step 3.";
     buttons = html`<button class="btn pri" ?disabled=${!S.folder} @click=${next}>Next</button>`;
   } else if (step === 2) {
-    note = !S.family ? "Choose a model." : busy || f.error ? "" : f.bytes ? `${gb(f.bytes)} to download.` : "Everything is in this folder: nothing to download.";
-    buttons = html`${back}<button class="btn pri" ?disabled=${busy || !!f?.error} @click=${next}>${!busy && f?.bytes ? "Download" : "Next"}</button>`;
+    const unnamed = newPreset().problem !== null;
+    note = !S.family ? "Choose a model." : unnamed ? "Name your preset to go on." : busy || f.error ? "" : f.bytes ? `${gb(f.bytes)} to download.` : "Everything is in this folder: nothing to download.";
+    buttons = html`${back}<button class="btn pri" ?disabled=${busy || !!f?.error || unnamed} @click=${next}>${!busy && f?.bytes ? "Download" : "Next"}</button>`;
   } else if (step === 3) {
     buttons = !j ? nothing : j.state === "running" ? html`<button class="btn" @click=${() => api.stopDownload(j.id)}>Pause</button>`
       : j.state === "done" ? html`<button class="btn pri" @click=${next}>Next</button>`

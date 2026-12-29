@@ -12,7 +12,7 @@ export const S = {
   models: null,          // /api/models: {models: [...], profiles, chosen}
   family: null,          // the model chosen (a family: qwen3_5, ...)
   profile: null,         // its preset
-  settings: null,        // /api/settings of the preset: {values, sources, rows, hash, shipped, own_name, notes}
+  settings: null,        // /api/settings of the preset: {values, sources, rows, hash, shipped, notes}
   values: {},            // changes to the preset's settings, not saved yet
   serverChanges: {},     // changes to the server's settings ([server]), not saved yet
   files: null,           // what the settings need to download: /api/files, or {loading}

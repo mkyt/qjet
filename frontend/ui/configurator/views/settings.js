@@ -9,10 +9,11 @@ import * as api from "../api.js";
 import {banner, loading, details, field, control, needs, estimate, settingGroups} from "../components.js";
 import {gb, duration} from "../format.js";
 import {requiresMet, effect, changed} from "../logic.js";
-import {model, pending, loadPreset, setValue, startDownload, finished, job} from "../actions.js";
+import {model, pending, newPreset, loadPreset, setValue, startDownload, finished, job} from "../actions.js";
 import {wantBlock} from "./want.js";
 import {others, current} from "./others.js";
 import {EXTRAS} from "./extras.js";
+import {presetName} from "./name.js";
 
 const SOURCES = {default: "default", environment: "fixed by an environment variable"};
 function source(key) {
@@ -71,15 +72,15 @@ function allSettings() {
     <tr><td class="mono">${r.key}</td><td class="mono">${JSON.stringify(values[r.key] ?? null)}</td><td>${source(r.key)}</td><td>${when[r.apply]}</td></tr>`)}</table>`;
 }
 
-const newPreset = () => S.profile !== S.models.chosen;
+const another = () => S.profile !== S.models.chosen;  // (not the one in use)
 const keys = () => [...Object.keys(pending()), ...Object.keys(changed(S.serverChanges, S.settings.values))];
 
 function applyNote() {
   if (S.ui.applied) return banner(S.ui.appliedKind || "ok", S.ui.applied);
-  if (!keys().length && !newPreset()) return nothing;
+  if (!keys().length && !another()) return nothing;
   const what = {now: html`<b>Applies at once.</b>`,
                 engine: html`<b>Apply reloads the engine</b> when the running requests finish (the prefix cache is emptied).`,
-                server: html`<b>Apply restarts the server</b> when the running requests finish.`}[effect(keys(), S.settings.rows, newPreset() ? "engine" : "now")];
+                server: html`<b>Apply restarts the server</b> when the running requests finish.`}[effect(keys(), S.settings.rows, another() ? "engine" : "now")];
   const fixed = envFixedChanges();
   return banner("warn", html`${what}${S.files?.bytes ? html` It needs a download first (<b>${gb(S.files.bytes)}</b>); the server keeps the current settings meanwhile.` : nothing}
     ${fixed.length ? html`<br><b>Environment variables win over the file:</b> ${fixed.map((f, i) => html`${i ? ", " : ""}<span class="mono">${f.env}</span>`)}
@@ -89,7 +90,7 @@ function applyNote() {
 
 async function apply() {
   const request = {profile: S.profile, values: pending(), server: changed(S.serverChanges, S.settings.values),
-                   base: S.settings.hash, save_as: S.settings.shipped ? S.ui.saveAs || S.settings.own_name : undefined};
+                   base: S.settings.hash, save_as: newPreset().needed ? S.ui.saveAs : undefined};
   try {
     if (S.files?.bytes) {
       const id = await startDownload(S.profile, S.profile, S.values);
@@ -159,7 +160,7 @@ export function settingsView(show) {
   const m = model();
   const values = {...S.settings.values, ...S.values};
   const modelRows = S.settings.rows.filter(r => !r.global && r.level === "advanced" && r.group !== "server" && requiresMet(r, values));
-  const dirty = keys().length > 0;
+  const dirty = keys().length > 0, unnamed = newPreset().problem !== null;
   return html`<div class="panel"><div class="body">
       <div class="row head"><span class="small muted">Preset</span>${presets()}
         <span class="small muted">${m?.name || ""}</span>${needs(S.files, S.rate)}</div>
@@ -173,14 +174,12 @@ export function settingsView(show) {
       ${details(S.ui.srvOpen, o => { S.ui.srvOpen = o; }, "Server", "address, port, folder, API key", serverSettings())}
       ${tryBlock()}
       ${details(S.ui.allOpen, o => { S.ui.allOpen = o; }, "All settings", "with where each value comes from", html`<div class="scroll">${allSettings()}</div>`)}
-      ${S.settings.shipped && Object.keys(pending()).length ? banner("", html`<b>${S.profile} is a shipped preset.</b> Your changes are saved as a new preset
-        <input type="text" class="name" .value=${live(S.ui.saveAs || S.settings.own_name)} @input=${e => { S.ui.saveAs = e.target.value.trim(); }}>
-        and it becomes the one in use.`) : nothing}
+      ${presetName()}
       ${downloading()}${applyNote()}
-    </div><div class="foot"><span class="note mono">${S.st?.config || ""}</span>
+    </div><div class="foot">${unnamed ? html`<span class="note">Name the new preset to apply.</span>` : html`<span class="note mono">${S.st?.config || ""}</span>`}
       <button class="btn" ?disabled=${!dirty || !!S.ui.applying} @click=${() => { ui({applied: null}); update({values: {}, serverChanges: {}}); }}>Reset</button>
-      ${!dirty && !newPreset() && S.files?.bytes
+      ${!dirty && !another() && S.files?.bytes
         ? html`<button class="btn pri" ?disabled=${!!S.ui.applying} @click=${fetchMissing}>Download what is missing</button>`
-        : html`<button class="btn pri" ?disabled=${(!dirty && !newPreset()) || !!S.ui.applying || S.files?.loading} @click=${apply}>
+        : html`<button class="btn pri" ?disabled=${(!dirty && !another()) || unnamed || !!S.ui.applying || S.files?.loading} @click=${apply}>
             ${S.files?.bytes ? "Download, then apply" : "Apply"}</button>`}</div></div>`;
 }

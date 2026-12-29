@@ -30,7 +30,7 @@ function checkPort() {
 }
 
 function snippets(base, key, ctx) {
-  const name = apiName(S.values, S.settings);
+  const name = apiName(S.values, S.settings, S.ui.saveAs);
   return {
     "Claude Code": [`ANTHROPIC_BASE_URL=${base}`, key && `ANTHROPIC_API_KEY=${key}`, `ANTHROPIC_MODEL=${name}`,
                     `ANTHROPIC_DEFAULT_HAIKU_MODEL=${name}`,

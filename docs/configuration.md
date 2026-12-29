@@ -596,8 +596,8 @@ The page's header shows the running engine's start settings (with the engine sto
 them opens "Start settings". Its first row is the **profile** ([Settings files and profiles](#settings-files-and-profiles)):
 choosing another one writes it into the settings file, and the server restarts the engine on it when the running
 requests finish, also on another model ([How settings work](#how-settings-work)). The other rows are the profile's
-engine settings; **Save to the settings file** writes the changed ones into the profile (a shipped profile is copied
-first, to `profiles/NAME-custom.toml`, which becomes the one in use):
+engine settings; **Save to the settings file** writes the changed ones into the profile (a shipped profile
+stays as it is: the page asks for the name of a new one, `profiles/NAME.toml`, which becomes the one in use):
 
 | Setting | Variable | Values |
 | --- | --- | --- |
@@ -626,7 +626,8 @@ the running requests. Changes of `/admin/concurrency` last until the engine rest
 `max_seqs` is the same). From a script:
 
 - `POST /admin/settings` with `{"profile": "NAME", "values": {"engine.kv_dtype": "fp8"}, "server": {"idle_unload_s": 600}}`
-  (each part optional; `null` removes a value): writes the settings files as the page does (`config.py set` does the
+  (each part optional; `null` removes a value; `"save_as": "NEW"` names the new profile that changes of a shipped one go
+  into, by default `NAME-custom`): writes the settings files as the page does (`config.py set` does the
   same from a shell). The answer lists what was written and what it takes (`effect`: `now`, `engine` or `server`).
 - `GET /admin/engine`: the state, `profile`, `running` (the running engine's settings), `settings` (the next start's),
   `at_start` (those the service started with), `config_keys` (their keys in the settings files),
@@ -732,8 +733,8 @@ program: the tray app's configurator writes it (the first run asks for the model
 the file ([How settings work](#how-settings-work)); the log says which settings the environment overrides. The stats
 page writes its changes into the file too. Both write only what you changed (also a value equal to the default, which
 then stays when a later version changes the default): the server's settings under `[server]`, the others into the
-chosen profile if it is one of yours (a shipped one is copied to `profiles\NAME-custom.toml` first, which becomes the
-chosen profile). Comments and other lines stay.
+chosen profile if it is one of yours (a shipped one stays as it is: the changes go into a new one,
+`profiles\NAME.toml`, which you name and which becomes the chosen profile; the name is also the model's in the API). Comments and other lines stay.
 
 Under `qjet.toml` are the package's defaults, `app\package.toml`: `server.host`
 `127.0.0.1`, `server.hf_home` `huggingface`, and for the tray app (`QJET_LAUNCHER=tray`, which it sets)

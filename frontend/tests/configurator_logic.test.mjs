@@ -44,9 +44,11 @@ test("repositories", () => {
 });
 
 test("the API name and the checkpoint a first run starts with", () => {
-  const settings = {profile: "a-gguf", own_name: "a-gguf-custom", values: {x: 1}};
+  const settings = {profile: "a-gguf", shipped: true, values: {x: 1}};
   assert.equal(L.apiName({x: 1}, settings), "a-gguf");
-  assert.equal(L.apiName({x: 2}, settings), "a-gguf-custom");  // (saved as the user's own)
+  assert.equal(L.apiName({x: 1}, settings, "agents"), "a-gguf");
+  assert.equal(L.apiName({x: 2}, settings, "agents"), "agents");  // (saved as the user's own)
+  assert.equal(L.apiName({x: 2}, {...settings, shipped: false}, "agents"), "a-gguf");
   assert.equal(L.apiName({x: 2}, {...settings, values: {"model.served_model_name": "mine"}}), "mine");
   const m = {checkpoints: [{weights: "nv", profile: "a-nvfp4"}, {weights: "o/m-GGUF:Q4", profile: "a-gguf"}],
              profiles: {safetensors: "a-nvfp4", gguf: "a-gguf"}};
@@ -61,6 +63,26 @@ test("the API name and the checkpoint a first run starts with", () => {
   assert.equal(start([c("a", false, {default: true}), c("b", false)]), "a");
   assert.deepEqual(L.sizeRange([{checkpoints: [c("a", null, {size_gb: 17.4})]}, {checkpoints: [c("b", null, {size_gb: 63.3})]}]), [17, 64]);
   assert.equal(L.sizeRange(null), null);
+});
+
+test("the name of a new preset", () => {
+  assert.equal(L.needsName({x: 1}, {shipped: true, values: {x: 1}}), false);
+  assert.equal(L.needsName({x: 2}, {shipped: true, values: {x: 1}}), true);
+  assert.equal(L.needsName({x: 2}, {shipped: false, values: {x: 1}}), false);
+  assert.equal(L.presetNameProblem("", []), "");
+  assert.equal(L.presetNameProblem(undefined, []), "");
+  assert.equal(L.presetNameProblem("agents-2.5_x", ["agents"]), null);
+  assert.match(L.presetNameProblem("my agents", []), /Letters/);
+  assert.match(L.presetNameProblem("-x", []), /Letters/);
+  assert.match(L.presetNameProblem("Agents", ["agents"]), /already/);
+  for (const [w, name] of [["huihui/Qwen3.8-27B-abliterated-NVFP4", "qwen3.8-27b-abliterated-nvfp4"],
+                           ["huihui/Qwen3.8-27B-abliterated-NVFP4@abc123", "qwen3.8-27b-abliterated-nvfp4"],
+                           ["unsloth/Qwen4-35B-A3B-GGUF@abc:UD-Q5_K_XL", "qwen4-35b-a3b-ud-q5_k_xl"],
+                           ["C:\\models\\My Tune.Q4_K_M.gguf", "my-tune.q4_k_m"], ["/hf/tuned/", "tuned"], ["quasar", "quasar"]])
+    assert.equal(L.nameFor(w, []), name);
+  assert.equal(L.nameFor("a/Tuned", ["tuned"]), "a-tuned");  // (taken: with the owner's name)
+  assert.equal(L.nameFor("a/Tuned", ["tuned", "a-tuned"]), null);
+  assert.equal(L.nameFor("/hf/tuned", ["tuned"]), null);
 });
 
 test("LoRA adapters: the text of the settings and its parts", () => {

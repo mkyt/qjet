@@ -731,7 +731,7 @@ class App:
             values["server.api_key"] = "set" if r.values.get("server.api_key") else None
             env, notes = self.env_fixed(r)
             return {"profile": profile, "family": r.family, "values": values, "sources": r.sources, "notes": notes, "env": env,
-                    "shipped": profile in cfg.shipped, "own_name": cfg.own_name(profile),
+                    "shipped": profile in cfg.shipped,
                     "rows": catalog.schema_json(r.family), "hash": files_hash(self.path, profile)}
         if route == "/api/hash":  # (the page asks every few seconds: a change by another page or an editor)
             every = sorted(config.user_profile_dir(self.path).glob("*.toml"))

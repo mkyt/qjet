@@ -862,14 +862,27 @@ function drawGo() {
   const p = L.plan?.plan, eng = state.tick?.engine || L.eng, changes = launchChanges(), running = !!eng && eng !== "stopped";
   const go = $("l-go");
   go.textContent = changes.length ? "Save to the settings file" : running ? "Restart" : "Start";
-  go.title = changes.length ? `Writes the changes into ${L.file} (a shipped profile is copied first); the engine restarts with them when the running requests finish` : "";
+  go.title = changes.length ? `Writes the changes into ${L.file} (those of a shipped profile go into a new one, which you name); the engine restarts with them when the running requests finish` : "";
   go.disabled = state.busy || !p || (!p.unplanned && (!!p.error || !p.fits)) || ["stopping", "loading"].includes(eng);
   go.onclick = () => changes.length ? saveForm() : engineAction(running ? "restart" : "start");
 }
 async function saveForm() {  // (the start settings that differ from the saved ones, under their keys of the file)
   const from = L.saved, values = {};
   for (const k of Object.keys(L.form)) if (L.form[k] !== from[k] && L.keys[k]) values[L.keys[k]] = L.form[k];
-  await writeSettings({ profile: L.profile, values }, "save");
+  const body = { profile: L.profile, values };
+  if (L.profiles.find((p) => p.name === L.profile)?.source !== "user") {  // (a shipped one stays: a new one, named here)
+    const taken = L.profiles.map((p) => p.name.toLowerCase());
+    let name = "", why = `${L.profile} is a shipped profile and stays as it is.`;
+    do {
+      name = prompt(`${why}\nName the new profile your changes are saved as (it is also the model's name in the API):`, name);
+      if (name === null) return;
+      name = name.trim();
+      why = !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) ? "Letters, digits, '.', '-' and '_' only, starting with a letter or a digit."
+        : taken.includes(name.toLowerCase()) ? `There is a profile ${name} already.` : null;
+    } while (why);
+    body.save_as = name;
+  }
+  await writeSettings(body, "save");
 }
 $("l-reset").addEventListener("click", () => { L.form = { ...L.saved }; replan(); });
 function showLaunch(open) {

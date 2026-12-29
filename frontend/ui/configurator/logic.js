@@ -47,10 +47,30 @@ export function parse(row, text) {
 export const repoOf = text => String(text ?? "").trim().replace(/^https?:\/\/(www\.)?(hf\.co|huggingface\.co)\//, "")
   .replace(/\/(tree|blob)\/.*$/, "").replace(/\/+$/, "");
 
-// The model's id in the API (Claude Code's ANTHROPIC_MODEL and so on): the preset's own, else the name of the preset
-// the changes are saved as.
-export const apiName = (changes, settings) => valueOf("model.served_model_name", changes, settings?.values)
-  || (Object.keys(changed(changes, settings?.values)).length ? settings?.own_name : settings?.profile) || "qjet";
+// The model's id in the API (Claude Code's ANTHROPIC_MODEL and so on): the preset's own, else its name; saveAs: the
+// name of the new preset that changes of a shipped one go into.
+export const apiName = (changes, settings, saveAs) => valueOf("model.served_model_name", changes, settings?.values)
+  || (needsName(changes, settings) && saveAs) || settings?.profile || "qjet";
+
+// Whether saving the changes makes a new preset, which the user names (a shipped one stays as it is).
+export const needsName = (changes, settings) => !!settings?.shipped && Object.keys(changed(changes, settings.values)).length > 0;
+
+// Why a new preset cannot have this name (config.PROFILE_NAME; "" while there is none yet), or null.
+export function presetNameProblem(name, taken) {
+  if (!name) return "";
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name)) return "Letters, digits, '.', '-' and '_' only, starting with a letter or a digit.";
+  return taken.some(t => t.toLowerCase() === name.toLowerCase()) ? "There is a preset of this name already." : null;
+}
+
+// A name for a preset of these weights, from their repository or file (ORG/NAME@REVISION:QUANT: name-quant), or null.
+export function nameFor(weights, taken) {
+  const w = unpinned(weights), path = /\.gguf$/i.test(w) || !/^[\w.-]+\/[\w.-]+(:|$)/.test(w);
+  const [repo, quant] = path ? [w] : w.split(":");
+  const base = repo.split(/[\\/]/).filter(Boolean).pop() || "";
+  const clean = s => s.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+|-+$/g, "");
+  const name = clean(quant ? `${base.replace(/-gguf$/i, "")}-${quant}` : base.replace(/\.gguf$/i, ""));
+  return [name, clean(`${repo.split("/")[0]}-${name}`)].find((n, i) => (!i || !path) && presetNameProblem(n, taken) === null) || null;
+}
 
 // The shipped preset for weights of a model: the known checkpoint's, else that of their format (config.is_gguf).
 export const presetFor = (model, weights) =>
