@@ -85,22 +85,22 @@ WEIGHTS=qwen4-nvfp4 docker compose up -d serve                                # 
   `QWEN4_SPEC=mtp:5` downloads nothing more.
 - **What the engine runs.** The experts' NVFP4 values as they are; the BF16 projections in Q8_0, converted when the
   model loads. Prompt passes of 65 tokens or more run the experts on FP4 tensor cores
-  (`QWEN4_MOE_FP4_MIN`), shorter ones and decoding on int8 tensor cores as a GGUF's.
-- **Compared with `UD-Q4_K_XL`**, in the same build (2026-12-28, RTX 5090 at 400 W, WSL2, the defaults):
+  (`QWEN4_MOE_FP4_MIN`), shorter ones and decoding on FP16 tensor cores, with the activations unquantized.
+- **Compared with `UD-Q4_K_XL`** (RTX 5090 at 400 W, WSL2, the defaults with `MAX_SEQS=8`; the speeds on v0.16.0,
+  2026-12-29; the quality 2026-12-28):
 
 | | `qwen4-nvfp4` | `UD-Q4_K_XL` |
 | --- | ---: | ---: |
 | Weights in VRAM | **20.3 GiB** | 23.0 GiB |
-| Prefill of 16K / 64K tokens, in-process (tok/s) | **30,468 / 30,130** | 23,746 / 23,532 |
-| The same with `PREFILL_CHUNK=8192` (0.9 GiB more VRAM) | **31,118 / 30,805** | 24,433 / 24,209 |
-| Time to first token, 19.5K / 73K-token prompt | **0.77 / 2.62 s** | 0.91 / 3.33 s |
-| Decode, one request: code / JSON / prose (tok/s, median of 3) | 616 / 732 / 475 | 593 / 713 / 432 |
-| Concurrent requests, total: 1 / 4 (tok/s) | 670 / 1,648 | 670 / 1,627 |
+| Prefill of 19.5K / 73K / 152K tokens (tok/s) | **32,733 / 35,002 / 33,967** | 24,745 / 24,847 / 24,268 |
+| Time to first token, 19.5K / 73K / 152K-token prompt | **0.60 / 2.09 / 4.47 s** | 0.79 / 2.94 / 6.26 s |
+| Decode, one request: code / JSON / prose (tok/s, mean of 10) | **887 / 1,129 / 621** | 772 / 978 / 545 |
+| Concurrent requests, total: 1 / 4 / 8 (tok/s) | **1,026 / 2,003 / 2,955** | 926 / 1,854 / 2,609 |
 | GSM8K, all 1,319 questions | 96.1% | 96.5% (p = 0.50) |
 | BFCL v3 tool calls, 800 cases | 82.8% | 81.5% |
 | Perplexity of text and code (28,668 tokens) | +1.7%, nearly all of it on Japanese prose | reference |
 
-- **Which to take.** The release for long prompts, or when the VRAM is short (a 1M-token context needs less host
+- **Which to take.** The release for speed and long prompts, or when the VRAM is short (a 1M-token context needs less host
   RAM). The tests above do not tell their answers apart; for Japanese prose the GGUF is the safer choice.
 - **Other checkpoints in the same format** (ModelOpt's NVFP4 experts, `ORG/NAME`) run too. The BF16 original does not.
 
@@ -133,7 +133,7 @@ scripts/download-weights.sh && docker compose up -d serve
 ## How it runs
 
 - **Weights.** 24.7 GB on the GPU as unsloth's `UD-Q4_K_XL` stores them (the experts in Q4_K to Q6_K, the other
-  projections in Q8_0), run on int8 tensor cores without requantizing. unsloth's other quantizations, from `UD-IQ1_S`
+  projections in Q8_0), run without requantizing. unsloth's other quantizations, from `UD-IQ1_S`
   to `Q8_0`, run too ([Models and downloads](README.md#downloads)).
 - **The n-gram table stays on the SSD.** Of its 11.5 GB (IQ4_NL) a token needs 16 rows: a kernel hands the row ids to
   a host thread that reads them with direct I/O (kernel AIO on Linux, IoRing on Windows) behind the first layer, with a
@@ -147,7 +147,7 @@ scripts/download-weights.sh && docker compose up -d serve
 - **Speculative decoding** with RadixArk's [DFlash 2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter
   (`QWEN4_SPEC=mtp:5`: the model's own MTP layer, faster on prose; [comparison](#dflash-2-or-mtp)), batched across requests like Qwen3.8-27B's;
   MTP drafts for all of them in one pass per draft depth. `MAX_SEQS` goes up to 32: with 32 requests decoding at once,
-  2,512 tok/s in all with MTP and 2,418 with DFlash 2 (in-process, without HTTP;
+  2,512 tok/s in all with MTP and 2,418 with DFlash 2 (v0.14.0, in-process, without HTTP;
   [benchmarks](#batched-decode-through-32-workers)).
 - **The same prefix cache** as Qwen3.8-27B's, with checkpoints inside a prompt (the end of the system prompt, of a
   document) as well as after each request: a later agent turn starts in 0.52 s (four agents at once: 0.21 s), and a
@@ -163,7 +163,7 @@ Compared with Qwen3.8-27B:
 
 | | Qwen4-35B-A3B |
 | --- | --- |
-| Requests | Up to `MAX_SEQS` at once (default 4 for Qwen4, 1–32); prompts take turns on the GPU (a prefill chunk each, as with Qwen3.8-27B); requests in decode advance together in one batched speculative step (`BATCH_DECODE=1`, the default: each request's tokens and logprobs are the same as alone). The experts each request routes to differ, so the MoE reads grow with the requests: a step of 4 takes 14.2 ms against 6.3 ms for one (DFlash 2), about 1.8x the aggregate of requests taking turns (MTP D = 3: 11.8 against 5.4 ms, 1.8x), and a step of 8 takes 25.3 ms (MTP 19.5 ms). The DFlash 2 depth of a batched step falls with the lanes (`QWEN4_SPEC_ADAPT`): the full depth up to 3, 4 at 4, 3 up to 8, 2 up to 16 and 1 beyond. With `SPEC=none` the requests in decode also advance in one batched step (one row each, the recurrent states updated in place). In-process (RTX 5090 at 400 W, FP8 KV, greedy): 1,213 / 1,678 / 2,118 tok/s with DFlash 2 and 1,310 / 1,909 / 2,598 with `SPEC=none` at 8 / 16 / 32 requests. Each request beyond the first has an 88 MiB parking area for its recurrent state (with the vision tower on 32 GB and the defaults, `MAX_SEQS=8` fits a context of 243,712 tokens); the KV cache is paged (64 tokens a page) and shared by all requests |
+| Requests | Up to `MAX_SEQS` at once (default 4 for Qwen4, 1–32); prompts take turns on the GPU (a prefill chunk each, as with Qwen3.8-27B); requests in decode advance together in one batched speculative step (`BATCH_DECODE=1`, the default: each request's tokens and logprobs are the same as alone). The experts each request routes to differ, so the MoE reads grow with the requests: a step of 8 requests with 36 rows takes 10.0 ms (NVFP4 release). With DFlash 2 each request drafts 7 tokens, and the step verifies the rows likeliest to be accepted over all requests. With `SPEC=none` the requests in decode also advance in one batched step (one row each, the recurrent states updated in place). Each request beyond the first has an 88 MiB parking area for its recurrent state (with the vision tower on 32 GB and the defaults, `MAX_SEQS=8` fits a context of 243,712 tokens); the KV cache is paged (64 tokens a page) and shared by all requests |
 | Prefix cache | As Qwen3.8-27B's (`STATE_HOST_CACHE`, `CHECKPOINT_INTERVAL`): checkpoints inside a prompt and after each request, their KV pages shared by reference. A checkpoint is 88 MiB of host memory, so the default 4 GiB holds 46 |
 | Context | `MAX_TOKENS`, lowered to what the free VRAM holds (`MAX_TOKENS_FIT=1`), shared by the requests running at once. On a 32 GB card with `VISION=host` and the defaults (FP8 KV, FP8 indexer keys, DFlash 2 alone) the full 262,144 tokens with `MAX_SEQS=4` and 243,712 with `MAX_SEQS=8`; with FP16 KV (`fp16`) 148,480. The KV cache is `KV_DTYPE` (default `fp8`; see `KV_DTYPE` in [Serving](../configuration.md#engine-memory-and-the-engine)); per token and attention layer it holds K and V (2 KV heads of 256) and the sparse attention's indexer keys (`QWEN4_IDX_DTYPE`: 192 bytes as FP8, 640 as FP32), 1,216 bytes with FP8 KV. MTP adds a layer: with `QWEN4_SPEC=mtp:D` 235,520 tokens |
 | Speculative decoding | The drafter `QWEN4_SPEC` names is loaded alone (default `dflash:7`, DFlash 2; `mtp:5` suits prose, and makes the download take the MTP GGUF), none with `SPEC=none`. The other drafter's VRAM goes to the KV: with both loaded (FP32 indexer keys) the context was 126,976 tokens, with DFlash 2 alone 199,680 |
@@ -236,15 +236,15 @@ prefill 7.2 against 6.7 s, decode 226 against 243 tok/s.
 
 ## Speed
 
-v0.14.0 (2026-12-23; Qwen4's prefill: 2026-12-28), each model's defaults, the same scripts and settings ([All models](../benchmarks.md#all-models)):
+v0.16.0 (2026-12-29), the defaults with `MAX_SEQS=8`, the same scripts and settings ([All models](../benchmarks.md#all-models)):
 
-| On one RTX 5090 at 400 W, through the server | Qwen4-35B-A3B | Qwen3.8-27B (`gdnfp4`) |
-| --- | ---: | ---: |
-| Decode, one request: code / JSON / prose (tok/s) | **602 / 713 / 435** | 487 / 691 / 255 |
-| Concurrent requests, total: 1 / 4 (tok/s) | **683 / 1,626** | 283 / 852 |
-| Prefill of 19K / 73K / 152K tokens (tok/s) | **21,479 / 21,898 / 21,300** | 11,565 / 9,049 / 6,831 |
-| Time to first token for a 152K-token prompt | **7.1 s** | 22.2 s |
-| Requests at once, at the full 262,144-token context | 4 by default (8: 243,712 tokens) | 8 |
+| On one RTX 5090 at 400 W, through the server | NVFP4 (`qwen4-nvfp4`) | GGUF `UD-Q4_K_XL` (default) | Qwen3.8-27B (`gdnfp4`) |
+| --- | ---: | ---: | ---: |
+| Decode, one request: code / JSON / prose (tok/s) | **887 / 1,129 / 621** | 772 / 978 / 545 | 452 / 660 / 259 |
+| Concurrent requests, total: 1 / 4 / 8 (tok/s) | **1,026 / 2,003 / 2,955** | 926 / 1,854 / 2,609 | 292 / 924 / 1,353 |
+| Prefill of 19.5K / 73K / 152K tokens (tok/s) | **32,733 / 35,002 / 33,967** | 24,745 / 24,847 / 24,268 | 11,477 / 8,958 / 6,771 |
+| Time to first token for a 152K-token prompt | **4.5 s** | 6.3 s | 22.4 s |
+| Requests at once, at the full 262,144-token context | 8 | 4 by default (8: 239,616 tokens) | 8 by default, up to 16 |
 
 ### DFlash 2 or MTP
 

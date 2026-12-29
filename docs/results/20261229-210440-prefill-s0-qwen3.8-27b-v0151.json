@@ -1,0 +1,94 @@
+{
+  "label": "r0151-27-prefill-s0",
+  "model": "qwen3.8-27b",
+  "started": "2026-12-29T21:04:05.306681",
+  "args": {
+    "base_url": "http://127.0.0.1:8100",
+    "label": "r0151-27-prefill-s0",
+    "scenarios": "longctx",
+    "seed": 0,
+    "thinking": false,
+    "decode_reps": 2,
+    "decode_max_tokens": 1024,
+    "agent_sessions": "1,4",
+    "agent_turns": 8,
+    "agent_max_tokens": 512,
+    "system_tokens": 4000,
+    "tools": 20,
+    "tool_output_min": 800,
+    "tool_output_max": 3000,
+    "longctx_tokens": "32000,120000,250000",
+    "longctx_max_tokens": 256,
+    "extra_body": "{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":20,\"presence_penalty\":0,\"seed\":null}"
+  },
+  "results": {
+    "longctx": [
+      {
+        "target_tokens": 32000,
+        "cold": {
+          "prompt_tokens": 19465,
+          "ttft": 1.712,
+          "prefill_tps": 11371.7,
+          "decode_tps": 177.62
+        },
+        "warm": {
+          "prompt_tokens": 19461,
+          "ttft": 0.051,
+          "prefill_tps": 382019.4,
+          "decode_tps": 310.52
+        },
+        "prefix_cache_hit_rate": 0.4982,
+        "prefix_cache_hits": 19392,
+        "prefix_cache_queries": 38926,
+        "prefix_cache_reusable": 19447,
+        "prefix_cache_hit_of_reusable": 0.9972,
+        "spec_mean_accept_len": 3.492,
+        "spec_draft_acceptance": null
+      },
+      {
+        "target_tokens": 120000,
+        "cold": {
+          "prompt_tokens": 72969,
+          "ttft": 8.192,
+          "prefill_tps": 8906.9,
+          "decode_tps": 181.88
+        },
+        "warm": {
+          "prompt_tokens": 72965,
+          "ttft": 0.12,
+          "prefill_tps": 606726.0,
+          "decode_tps": 239.35
+        },
+        "prefix_cache_hit_rate": 0.4995,
+        "prefix_cache_hits": 72896,
+        "prefix_cache_queries": 145934,
+        "prefix_cache_reusable": 72955,
+        "prefix_cache_hit_of_reusable": 0.9992,
+        "spec_mean_accept_len": 3.283,
+        "spec_draft_acceptance": null
+      },
+      {
+        "target_tokens": 250000,
+        "cold": {
+          "prompt_tokens": 151960,
+          "ttft": 22.594,
+          "prefill_tps": 6725.8,
+          "decode_tps": 157.1
+        },
+        "warm": {
+          "prompt_tokens": 151956,
+          "ttft": 0.326,
+          "prefill_tps": 466677.2,
+          "decode_tps": 280.24
+        },
+        "prefix_cache_hit_rate": 0.4999,
+        "prefix_cache_hits": 151936,
+        "prefix_cache_queries": 303916,
+        "prefix_cache_reusable": 151946,
+        "prefix_cache_hit_of_reusable": 0.9999,
+        "spec_mean_accept_len": 3.25,
+        "spec_draft_acceptance": null
+      }
+    ]
+  }
+}

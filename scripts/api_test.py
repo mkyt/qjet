@@ -527,8 +527,9 @@ def structured_tests(cl):
         good = False
     check("structured: openai json_object, stream, sampled: a JSON object", good, text[:300])
     q2 = [{"role": "user", "content": "Is Kyoto the capital of Japan? Explain."}]
+    # (a budget: greedy reasoning can repeat itself until max_tokens, and then there is no answer to look at)
     st, r = cl.post("/v1/chat/completions", {"messages": q2, "structured_outputs": {"choice": ["yes", "no"]}, "max_tokens": 2048,
-                                             "temperature": 0})
+                                             "temperature": 0, "thinking_token_budget": 1024})
     check("structured: vllm choice", st == 200 and r["choices"][0]["message"]["content"] in ("yes", "no"), json.dumps(r)[:300])
     st, r = cl.post("/v1/completions", {"prompt": "The date of the Meiji Restoration was", "max_tokens": 32, "temperature": 0,
                                         "structured_outputs": {"regex": " [0-9]{4}-[0-9]{2}-[0-9]{2}"}})

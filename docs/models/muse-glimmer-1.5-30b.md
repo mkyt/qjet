@@ -16,7 +16,7 @@ Contents: [Specification](#specification) · [Weights](#weights) · [How it runs
 | Weight formats | safetensors (NVFP4): **yes** · GGUF: **yes** |
 | Context | 1,048,576 tokens (the model's limit), the KV cache in VRAM |
 | KV cache | FP8 by default, 6.5 KiB per token (the 13 global layers): 1,491,520 tokens |
-| Requests at once | 8 |
+| Requests at once | 8 by default, up to 16 |
 | Speculative decoding | DFlash 2, 15 tokens a step |
 | Images and videos | yes |
 | Host RAM | at least 16 GB (about 6 GB pinned) |
@@ -146,30 +146,33 @@ the same up to near-ties.
 
 ### Concurrent requests
 
-The requests decoding at once (`MAX_SEQS`, 8) run batched steps: one forward over every request's verify rows (each
-reads its own positions and pages), each row computed as in a step of its request alone, so the tokens are the same as
-one at a time (greedy and sampled). A drafted request verifies `GLIMMER_LANE_ROWS` rows (4; 16 in all at least: 8
-each with 2 requests), a masked one too (drafted before its masks are written); requests with penalties, logit bias
-or logprobs verify their last token alone.
-With the server (RTX 5090 at 400 W, 1,024 tokens per stream, `scripts/bench_concurrent.py`): 288 / 198 tokens/s with
-one request (reasoning / code), 672 / 595 in all with 4, 981 / 888 with 8.
+The requests decoding at once (`MAX_SEQS`, 8 by default and 16 at most) run batched steps: one forward over every
+request's verify rows (each reads its own positions and pages), each row computed as in a step of its request alone, so
+the tokens are the same as one at a time (greedy and sampled). The requests share the rows of a step
+(`GLIMMER_LANE_SHARE`): each drafts a best-first tree, and the most probable nodes of all the trees are verified, 16 rows
+with 2 requests, 32 with up to 8 and 4 a request above that, so that rows go to the text that can use them. A step with a
+masked request gives each `GLIMMER_LANE_ROWS` rows instead (drafted before the masks are written); requests with
+penalties, logit bias or logprobs verify their last token alone.
+With the server, 1 / 4 / 8 requests decode 380 / 1,030 / 1,396 tokens/s in all ([Speed](#speed)). In-process, 16 requests
+reach 1,900 with a reasoning prompt and 1,465 with code, against 1,530 and 1,185 with 8.
 
 ## Speed
 
-v0.14.0 (2026-12-23), each model's defaults, the same scripts and settings ([All models](../benchmarks.md#all-models)):
+v0.16.0 (2026-12-29), each model's defaults, the same scripts and settings ([All models](../benchmarks.md#all-models)):
 
 | On one RTX 5090 at 400 W, through the server | Muse Glimmer 1.5 30B | Qwen3.8-27B (`gdnfp4`) |
 | --- | ---: | ---: |
-| Decode, one request: code / JSON / prose (tok/s) | 321 / 548 / 244 | **487 / 691 / 255** |
-| Concurrent requests, total: 1 / 4 / 8 (tok/s) | **373** / 700 / 1,038 | 283 / **852 / 1,306** |
-| Time to first token for the 152K-token document (141K of its tokens) | **17.6 s** | 22.2 s |
+| Decode, one request: code / JSON / prose (tok/s) | 357 / 614 / 255 | **452 / 660 / 259** |
+| Concurrent requests, total: 1 / 4 / 8 (tok/s) | **380 / 1,030 / 1,396** | 292 / 924 / 1,353 |
+| Prefill of 19.5K / 73K / 152K-token documents (18.2K / 67.9K / 141K of its tokens; tok/s) | **11,818 / 9,909 / 8,055** | 11,477 / 8,958 / 6,771 |
+| Time to first token for the 152K-token document | **17.5 s** | 22.4 s |
 | Context of one request, KV cache in VRAM | **1,048,576 tokens** | 262,144 tokens |
 | BFCL v3, all 1,000 | **93.6%** | 90.1% (GGUF `UD-Q4_K_XL`) |
 
 ### GGUF
 
 `muse-glimmer-30b-gguf` (unsloth's `UD-Q4_K_XL`) through the server, 400 W, 2026-12-28, one run (decode: the median of
-3); the NVFP4 column is the table's above:
+3); the NVFP4 column is of v0.14.0, before v0.16.0's changes to the decode:
 
 | | GGUF `UD-Q4_K_XL` | NVFP4 |
 | --- | ---: | ---: |

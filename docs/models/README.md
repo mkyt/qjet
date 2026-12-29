@@ -31,7 +31,7 @@ script reads a checkpoint's headers first and refuses weights the engine cannot 
 | --- | --- | --- | --- | --- |
 | Kind | dense | mixture of experts, 3B active | dense | mixture of experts, 7B active |
 | Context (default / longest) | 262,144 | 262,144 / 1,048,576 (KV cache partly in host RAM) | 1,048,576 | 131,072 / 1,048,576 |
-| Requests at once (default / most) | 8 / 8 | 4 / 32 | 8 / 8 | 8 / 8 |
+| Requests at once (default / most) | 8 / 16 | 4 / 32 | 8 / 16 | 8 / 8 |
 | Images / videos | yes / yes | yes / yes | yes / yes | yes / no |
 | Speculative decoding (`SPEC`) | DSpine, or DFlash2 | DFlash 2, or MTP | DFlash 2 | MTP |
 | KV cache types (default first) | `nvfp4`, `fp8k_nvfp4v`, `fp8`, `bf16` | `fp8`, `nvfp4`, `fp8k_nvfp4v`, `fp16` | `fp8`, `fp8k_nvfp4v`, `nvfp4`, `bf16` | `fp8`, `fp8k_nvfp4v`, `nvfp4` |

@@ -12,17 +12,16 @@ WSL2 and Windows.
 
 ## Models
 
-| Model | safetensors | GGUF | Context | Decode, one request (tok/s) | First token of a 152K-token prompt |
+| Model | safetensors | GGUF | Context | Decode, one request (tok/s) | Prefill of a 152K-token prompt (tok/s; first token after) |
 | --- | :---: | :---: | ---: | ---: | ---: |
-| [Qwen3.8-27B](docs/models/qwen3.8-27b.md) | ✅ NVFP4 | ✅ | 262,144 | 487 / 691 / 255 (NVFP4)<br>341 / 559 / 224 (GGUF) | 22.2 s (NVFP4)<br>47.7 s (GGUF) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | ✅ NVFP4 | ✅ | 262,144<br>1,048,576 with host RAM | 602 / 713 / 435 (GGUF) | 7.1 s (GGUF) |
-| [Muse Glimmer 1.5 30B](docs/models/muse-glimmer-1.5-30b.md) | ✅ NVFP4 | ✅ | 1,048,576 | 321 / 548 / 244 (NVFP4)<br>318 / 498 / 190 (GGUF) | 17.6 s (NVFP4)<br>44.2 s (GGUF) |
-| [NemoChonk Nano 95B A7B](docs/models/nemochonk-nano-95b-a7b.md) | ✅ MXFP4 | ✅ | 131,072<br>up to 1,048,576 | 281 / 296 / 264 (MXFP4) | 8.6 s for 69K tokens |
+| [Qwen3.8-27B](docs/models/qwen3.8-27b.md) | ✅ NVFP4 | ✅ | 262,144 | 452 / 660 / 259 (NVFP4)<br>341 / 559 / 224 (GGUF) | 6,771; 22.4 s (NVFP4)<br>3,184; 47.7 s (GGUF) |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | ✅ NVFP4 | ✅ | 262,144<br>1,048,576 with host RAM | 887 / 1,129 / 621 (NVFP4)<br>772 / 978 / 545 (GGUF) | 33,967; 4.5 s (NVFP4)<br>24,268; 6.3 s (GGUF) |
+| [Muse Glimmer 1.5 30B](docs/models/muse-glimmer-1.5-30b.md) | ✅ NVFP4 | ✅ | 1,048,576 | 357 / 614 / 255 (NVFP4)<br>318 / 498 / 190 (GGUF) | 8,055; 17.5 s (NVFP4)<br>3,196; 44.2 s (GGUF) |
+| [NemoChonk Nano 95B A7B](docs/models/nemochonk-nano-95b-a7b.md) | ✅ MXFP4 | ✅ | 131,072<br>up to 1,048,576 | 281 / 296 / 264 (MXFP4) | 8,023; 8.6 s for 69K tokens |
 
 Decode is for code / JSON / prose. Measured at a **400 W power limit** (the card's default is 575 W) through the server
-with each model's defaults, on 2026-12-23 (v0.14.0), NemoChonk Nano on 2026-12-27, Muse Glimmer's GGUF and Qwen4's
-prompts on 2026-12-28:
-[benchmarks](docs/benchmarks.md#all-models).
+with each model's defaults, on 2026-12-29 (v0.16.0); NemoChonk Nano and the GGUF files of Qwen3.8-27B and Muse Glimmer
+earlier: [benchmarks](docs/benchmarks.md#all-models).
 
 The formats are quantized checkpoints; unquantized (BF16) ones do not run. Which files and quantizations each model
 takes, and how to download them: [Models](docs/models/README.md#weight-formats).
@@ -32,9 +31,9 @@ takes, and how to download them: [Models](docs/models/README.md#weight-formats).
 - **The full context on a 32 GB card.** The engine plans the VRAM once at startup and gives everything it can to the KV
   cache: 602K tokens with Qwen3.8-27B, 2.7–6.1x what vLLM, SGLang and NInfer fit in the settings measured, with eight
   requests, images and speculative decoding enabled at once ([how](docs/models/qwen3.8-27b.md#long-context-on-a-32-gb-card)).
-- **Speed.** Qwen3.8-27B decodes one request 1.3–3.8x as fast as those engines and answers a 152K-token prompt in 22 s
+- **Speed.** Qwen4-35B-A3B decodes one request at 620 to 1,130 tok/s and prefills a 152K-token prompt at 34,000 tok/s (4.5 s). Qwen3.8-27B decodes one request 1.3–3.8x as fast as those engines and answers a 152K-token prompt in 22 s
   instead of 31–51 s ([comparison](docs/other-engines.md)).
-- **Made for agents.** Up to eight requests at once (Qwen4-35B-A3B 32), a prefix cache for growing conversations, tool
+- **Made for agents.** Up to 16 requests at once (Qwen4-35B-A3B 32, NemoChonk Nano 8), a prefix cache for growing conversations, tool
   calls, structured output, images, and videos (not with NemoChonk Nano), with the same API for every model.
 - **Speculative decoding** with each model's own draft, which is downloaded with it.
 

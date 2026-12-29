@@ -1,0 +1,273 @@
+{
+  "label": "r0151-27-dec10",
+  "model": "qwen3.8-27b",
+  "started": "2026-12-29T21:00:42.329211",
+  "args": {
+    "base_url": "http://127.0.0.1:8100",
+    "label": "r0151-27-dec10",
+    "scenarios": "decode",
+    "seed": 0,
+    "thinking": false,
+    "decode_reps": 10,
+    "decode_max_tokens": 1024,
+    "agent_sessions": "1,4",
+    "agent_turns": 8,
+    "agent_max_tokens": 512,
+    "system_tokens": 4000,
+    "tools": 20,
+    "tool_output_min": 800,
+    "tool_output_max": 3000,
+    "longctx_tokens": "32000,120000",
+    "longctx_max_tokens": 256,
+    "extra_body": "{\"temperature\":1.0,\"top_p\":0.95,\"top_k\":20,\"presence_penalty\":0,\"seed\":null}"
+  },
+  "results": {
+    "decode": {
+      "rows": [
+        {
+          "prompt": "code",
+          "rep": 0,
+          "completion_tokens": 1024,
+          "ttft": 0.126,
+          "decode_tps": 454.93
+        },
+        {
+          "prompt": "code",
+          "rep": 1,
+          "completion_tokens": 1024,
+          "ttft": 0.099,
+          "decode_tps": 436.48
+        },
+        {
+          "prompt": "code",
+          "rep": 2,
+          "completion_tokens": 1024,
+          "ttft": 0.135,
+          "decode_tps": 397.64
+        },
+        {
+          "prompt": "code",
+          "rep": 3,
+          "completion_tokens": 1024,
+          "ttft": 0.113,
+          "decode_tps": 463.13
+        },
+        {
+          "prompt": "code",
+          "rep": 4,
+          "completion_tokens": 1024,
+          "ttft": 0.098,
+          "decode_tps": 492.11
+        },
+        {
+          "prompt": "code",
+          "rep": 5,
+          "completion_tokens": 1024,
+          "ttft": 0.113,
+          "decode_tps": 439.93
+        },
+        {
+          "prompt": "code",
+          "rep": 6,
+          "completion_tokens": 1024,
+          "ttft": 0.125,
+          "decode_tps": 424.31
+        },
+        {
+          "prompt": "code",
+          "rep": 7,
+          "completion_tokens": 1024,
+          "ttft": 0.115,
+          "decode_tps": 455.62
+        },
+        {
+          "prompt": "code",
+          "rep": 8,
+          "completion_tokens": 1024,
+          "ttft": 0.123,
+          "decode_tps": 398.0
+        },
+        {
+          "prompt": "code",
+          "rep": 9,
+          "completion_tokens": 1024,
+          "ttft": 0.15,
+          "decode_tps": 398.64
+        },
+        {
+          "prompt": "json",
+          "rep": 0,
+          "completion_tokens": 1024,
+          "ttft": 0.136,
+          "decode_tps": 600.27
+        },
+        {
+          "prompt": "json",
+          "rep": 1,
+          "completion_tokens": 1024,
+          "ttft": 0.136,
+          "decode_tps": 669.46
+        },
+        {
+          "prompt": "json",
+          "rep": 2,
+          "completion_tokens": 1024,
+          "ttft": 0.107,
+          "decode_tps": 599.21
+        },
+        {
+          "prompt": "json",
+          "rep": 3,
+          "completion_tokens": 1024,
+          "ttft": 0.103,
+          "decode_tps": 741.22
+        },
+        {
+          "prompt": "json",
+          "rep": 4,
+          "completion_tokens": 1024,
+          "ttft": 0.027,
+          "decode_tps": 645.03
+        },
+        {
+          "prompt": "json",
+          "rep": 5,
+          "completion_tokens": 1024,
+          "ttft": 0.026,
+          "decode_tps": 659.37
+        },
+        {
+          "prompt": "json",
+          "rep": 6,
+          "completion_tokens": 1024,
+          "ttft": 0.026,
+          "decode_tps": 694.76
+        },
+        {
+          "prompt": "json",
+          "rep": 7,
+          "completion_tokens": 1024,
+          "ttft": 0.026,
+          "decode_tps": 682.19
+        },
+        {
+          "prompt": "json",
+          "rep": 8,
+          "completion_tokens": 1024,
+          "ttft": 0.026,
+          "decode_tps": 702.48
+        },
+        {
+          "prompt": "json",
+          "rep": 9,
+          "completion_tokens": 1024,
+          "ttft": 0.026,
+          "decode_tps": 687.31
+        },
+        {
+          "prompt": "prose",
+          "rep": 0,
+          "completion_tokens": 1024,
+          "ttft": 0.025,
+          "decode_tps": 247.77
+        },
+        {
+          "prompt": "prose",
+          "rep": 1,
+          "completion_tokens": 1024,
+          "ttft": 0.023,
+          "decode_tps": 290.43
+        },
+        {
+          "prompt": "prose",
+          "rep": 2,
+          "completion_tokens": 1024,
+          "ttft": 0.023,
+          "decode_tps": 269.83
+        },
+        {
+          "prompt": "prose",
+          "rep": 3,
+          "completion_tokens": 1024,
+          "ttft": 0.023,
+          "decode_tps": 259.16
+        },
+        {
+          "prompt": "prose",
+          "rep": 4,
+          "completion_tokens": 1024,
+          "ttft": 0.023,
+          "decode_tps": 238.6
+        },
+        {
+          "prompt": "prose",
+          "rep": 5,
+          "completion_tokens": 1024,
+          "ttft": 0.024,
+          "decode_tps": 267.56
+        },
+        {
+          "prompt": "prose",
+          "rep": 6,
+          "completion_tokens": 1024,
+          "ttft": 0.024,
+          "decode_tps": 260.97
+        },
+        {
+          "prompt": "prose",
+          "rep": 7,
+          "completion_tokens": 1024,
+          "ttft": 0.024,
+          "decode_tps": 257.09
+        },
+        {
+          "prompt": "prose",
+          "rep": 8,
+          "completion_tokens": 1024,
+          "ttft": 0.024,
+          "decode_tps": 257.96
+        },
+        {
+          "prompt": "prose",
+          "rep": 9,
+          "completion_tokens": 1024,
+          "ttft": 0.024,
+          "decode_tps": 256.01
+        }
+      ],
+      "decode_tps": {
+        "mean": 454.916,
+        "p50": 438.205,
+        "min": 238.6,
+        "max": 741.22
+      },
+      "per_prompt_tps": {
+        "code": {
+          "mean": 436.079,
+          "p50": 438.205,
+          "min": 397.64,
+          "max": 492.11
+        },
+        "json": {
+          "mean": 668.13,
+          "p50": 675.825,
+          "min": 599.21,
+          "max": 741.22
+        },
+        "prose": {
+          "mean": 260.538,
+          "p50": 258.56,
+          "min": 238.6,
+          "max": 290.43
+        }
+      },
+      "prefix_cache_hit_rate": 0.0,
+      "prefix_cache_hits": 0,
+      "prefix_cache_queries": 1190,
+      "prefix_cache_reusable": 1053,
+      "prefix_cache_hit_of_reusable": 0.0,
+      "spec_mean_accept_len": 5.551,
+      "spec_draft_acceptance": null
+    }
+  }
+}

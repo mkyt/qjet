@@ -15,7 +15,7 @@ Contents: [Specification](#specification) · [Weights](#weights) · [How it runs
 | Weight formats | safetensors (NVFP4): **yes** · GGUF: **yes** |
 | Context | 262,144 tokens (the model's limit) |
 | KV cache | NVFP4 by default, 18 KiB per token; 601,856 tokens with `gdnfp4`, 521,600 with the GGUF `UD-Q4_K_XL` |
-| Requests at once | 8 |
+| Requests at once | 8 by default, up to 16 (`MAX_SEQS`) |
 | Speculative decoding | DSpine (default) or DFlash2 (`SPEC=dflash2`) |
 | Images and videos | yes |
 | Host RAM | at least 16 GB (about 8 GB pinned) |
@@ -208,7 +208,7 @@ Needle retrieval finds 16 of 16 facts at 190K tokens and 58 of 64 at 256K.
 These are the detailed runs of 2026-12-28 on `ac7333c` (after v0.15.1) in the default configuration (`docker compose up -d serve` with no
 settings changed: weights `gdnfp4`, KV cache `nvfp4`, DSpine, `MAX_SEQS=8`, `MAX_TOKENS=262144`), DSpine and DFlash2 on
 the same build, under the [conditions](../benchmarks.md#conditions) of all benchmarks; other dates are given where they
-apply. The numbers of v0.14.0 beside the other models are in [All models](../benchmarks.md#all-models), the comparison with vLLM, SGLang
+apply. The numbers of v0.16.0 beside the other models are in [All models](../benchmarks.md#all-models), the comparison with vLLM, SGLang
 and NInfer in [other-engines.md](../other-engines.md).
 
 ### One request

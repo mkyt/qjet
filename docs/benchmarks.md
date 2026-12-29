@@ -27,29 +27,41 @@ Prefill is power-bound at 400 W: the FP4 / FP8 GEMMs and attention all run at th
 
 ## All models
 
-The numbers the README shows, measured again on 2026-12-23 on v0.14.0 (the serving image built from the tagged code),
-each model's shipped profile (`QJET_PROFILE=qwen3.8-27b`, `qwen3.8-27b-gguf`, `qwen4-35b`, `muse-glimmer-30b`), the
-same GPU, power limit and host as above, with the commands of [Reproduce](models/qwen3.8-27b.md#reproduce): decode with `--decode-reps 3`
-(the median of the three runs), concurrent requests with `--reps 1`, the prefill commands as they are.
+The numbers the README shows, measured on 2026-12-29 on v0.16.0 (the serving image built from the release's engine),
+each model's shipped profile (`qwen3.8-27b`, `qwen4-35b`, `muse-glimmer-30b`), the same GPU, power limit and host as
+above. Decode is the mean of ten runs, the concurrent sums of two, each long prompt ran once. The sampling is the same
+for all (temperature 1.0, top-p 0.95, top-k 20, no seed); Qwen4-35B-A3B ran with `MAX_SEQS=8`. The column of the
+Qwen3.8-27B GGUF is from v0.14.0 (2026-12-23; decode the median of three runs).
 
-| Through the server | Qwen3.8-27B (`gdnfp4`) | Qwen3.8-27B GGUF `UD-Q4_K_XL` | Qwen4-35B-A3B | Muse Glimmer 1.5 30B |
-| --- | ---: | ---: | ---: | ---: |
-| Decode, one request: code / JSON / prose (tok/s, median of 3) | 487 / 691 / 255 | 341 / 559 / 224 | 602 / 713 / 435 | 321 / 548 / 244 |
-| ... range | 373–527 / 643–693 / 254–269 | 337–399 / 554–576 / 210–234 | 578–605 / 669–733 / 413–447 | 307–344 / 520–587 / 230–246 |
-| Concurrent, sum at C=1 / 4 / 8 (tok/s; reasoning prompt, 4,096 tokens each) | 283 / 852 / 1,306 | 223 / 683 / 974 | 683 / 1,626 / (4 at most) | 373 / 700 / 1,038 |
-| Prefill of 19.5K / 73K / 152K tokens (tok/s, cold) | 11,565 / 9,049 / 6,831 | 3,893 / 3,586 / 3,184 | 21,479 / 21,898 / 21,300 | 11,820 / 9,924 / 8,047 |
-| Time to first token, 19.5K / 73K / 152K | 1.68 / 8.06 / 22.2 s | 5.00 / 20.3 / 47.7 s | 0.91 / 3.33 / 7.14 s | 1.54 / 6.84 / 17.6 s |
+| Through the server | Qwen3.8-27B (`gdnfp4`) | Qwen3.8-27B GGUF `UD-Q4_K_XL` | Qwen4-35B-A3B NVFP4 (`qwen4-nvfp4`) | Qwen4-35B-A3B GGUF (default) | Muse Glimmer 1.5 30B |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Decode, one request: code / JSON / prose (tok/s) | 452 / 660 / 259 | 341 / 559 / 224 | **887 / 1,129 / 621** | 772 / 978 / 545 | 357 / 614 / 255 |
+| ... standard error of the mean | 11 / 16 / 5 | | 24 / 10 / 5 | 20 / 9 / 11 | 14 / 16 / 4 |
+| Concurrent, sum at C=1 / 4 / 8 (tok/s; reasoning prompt, 4,096 tokens each) | 292 / 924 / 1,353 | 223 / 683 / 974 | **1,026 / 2,003 / 2,955** | 926 / 1,854 / 2,609 | 380 / 1,030 / 1,396 |
+| Prefill of 19.5K / 73K / 152K tokens (tok/s, cold) | 11,477 / 8,958 / 6,771 | 3,893 / 3,586 / 3,184 | **32,733 / 35,002 / 33,967** | 24,745 / 24,847 / 24,268 | 11,818 / 9,909 / 8,055 |
+| Time to first token, 19.5K / 73K / 152K | 1.70 / 8.15 / 22.4 s | 5.00 / 20.3 / 47.7 s | **0.60 / 2.09 / 4.47 s** | 0.79 / 2.94 / 6.26 s | 1.54 / 6.85 / 17.5 s |
 
-Qwen4-35B-A3B's prefill was measured again on 2026-12-28, after the change of its long prompt passes (v0.14.0: 1.34 /
-5.01 / 11.0 s; the NVFP4 release: 0.77 / 2.62 s for 19.5K / 73K). Muse Glimmer's prompts are 18.2K / 67.9K / 141K tokens of its own tokenizer. In-process, Qwen3.8-27B (`gdnfp4`,
-`bench_decode.py`, the command in [Reproduce](models/qwen3.8-27b.md#reproduce)) prefills 73K / 194K tokens at 9,280 / 6,149 tok/s and decodes
-after them at 87.1 / 76.9 tok/s without speculation. Qwen4-35B-A3B with 32 requests decoding at
-once: [Qwen4 batched decode](models/qwen4-35b-a3b.md#batched-decode-through-32-workers).
+Muse Glimmer's prompts are 18.2K / 67.9K / 141K tokens of its own tokenizer. More requests at once: 16 on
+[Muse Glimmer](models/muse-glimmer-1.5-30b.md#concurrent-requests), 32 on
+[Qwen4-35B-A3B](models/qwen4-35b-a3b.md#batched-decode-through-32-workers).
 
-The three decode runs of a prompt differ by up to 40% (the first one after the start is the slowest), but each run
-gives the same rate again in another process. The serving images of v0.13.1 and v0.14.0, alternated twice, gave the
-same rates within 1% (Qwen3.8-27B and Muse Glimmer). Muse Glimmer's lower JSON rate than on 2026-12-20 (591) is the
-same on v0.13.1 today. Results: [results/](results/) `20261223-*-v0140.json`.
+v0.15.1, measured the same hour with the same scripts:
+
+| Through the server, v0.15.1 -> v0.16.0 | Qwen3.8-27B (`gdnfp4`) | Qwen4-35B-A3B GGUF | Muse Glimmer 1.5 30B |
+| --- | ---: | ---: | ---: |
+| Decode, one request: code (tok/s) | 436 -> 452 | 640 -> 772 | 354 -> 357 |
+| ... JSON | 668 -> 660 | 716 -> 978 | 599 -> 614 |
+| ... prose | 261 -> 259 | 424 -> 545 | 228 -> 255 |
+| Concurrent, sum at C=1 | 295 -> 292 | 681 -> 926 | 372 -> 380 |
+| ... C=4 | 848 -> 924 | 1,590 -> 1,854 | 690 -> 1,030 |
+| ... C=8 | 1,306 -> 1,353 | 2,110 -> 2,609 | 1,027 -> 1,396 |
+| Prefill, 19.5K-token prompt (tok/s) | 11,370 -> 11,477 | 14,633 -> 24,745 | 11,759 -> 11,818 |
+| ... 73K tokens | 8,907 -> 8,958 | 14,526 -> 24,847 | 9,852 -> 9,909 |
+| ... 152K tokens | 6,726 -> 6,771 | 13,756 -> 24,268 | 7,994 -> 8,055 |
+| Time to first token, 152K tokens | 22.6 -> 22.4 s | 11.0 -> 6.26 s | 17.7 -> 17.5 s |
+
+The runs of a prompt differ: with these prompts single decode runs spread by 10 to 30%, so compare the means. Results:
+[results/](results/) `20261229-*-v0151.json` and `*-v0160.json`.
 
 NemoChonk Nano (`nemochonk`) was measured on 2026-12-27, before v0.15.0, in WSL2 with 40 GB of RAM. It always reasons, so
 its rows include the reasoning and do not compare with the others' one by one:
@@ -105,6 +117,6 @@ The runs are [results/](results/) `20261027-*-pl575-*.json` and `20261027-*-pl40
 - **Several long requests decoding at once.** Decode attention is tuned for one long request or several short ones;
   four requests with long contexts each decode slower per request than the bandwidth would allow.
 - **Prefill beyond 100K tokens** slows down as attention takes over (6,288 tok/s at 194K), and is power-bound.
-- **More than eight concurrent requests** with Qwen3.8-27B need kernel changes (the batched GEMMs handle up to 64 rows: 8 requests of
-  up to 8 tokens).
+- **More than 16 concurrent requests** need Qwen4-35B-A3B (32). With Qwen3.8-27B and Muse Glimmer the batched GEMMs handle
+  up to 64 rows: 16 requests of 4 tokens. NemoChonk Nano takes 8.
 - Only the RTX 5090 is supported.
