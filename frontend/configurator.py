@@ -25,7 +25,10 @@ The page asks (all JSON; GET without a body, POST with one):
                              table (model.ple_table), and the others in its repository
   GET  /api/search?base=&q=&kind=  derivatives of a model on Hugging Face (only when the page asks); kind lora or
                              table: its adapters, or n-gram tables
-  POST /api/download         {profile, values, folder}: start downloading what these settings need
+  POST /api/download         {profile, values, folder, version}: start downloading what these settings need (version
+                             {key, name, commit}: the version a name of theirs stands for from then on)
+  POST /api/versions         {items: [{key, name}], folder}: the versions (commits) of these names in the folder
+  POST /api/newer            {key, name, profile, values, folder}: the same, and whether Hugging Face has a newer one
   GET  /api/downloads        the downloads and their progress; POST /api/download/stop {id}
   POST /api/save             {profile, values, server, save_as, base}: write the settings (base: the files' hash as
                              read, so a change made meanwhile by hand is not overwritten)
@@ -167,7 +170,8 @@ def scan(folder):
         for weights in others:
             if weights in known or any(m["weights"] == weights for m in out["models"]):
                 continue
-            out["models"].append({"family": paths.model_type(weights), "weights": weights, "label": weights, "known": False})
+            out["models"].append({"family": paths.model_type(weights), "weights": weights, "known": False,
+                                  "label": re.sub(r"@([0-9a-f]{7})[0-9a-f]{33}", r"@\1", weights)})
         try:
             out["links"] = paths.unreadable_repos()
         except OSError:
@@ -200,23 +204,66 @@ def candidate_folders(cfg):
     return out
 
 
-def remove_checkpoint(cfg, weights, folder, dry=True):
-    """Deleting a checkpoint from a folder (paths.removal): {repo, paths, bytes, whole, presets} with the presets that
-    use it, or {error}. The chosen preset's checkpoint in the folder the server uses is refused: the server may have
-    it open, and would not start again without it."""
+KINDS = {"model.weights": "weights", "model.lora": "lora", "model.ple_table": "table"}  # paths.name_parts' kinds
+
+
+def same_version(a, b):
+    """Whether two names of checkpoints stand for the same files on this system (one names the commit the other is at)."""
+    try:
+        a, b = paths.name_parts(a), paths.name_parts(b)
+        return bool(a and b) and (a[0], a[2]) == (b[0], b[2]) and paths.commit_of(*a) == paths.commit_of(*b)
+    except (OSError, ValueError):
+        return False
+
+
+def versions_here(items, folder):
+    """The versions on this system of the names a preset uses, items [{key, name}]: [{key, name, kind, ...paths.local_versions,
+    tested: the commit QJet's figures for this checkpoint were measured with}], without the paths among them."""
+    known, out = catalog.known_checkpoints(), []
+    with hub(folder):
+        for x in items:
+            kind = KINDS[x["key"]]
+            try:
+                v = paths.local_versions(x["name"], kind)
+            except (OSError, ValueError):
+                continue
+            if v:
+                plain = f"{v['repo']}:{v['tag']}" if v["tag"] else v["repo"]
+                out.append({"key": x["key"], "name": x["name"], "kind": kind, **v,
+                            "tested": known.get(plain, (None, {}))[1].get("tested") if kind == "weights" else None})
+    return {"versions": out}
+
+
+def newer_version(cfg_path, key, name, profile, values, folder):
+    """download_weights.py --versions: the same with whether the repository has a newer version of these files (versions()
+    there)."""
+    lines, code, err = run_json([str(ROOT / "scripts/download_weights.py"), "--json", "--versions", KINDS[key], name],
+                                settings_env(cfg_path, profile, values, folder))
+    found = [x for x in lines if x.get("event") == "versions"]
+    if found:
+        return {k: v for k, v in found[-1].items() if k not in ("event", "text")}
+    return {"name": name, "error": next((x["text"] for x in lines if x.get("event") == "error"), err or f"exit code {code}")}
+
+
+def remove_checkpoint(cfg, weights, folder, dry=True, kind="weights"):
+    """Deleting a checkpoint, or one version of it (ORG/NAME@COMMIT...), from a folder (paths.removal): {repo, paths, bytes,
+    whole, presets} with the presets that use it, or {error}. The chosen preset's checkpoint in the folder the server uses
+    is refused: the server may have it open, and would not start again without it. kind: paths.name_parts'."""
     folder = pathlib.Path(folder)
     presets = [p["name"] for p in cfg.profiles() if p.get("weights") == weights]
     try:
         r = cfg.resolve()
         used = pathlib.Path(r.values["server.hf_home"] or paths.HF_HUB.parent)
-        if r.values["model.weights"] == weights and used.resolve() == folder.resolve():
+        with hub(folder):
+            same = weights == r.values["model.weights"] or same_version(weights, r.values["model.weights"])
+        if kind == "weights" and same and used.resolve() == folder.resolve():
             return {"error": f"{weights} is what the preset in use ({r.profile or 'the defaults'}) runs; "
                              "choose another preset in Settings first", "presets": presets}
     except (config.ConfigError, OSError):
         pass
     with hub(folder):
         try:
-            out = (paths.removal if dry else paths.remove)(weights)
+            out = (paths.removal if dry else paths.remove)(weights, kind)
         except (OSError, ValueError) as e:
             return {"error": str(e), "presets": presets}
         if weights == "nvidia" and (paths.HF_HUB / f"models--{paths.QUASAR[0].replace('/', '--')}").is_dir():
@@ -721,13 +768,19 @@ class App:
         if route == "/api/download":
             env = settings_env(self.path, b.get("profile"), b.get("values"), b.get("folder"))
             args = ["--weights", b["weights"]] if b.get("weights") else []
+            if v := b.get("version"):  # (another version of one of the names: used once its files are here)
+                args += ["--version", KINDS[v["key"]], v["name"], v["commit"]]
             return {"id": self.downloads.start(b.get("label") or b.get("profile") or "weights", env, args)}
+        if route == "/api/versions":
+            return versions_here(b.get("items") or [], b.get("folder") or paths.HF_HUB.parent)
+        if route == "/api/newer":
+            return newer_version(self.path, b["key"], b["name"], b.get("profile"), b.get("values"), b.get("folder"))
         if route == "/api/download/stop":
             self.downloads.stop(b.get("id"))
             return {"ok": True}
         if route == "/api/remove":
             return remove_checkpoint(self.config(), b.get("weights") or "", b.get("folder") or paths.HF_HUB.parent,
-                                     dry=b.get("dry", True) is not False)
+                                     dry=b.get("dry", True) is not False, kind=KINDS[b.get("key") or "model.weights"])
         if route == "/api/save":
             return save(self.path, b)
         if route == "/api/try":

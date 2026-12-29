@@ -8,8 +8,9 @@ import {S, ui, update} from "../store.js";
 import * as api from "../api.js";
 import {pill, banner, loading, details, fitPill, fitWhy} from "../components.js";
 import {gb, grouped, oneLine} from "../format.js";
-import {defaultCheckpoint, repoOf} from "../logic.js";
-import {setValue, weights} from "../actions.js";
+import {defaultCheckpoint, repoOf, unpinned} from "../logic.js";
+import {setValue, weights, version} from "../actions.js";
+import {versionLine} from "./versions.js";
 
 const checks = {};  // weights -> /api/check, or {loading}
 
@@ -27,19 +28,21 @@ function choose(w) {
 // The checkpoint the settings use, always in sight: its name, what is known of it, and whether it changed here.
 export function current(m) {
   const w = weights();
-  const known = m.checkpoints.find(c => c.weights === w);
+  const known = m.checkpoints.find(c => c.weights === w || c.weights === unpinned(w));
   const local = (m.others || []).find(o => o.weights === w);
   const name = known?.label || local?.label || w;
   const changed = !S.st?.first_run && S.settings?.values && S.values["model.weights"] != null
     && S.values["model.weights"] !== S.settings.values["model.weights"];  // (Settings only: the first run saves everything)
+  const here = known?.weights === w ? known.present : !!version("model.weights", w)?.current;  // (a pinned version)
   const facts = known ? html`${known.measured ? pill("ok", "measured") : pill("info", "not measured")}
-      ${known.present ? pill("ok", "in this folder") : known.size_gb ? html`<span>${known.size_gb} GB to download</span>` : nothing}
+      ${here ? pill("ok", "in this folder") : known.size_gb ? html`<span>${known.size_gb} GB to download</span>` : nothing}
       ${known.quality ? html`<span>${known.quality}</span>` : nothing}`
     : local ? pill("ok", "in this folder") : pill("info", "not in the list known to the engine");
   return html`<div class="current"><div><div class="small muted">Checkpoint</div>
       <div class="nm">${name}${known && known === defaultCheckpoint(m) ? html` <span class="muted">(default)</span>` : nothing}</div>
       <div class="meta">${facts}${changed ? pill("warn", "changed here: Apply to use it") : nothing}</div>
-      ${name !== w ? html`<div class="mono small muted">${w}</div>` : nothing}</div>
+      ${name !== w ? html`<div class="mono small muted">${w}</div>` : nothing}
+      ${versionLine("model.weights", w, n => setValue("model.weights", n))}</div>
     <button class="btn" @click=${() => { S.ui.othersOpen = !S.ui.othersOpen; update(); }}>${S.ui.othersOpen ? "Hide others" : "Change"}</button></div>`;
 }
 

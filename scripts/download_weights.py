@@ -7,8 +7,10 @@ the Windows package runs it before the server (no huggingface_hub, uv or symlink
 --weights defaults to $WEIGHTS, else gdnfp4; the draft of SPEC comes too (DSpine, or DFlash2 with SPEC=dflash2) unless --no-draft or SPEC=none. --also adds
 more checkpoints (bf16: the BF16 original; scripts/download-weights.sh uses it for --dev, --bf16, --quasar). A weight variant's
 revision is pinned (reference/qwen27b/paths.py); a repository's branch or tag (default main) is resolved to its
-commit, recorded under refs/ as huggingface_hub does, and stays at that commit when the repository changes (--update
-moves it to the newest; a commit already downloaded is never downloaded again). Before downloading a repository, its safetensors headers (a few
+commit, recorded under refs/ as huggingface_hub does (a GGUF's quantization, a LoRA adapter or an n-gram table of its own:
+refs/qjet/), and stays at that commit when the repository changes: --update moves what this run downloads to the newest
+once its files are here, --versions says whether there is a newer one, and --version selects one, such as the one
+before. A commit already downloaded is never downloaded again. Before downloading a repository, its safetensors headers (a few
 hundred KB) go through the engine's own checks (q27_plan, no GPU), so an unsupported checkpoint stops here rather than
 after 20 GB; the check needs the engine library (QJET_LIB), and is skipped without it.
 
@@ -426,19 +428,35 @@ def fix_links():
 # ------------------------------------------------------------ compatibility (--check)
 
 
-def listing_of(repo, rev):
-    """(commit, [(path, size, sha256 or None)], offline) of a repository: the commit downloaded before (refs/), else
-    the Hub's; without the Hub, the downloaded snapshot's files."""
+def version_here(repo, rev, tag=None, kind="weights"):
+    """The commit that a name (paths.name_parts) stays at on this system, None when what it names is not downloaded (a
+    download begun counts): the one recorded for it, else its branch's (refs/main) if the files are of that commit."""
     base = paths.HF_HUB / f"models--{repo.replace('/', '--')}"
-    commit = rev if re.fullmatch(r"[0-9a-f]{40}", rev) else None
-    ref = base / "refs" / rev
-    if commit is None and ref.is_file() and (base / "snapshots" / ref.read_text(encoding="utf-8").strip()).is_dir():
-        commit = ref.read_text(encoding="utf-8").strip()
+    if re.fullmatch(r"[0-9a-f]{40}", rev):
+        return rev
+    for ref in [paths.version_ref(repo, tag, kind)] * (rev == "main") + [base / "refs" / rev]:
+        commit = ref.read_text(encoding="utf-8").strip() if ref.is_file() else None
+        if not commit or not (snap := base / "snapshots" / commit).is_dir():
+            continue
+        names = [f.relative_to(snap).as_posix().removesuffix(".incomplete") for f in snap.rglob("*") if not f.is_dir()]
+        if not tag or any(n == tag or n.startswith(tag + "/") or n.endswith(".gguf") and ggufmeta.file_tag(n).lower() == tag.lower()
+                          for n in names):
+            return commit
+    return None
+
+
+def listing_of(repo, rev, tag=None, kind="weights"):
+    """(commit, [(path, size, sha256 or None)], offline) of a repository: the commit downloaded before (version_here),
+    else the Hub's; without the Hub, the downloaded snapshot's files."""
+    commit = version_here(repo, rev, tag, kind)
+    if commit and kind == "weights" and not tag and rev == "main" and \
+            ggufmeta.model_files(paths.gguf_files(paths.HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots" / commit)):
+        commit = None  # (a repository of GGUF files as a whole: the newest, which another quantization is downloaded from)
     try:
         commit = commit or commit_of(repo, rev)
         return commit, files_of(repo, commit), False
     except OSError:
-        snap = paths.repo_snapshot(repo, rev)  # (FileNotFoundError: neither the Hub nor a download)
+        snap = paths.snapshot(repo, paths.commit_of(repo, None if rev == "main" else rev, tag, kind))  # (or FileNotFoundError)
         return snap.name, [(str(f.relative_to(snap)).replace(os.sep, "/"), f.stat().st_size, None)
                            for f in snap.rglob("*") if f.is_file()], True
 
@@ -553,7 +571,7 @@ def extra_compat(what, name, family):
     except (OSError, ValueError, KeyError, struct.error) as e:
         return {**out, "why": str(e).removeprefix("model.lora: ").removeprefix("model.ple_table: ")}
     try:
-        commit, listing, offline = listing_of(repo, rev or "main")
+        commit, listing, offline = listing_of(repo, rev or "main", which, what)
     except (OSError, FileNotFoundError) as e:
         return {**out, "repo": repo, "why": f"cannot reach {HF} and not downloaded ({e})"}
     snap = paths.HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots" / commit
@@ -720,7 +738,7 @@ def compat(weights, all_quants=False):
         return {**out, "why": f"not a weight variant ({', '.join(VARIANT_PINS)}), ORG/NAME[@REVISION] or "
                               "ORG/NAME[@REVISION]:QUANT"}
     try:
-        commit, listing, offline = listing_of(repo, rev)
+        commit, listing, offline = listing_of(repo, rev, quant)
     except (OSError, FileNotFoundError) as e:
         return {**out, "repo": repo, "why": f"cannot reach {HF} and not downloaded ({e})"}
     snap = paths.HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots" / commit
@@ -757,6 +775,65 @@ def say_compat(c):
         print(f"  {q['tag']:<14} {q['bytes'] / 1e9:6.1f} GB{state}")
 
 
+KINDS = ("weights", "lora", "table")  # what a name is of: model.weights, one of model.lora, model.ple_table
+
+
+def tree_of(repo, rev):
+    """{path: (size, SHA-256 of an LFS file, else git's hash)} of a revision."""
+    return {t["path"]: (t["size"], t.get("lfs", {}).get("oid") or t["oid"])
+            for t in json.loads(get(f"{HF}/api/models/{repo}/tree/{rev}?recursive=true")) if t["type"] == "file"}
+
+
+def versions(kind, name):
+    """paths.local_versions(name, kind) and, from the Hub, whether a newer version has other files than the one in use:
+    newest: {commit, date}, changed: its files that differ (None: nothing downloaded to compare with), download: bytes,
+    log: [{date, title}] of the commits since, titles once, without those of the README; or why not in `error`."""
+    out = paths.local_versions(name, kind)
+    if out is None or out["fixed"]:
+        return {"name": name, "kind": kind, **(out or {"error": "a file of this system has no versions"})}
+    out = {"name": name, "kind": kind, **out}
+    repo, tag, current = out["repo"], out["tag"], out["current"]
+    branch = "main" if not out["revision"] or re.fullmatch(r"[0-9a-f]{7,40}", out["revision"]) else out["revision"]
+    base = paths.HF_HUB / f"models--{repo.replace('/', '--')}"
+    try:
+        log = json.loads(get(f"{HF}/api/models/{repo}/commits/{urllib.parse.quote(branch, safe='')}?limit=100"))
+        dates = {c["id"]: c["date"] for c in log}
+        for v in out["versions"]:
+            v["date"] = dates.get(v["commit"])
+        newest = log[0]["id"]
+        out["newest"] = {"commit": newest, "date": log[0]["date"]}
+        new = tree_of(repo, newest)
+    except (OSError, IndexError, KeyError) as e:
+        return {**out, "error": f"cannot read {repo} at {HF} ({e})"}
+    try:
+        wanted = paths.version_files(list(new), tag, kind)
+    except ValueError as e:
+        return {**out, "gone": True, "error": f"the newest version does not have it: {e}"}
+    if kind == "weights" and wanted[0].endswith(".gguf"):
+        if os.environ.get("QWEN4_PLE_TABLE"):  # (the model's own table is not used)
+            wanted = wanted[:1]
+        wanted += ggufmeta.companions(list(new), wanted[0], mmproj=os.environ.get("VISION") != "off", mtp=False)
+    snap, known = base / "snapshots" / (current or "-"), sha_cache(base)
+    try:
+        old = tree_of(repo, current) if current else {}
+    except OSError:  # (a commit the repository no longer has: what is known of the files here)
+        old = {f.relative_to(snap).as_posix(): (f.stat().st_size, (known.get(f.relative_to(base).as_posix()) or [0, 0, None])[2])
+               for f in snap.rglob("*") if f.is_file()}
+    here = {h for p, (_, h) in old.items() if h and (snap / p).is_file()} | {v[2] for k, v in known.items() if (base / k).is_file()}
+    changed = [p for p in wanted if new[p] != old.get(p)]
+    part = lambda p: f.stat().st_size if (f := base / "snapshots" / newest / (p + ".incomplete")).is_file() else 0  # noqa: E731
+    titles = {}
+    for c in log:
+        if c["id"] == current:
+            break
+        if not re.search(r"readme|\.gitattributes", c["title"], re.I):
+            titles.setdefault(c["title"], c["date"])
+    out.update(changed=changed if current else None, log=[{"date": d, "title": t} for t, d in titles.items()][:8] if current else [],
+               download=sum(new[p][0] - part(p) for p in wanted
+                            if new[p][1] not in here and not (base / "snapshots" / newest / p).is_file()))
+    return out
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--weights", default=os.environ.get("WEIGHTS") or "gdnfp4",
@@ -776,6 +853,11 @@ def main():
     ap.add_argument("--list", action="store_true", help="list the checkpoints in the models folder (HF_HOME), as JSON")
     ap.add_argument("--remove", metavar="WEIGHTS", help="delete a checkpoint from the models folder (with --dry-run: "
                     "list what it deletes); its draft model and other repositories stay")
+    ap.add_argument("--versions", nargs=2, metavar=("KIND", "NAME"), help="only say which versions (commits) of a checkpoint are "
+                    "here and whether its repository has a newer one with other files; KIND weights, lora or table (names of "
+                    "model.weights, model.lora, model.ple_table)")
+    ap.add_argument("--version", nargs=3, metavar=("KIND", "NAME", "COMMIT"), action="append", default=[],
+                    help="the version a name without @REVISION stands for from now on, downloaded if it is not here")
     ap.add_argument("--check", action="store_true", help="only check whether the server runs --weights, from its "
                     "headers (nothing downloaded): the model, the format, the size, a GGUF repository's quantizations, "
                     "how the tokenizer and the chat template compare with the model's")
@@ -803,6 +885,22 @@ def main():
         say(f"{c['name']}: " + ("the engine takes it" if c["ok"] else c["why"] or "several, name one after a colon")
             + "".join(f"\n  {x['which'] or '(at the top)'}: {x['bytes'] / 1e9:.2f} GB, "
                       f"{'ok' if x['ok'] else x['why'] or 'not checked'}" for x in c.get("choices") or ()), "extra", **c)
+        return
+    if args.versions:
+        if args.versions[0] not in KINDS:
+            fail(f"--versions: {', '.join(KINDS)}, not {args.versions[0]!r}")
+        try:
+            v = versions(*args.versions)
+        except ValueError as e:
+            fail(str(e))
+        day = lambda x: (x or "")[:10]  # noqa: E731
+        say("\n".join([v["name"]] + [f"  {x['commit'][:7]} {day(x.get('date'))} {x['bytes'] / 1e9:.2f} GB{' (in use)' if x['current'] else ''}"
+                                     for x in v.get("versions", [])]
+                      + ([f"  newest: {v['newest']['commit'][:7]} {day(v['newest']['date'])}: "
+                          + ("not downloaded" if v.get("changed") is None else f"{len(v['changed'])} other files" if v["changed"] else "the same files")
+                          + f", {v['download'] / 1e9:.2f} GB to download"] if "download" in v else [])
+                      + [f"    {x['date'][:10]} {x['title']}" for x in v.get("log", [])]
+                      + ([f"  {v['error']}"] if v.get("error") else [])), "versions", **v)
         return
     if args.list:
         import configurator
@@ -879,23 +977,42 @@ def main():
             fail(f"{opt}: a weight variant ({', '.join(VARIANT_PINS)}), ORG/NAME[@REVISION] or ORG/NAME[@REVISION]:QUANT, "
                      f"not {w!r}")
 
+    chosen = {}  # (--version: {(kind, repository, tag): commit})
+    for kind, name, commit in args.version:
+        try:
+            part = paths.name_parts(name, kind) if kind in KINDS and re.fullmatch(r"[0-9a-f]{40}", commit) else None
+        except ValueError:
+            part = None
+        if not part or part[1]:
+            fail(f"--version {kind} {name} {commit}: KIND ({', '.join(KINDS)}), a repository's name without @REVISION and a whole commit")
+        chosen[kind, part[0], part[2]] = commit
+    moves = []  # (names that move to another version when everything is here: [(the file of refs/, commit)])
+
+    def settle():
+        for file, commit in moves:
+            file.parent.mkdir(parents=True, exist_ok=True)
+            file.write_text(commit, encoding="utf-8")
+
     todo, total, planned = [], 0, 0
     for repo, rev, check, only in pins:  # (add_drafter() adds to pins while this runs)
         main = bool(check) and check.endswith("-main")
         check = check and check.removesuffix("-main")
         base = paths.HF_HUB / f"models--{repo.replace('/', '--')}"
-        ref = base / "refs" / rev
+        kind = check if check in ("lora", "table") else "weights"
+        tag = only[0] if check == "lora" else only if check in ("gguf", "table") else None
+        ref = paths.version_ref(repo, tag, kind) if rev == "main" else base / "refs" / rev
+        here = version_here(repo, rev, tag, kind)
+        pick = chosen.get((kind, repo, tag)) if rev == "main" else None
         try:
-            if ref.is_file() and not args.update and (base / "snapshots" / ref.read_text(encoding="utf-8").strip()).is_dir():
-                commit = ref.read_text(encoding="utf-8").strip()  # (the commit downloaded before: --update moves it)
-            else:
-                commit = commit_of(repo, rev)
+            commit = pick or (here if here and not (args.update and here != rev) else commit_of(repo, rev))
             listing = [f for f in files_of(repo, commit) if only is None or check in ("gguf", "table", "lora") or f[0] == only]
         except OSError as e:  # (offline: a snapshot already here is used as it is)
             try:
-                snap = paths.repo_snapshot(repo, rev)
+                snap = paths.snapshot(repo, pick or paths.commit_of(repo, None if rev == "main" else rev, tag, kind))
             except FileNotFoundError:
                 fail(f"{repo}: cannot reach {HF} ({e})")
+            if pick:
+                moves.append((ref, pick))
             say(f"{repo}: cannot reach {HF} ({e}); using {snap}", "offline", repo=repo)
             continue
         names = [p for p, _, _ in listing]
@@ -1000,9 +1117,13 @@ def main():
             planned += need
             say(f"{repo}@{commit[:7]}: would download " + (", ".join(p for p, _, _ in missing) or "nothing"), "would")
             continue
-        if rev != commit:  # (the branch or tag, for paths.repo_snapshot)
-            (base / "refs").mkdir(parents=True, exist_ok=True)
-            (base / "refs" / rev).write_text(commit, encoding="utf-8")
+        if rev != commit:  # (the branch or tag, for paths.commit_of; another version than the one here: when it is complete)
+            for file in dict.fromkeys((ref, base / "refs" / rev)):
+                if file == ref and here not in (None, commit):
+                    moves.append((file, commit))
+                elif file == ref or not file.is_file():
+                    file.parent.mkdir(parents=True, exist_ok=True)
+                    file.write_text(commit, encoding="utf-8")
         say(f"{repo}@{commit[:7]}: {len(missing)} files to download -> {snap}")
         for p, s, h in missing:
             (snap / p).parent.mkdir(parents=True, exist_ok=True)
@@ -1018,6 +1139,7 @@ def main():
             bytes=planned, free=free)
         return
     if not todo:
+        settle()
         say("all checkpoints are present", "done", bytes=0)
         return
     if free < total + (1 << 30):
@@ -1033,6 +1155,7 @@ def main():
         if h:
             base = paths.HF_HUB / f"models--{repo.replace('/', '--')}"
             remember_sha(base, sha_cache(base), dst, h)
+    settle()
     say(f"done in {time.time() - progress.t0:.0f} s", "done", bytes=total, seconds=time.time() - progress.t0)
 
 

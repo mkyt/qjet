@@ -30,11 +30,13 @@ export const search = (base, text, kind) => call("/api/search?" + q({base, q: te
 export const plan = (profile, values, folder) => call("/api/plan", {profile, values, folder});
 export const want = (profile, values, change) => call("/api/want", {profile, values, change});
 export const files = (profile, values, folder) => call("/api/files", {profile, values, folder});
+export const versions = (items, folder) => call("/api/versions", {items, folder}).then(r => r.versions);
+export const newer = (key, name, profile, values, folder) => call("/api/newer", {key, name, profile, values, folder});
 export const checkExtra = (key, name, family, folder) => call("/api/check_extra", {key, name, family, folder});
 export const check = (weights, folder, allQuants) => call("/api/check", {weights, folder, all_quants: !!allQuants});
-export const download = (label, profile, values, folder) => call("/api/download", {label, profile, values, folder}).then(r => r.id);
+export const download = (label, profile, values, folder, version) => call("/api/download", {label, profile, values, folder, version}).then(r => r.id);
 export const stopDownload = id => call("/api/download/stop", {id});
-export const remove = (weights, folder, dry) => call("/api/remove", {weights, folder, dry});
+export const remove = (weights, folder, dry, key) => call("/api/remove", {weights, folder, dry, key});
 export const save = request => call("/api/save", request);
 export const port = (host, number) => call("/api/port", {host, port: number}).then(r => r.state);
 export const tryServer = () => call("/api/try", {});

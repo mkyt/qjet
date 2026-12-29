@@ -151,9 +151,20 @@ profile of `config/qjet.toml` (or `QJET_PROFILE`), with `WEIGHTS` and `SPEC` of 
   headers (a few MB) and says whether the server runs it, its size, whether its tokenizer and chat template are the
   model's, and a GGUF repository's quantizations (`--all-quants` reads each one's header); the configurator's
   **Check** shows the same.
-- **A repository that changes.** A name without `@REVISION` stays at the commit downloaded first, so a newer upload
-  to the repository is never downloaded by itself. `--update` on
-  `scripts/download-weights.sh` or `scripts/download_weights.py` moves to the newest commit. One exception: unsloth
+- **A repository that changes.** Authors upload newer files under the same names. The first download takes the newest
+  version (commit), and a name without `@REVISION` then stays at it: a newer upload is never downloaded by itself.
+  - **In the configurator**, the checkpoint shows its version, and **Versions** opens the rest: **Check for a newer
+    version** compares the files themselves (a change of the README alone is no new version) and says what the update
+    downloads; **Download and use it** puts it beside the old version, which the server uses until the new one is
+    complete; **Use** goes back to a version in the folder, **Delete** frees its space, and **Pin this version** writes its commit in the
+    preset (`ORG/NAME@COMMIT:QUANT`), so that another PC gets the same files. LoRA adapters and n-gram tables have the same.
+    The figures in these documents are of the version marked **the version measured**.
+  - **From the command line**: `scripts/download_weights.py --versions weights ORG/NAME:QUANT` (or `lora`, `table`) says the
+    same, `--version weights ORG/NAME:QUANT COMMIT` selects a version, and `--update` on it or on
+    `scripts/download-weights.sh` moves everything the run downloads to the newest.
+  - Each quantization, adapter and table has a version of its own: updating one leaves the others where they are.
+
+  One exception: unsloth
   updated the MTP layer of the Qwen4-35B-A3B GGUF on 2026-12-07 (more draft tokens accepted), and `QWEN4_SPEC=mtp:D`
   downloads that MTP GGUF (2 GB) by itself; the model files stay (only their built-in MTP layer changed, which qjet
   does not read).

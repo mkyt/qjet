@@ -18,6 +18,7 @@ export const S = {
   files: null,           // what the settings need to download: /api/files, or {loading}
   plan: null,            // the estimate: /api/plan, or {loading}
   want: null,            // "what you want" and its choices: /api/want (plan.py's want_options), or {error}
+  versions: [],          // the versions of the names the settings use: /api/versions
   rate: null,            // the line's speed seen in the last download (bytes/s)
   jobs: [],              // /api/downloads
   ui: {},                // the page's own state (open panels, the step of the first run, messages, ...)

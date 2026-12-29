@@ -41,6 +41,7 @@ format = "gguf"
 size_gb = 15.7
 decode = "318 / 498 / 190 tok/s (code / JSON / prose); long prompts 0.4x"
 measured = true
+tested = "3fd47b689ebdc2e160b537717cae869a85e1811a"
 profile = "muse-glimmer-30b-gguf"
 
 [[checkpoints]]
@@ -51,4 +52,5 @@ format = "gguf"
 size_gb = 10.7
 quality = "the smallest: far from the larger files' answers (KL 0.22 to UD-Q4_K_XL)"
 measured = true
+tested = "3fd47b689ebdc2e160b537717cae869a85e1811a"
 profile = "muse-glimmer-30b-gguf"

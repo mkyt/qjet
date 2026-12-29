@@ -66,6 +66,10 @@ export function sizeRange(models) {
   return gb.length ? [Math.floor(Math.min(...gb)), Math.ceil(Math.max(...gb))] : null;
 }
 
+// A name with the version (commit) it is pinned to in the settings, ORG/NAME@REVISION[:WHICH], and without one.
+export const unpinned = name => String(name ?? "").replace(/^([\w.-]+\/[\w.-]+)@[\w.-]+(?=:|$)/, "$1");
+export const pinned = (name, commit) => unpinned(name).replace(/^[\w.-]+\/[\w.-]+/, `$&@${commit}`);
+
 // ---- names of other files: LoRA adapters (model.lora) and an n-gram table (model.ple_table). The settings keep them as
 // text, ORG/NAME[@REVISION][:WHICH][*SCALE] or a path; the page shows the parts apart: {name, which, scale}.
 

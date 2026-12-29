@@ -14,7 +14,8 @@ A model's file:
   (the WEIGHTS value), label, repo, format (nvfp4, gguf), size_gb, vram_gib (GiB of VRAM the weights take: plan.py
   sizes the context the VRAM holds from it, against the default checkpoint's), dense_gib, experts_gib, cpu_experts
   (MXFP4 experts, which the CPU computes) and speeds ([[GiB of experts in host RAM, tok/s]]) with [split], quality, decode, measured (QJet measured
-  it; the configurator's Models page lists the measured ones and those in the folder), default, profile.
+  it; the configurator's Models page lists the measured ones and those in the folder), tested (the repository's commit it was measured at), default,
+  profile.
 """
 
 import config

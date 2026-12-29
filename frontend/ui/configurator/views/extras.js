@@ -10,6 +10,7 @@ import {pill, banner, loading} from "../components.js";
 import {gb, grouped, oneLine} from "../format.js";
 import {isRepo, nameParts, nameProblem, fullName, parseLora, formatLora, parseTable, formatTable} from "../logic.js";
 import {model, setValue} from "../actions.js";
+import {versionLine} from "./versions.js";
 
 const KINDS = {
   "model.lora": {
@@ -73,11 +74,9 @@ function add(key, row = {name: "", which: "", scale: ""}) {
   if (row.name && !checks[id(key, fullName(row))]) check(key, fullName(row));
 }
 
-const size = c => (c.bytes >= 1e8 ? gb(c.bytes) : `${Math.max(1, Math.round(c.bytes / 1e6))} MB`);
-
 function facts(c) {
   const hit = c.choices?.find(x => x.which === c.which) || c;
-  return html`${hit.bytes ? html`<span>${size(hit)}${hit.download ? " to download" : ", in this folder"}</span>` : nothing}
+  return html`${hit.bytes ? html`<span>${gb(hit.bytes)}${hit.download ? " to download" : ", in this folder"}</span>` : nothing}
     ${hit.rank ? html`<span>rank ${hit.rank}</span>` : nothing}${hit.base ? html`<span>made for ${hit.base}</span>` : nothing}
     ${c.offline ? html`<span>Hugging Face is not reachable: the downloaded files were checked</span>` : nothing}`;
 }
@@ -111,7 +110,7 @@ function which(key, i, row) {
   return html`<select class="wide" aria-label=${k.which} @change=${set} .value=${live(row.which)}>
     ${top ? nothing : html`<option value="">${found.length > 1 ? "choose one" : `the only one (${found[0].which})`}</option>`}
     ${other ? html`<option value=${row.which}>${row.which}</option>` : nothing}
-    ${found.map(c => html`<option value=${c.which} ?disabled=${c.ok === false} title=${c.why || nothing}>${c.which || "at the top"} (${size(c)}${c.ok === false ? ", cannot be used" : ""})</option>`)}</select>`;
+    ${found.map(c => html`<option value=${c.which} ?disabled=${c.ok === false} title=${c.why || nothing}>${c.which || "at the top"} (${gb(c.bytes)}${c.ok === false ? ", cannot be used" : ""})</option>`)}</select>`;
 }
 
 function entry(key, row, i) {
@@ -123,7 +122,8 @@ function entry(key, row, i) {
     ${k.scale ? html`<input type="number" step="0.1" class="strength" aria-label="Strength" placeholder="1" .value=${live(row.scale)}
       @change=${e => change(key, i, {scale: e.target.value === "" ? "" : String(Number(e.target.value))})}>` : nothing}
     <button class="btn link" @click=${() => setRows(key, drafts[key].rows.filter((_, n) => n !== i))}>Remove</button>
-    <div class="meta">${problem ? html`${pill("bad", "not saved")}<span>${problem}</span>` : name ? status(key, name) : html`<span>Type or paste a repository, its address on huggingface.co, or the path of ${k.path}.</span>`}</div></div>`;
+    <div class="meta">${problem ? html`${pill("bad", "not saved")}<span>${problem}</span>` : name ? status(key, name) : html`<span>Type or paste a repository, its address on huggingface.co, or the path of ${k.path}.</span>`}
+      ${name && !problem ? versionLine(key, name, n => rename(key, i, n)) : nothing}</div></div>`;
 }
 
 async function search(key) {

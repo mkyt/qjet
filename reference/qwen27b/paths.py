@@ -406,10 +406,22 @@ def hf_repo(weights: str):
     return repo, rev or None
 
 
-def commit_of(repo: str, rev: str | None = None) -> str:
-    """The commit of a downloaded repository's commit, branch or tag (default main), through the cache's refs/, as
-    huggingface_hub and scripts/download_weights.py record them. A release without a revision: the tested commit, as
-    the download script takes it, unless main was downloaded."""
+def version_ref(repo: str, tag: str | None, kind: str = "weights") -> pathlib.Path:
+    """The file with the commit a name without a revision stays at on this system: refs/qjet/<tag> for one of several
+    files of a repository (a GGUF's quantization; kind "table": an n-gram table's; "lora": an adapter's folder or file), so
+    that updating one leaves the others where they are, else refs/main."""
+    refs = HF_HUB / f"models--{repo.replace('/', '--')}" / "refs"
+    if not tag:
+        return refs / "main"
+    return refs / "qjet" / (("" if kind == "weights" else kind + "--") + re.sub(r"[^\w.-]+", "--", tag.lower()))
+
+
+def commit_of(repo: str, rev: str | None = None, tag: str | None = None, kind: str = "weights") -> str:
+    """The commit of a downloaded repository's commit, branch or tag (default: version_ref's, else main), through the
+    cache's refs/, as huggingface_hub and scripts/download_weights.py record them. A release without a revision: the
+    tested commit, as the download script takes it, unless main was downloaded."""
+    if not rev and tag and (ref := version_ref(repo, tag, kind)).is_file():
+        return ref.read_text(encoding="utf-8").strip()
     if not rev and not (HF_HUB / f"models--{repo.replace('/', '--')}" / "refs" / "main").is_file():
         rev = dict(RELEASES.values()).get(repo)
     rev = rev or "main"
@@ -455,7 +467,7 @@ def gguf_path(weights: str):
     _, repo, rev, quant = spec
     missing = FileNotFoundError(f"{weights} is not downloaded (scripts/download_weights.py --weights {weights})")
     try:
-        commit = commit_of(repo, rev)
+        commit = commit_of(repo, rev, quant)
     except FileNotFoundError:
         raise missing from None
     for snap in (LOCAL_COPIES / repo.replace("/", "--") / commit,
@@ -483,7 +495,7 @@ def table_path(value: str) -> pathlib.Path:
         raise ValueError(f"model.ple_table: a .gguf file or ORG/NAME[@REVISION][:QUANT], not {value!r}")
     missing = f"model.ple_table: {value} is not downloaded (scripts/download_weights.py with the model's weights)"
     try:
-        commit = commit_of(repo, rev)
+        commit = commit_of(repo, rev, quant, "table")
     except FileNotFoundError:
         raise FileNotFoundError(missing) from None
     for snap in (LOCAL_COPIES / repo.replace("/", "--") / commit,
@@ -546,17 +558,23 @@ def downloaded_repos():
         repo = base.name.removeprefix("models--").replace("--", "/", 1)
         if repo in pinned:
             continue
-        refs = {(base / "refs" / r).read_text(encoding="utf-8").strip(): r
-                for r in ("main",) if (base / "refs" / r).is_file()}
+
+
+        def name(snap, tag=None):  # (the version in use by its short name)
+            try:
+                return repo if commit_of(repo, None, tag) == snap.name else f"{repo}@{snap.name}"
+            except FileNotFoundError:
+                return f"{repo}@{snap.name}"
+
         for snap in sorted(base.glob("snapshots/*")):
-            name = repo if refs.get(snap.name) == "main" else f"{repo}@{snap.name}"
             if is_model(snap):
-                out[name] = snap
+                out[name(snap)] = snap
             elif not (snap / "config.json").exists():
                 for f in ggufmeta.model_files(gguf_files(snap)):  # (GGUF files of the model: name:QUANT)
                     try:
                         if ggufmeta.check(*ggufmeta.header(snap / f)) is None:
-                            out[f"{name}:{ggufmeta.file_tag(f)}"] = snap / f
+                            tag = ggufmeta.file_tag(f)
+                            out[f"{name(snap, tag)}:{tag}"] = snap / f
                     except (OSError, ValueError, KeyError):
                         pass
     return out
@@ -661,14 +679,80 @@ def _tree_bytes(folder: pathlib.Path) -> int:
     return total
 
 
-def removal(weights: str) -> dict:
+def name_parts(name: str, kind: str = "weights"):
+    """(repository, revision or None, tag or None) of a name of a checkpoint (model.weights), an n-gram table (kind "table",
+    model.ple_table) or a LoRA adapter ("lora", one of model.lora); None for a path, a weight variant or a release."""
+    if kind == "lora":
+        from qwen27b import adapters
+        a = adapters.Adapter(name)
+        return (a.repo, a.revision, a.which) if a.repo else None
+    spec = ggufmeta.parse(name)
+    if spec:
+        return spec[1:] if spec[0] == "repo" else None
+    r = None if name in VARIANT_REPOS else hf_repo(name)
+    return (*r, None) if r else None
+
+
+def version_files(names, tag, kind="weights"):
+    """The files among a repository's that a name stands for (name_parts' tag): an adapter's, a table's, a GGUF's parts, or
+    of a safetensors checkpoint all but the documentation. NotThere / ValueError as ggufmeta.pick."""
+    if kind == "lora":
+        from qwen27b import adapters
+        return adapters.pick(names, tag)
+    if kind == "table":
+        return [ggufmeta.pick_table(names, tag)]
+    if tag or ggufmeta.model_files(names) and not any(n.endswith(".safetensors") for n in names):
+        return ggufmeta.parts(ggufmeta.pick(names, tag))
+    found = [n for n in names if not re.search(r"\.(md|txt|pdf|png|jpe?g|gif|svg|webp|gitattributes)$|(^|/)LICENSE", n, re.I)]
+    if not any(n.endswith(".safetensors") for n in found):
+        raise ggufmeta.NotThere("no weights in the repository")
+    return found
+
+
+def local_versions(name: str, kind: str = "weights") -> dict | None:
+    """The versions (commits) on this system of what a name stands for: {repo, revision (named), tag, fixed (a weight
+    variant or a release: the commit this QJet was tested with), current (the commit in use, None: not downloaded),
+    versions: [{commit, downloaded (time), bytes, current}], the newest download first}; None for a path."""
+    fixed = VARIANT_REPOS.get(name) if kind == "weights" else None
+    parts = (*fixed[:2], None) if fixed else name_parts(name, kind)
+    if not parts:
+        return None
+    repo, rev, tag = parts
+    try:
+        current = commit_of(repo, rev, tag, kind)
+    except FileNotFoundError:
+        current = None
+    out = []
+    for snap in (HF_HUB / f"models--{repo.replace('/', '--')}").glob("snapshots/*"):
+        names = [f.relative_to(snap).as_posix() for f in snap.rglob("*") if f.is_file()]
+        try:
+            files = [snap / f for f in version_files(names, tag, kind)]
+        except ValueError:  # (NotThere too)
+            continue
+        if not all(f.is_file() for f in files) or (not tag and any(n.endswith(".incomplete") for n in names)):
+            continue
+        out.append({"commit": snap.name, "downloaded": max(f.stat().st_mtime for f in files),
+                    "bytes": sum(f.stat().st_size for f in files), "current": snap.name == current})
+    out.sort(key=lambda v: -v["downloaded"])
+    return {"repo": repo, "revision": rev, "tag": tag, "fixed": bool(fixed),
+            "current": current if any(v["current"] for v in out) else None, "versions": out}
+
+
+def removal(weights: str, kind: str = "weights") -> dict:
     """What removing a downloaded checkpoint deletes from HF_HUB: {"repo", "paths", "bytes", "whole"}. The
     repository's folder, unless it is a GGUF repository that keeps other quantizations: then only this one's files (all
     parts) and the blobs no other file of the repository uses; its vision projector and MTP file stay with the others,
     and a file hard-linked from another quantization's (download_weights.py links the same bytes) frees no bytes.
     Draft models and other repositories stay. ValueError for a .gguf file outside the cache, FileNotFoundError when it
-    is not downloaded. ORG/NAME:QUANT of a repository of Qwen4-35B-A3B's n-gram tables: that table."""
-    spec = ggufmeta.parse(weights)
+    is not downloaded. ORG/NAME:QUANT of a repository of Qwen4-35B-A3B's n-gram tables: that table. ORG/NAME@COMMIT when
+    the repository has other versions here: that version's files. kind: name_parts'."""
+    if kind == "lora":
+        parts = name_parts(weights, kind)
+        if not parts:
+            raise ValueError(f"{weights} is outside the models folder; delete it yourself")
+        spec = ("repo", *parts)
+    else:
+        spec = ggufmeta.parse(weights)
     if spec and spec[0] == "file":
         raise ValueError(f"{weights} is a file outside the models folder; delete it yourself")
     if weights in VARIANT_REPOS:
@@ -684,19 +768,30 @@ def removal(weights: str) -> dict:
         raise FileNotFoundError(f"{repo} is not in {HF_HUB}")
     whole = {"repo": repo, "paths": [str(base)], "bytes": _tree_bytes(base), "whole": True}
     if not spec:
-        return whole
-    snap = base / "snapshots" / commit_of(repo, spec[2])
-    files = gguf_files(snap) if snap.is_dir() else []
+        rev = None if weights in VARIANT_REPOS else r[1]
+        if not rev or len(list(base.glob("snapshots/*"))) < 2:
+            return whole
+        spec = ("repo", repo, rev, None)
+    snap = base / "snapshots" / commit_of(repo, spec[2], spec[3], kind)
+    files = [f.relative_to(snap).as_posix() for f in snap.rglob("*") if os.path.lexists(f) and not f.is_dir()]
     try:
-        tables = [f for f in files if ggufmeta.is_table_file(f) and ggufmeta.file_tag(f).lower() == spec[3].lower()]
-        mine = tables if len(tables) == 1 else ggufmeta.parts(ggufmeta.pick(files, spec[3]))
+        tables = [f for f in files if spec[3] and ggufmeta.is_table_file(f) and ggufmeta.file_tag(f).lower() == spec[3].lower()]
+        mine = version_files(files, spec[3], kind) if kind == "lora" else tables if len(tables) == 1 \
+            else ggufmeta.parts(ggufmeta.pick(files, spec[3])) if spec[3] else files
+        if not mine:
+            raise ggufmeta.NotThere("nothing there")
     except (ggufmeta.NotThere, ValueError):
         raise FileNotFoundError(f"{weights} is not downloaded") from None
-    others = [(s, f) for s in base.glob("snapshots/*") for names in [gguf_files(s)]
-              for f in ggufmeta.model_files(names) + [n for n in names if ggufmeta.is_table_file(n)]
-              if not (s == snap and f in mine)]
+    others = [s for s in base.glob("snapshots/*") if s != snap] if kind == "lora" or not spec[3] else \
+        [(s, f) for s in base.glob("snapshots/*") for names in [gguf_files(s)]
+         for f in ggufmeta.model_files(names) + [n for n in names if ggufmeta.is_table_file(n)]
+         if not (s == snap and f in mine)]
     if not others:
         return whole
+    rest = [f for f in files if f not in mine]
+    if any(s != snap for s in base.glob("snapshots/*")) and (repo, snap.name) != QWEN4_MTP[:2] and \
+            not any(f.endswith(".safetensors") or ggufmeta.is_table_file(f) for f in rest) and not ggufmeta.model_files(rest):
+        mine = files  # (what goes with a version's models only: its vision projector, an unfinished download)
     gone = [snap / f for f in mine if os.path.lexists(snap / f)]
     keys = {_blob_key(p) for p in gone if p.exists()}
     kept = {_blob_key(e) for e in base.glob("snapshots/**/*") if e.is_file() and e not in gone}
@@ -713,13 +808,22 @@ def removal(weights: str) -> dict:
     return {"repo": repo, "paths": [str(p) for p in gone + blobs], "bytes": total, "whole": False}
 
 
-def remove(weights: str) -> dict:
-    """Deletes what removal(weights) lists; returns it."""
+def remove(weights: str, kind: str = "weights") -> dict:
+    """Deletes what removal(weights) lists, and the record of the version in use when it was that one; returns the list."""
     import shutil
-    plan = removal(weights)
+    plan = removal(weights, kind)
+    parts = name_parts(weights, kind)
+    if parts and parts[2] and not plan["whole"]:
+        ref = version_ref(parts[0], parts[2], kind)
+        if ref.is_file() and ref.read_text(encoding="utf-8").strip() == commit_of(*parts, kind):
+            ref.unlink()
     for p in map(pathlib.Path, plan["paths"]):
         if p.is_dir() and not p.is_symlink():
             shutil.rmtree(p)
         elif os.path.lexists(p):
             p.unlink()
+    if not plan["whole"]:
+        for snap in (HF_HUB / f"models--{plan['repo'].replace('/', '--')}").glob("snapshots/*"):  # (a version all gone)
+            if not any(not f.is_dir() or f.is_symlink() for f in snap.rglob("*")):
+                shutil.rmtree(snap)
     return plan

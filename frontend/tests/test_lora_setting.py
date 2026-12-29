@@ -113,7 +113,7 @@ def repo(monkeypatch, tmp_path):
     monkeypatch.setattr(paths, "HF_HUB", tmp_path / "hub")
 
     def make(files):
-        monkeypatch.setattr(dw, "listing_of", lambda repo, rev: ("c" * 40, [(n, b, None) for n, (b, _) in files.items()], False))
+        monkeypatch.setattr(dw, "listing_of", lambda repo, rev, *which: ("c" * 40, [(n, b, None) for n, (b, _) in files.items()], False))
         monkeypatch.setattr(dw, "gguf_header", lambda repo, commit, name, local: files[name][1])
         monkeypatch.setattr(dw, "small_file", lambda repo, commit, name, snap: json.dumps(files[name][1]).encode())
         return dw.extra_compat

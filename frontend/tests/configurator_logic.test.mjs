@@ -84,6 +84,14 @@ test("names pasted from Hugging Face and Windows", () => {
   assert.ok(L.isRepo("a/b@rev") && !L.isRepo("/hf/x") && !L.isRepo("C:\\x") && !L.isRepo("./a"));
 });
 
+test("a name with and without its version", () => {
+  assert.equal(L.pinned("a/b:Q4", "c1"), "a/b@c1:Q4");
+  assert.equal(L.pinned("a/b@old:Q4", "c1"), "a/b@c1:Q4");
+  assert.equal(L.pinned("a/b", "c1"), "a/b@c1");
+  assert.equal(L.unpinned("a/b@c1:x@y.gguf"), "a/b:x@y.gguf");
+  assert.equal(L.unpinned("gdnfp4"), "gdnfp4");
+});
+
 test("the n-gram table", () => {
   assert.deepEqual(L.parseTable("unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K"), [{name: "unsloth/Qwen4-35B-A3B-GGUF", which: "UD-Q6_K", scale: ""}]);
   assert.equal(L.formatTable(L.parseTable("a/b@rev:Q8_0")), "a/b@rev:Q8_0");

@@ -814,6 +814,8 @@ a token that every request must send, so other pages in the browser cannot use i
   repository has become a list to choose from, and a path that is not on this system is named. **Find on Hugging Face**
   searches the adapters made for the model, or the repositories of tables. From the command line:
   `scripts/download_weights.py --check-lora ORG/NAME --family qwen3_5`, `--check-table ORG/NAME`.
+- **Versions**: which commit of its repository a checkpoint, an adapter or a table is at, whether there is a newer one,
+  updating, going back and pinning ([A repository that changes](models/README.md#downloads)).
 - **Models**: every model's checkpoints, which are in the folder, and their downloads. **Use** opens Settings with the
   model's preset and that checkpoint (Apply saves it as a preset of yours). **Remove** says first what it deletes
   (the repository's folder, or one quantization's files of a GGUF repository that holds others; the draft model

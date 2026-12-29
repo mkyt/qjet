@@ -2,7 +2,7 @@
 
 import * as api from "./api.js";
 import {S, update} from "./store.js";
-import {defaultCheckpoint, startCheckpoint, changed} from "./logic.js";
+import {defaultCheckpoint, startCheckpoint, changed, parseLora, parseTable, fullName} from "./logic.js";
 
 export const model = (family = S.family) => (S.models?.models || []).find(m => m.family === family);
 export const weights = () => S.values["model.weights"] ?? S.settings?.values?.["model.weights"] ?? defaultCheckpoint(model()).weights;
@@ -73,8 +73,20 @@ function changed_(want = true) {
   timer = setTimeout(refreshNeeds, 350);
 }
 
+// The versions (commits) in the folder of the names the settings use: /api/versions.
+export const version = (key, name) => S.versions.find(v => v.key === key && v.name === name);
+
+export async function loadVersions() {
+  const value = key => S.values[key] !== undefined ? S.values[key] : S.settings?.values?.[key];
+  const items = [["model.weights", weights()], ...parseLora(value("model.lora")).map(r => ["model.lora", fullName(r)]),
+                 ...parseTable(value("model.ple_table")).map(r => ["model.ple_table", fullName(r)])].map(([key, name]) => ({key, name}));
+  const versions = await api.versions(items, S.folder).catch(() => null);
+  if (versions) update({versions});
+}
+
 export async function refreshNeeds() {
   if (!S.family) return;
+  loadVersions();
   const n = ++asked;
   update({files: {loading: true}, plan: {loading: true}});
   const fail = e => ({error: e.message});
@@ -85,8 +97,8 @@ export async function refreshNeeds() {
 
 // Downloads: one polling loop for all of them while any runs.
 let polling = false;
-export async function startDownload(label, profile, values) {
-  const id = await api.download(label, profile, values, S.folder);
+export async function startDownload(label, profile, values, version) {
+  const id = await api.download(label, profile, values, S.folder, version);
   pollDownloads();
   return id;
 }

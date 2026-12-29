@@ -38,7 +38,7 @@ class Adapter:
         if self.path is None:
             missing = f"model.lora: {self.text} is not downloaded (scripts/download_weights.py with the model's weights)"
             try:
-                commit = paths.commit_of(self.repo, self.revision)
+                commit = paths.commit_of(self.repo, self.revision, self.which, "lora")
             except FileNotFoundError:
                 raise FileNotFoundError(missing) from None
             snap = paths.HF_HUB / f"models--{self.repo.replace('/', '--')}" / "snapshots" / commit

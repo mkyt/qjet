@@ -1,6 +1,6 @@
 // Numbers as the page shows them.
 
-export const gb = b => b == null ? "?" : (b / 1e9).toFixed(1) + " GB";
+export const gb = b => b == null ? "?" : b > 0 && b < 1e8 ? Math.max(1, Math.round(b / 1e6)) + " MB" : (b / 1e9).toFixed(1) + " GB";
 export const gib = b => b == null ? "?" : (b / 2 ** 30).toFixed(0) + " GiB";
 export const gibUp = b => b == null ? "?" : Math.ceil(b / 2 ** 30) + " GiB";  // (what is needed)
 export const tokens = n => n == null ? "?" : n >= 1048576 ? n / 1048576 + "M" : n >= 1024 ? Math.round(n / 1024) + "K" : String(n);

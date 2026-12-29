@@ -49,6 +49,7 @@ size_gb = 36.2                         # the model file and the 11.5 GB n-gram t
 vram_gib = 23.04                       # (measured: the layers, lm_head and token_embd)
 decode = "669 / 729 / 411 tok/s (code / JSON / prose)"
 measured = true
+tested = "85a51187d937d87d799be9a10fa30732ee31432c"
 default = true
 profile = "qwen4-35b"
 

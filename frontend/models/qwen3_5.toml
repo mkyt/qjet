@@ -44,6 +44,7 @@ size_gb = 17.7
 quality = "golden KL 0.0071 to BF16"
 decode = "380 / 552 / 213 tok/s; long prompts 0.47x"
 measured = true
+tested = "4af51b3542f775b0a8e4b310bfb3f17e01c306c9"
 profile = "qwen3.8-27b-gguf"
 
 [[checkpoints]]
@@ -53,6 +54,7 @@ repo = "unsloth/Qwen3.8-27B-GGUF"
 format = "gguf"
 quality = "KL 0.0103 (13 prompts, KV bf16)"
 measured = true
+tested = "4af51b3542f775b0a8e4b310bfb3f17e01c306c9"
 
 [[checkpoints]]
 weights = "unsloth/Qwen3.8-27B-GGUF:UD-IQ3_XXS"
@@ -61,6 +63,7 @@ repo = "unsloth/Qwen3.8-27B-GGUF"
 format = "gguf"
 quality = "KL 0.090 (13 prompts, KV bf16): smallest, lowest quality"
 measured = true
+tested = "4af51b3542f775b0a8e4b310bfb3f17e01c306c9"
 
 [[checkpoints]]
 weights = "nvidia"
