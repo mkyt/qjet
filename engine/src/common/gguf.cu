@@ -64,7 +64,8 @@ __device__ __forceinline__ void gg_rearrange(GgType type, const uint8_t* s, uint
       }
       return;
     }
-    case GgType::kNVFP4: {  // Q4_0's code order after the 16 scales; their sign bits (scales are >= 0) carry the
+    case GgType::kNVFP4: {  // the codes in the FP4 tensor cores' order (a 32-bit word: 8 values, byte i the values i
+                            // and i + 4) after the 16 scales; their sign bits (scales are >= 0) carry the
                             // matrix's scale * 2^12 as f16 (within 2^-12 of the fp32 one)
       float g;
       uint8_t* gb = reinterpret_cast<uint8_t*>(&g);
@@ -72,8 +73,10 @@ __device__ __forceinline__ void gg_rearrange(GgType type, const uint8_t* s, uint
       const uint32_t h = __half_as_ushort(__float2half_rn(g * 4096.f));
       for (int j = 0; j < 16; j++) d[j] = uint8_t((s[128 + j] & 0x7F) | (((h >> j) & 1u) << 7));
       auto code = [&](int v) { return (s[v / 2] >> (4 * (v & 1))) & 0xF; };
-      for (int u = 0; u < 8; u++)
-        for (int j = 0; j < 16; j++) d[16 + 16 * u + j] = uint8_t(code(32 * u + j) | (code(32 * u + 16 + j) << 4));
+      for (int j = 0; j < 128; j++) {
+        const int v = j / 4 * 8 + j % 4;
+        d[16 + j] = uint8_t(code(v) | (code(v + 4) << 4));
+      }
       return;
     }
     case GgType::kIQ2XXS: case GgType::kIQ2XS: case GgType::kIQ2S: case GgType::kIQ3XXS: case GgType::kIQ3S:
@@ -214,7 +217,9 @@ __device__ __forceinline__ Frag decode_x(const R& r, int u, int t) {
     f.s0 = d * float(c0 & 0xF), f.s1 = d * float(c1 & 0xF);
     f.m = dm * float(c0 >> 4), f.m1 = dm * float(c1 >> 4);
   } else if constexpr (kT == GgType::kNVFP4) {
-    const int2 v = e2m1_lookup(r.w(16 + 16 * u + 4 * t));
+    // values 4 t .. (low nibbles) and 16 + 4 t .. (high): half h of the words l0 and l1
+    const uint32_t q0 = r.w(16 + 16 * u + 4 * l0) >> (4 * h), q1 = r.w(16 + 16 * u + 4 * l1) >> (4 * h);
+    const int2 v = e2m1_lookup((q0 & 0x0F0F0F0Fu) | (q1 & 0x0F0F0F0Fu) << 4);
     f.w0 = uint32_t(v.x), f.w1 = uint32_t(v.y);
     uint32_t g = 0;  // the matrix's scale * 2^12 (f16) from the sign bits of the 16 scales
 #pragma unroll

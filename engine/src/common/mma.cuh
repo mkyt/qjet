@@ -26,6 +26,9 @@ __device__ __forceinline__ void ldsm_x4(uint32_t* r, uint32_t smem) {
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
                : "r"(smem));
 }
+__device__ __forceinline__ void ldsm_x2(uint32_t* r, uint32_t smem) {
+  asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];" : "=r"(r[0]), "=r"(r[1]) : "r"(smem));
+}
 __device__ __forceinline__ void ldsm_x4_trans(uint32_t* r, uint32_t smem) {
   asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];"
                : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
@@ -100,6 +103,31 @@ __device__ __forceinline__ float ex2_approx(float x) {
   float y;
   asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
   return y;
+}
+// sigmoid(2 x) = (1 + tanh(x)) / 2 with the hardware's tanh (relative error 2^-11): two instructions, where exp and a
+// division take about 15. For values that are rounded to 8 bits or fewer next.
+__device__ __forceinline__ float sigmoid2_approx(float x) {
+  float y;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return fmaf(y, 0.5f, 0.5f);
+}
+// Two of them as FP16 (absolute error 2^-12).
+__device__ __forceinline__ uint32_t sigmoid2_approx_f16x2(float a, float b) {
+  uint32_t y;
+  asm("{\n.reg .b32 t;\ncvt.rn.f16x2.f32 t, %2, %1;\ntanh.approx.f16x2 t, t;\nfma.rn.f16x2 %0, t, %3, %3;\n}"
+      : "=r"(y) : "f"(a), "f"(b), "r"(0x38003800u));
+  return y;
+}
+__device__ __forceinline__ float rcp_ftz(float x) {
+  float y;
+  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return y;
+}
+// silu(2 x) = x + x tanh(x).
+__device__ __forceinline__ float silu2_approx(float x) {
+  float y;
+  asm("tanh.approx.f32 %0, %1;" : "=f"(y) : "f"(x));
+  return fmaf(x, y, x);
 }
 // Two E4M3 codes, a in the low byte.
 __device__ __forceinline__ uint32_t fp8x2(float a, float b) {

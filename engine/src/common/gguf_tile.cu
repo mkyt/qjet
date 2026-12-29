@@ -53,12 +53,12 @@ __device__ __forceinline__ float unit_scale(const uint8_t* u) {
 
 // This thread's 16 values (8 FP16 pairs) of the 64-value step s of a staged unit.
 __device__ __forceinline__ void unit_step(const uint8_t* u, int s, int c, uint32_t (&p)[8]) {
-  const uint4 w = *reinterpret_cast<const uint4*>(u + 16 + 16 * (2 * s + c / 2));
-  const uint32_t v[4] = {w.x, w.y, w.z, w.w};
+  const uint2 w = *reinterpret_cast<const uint2*>(u + 16 + 32 * s + 8 * c);
+  const uint32_t v[2] = {w.x, w.y};  // (8 values each: byte i the values i and i + 4)
   const __half2 f = fp8x2_to_half2((u[4 * s + c] & 0x7Fu) * 0x101u);
 #pragma unroll
   for (int i = 0; i < 4; i++) {
-    const uint32_t n = (v[i] >> (4 * (c & 1))) & 0x0F0F0F0Fu, q = n | (n >> 4);  // (bytes 0 and 2: two codes each)
+    const uint32_t n = (v[i / 2] >> (4 * (i & 1))) & 0x0F0F0F0Fu, q = n | (n >> 4);  // (bytes 0 and 2: two codes each)
     const __half2 a = __hmul2(e2m1x2_f16(q & 0xFFu), f), b = __hmul2(e2m1x2_f16((q >> 16) & 0xFFu), f);
     p[2 * i] = *reinterpret_cast<const uint32_t*>(&a), p[2 * i + 1] = *reinterpret_cast<const uint32_t*>(&b);
   }

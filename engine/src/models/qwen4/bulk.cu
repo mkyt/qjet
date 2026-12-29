@@ -16,8 +16,8 @@ using M = Qwen4_35B_A3B;
 constexpr int kD = M::kHidden, kHD = M::kHc * kD;
 constexpr int kT = 256;  // threads: 8 values each of a row of kD
 
-__device__ __forceinline__ float sigmoidf(float x) { return 1.f / (1.f + expf(-x)); }
-__device__ __forceinline__ float siluf(float x) { return x / (1.f + expf(-x)); }
+__device__ __forceinline__ float sigmoidf(float x) { return sigmoid2_approx(0.5f * x); }
+__device__ __forceinline__ float siluf(float x) { return x * sigmoidf(x); }
 
 __device__ __forceinline__ void load8(const bf16* x, float* v) {
   const uint4 r = *reinterpret_cast<const uint4*>(x);
@@ -46,16 +46,17 @@ __device__ __forceinline__ void store8(bf16* x, float* v) {
   }
   *reinterpret_cast<uint4*>(x) = make_uint4(w[0], w[1], w[2], w[3]);
 }
-// v / scale as int8 codes; the scale of a block whose largest magnitude is am, and its inverse.
+// v / scale as int8 codes (the sum with 1.5 x 2^23 leaves the rounded value in the low byte); the scale of a block whose
+// largest magnitude is am, and its inverse (of am, or the smallest normal number: codes of zeros).
 __device__ __forceinline__ uint32_t i8x4(const float* v, float inv) {
-  uint32_t r = uint32_t(__float2int_rn(v[3] * inv)) << 24;
+  uint32_t c[4];
 #pragma unroll
-  for (int j = 0; j < 3; j++) r |= (uint32_t(__float2int_rn(v[j] * inv)) & 255u) << (8 * j);
-  return r;
+  for (int j = 0; j < 4; j++) c[j] = __float_as_uint(fmaf(v[j], inv, 12582912.f));
+  return __byte_perm(__byte_perm(c[0], c[1], 0x0040), __byte_perm(c[2], c[3], 0x0040), 0x5410);
 }
 __device__ __forceinline__ float i8_scale(float am, float* inv) {
-  *inv = am > 0.f ? 127.f / am : 0.f;
-  return am / 127.f;
+  *inv = 127.f * rcp_ftz(fmaxf(am, 0x1p-120f));
+  return am * (1.f / 127.f);
 }
 // The largest of n (a power of two) consecutive lanes' values.
 template <int n>
@@ -68,12 +69,17 @@ __device__ __forceinline__ float lanes_max(float x) {
 // The block's sums of the kHc values of every thread.
 __device__ __forceinline__ void block_sums(float (&v)[M::kHc]) {
   __shared__ float red[kT / 32][M::kHc];
+  static_assert(M::kHc == 4);
+  const int lane = threadIdx.x % 32;
+  float s2[2];  // lane i: the sum of value i % 4 (halving: 6 shuffles instead of 20)
 #pragma unroll
-  for (int o = 16; o > 0; o >>= 1)
+  for (int i = 0; i < 2; i++)
+    s2[i] = (lane & 2 ? v[2 + i] : v[i]) + __shfl_xor_sync(0xffffffffu, lane & 2 ? v[i] : v[2 + i], 2);
+  float s1 = (lane & 1 ? s2[1] : s2[0]) + __shfl_xor_sync(0xffffffffu, lane & 1 ? s2[0] : s2[1], 1);
 #pragma unroll
-    for (int k = 0; k < M::kHc; k++) v[k] += __shfl_xor_sync(0xffffffffu, v[k], o);
+  for (int o = 16; o > 2; o >>= 1) s1 += __shfl_xor_sync(0xffffffffu, s1, o);
   __syncthreads();
-  if (threadIdx.x % 32 < M::kHc) red[threadIdx.x / 32][threadIdx.x % 32] = v[threadIdx.x % 32];
+  if (lane < M::kHc) red[threadIdx.x / 32][lane] = s1;
   __syncthreads();
 #pragma unroll
   for (int k = 0; k < M::kHc; k++) {
@@ -156,8 +162,8 @@ __global__ void __launch_bounds__(kT) bulk_combine_kernel(const float* h32, bf16
     load8(w + k * kD + i0, wv);
     float am = 0.f, qi;
 #pragma unroll
-    for (int j = 0; j < 8; j++) v[k][j] = v[k][j] * inv * wv[j], am = fmaxf(am, fabsf(v[k][j]));
-    const float rs = i8_scale(lanes_max<16>(am), &qi);
+    for (int j = 0; j < 8; j++) v[k][j] *= wv[j], am = fmaxf(am, fabsf(v[k][j]));
+    const float rs = inv * i8_scale(lanes_max<16>(am), &qi);  // (the codes do not depend on inv)
     if (threadIdx.x % 16 == 0) qs[i8b_at(t, (k * kD + i0) / 128, kHD / 128)] = rs;
     *reinterpret_cast<uint2*>(q + (t * M::kHc + k) * kD + i0) = make_uint2(i8x4(v[k], qi), i8x4(v[k] + 4, qi));
   }
@@ -184,7 +190,7 @@ __global__ void bulk_act_kernel(const float* lo, int ld, int T, int8_t* q, float
 
 // x[t][n] = mean_k(h rinv w sigmoid(gate[k kD + n])), gate = up . act: hc_up_mix_kernel (ops.cu) with int8 rows. CTA:
 // 32 outputs n, kToks tokens; warp w of the product: stream w / 4, 16 of the outputs, half of the tokens (kNT n8 tiles),
-// its weights loaded two steps ahead; a thread of the mix: one token, 8 of the outputs. sigmoid(gate) stays on chip, in
+// its weights loaded two steps ahead; a thread of the mix: two tokens, 4 of the outputs. sigmoid(gate) stays on chip, in
 // f16. (Few registers: two blocks per SM need 64 or fewer. So the sums of the two blocks of 128 values are one integer:
 // their scales are a power of two apart, i8b_tied.)
 constexpr int kToks = 128, kNT = kToks / 16, kRow = M::kHcRank + 16, kMixT = kToks * 4;
@@ -193,7 +199,7 @@ __global__ void __launch_bounds__(kMixT, 2) bulk_up_mix_kernel(const int8_t* a, 
                                                              const float* w, int T, bf16* x) {
   pdl_trigger();
   pdl_wait();
-  __shared__ __align__(16) uint8_t sm[kToks * kRow];  // the rows, then the gate [token][k][32]
+  __shared__ __align__(16) uint8_t sm[kToks * kRow];  // the rows, then the gate [2 tokens][k][32] in f16x2
   static_assert(kToks * M::kHc * 32 * 2 <= int(sizeof(sm)), "bulk_up_mix: shared memory");
   const int n0 = blockIdx.x * 32, t0 = blockIdx.y * kToks;
   const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
@@ -220,6 +226,9 @@ __global__ void __launch_bounds__(kMixT, 2) bulk_up_mix_kernel(const int8_t* a, 
   load_w(0, af[0]), load_w(1, af[1]);
   __syncthreads();
   static_assert(kRankB == 2);
+  // (ldmatrix: 32 values of a tile's rows; matrix lane / 8, its row lane % 8; lanes 16 .. 31: as 0 .. 15)
+  const uint32_t xl = uint32_t(__cvta_generic_to_shared(sm)) +
+                      uint32_t((half * (kToks / 2) + lane % 8) * kRow + lane / 8 % 2 * 16);
   int acc[kNT][4];
 #pragma unroll
   for (int nt = 0; nt < kNT; nt++) acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0;
@@ -243,57 +252,61 @@ __global__ void __launch_bounds__(kMixT, 2) bulk_up_mix_kernel(const int8_t* a, 
     }
     if (u + 2 < M::kHcRank / 32) load_w(u + 2, af[(u + 2) % 3]);
 #pragma unroll
-    for (int nt = 0; nt < kNT; nt++) {
-      const uint8_t* xr = sm + (half * (kToks / 2) + nt * 8 + g) * kRow + 32 * u + 4 * t;
-      const uint32_t bf[2] = {*reinterpret_cast<const uint32_t*>(xr), *reinterpret_cast<const uint32_t*>(xr + 16)};
+    for (int nt = 0; nt < kNT; nt++) {  // (not two tiles at once: the registers would not do)
+      uint32_t bf[2];
+      ldsm_x2(bf, xl + nt * 8 * kRow + 32 * u);
       mma_s8_16832(acc[nt], af[u % 3], bf);
     }
   }
-  const float s0 = ws[i8b_at(row0 + g, 1, 2)], s1 = ws[i8b_at(row0 + g + 8, 1, 2)];
+  const float s0 = 0.5f * ws[i8b_at(row0 + g, 1, 2)], s1 = 0.5f * ws[i8b_at(row0 + g + 8, 1, 2)];
 #pragma unroll
   for (int nt = 0; nt < kNT; nt++) {
     const float a0 = *reinterpret_cast<const float*>(sm + rs + nt * 8 * kRow + 4),
                 a1 = *reinterpret_cast<const float*>(sm + rs + (nt * 8 + 1) * kRow + 4);
-    const __half2 x = __floats2half2_rn(sigmoidf(float(acc[nt][0]) * s0 * a0), sigmoidf(float(acc[nt][1]) * s0 * a1));
-    const __half2 y = __floats2half2_rn(sigmoidf(float(acc[nt][2]) * s1 * a0), sigmoidf(float(acc[nt][3]) * s1 * a1));
-    acc[nt][0] = *reinterpret_cast<const int*>(&x), acc[nt][1] = *reinterpret_cast<const int*>(&y);
+    acc[nt][0] = int(sigmoid2_approx_f16x2(float(acc[nt][0]) * (s0 * a0), float(acc[nt][1]) * (s0 * a1)));
+    acc[nt][1] = int(sigmoid2_approx_f16x2(float(acc[nt][2]) * (s1 * a0), float(acc[nt][3]) * (s1 * a1)));
   }
   __syncthreads();  // (the rows are read)
-  __half* gt = reinterpret_cast<__half*>(sm);
-  const int nl = 16 * (warp % 2) + g;
+  uint32_t* gt = reinterpret_cast<uint32_t*>(sm) + ((half * (kToks / 4) + t) * M::kHc + k) * 32 + 16 * (warp % 2) + g;
 #pragma unroll
-  for (int nt = 0; nt < kNT; nt++) {
-    const int tk = half * (kToks / 2) + nt * 8 + 2 * t;
+  for (int nt = 0; nt < kNT; nt++)
 #pragma unroll
-    for (int h = 0; h < 2; h++) {
-      const __half2 v = *reinterpret_cast<const __half2*>(&acc[nt][h]);
-      gt[(tk * M::kHc + k) * 32 + nl + 8 * h] = __low2half(v);
-      gt[((tk + 1) * M::kHc + k) * 32 + nl + 8 * h] = __high2half(v);
-    }
-  }
+    for (int h = 0; h < 2; h++) gt[nt * 4 * M::kHc * 32 + 8 * h] = uint32_t(acc[nt][h]);
   __syncthreads();
-  const int mr = threadIdx.x / 4, n8 = threadIdx.x % 4 * 8;  // the mix's token and outputs
-  const int64_t tt = t0 + mr;
+  const int mr = threadIdx.x / 8, n4 = threadIdx.x % 8 * 4;  // the mix's pair of tokens and outputs
+  const int64_t tt = t0 + 2 * mr;
+  const int two = tt + 1 < T;  // (else the second token is the first again, and not stored)
   if (tt >= T) return;
-  uint4 hv[M::kHc];
+  uint2 hv[M::kHc][2];
 #pragma unroll
-  for (int kk = 0; kk < M::kHc; kk++) hv[kk] = *reinterpret_cast<const uint4*>(h + (tt * M::kHc + kk) * kD + n0 + n8);
-  float sv[8] = {};
+  for (int kk = 0; kk < M::kHc; kk++)
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+      hv[kk][i] = *reinterpret_cast<const uint2*>(h + ((tt + i * two) * M::kHc + kk) * kD + n0 + n4);
+  float sv[2][4] = {};
 #pragma unroll
   for (int kk = 0; kk < M::kHc; kk++) {
-    const uint4 gv = *reinterpret_cast<const uint4*>(gt + (mr * M::kHc + kk) * 32 + n8);
-    const uint32_t hw[4] = {hv[kk].x, hv[kk].y, hv[kk].z, hv[kk].w}, gw[4] = {gv.x, gv.y, gv.z, gv.w};
-    const float ri = rinv[tt * M::kHc + kk] / M::kHc;
-    float wv[8];
-    load8(w + kk * kD + n0 + n8, wv);
+    const uint4 gv = *reinterpret_cast<const uint4*>(reinterpret_cast<const uint32_t*>(sm) + (mr * M::kHc + kk) * 32 + n4);
+    const float4 wk = load4(w + kk * kD + n0 + n4);
+    const float ri[2] = {rinv[tt * M::kHc + kk] / M::kHc, rinv[(tt + two) * M::kHc + kk] / M::kHc};
+    const uint32_t gw[4] = {gv.x, gv.y, gv.z, gv.w};
+    const float wv[4] = {wk.x, wk.y, wk.z, wk.w};
 #pragma unroll
     for (int j = 0; j < 4; j++) {
       const float2 g2 = __half22float2(*reinterpret_cast<const __half2*>(&gw[j]));
-      sv[2 * j] += __uint_as_float(hw[j] << 16) * ri * wv[2 * j] * g2.x;
-      sv[2 * j + 1] += __uint_as_float(hw[j] & 0xffff0000u) * ri * wv[2 * j + 1] * g2.y;
+#pragma unroll
+      for (int i = 0; i < 2; i++) {
+        const uint32_t hw = j < 2 ? hv[kk][i].x : hv[kk][i].y;
+        const float hx = __uint_as_float(j % 2 ? hw & 0xffff0000u : hw << 16);
+        sv[i][j] = fmaf(hx * wv[j] * (i ? g2.y : g2.x), ri[i], sv[i][j]);
+      }
     }
   }
-  store8(x + tt * kD + n0 + n8, sv);
+#pragma unroll
+  for (int i = 0; i < 2; i++)
+    if (i <= two)
+      *reinterpret_cast<uint2*>(x + (tt + i) * kD + n0 + n4) =
+          make_uint2(pack_bf16(sv[i][0], sv[i][1]), pack_bf16(sv[i][2], sv[i][3]));
 }
 
 // Block per token: x as an int8 row.

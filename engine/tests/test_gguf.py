@@ -276,10 +276,10 @@ def test_moe_fp4_sum(terms):
             tiles += [(e, m, r[-1] + 1, 0) for m in range(r[0], r[-1] + 1, 128)]
         tiles += [(-1, 0, 0, 0)] * (lib().q27t_gg_moe_fp4_tiles(terms, A, E) - len(tiles))
         hq, hs, part = new(A, terms, I // 2, t=torch.uint8), new(A, terms, I // 16, t=torch.uint8), new(A, I // 128, 2)
-        wnorm, f, shift, step = new(E), new(A), new(A, t=torch.int32), new(T)
+        wnorm, f, step = new(E), new(A), new(T)
         sums = torch.full((T, N // 2), 12345, dtype=torch.int32, device=dev)
         call("q27t_gg_moe_fp4_sum", terms, T, top, E, N, I, q, sf, g, put(eids), put(slot), ew, put(order // top),
-             put(np.array(tiles)), wg, wu, wd, hq, hs, part, wnorm, f, shift, step, sums)
+             put(np.array(tiles)), wg, wu, wd, hq, hs, part, wnorm, f, step, sums)
         lo = (sums + 32768) % 65536 - 32768
         got = torch.stack([lo.view(T, -1, 16), ((sums - lo) >> 16).view(T, -1, 16)], 2).reshape(T, N)
         if first is not None:
@@ -290,7 +290,7 @@ def test_moe_fp4_sum(terms):
         s = part[..., 0].double()
         assert torch.equal(torch.exp2(torch.log2(s[s > 0]).round()), s[s > 0])
         one = torch.ones(A, device=dev)
-        h = sum(fp4_rows(hq[:, z], hs[:, z], one, I) for z in range(terms)).to(dev) * s.repeat_interleave(128, 1)
+        h = sum(fp4_rows(hq[:, z], hs[:, z], one, I) for z in range(terms)).to(dev) * s.amax(1, True)  # (rewritten to the row's)
         t_of, e_of = put(order // top).long(), put(flat[order]).long()
         a, b = (torch.stack([(W[e_of[i]] @ xq[t_of[i]]) for i in range(A)]) for W in (Wg, Wu))
         want = torch.sigmoid(a) * a * b
@@ -362,6 +362,7 @@ def test_q8_to_i8b():
     """Q8_0 rows as int8 with one scale per 128 values: the largest of the block's scales."""
     N, K, block = 144, 2048, 128
     raw = random_rows("Q8_0", N, K)
+    raw.reshape(N, K // 32, 34)[:, :, 1] &= 0x7F  # (Q8_0's scales are not negative)
     r = torch.as_tensor(np.asarray(raw).copy()).view(N, K // 32, 34)
     d = r[:, :, :2].contiguous().view(torch.float16).float()
     x = d * r[:, :, 2:].contiguous().view(torch.int8).float()
@@ -371,7 +372,7 @@ def test_q8_to_i8b():
     s = d.abs().view(N, K // block, block // 32).amax(2)
     got = sc.cpu().view(-1, K // block, 128).transpose(1, 2).reshape(-1, K // block)[:N]
     assert torch.equal(got, s)
-    want = (x.view(N, K // block, block) / s[:, :, None]).nan_to_num(0).clamp(max=127)
+    want = (x.view(N, K // block, block) / s[:, :, None]).nan_to_num(0)
     assert (out.cpu().view(N, K // block, block).float() - want).abs().max() <= 0.501
 
 

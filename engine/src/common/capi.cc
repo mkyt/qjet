@@ -242,11 +242,11 @@ int q27t_gg_moe_grouped_fp4(int terms, int A, int experts, int N, int K, const u
 int q27t_gg_moe_fp4_sum(int terms, int T, int topk, int experts, int N, int I, const uint8_t* q, const uint8_t* sf,
                         const float* g, const int32_t* eids, const int32_t* slot, const float* ew, const int32_t* map,
                         const int4* tiles, const uint8_t* gate, const uint8_t* up, const uint8_t* down, uint8_t* hq,
-                        uint8_t* hs, float2* part, float* wnorm, float* f, uint32_t* shift, float* step, int32_t* sums) {
+                        uint8_t* hs, float2* part, float* wnorm, float* f, float* step, int32_t* sums) {
   return kernel([&] {
     gg_moe_fp4_glu(terms, T * topk, experts, I, N, q, sf, g, map, tiles, gate, up, hq, hs, part, ts());
     gg_moe_fp4_norms(experts, N, I, down, wnorm, ts());
-    gg_moe_fp4_sum(terms, T, topk, experts, N, hq, hs, part, eids, slot, ew, map, tiles, down, wnorm, f, shift, step, sums, ts());
+    gg_moe_fp4_sum(terms, T, topk, experts, N, hq, hs, part, eids, slot, ew, map, tiles, down, wnorm, f, step, sums, ts());
   });
 }
 // gate / up and down one after the other (they run as a pair), or with ew the weighted sum of one token's 8 experts.

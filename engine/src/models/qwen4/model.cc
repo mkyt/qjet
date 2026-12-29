@@ -2821,14 +2821,13 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
     uint8_t *hq = reinterpret_cast<uint8_t*>(ehq_), *hs = as + size_t(T) * n * kD / 16;
     float *ag = reinterpret_cast<float*>(exds_), *hg = reinterpret_cast<float*>(ehds_);
     if (bulk_) {  // (the tokens' sums in ey_'s memory)
-      float2* part = reinterpret_cast<float2*>(hg);  // [A][4], then a row's scale and shifts, a token's step
+      float2* part = reinterpret_cast<float2*>(hg);  // [A][4], then a row's scale, a token's step
       float* f = hg + 8 * A;
-      uint32_t* shift = reinterpret_cast<uint32_t*>(hg + 9 * A);
-      esum_ = hg + 10 * A;
+      esum_ = hg + 9 * A;
       quant_moe_fp4(n, xbf_, kD, T, kD, aq, as, ag, s_);
       gg_moe_fp4_glu(n, A, M::kExperts, I, kD, aq, as, ag, emap_, etiles_, L.gate_e.w, L.up_e.w, hq, hs, part, s_, tg, tu);
       gg_moe_fp4_sum(n, T, E, M::kExperts, kD, hq, hs, part, eids_, eslot_, ew_, emap_, etiles_, L.down_e.w,
-                     down_norms(layer, td), f, shift, esum_, reinterpret_cast<int32_t*>(ey_), s_, td);
+                     down_norms(layer, td), f, esum_, reinterpret_cast<int32_t*>(ey_), s_, td);
     } else {
       quant_moe_fp4(n, x_, kD, T, kD, aq, as, ag, s_);
       gg_moe_grouped_fp4(n, A, M::kExperts, I, kD, aq, as, ag, emap_, etiles_, L.gate_e.w, eg_, s_, tg);

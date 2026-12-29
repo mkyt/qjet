@@ -512,16 +512,16 @@ void gg_moe_grouped_fp4(int terms, int A, int experts, int N, int K, const uint8
 // those rows (512 values) and the tokens' weighted sums over their experts, sums [T][N / 2] in 16-bit fixed point in the
 // token's step (Fp4Sum: word (n / 32) * 16 + n % 16, the high half where n / 16 is odd). wnorm: the experts' largest row
 // norms (gg_moe_fp4_norms, once a matrix); eids, slot, ew [T][topk]: the routes, their rows and weights; map: a row's token;
-// f, shift [T * topk]: scratch.
+// sf: written (the parts of a row brought to one scale). f [T * topk]: scratch.
 void gg_moe_fp4_norms(int experts, int N, int K, const uint8_t* w, float* norm, cudaStream_t s,
                       const uint8_t* const* tw = nullptr);
 void gg_moe_fp4_glu(int terms, int A, int experts, int N, int K, const uint8_t* q, const uint8_t* sf, const float* g,
                     const int32_t* map, const int4* tiles, const uint8_t* gate, const uint8_t* up, uint8_t* qo, uint8_t* so,
                     float2* part, cudaStream_t s, const uint8_t* const* tg = nullptr, const uint8_t* const* tu = nullptr);
-void gg_moe_fp4_sum(int terms, int T, int topk, int experts, int N, const uint8_t* q, const uint8_t* sf, const float2* part,
+void gg_moe_fp4_sum(int terms, int T, int topk, int experts, int N, const uint8_t* q, uint8_t* sf, const float2* part,
                     const int32_t* eids, const int32_t* slot, const float* ew, const int32_t* map, const int4* tiles,
-                    const uint8_t* w, const float* wnorm, float* f, uint32_t* shift, float* step, int32_t* sums,
-                    cudaStream_t s, const uint8_t* const* tw = nullptr);
+                    const uint8_t* w, const float* wnorm, float* f, float* step, int32_t* sums, cudaStream_t s,
+                    const uint8_t* const* tw = nullptr);
 // kNVFP4 experts for few tokens on FP16 tensor cores (gguf_tile.cu): a CTA an expert and its assignments (tiles of 8), a
 // token's values the same in any batch. x: the tokens' FP32 rows [T][K]; h: FP16 [A][I] = silu(gate . x) * (up . x);
 // y [A][N]. tiles null: A <= 64, assignment a is token a / topk's with expert eids[a], h and y in that order; else

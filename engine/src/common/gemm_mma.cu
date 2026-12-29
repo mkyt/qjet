@@ -228,11 +228,6 @@ __device__ __forceinline__ uint8_t cvt_e2m1x2(float even, float odd) {
   return uint8_t(r);
 }
 
-__device__ __forceinline__ float rcp_ftz(float x) {
-  float y;
-  asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
-  return y;
-}
 // x / 6 rounded as IEEE for x >= 2^-123: the product with 1 / 6 and one FFMA correction (no FCHK).
 __device__ __forceinline__ float div6(float x) {
   constexpr float r = 0.16666667163372039795f;

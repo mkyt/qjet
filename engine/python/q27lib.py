@@ -208,7 +208,7 @@ SIGNATURES = {
     "q27t_gg_tiled_bytes": ([I, I64, I64], I64),
     "q27t_quant_moe_fp4": ([I, P, I64, I, I, P, P, P], I),
     "q27t_gg_moe_grouped_fp4": ([I, I, I, I, I, P, P, P, P, P, P, P], I),
-    "q27t_gg_moe_fp4_sum": ([I] * 6 + [P] * 19, I),
+    "q27t_gg_moe_fp4_sum": ([I] * 6 + [P] * 18, I),
     "q27t_gg_moe_fp4_tiles": ([I, I, I], I),
     "q27t_gg_moe_tile": ([I, I, I, I, I, P, P, P, P, P, P, P, P, P, P], I),
     "q27t_gg_moe_tiles16": ([I, I], I),

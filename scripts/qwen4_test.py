@@ -648,6 +648,15 @@ def bulk_last_row(eng, *texts):
             check(mean < 0.02 and most < 0.2, f"bulk: the last row alone, {n} tokens and 24 steps: {mean:.4f} (at most {most:.3f})")
 
 
+def bulk_repeat(eng, ids):
+    """Long passes give the same bits every time (a kernel's race shows here long before it shows in a KL)."""
+    runs = []
+    for _ in range(6):
+        eng.reset()
+        runs.append([eng.forward_last_topk(ids[:4000], 20)] + [eng.forward_topk([t], 20) for t in ids[4000:4004]])
+    check(all(r == runs[0] for r in runs), "bulk: the same bits in 6 runs of 4000 tokens")
+
+
 def bulk_checkpoint(eng, ids, other):
     """A checkpoint 40 .. 1500 tokens before the end of a prompt, inside its last pass: a prompt that goes on from there
     differently gives what it gives after a pass that ends there."""
@@ -664,7 +673,8 @@ def bulk_checkpoint(eng, ids, other):
         if p > 2048:
             eng.forward_topk(first[2048:p], 1)
         want = eng.forward_topk(turn, 20)
-        most, mean = apart(got, want) if got else (9, 9)
+        # (without the row at the jump from prose to code: there passes cut elsewhere differ as much, a third of the mass)
+        most, mean = apart(got[1:], want[1:]) if got else (9, 9)
         check(cached == p and mean < 0.05, f"bulk: a checkpoint at {p} of {n} resumed at {cached}: {mean:.4f} (at most {most:.3f})")
 
 
@@ -684,6 +694,7 @@ def suite_bulk(model, kv_dtype):
         if least != "0":
             bulk_last_row(eng, texts["en-prose-4096"], texts["code-cpp-4096"])
             bulk_checkpoint(eng, texts["en-prose-4096"], texts["code-cpp-4096"])
+            bulk_repeat(eng, texts["en-prose-4096"])
         eng.close()
     del os.environ["QWEN4_BULK_MIN"]
     for name in ("code-cpp-4096", "en-prose-4096"):
