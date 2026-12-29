@@ -81,9 +81,11 @@ struct GKv {
   const int32_t* pages = nullptr;
   const int32_t *rlane = nullptr, *lfirst = nullptr, *lgroup = nullptr;
   int lane_stride = 0, ngroups = 0;
+  int pass_groups = 0;  // > 0: the rows are split among the lanes on the device (lanes_share), lgroup's layout there
   // A single sequence's tree verify (PU-22): row t is node t of the draft tree, at position *pos_dev + depth[t] (its
   // RoPE and its window), its k and v in the cell of *pos_dev + t; its keys past *pos_dev are its path's cells, so the
   // row is the one a chain (or decode) of its path computes, bit for bit. Attention runs a row a group.
+  // Batched: a tree per lane (tree[z]), its nodes in rows lfirst[z] ...
   const SpecTree* tree = nullptr;
 };
 constexpr int kAttnGroup = 4;  // query rows of an attention CTA
@@ -111,6 +113,7 @@ size_t prefill_attention_ws_bytes(int T);
 // its position (the same alone, in a verify block, batched). lgroup_host: a batched step's groups (host copy of
 // kv.lgroup). ws: attention_dec_ws_bytes().
 size_t attention_dec_ws_bytes();
+bool dec_tc();
 void set_dec_tc(bool on);  // (GLIMMER_DEC_TC=0: the decode attention on CUDA cores)
 // prefill_attention of a BF16 KV (the sliding layers) on FP8 MMAs as an FP8 KV's, K and V rounded to E4M3 in shared
 // memory (GLIMMER_PREFILL_SWA_FP8=0: BF16 MMAs).
@@ -126,7 +129,7 @@ struct TreeKept {
   int32_t path[kSpecDepth];
 };
 struct TreeResult {
-  int32_t seq, m, deep;  // deep: the tree's deepest node
+  int32_t seq, m, deep, rows;  // deep: the tree's deepest node; rows: its nodes verified
   int32_t out[kSpecDepth];
 };
 // tok [T]: the token drawn after each node. *pos (the position after the T verify rows) goes to the one after the kept
@@ -142,7 +145,28 @@ struct KvPlanes {  // every layer's cache of one sequence
 };
 // Cells pos0 + path[k] -> pos0 + k of every layer's K and V. In k order per word, so a row is read before it is
 // overwritten.
-void tree_compact(const KvPlanes& kv, const TreeKept* kept, cudaStream_t s);
+// lanes: kept[z] of each lane, the page tables lane_stride apart.
+void tree_compact(const KvPlanes& kv, const TreeKept* kept, cudaStream_t s, int lanes = 1, int lane_stride = 0);
+
+// A batched step's R rows, shared among its n lanes on the device: each lane's best-first tree (trees[z], its nodes in
+// the order they were added, their path's log probability in q[node][0]) keeps the nodes that are among the R - n
+// most probable of all the lanes' (besides the anchors), so the rows go where drafts are likely to be accepted.
+constexpr int kShareNodes = kLaneSlot;  // nodes of a lane's tree
+struct LaneSplit {                      // (device)
+  int32_t *pos, *next;                  // [n] the step's positions (the anchors'), copied from next: the ones after the kept rows
+  int32_t* lfirst;                      // [kMaxLanes + 1] and GKv's
+  int32_t *rlane, *lgroup;              // [R]; [passes][pass_groups]: a group's first row, -1: none
+  int32_t* ids;                         // [R]
+  uint64_t* keys;                       // [R] the draws' keys
+  const uint64_t* seed;                 // [n]
+  LaneRows* lr;                         // the split for the drafter's kernels (LaneRows::dev)
+};
+int lane_pass_groups(int n, int R);
+void lanes_share(const SpecTree* trees, int n, int R, int pass_groups, const LaneSplit& x, cudaStream_t s);
+// tree_accept of every lane: the kept rows map [n][kLaneSlot] (within the lane) and n_kept [n] for the drafter's context,
+// each lane's next anchor in blocks [n][kSpecBlock], host [n].
+void lanes_accept(const SpecTree* trees, const int32_t* tok, int n, const LaneSplit& x, TreeKept* kept, int32_t* map,
+                  int32_t* n_kept, int32_t* blocks, TreeResult* host, cudaStream_t s);
 // *p = v on the stream (the value travels in the launch).
 void set_int(int32_t* p, int v, cudaStream_t s);
 // keys[r] = sample_key(seed, pos + 1 + depth[r]) of the tree's T rows (a tree verify's draws).

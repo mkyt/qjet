@@ -6,9 +6,11 @@
 // rows lfirst[z] ..); a row's attention reads its lane's position and page tables (GKv's lane fields). Every row is
 // computed as in a step of its sequence alone (the W4A16 GEMV in chunks of 16 rows, the MLP's skinny kernels in
 // slices of 64, the lm_head in passes of whole lanes, per-row attention), so the tokens are the ones spec_step gives.
+// When all lanes draft and none has a grammar mask (the usual case), they share the rows instead: spec_step_shared.
 #include <algorithm>
 #include <climits>
 #include <cstring>
+#include <string>
 
 #include "model.h"
 
@@ -49,9 +51,9 @@ void GlimmerModel::lanes_prepare(const int32_t* lanes, int n, bool drafted_maske
     Q27_CHECK(q[z]->left > 0, "spec_step_lanes: max_new tokens already output, or an end-of-sequence id");
     if (q[z]->pos >= opt_.max_tokens) throw KvFull("glimmer: the sequence would exceed max_tokens");
     const int P = q[z]->pos;
-    // (the verify rows of a drafted lane: GLIMMER_LANE_ROWS, at least 16 in all, at most 16 a lane; every row costs
+    // (the verify rows of a drafted lane: GLIMMER_LANE_ROWS, at least 32 in all or 8 a lane, at most 16 a lane; every row costs
     // the batched step; 0: one row, no drafts)
-    const int cap = n == 1 ? kSpecBlock : lane_rows_ == 0 ? 1 : std::clamp(std::max(lane_rows_, kSpecBlock / n), 1, kSpecBlock);
+    const int cap = n == 1 ? kSpecBlock : lane_rows_ == 0 ? 1 : std::clamp(std::max(lane_rows_, std::min(8, 32 / n)), 1, kSpecBlock);
     const bool one = no_drafts(q[z]->smp) || (q[z]->smp.masked && !drafted_masked);
     D[z] = one ? 0 : std::max(0, std::min({cap - 1, opt_.max_tokens - P - 1, q[z]->left - 1}));
     T[z] = D[z] + 1;
@@ -124,6 +126,11 @@ void GlimmerModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, in
   Q27_CHECK(lio_host_ && n >= 1 && n <= max_lanes(), "spec_step_lanes: 1..MAX_SEQS lanes (MAX_SEQS > 1)");
   // (spec_draft_lanes prepared this step: the same lanes; else prepare it here, masked lanes with one row)
   const bool ready = lplan_.ready && lplan_.n == n && std::equal(lanes, lanes + n, lplan_.lanes);
+  if (!ready && lanes_share_ok(lanes, n)) {
+    lplan_.ready = false;
+    spec_step_shared(lanes, n, out, counts);
+    return;
+  }
   if (!ready) lanes_prepare(lanes, n, false);
   lplan_.ready = false;
   const int* D = lplan_.D;
@@ -190,33 +197,14 @@ void GlimmerModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, in
   // Accept, stop, commit.
   int32_t* kept = reinterpret_cast<int32_t*>(io.bids);  // (pinned: the rows kept per lane, for the drafter)
   for (int z = 0; z < n; z++) {
-    Seq& s = *q[z];
-    const int P = s.pos;
     const int32_t* drafts = io.vids + first[z] + 1;
     const int32_t* tok = htok + first[z];
     int m = 1;
     while (m - 1 < D[z] && tok[m - 1] == drafts[m - 1]) m++;
-    m = std::min(m, s.left);
-    bool eos = false;
-    for (int i = 0; i < m; i++) {
-      if ((eos = !s.ignore_eos && is_eos(tok[i])) || tok[i] == s.until) {
-        m = i + 1;
-        break;
-      }
-    }
-    int32_t* o = out + kLaneSlot * z;
-    memcpy(o, tok, size_t(m) * 4);
-    counts[z] = m;
-    s.ids.push_back(s.last);
-    s.ids.insert(s.ids.end(), o, o + (m - 1));
-    s.pos = P + m;
-    release_behind(s);
-    s.last = o[m - 1];
-    if (s.left != INT_MAX) s.left -= m;
-    if (eos) s.left = 0;
-    kept[z] = m;
+    lane_take(z, *q[z], tok, m, out, counts);
+    kept[z] = counts[z];
     lane_block_[z] = T[z];
-    last_lp_[z] = s.smp.logprobs >= 0 ? lp_[z] : Logprobs{};
+    last_lp_[z] = q[z]->smp.logprobs >= 0 ? lp_[z] : Logprobs{};
   }
   for (int z = n; z < kMaxLanes; z++) lane_block_[z] = 0;
 
@@ -239,6 +227,172 @@ void GlimmerModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, in
     set_pos_dev();
   }
   sync();  // (the staging buffer and kept: pinned, read by the copies above)
+}
+
+// A lane's m tokens (up to an end-of-sequence id, its until token or its last one): the output and the sequence's state.
+void GlimmerModel::lane_take(int z, Seq& s, const int32_t* tok, int m, int32_t* out, int32_t* counts) {
+  m = std::min(m, s.left);
+  bool eos = false;
+  for (int i = 0; i < m; i++) {
+    if ((eos = !s.ignore_eos && is_eos(tok[i])) || tok[i] == s.until) {
+      m = i + 1;
+      break;
+    }
+  }
+  int32_t* o = out + kLaneSlot * z;
+  memcpy(o, tok, size_t(m) * 4);
+  counts[z] = m;
+  s.ids.push_back(s.last);
+  s.ids.insert(s.ids.end(), o, o + (m - 1));
+  s.pos += m;
+  release_behind(s);
+  s.last = o[m - 1];
+  if (s.left != INT_MAX) s.left -= m;
+  if (eos) s.left = 0;
+}
+
+// The verify rows of a batched step that shares them. (Measured, 2 to 8 requests: past 16 and 32 rows the kernels take
+// another pass, which more rows a request did not pay for.)
+int GlimmerModel::shared_rows(int n) const {
+  const int r = share_rows_ > 0 ? share_rows_ * n : n <= 2 ? 16 : 32;
+  return std::clamp(r, n, std::min({n * glimmer::kShareNodes, 64, std::max(kSpecBlock, batch_row_budget(opt_.max_seqs))}));
+}
+
+bool GlimmerModel::lanes_share_ok(const int32_t* lanes, int n) {
+  if (!lane_share_ || !draft_ || n < 2 || lane_rows_ == 0 || !attn_dec_on_ || !glimmer::dec_tc()) return false;
+  for (int z = 0; z < n; z++) {
+    const int a = lanes[z];
+    Q27_CHECK(a >= -1 && a < park_slots() && (a < 0 || areas_[size_t(a)].used), "spec_step_lanes: no such sequence");
+    for (int j = 0; j < z; j++) Q27_CHECK(lanes[j] != a, "spec_step_lanes: a sequence twice");
+    const Seq& s = lane_seq(a);
+    Q27_CHECK(s.last >= 0, "spec_step_lanes: spec_begin first");
+    Q27_CHECK(s.left > 0, "spec_step_lanes: max_new tokens already output, or an end-of-sequence id");
+    if (no_drafts(s.smp) || s.smp.masked || s.pos + 3 * kSpecBlock > opt_.max_tokens) return false;
+  }
+  return true;
+}
+
+void GlimmerModel::lanes_draft(const int32_t* lanes, int n) {
+  for (int c0 = 0; c0 < n; c0 += draft_lanes_) {
+    const int nc = std::min(draft_lanes_, n - c0);
+    DraftLanes dlz;
+    dlz.n = nc, dlz.pos = lio_dev_->dpos + c0;
+    int rows[kMaxLanes];
+    for (int k = 0; k < nc; k++)
+      dlz.ring_k[k] = lane_ring(lanes[c0 + k], false), dlz.ring_v[k] = lane_ring(lanes[c0 + k], true), rows[k] = kSpecBlock;
+    dlz.lr.set(nc, rows);
+    SelectLanes sl;
+    sl.lr = dlz.lr;
+    for (int k = 0; k < nc; k++) sl.smp[k].tree = glimmer::kShareNodes;
+    embed(lio_dev_->bids + kSpecBlock * c0, kSpecBlock * nc, draft_->x_rows(), draft_embed_norm_);
+    draft_->propose_lanes(dlz, lio_dev_->bids + kSpecBlock * c0, nullptr, w_.lm_head.w, lm_sfz_, lm_in_scale_,
+                          lm_in_scale_ * w_.lm_head.global, sl, lrng_ + 2 * c0, ldraft_ + kSpecBlock * c0, ltrees_ + c0,
+                          aq_, asf_, logits_, skinny_ws_, kSkinnyWsBytes, s_);
+  }
+}
+
+void GlimmerModel::spec_step_shared(const int32_t* lanes, int n, int32_t* out, int32_t* counts) {
+  const int R = shared_rows(n);
+  Seq* q[kMaxLanes];
+  bool chained = chained_n_ == n;
+  int running = -1;
+  for (int z = 0; z < n; z++) {
+    q[z] = &lane_seq(lanes[z]);
+    if (lanes[z] < 0) running = z;
+    const auto& c = chained_lane_[z];
+    chained = chained && c.lane == lanes[z] && c.pos == q[z]->pos && c.uid == q[z]->uid;
+  }
+  int changed[kMaxLanes], any = max_pages_;  // (KvFull before any work; pages added to the earlier lanes stay theirs)
+  for (int z = 0; z < n; z++) changed[z] = add_pages(*q[z], q[z]->pos + kSpecBlock), any = std::min(any, changed[z]);
+  LaneIo& io = *lio_host_;
+  glimmer::LaneSplit x;
+  LaneIo* d = lio_dev_;
+  x.pos = d->pos, x.next = d->dpos, x.lfirst = d->lfirst, x.rlane = d->rlane, x.lgroup = d->lgroup, x.ids = d->vids;
+  x.keys = d->keys, x.seed = d->seed, x.lr = &d->split;
+  std::string key = "lanes";
+  for (int z = 0; z < n; z++) key += " " + std::to_string(lanes[z]);
+  // The staging buffer: read by the copies of the last upload, which the stream has passed when the last step's
+  // results are in (chained), or after a sync.
+  auto tables = [&](int z) {
+    std::copy(q[z]->gp.begin(), q[z]->gp.end(), io.tables() + size_t(z) * max_pages_);
+    std::copy(q[z]->sp.begin(), q[z]->sp.end(), io.tables() + size_t(kMaxLanes + z) * max_pages_);
+  };
+  int L = 1;
+  for (int z = 0; z < n; z++) {
+    const Sampling& p = q[z]->smp;
+    if (p.temperature > 0.f) L = std::max(L, p.top_k >= 1 && p.top_k <= 64 ? p.top_k : 64);
+  }
+  if (!chained) {
+    sync();
+    for (int z = 0; z < n; z++) {
+      const Seq& s = *q[z];
+      const int k = s.smp.top_k >= 1 && s.smp.top_k <= 64 ? s.smp.top_k : 64;
+      io.dpos[z] = s.pos, io.seed[z] = s.smp.seed;
+      io.smp[z] = LaneSampling{s.smp.temperature, s.smp.top_p, s.smp.min_p, k};
+      io.bids[kSpecBlock * z] = s.last;
+      for (int i = 1; i < kSpecBlock; i++) io.bids[kSpecBlock * z + i] = M::kMask;
+      tables(z);
+    }
+    Q27_CUDA(cudaMemcpyAsync(lio_dev_, lio_host_, lio_bytes_, cudaMemcpyHostToDevice, s_));
+    run_graph("draft " + key, [&] { lanes_draft(lanes, n); });
+  } else if (any < max_pages_) {
+    for (int z = 0; z < n; z++)
+      if (changed[z] < max_pages_) {
+        tables(z);
+        const size_t m = size_t(max_pages_ - changed[z]) * 4;
+        for (int g = 0; g < 2; g++) {
+          const size_t at = size_t(g * kMaxLanes + z) * max_pages_ + changed[z];
+          Q27_CUDA(cudaMemcpyAsync(lio_dev_->tables() + at, io.tables() + at, m, cudaMemcpyHostToDevice, s_));
+        }
+      }
+  }
+  int32_t seq[kMaxLanes];
+  for (int z = 0; z < n; z++) seq[z] = lres_[z].seq + 1;
+  const int groups = glimmer::lane_pass_groups(n, R);
+  run_graph("verify " + std::to_string(R) + " " + std::to_string(L) + " " + key, [&] {
+    glimmer::lanes_share(ltrees_, n, R, groups, x, s_);
+    Q27_CUDA(cudaMemcpyAsync(ids_, d->vids, size_t(R) * 4, cudaMemcpyDeviceToDevice, s_));
+    lanes_kv_ = {};
+    lanes_kv_.rlane = d->rlane, lanes_kv_.lfirst = d->lfirst, lanes_kv_.lgroup = d->lgroup;
+    lanes_kv_.lane_stride = max_pages_, lanes_kv_.pass_groups = groups;
+    lanes_fwd_ = true, fwd_tree_ = ltrees_;
+    struct Reset {  // (also when a launch throws)
+      GlimmerModel* m;
+      ~Reset() { m->lanes_fwd_ = false, m->fwd_tree_ = nullptr, m->lanes_kv_.pass_groups = 0; }
+    } reset{this};
+    chunk(R);
+    logits(x_, R);
+    sample_lanes(logits_, R, M::kVocab, L, d->smp, d->rlane, d->keys, ltok_, s_);
+    glimmer::lanes_accept(ltrees_, ltok_, n, x, lkeep_, lpath_, lkept_, d->bids, lres_dev_, s_);
+    glimmer::tree_compact(kv_planes(), lkeep_, s_, n, max_pages_);
+    DraftLanes dlz;  // the drafter's context: the kept rows of every lane (its rows fit the drafter's batch: shared_rows)
+    dlz.n = n, dlz.pos = d->pos;
+    int rows[kMaxLanes] = {};
+    for (int z = 0; z < n; z++) {
+      dlz.ring_k[z] = lane_ring(lanes[z], false), dlz.ring_v[z] = lane_ring(lanes[z], true);
+      rows[z] = R / n + (z < R % n);
+    }
+    dlz.lr.set(n, rows), dlz.lr.dev = &d->split;
+    draft_->append_ctx_lanes(dlz, cap_, lkept_, lpath_, skinny_ws_, kSkinnyWsBytes, s_);
+    if (chain_on_) lanes_draft(lanes, n);
+  });
+  for (int z = 0; z < n; z++) tree_wait(lres_[z], seq[z]);
+  unchain();
+  bool whole = true;
+  for (int z = 0; z < n; z++) {
+    const glimmer::TreeResult& res = lres_[z];
+    lane_take(z, *q[z], res.out, res.m, out, counts);
+    whole = whole && counts[z] == res.m;
+    chained_lane_[z] = {lanes[z], q[z]->pos, q[z]->uid};
+    lane_block_[z] = res.rows;
+    last_lp_[z] = Logprobs{};
+  }
+  for (int z = n; z < kMaxLanes; z++) lane_block_[z] = 0;
+  if (running >= 0) {  // (the running sequence's tables and position for its single steps)
+    if (!chained || changed[running] < max_pages_) upload_tables(chained ? changed[running] : 0);
+    glimmer::set_int(pos_dev_, seq_.pos, s_);
+  }
+  chained_n_ = whole && chain_on_ ? n : 0;
 }
 
 }  // namespace q27

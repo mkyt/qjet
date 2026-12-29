@@ -918,7 +918,7 @@ __global__ void __launch_bounds__(256) select_kernel(const float* cand_v, const 
       return lp;
     };
     __shared__ float s_lp[kTreeMax];  // log probability of each node's path
-    if (lane == 0) s_lp[0] = 0.f;
+    if (lane == 0) s_lp[0] = 0.f, tr->q[0][0] = 0.f;
     __syncwarp();
     {
       const float lp = expand(0);
@@ -944,7 +944,7 @@ __global__ void __launch_bounds__(256) select_kernel(const float* cand_v, const 
       const int v = key / kSelK, c = key % kSelK;
       if (lane == 0) {
         const int nn = node_of(v, c, tr->depth[v], 0.f);
-        s_lp[nn] = best;
+        s_lp[nn] = best, tr->q[nn][0] = best;  // (kept: batched lanes share their rows by it)
         s_cl[v][c] = -INFINITY;
       }
       __syncwarp();
@@ -1080,7 +1080,7 @@ __global__ void __launch_bounds__(256) select_kernel(const float* cand_v, const 
           if (tr->owner[nd] < 0) tr->owner[nd] = int8_t(p);
         }
     }
-    if (best_first || K > 1) tree_schedule(tr);
+    if (ddims::kSchedule && (best_first || K > 1)) tree_schedule(tr);
     for (int t = n; t < kTreeMax; t++) {  // padding rows: depth-0 copies of the anchor
       tr->tok[t] = tr->tok[0];
       tr->depth[t] = 0;

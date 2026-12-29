@@ -748,6 +748,13 @@ struct LogprobSink {
 };
 void sample(const float* logits, int T, int V, float temperature, int top_k, float top_p, const uint64_t* keys,
             int32_t* out, cudaStream_t s, float min_p = 0.f, Penalty pen = {}, LogprobSink lp = {});
+// The same draws with settings per lane, ls[rlane[t]] for row t (top_k 1 .. L; device arrays).
+struct LaneSampling {
+  float temperature, top_p, min_p;
+  int32_t top_k;
+};
+void sample_lanes(const float* logits, int T, int V, int L, const LaneSampling* ls, const int32_t* rlane,
+                  const uint64_t* keys, int32_t* out, cudaStream_t s);
 // Grammar masks (structured output): row r of logits [rows][V] (lr.total() rows) gets -inf at the tokens whose bit is
 // 0 in row r of mask ([rows][words] bitmasks, bit t % 32 of word t / 32: token t allowed), when the bit of its lane
 // (lr.lane(r)) is set in lanes (other lanes' rows are left).

@@ -13,7 +13,7 @@ Suites (--suites, comma-separated; default all):
   ckpt    a request resuming from a checkpoint (prefix_begin) == the same request continuing the held sequence;
           checkpoint plans with nearby positions (rounded down to 64) give the same tokens
   lanes   batched steps (spec_step_lanes) over MAX_SEQS sequences == each alone: greedy, sampled, a lane with
-          logprobs (verified one token at a time)
+          logprobs (verified one token at a time), settings per lane with steps of some lanes or one between them
 
     docker compose --profile dev run --rm dev python scripts/glimmer_test.py [--suites spec,lanes] [--n 128]
 
@@ -167,11 +167,13 @@ def main():
 
         def opts(i, samp, lp):
             o = dict(temperature=1.0, seed=11 + i) if samp else {}
+            if samp == 2:  # (settings of their own)
+                o.update((dict(top_k=5), dict(temperature=0.0), dict(temperature=0.7, top_p=0.8), dict(top_k=64, min_p=0.02))[i % 4])
             if lp and i == 1:
                 o["logprobs"] = 2
             return o
 
-        for samp, lp in ((False, False), (True, False), (True, True)):
+        for samp, lp in ((0, False), (1, False), (2, False), (1, True)):
             ids = [prompts[nm][:300 + 40 * i] for i, nm in enumerate(names)]
             ref = [spec(p, N, **opts(i, samp, lp))[0][:N] for i, p in enumerate(ids)]
             eng.reset()
@@ -183,19 +185,22 @@ def main():
             lanes = areas + [None]
             live, steps, t0 = list(range(len(lanes))), 0, time.time()
             while live:
-                new = eng.spec_step_lanes([lanes[z] for z in live])
+                now = live
+                if samp == 2 and steps % 5 == 3:  # (some of them, or the running one alone, between steps of all)
+                    now = live[1:] or live
+                elif samp == 2 and steps % 5 == 4 and lanes[live[-1]] is None:
+                    now = live[-1:]
+                new = [eng.spec_step()] if now == live[-1:] and lanes[now[0]] is None else \
+                    eng.spec_step_lanes([lanes[z] for z in now])
                 steps += 1
-                nxt = []
-                for z, toks in zip(live, new):
+                for z, toks in zip(now, new):
                     outs[z] += toks
-                    if len(outs[z]) < N and outs[z][-1] not in EOS:
-                        nxt.append(z)
-                live = nxt
+                live = [z for z in live if len(outs[z]) < N and outs[z][-1] not in EOS]
             for a in areas:
                 eng.seq_drop(a)
             same = [o[:N] == r for o, r in zip(outs, ref)]
             tokens = sum(min(len(o), N) for o in outs)
-            check(all(same), f"lanes {len(ids)} {'T1' if samp else 'greedy'}{' +logprobs lane' if lp else ''}: == alone "
+            check(all(same), f"lanes {len(ids)} {('greedy', 'T1', 'mixed')[samp]}{' +logprobs lane' if lp else ''}: == alone "
                              f"{same} ({steps} batched steps, {tokens / (time.time() - t0):.0f} tok/s)")
 
     print("all passed" if not failed else f"{len(failed)} failed", flush=True)

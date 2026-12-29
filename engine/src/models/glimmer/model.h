@@ -269,6 +269,10 @@ class GlimmerModel {
   std::map<std::string, StepGraph> graphs_;  // a single sequence's spec steps by shape (GLIMMER_SPEC_GRAPH)
   bool graphs_on_ = true;
   void step_graph(const std::string& key, const std::function<void()>& ops);
+  void run_graph(const std::string& key, const std::function<void()>& ops) {  // (GLIMMER_SPEC_GRAPH)
+    if (graphs_on_) return step_graph(key, ops);
+    ops();
+  }
   void clear_graphs();
   glimmer::KvPlanes kv_planes() const;  // the running sequence's caches (a tree verify's commit)
   // A batched step's first part: the rows of each lane (masked lanes drafted only with drafted_masked), their pages,
@@ -294,11 +298,12 @@ class GlimmerModel {
   const SpecTree* fwd_tree_ = nullptr;  // the forward is a tree verify (kv_of)
   // GLIMMER_SPEC_CHAIN: a tree step drafts the next one's tree behind its commit, before the host has its tokens.
   bool chain_on_ = true;
-  bool chained_ = false;  // the running sequence's next tree is drafted (anything else that runs on the stream clears it)
+  bool chained_ = false;  // the running sequence's next tree is drafted (unchain(): anything else that runs on the stream)
+  void unchain() { chained_ = false, chained_n_ = 0; }
   uint64_t chained_uid_ = 0;
   glimmer::TreeKept* kept_ = nullptr;
   glimmer::TreeResult *tree_res_ = nullptr, *tree_res_dev_ = nullptr;  // pinned and mapped
-  void tree_wait(int32_t seq);
+  void tree_wait(glimmer::TreeResult& res, int32_t seq);
   int32_t ext_tok_[kSpecMax] = {};
   // (an entry: the indexing's generation << 32 | the end; entries of an earlier generation, another sequence's or
   // before a shorter history, count as empty, so a step's rows depend on the running sequence's ids alone)
@@ -405,6 +410,9 @@ class GlimmerModel {
     int32_t vids[glimmer::kGemvLaneRows];      // the verify rows' ids (the anchors; the drafts copied in after)
     int32_t bids[glimmer::kGemvLaneRows];      // the drafter's blocks (anchor, mask x 15 per drafted lane)
     uint64_t keys[glimmer::kGemvLaneRows];     // the draw keys of the verify rows
+    uint64_t seed[kMaxLanes];                  // steps with shared rows: the lanes' seeds and sampling settings
+    LaneSampling smp[kMaxLanes];
+    LaneRows split;                            // (the split of the rows, written on the device: lanes_share)
     int32_t* tables() { return reinterpret_cast<int32_t*>(this + 1); }
   };
   size_t lio_bytes_ = 0;
@@ -417,7 +425,25 @@ class GlimmerModel {
   uint64_t* lrng_ = nullptr;     // device [kMaxLanes][2]
   SpecTree* ltrees_ = nullptr;   // device [kMaxLanes]
   int draft_lanes_ = 1;          // lanes of 16 rows a drafter call takes (its batch row budget)
-  int lane_rows_ = 4;            // a drafted lane's verify rows in a batched step, 16 in all at least (GLIMMER_LANE_ROWS)
+  int lane_rows_ = 4;            // a drafted lane's verify rows in a step without shared rows, 32 in all or 8 a lane at least (GLIMMER_LANE_ROWS)
+  // Steps with shared rows (GLIMMER_LANE_SHARE; lanes.cc): when every lane drafts and none has a grammar mask, all of
+  // them draft a best-first tree and the most probable nodes of all the trees are verified, shared_rows(n) rows in all.
+  // The device splits the rows, commits each lane's kept path and drafts the next step behind it (chained_n_ lanes).
+  bool lane_share_ = true;
+  int share_rows_ = 0;  // (GLIMMER_LANE_SHARE=N > 1: N rows a lane)
+  int shared_rows(int n) const;
+  bool lanes_share_ok(const int32_t* lanes, int n);
+  void lanes_draft(const int32_t* lanes, int n);  // every lane's tree (ltrees_) from the blocks and positions in lio_dev_
+  void spec_step_shared(const int32_t* lanes, int n, int32_t* out, int32_t* counts);
+  void lane_take(int z, Seq& s, const int32_t* tok, int m, int32_t* out, int32_t* counts);  // a lane's m tokens
+  int chained_n_ = 0;
+  struct {
+    int32_t lane, pos;
+    uint64_t uid;
+  } chained_lane_[kMaxLanes] = {};
+  glimmer::TreeKept* lkeep_ = nullptr;  // device [kMaxLanes]
+  int32_t* lpath_ = nullptr;            // device [kMaxLanes][kLaneSlot]: the kept paths as the drafter's row map
+  glimmer::TreeResult *lres_ = nullptr, *lres_dev_ = nullptr;  // pinned and mapped [kMaxLanes]
   bool draft_embed_norm_ = false;  // (A/B: GLIMMER_DRAFT_EMBED_NORM=1 feeds the normed embedding)
   // The attention projections of prefill chunks (more than kGemvMaxRows rows) as W4A4: the activations NVFP4 with a
   // global scale per row (GLIMMER_PREFILL_W4A4; 0: W4A16 through BF16 GEMMs); the o projection's activations

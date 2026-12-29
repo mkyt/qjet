@@ -41,7 +41,7 @@ __device__ __forceinline__ float e4m3(uint8_t b) {
 __global__ void __launch_bounds__(kThreads) rescore_kernel(const float* score, int N, const float* h, const uint8_t* w,
                                                            const uint8_t* sf, float alpha, Pick* cand) {
   __shared__ float2 lut[256];  // a byte's two e2m1 values (low nibble first)
-  __shared__ float mx[kWarps], sum[kWarps], part[kCap][kWarps], val[kCap], th[2];
+  __shared__ float mx[kWarps], sum[kWarps], part[kCap][kWarps], val[kCap];
   __shared__ uint32_t hist[kBins], cnt;
   __shared__ int id[kCap], bin_max;
   const int me = threadIdx.x, warp = me / 32, lane = me % 32, seg = blockIdx.x, row = blockIdx.y;

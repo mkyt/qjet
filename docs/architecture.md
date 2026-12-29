@@ -877,6 +877,11 @@ greedy or sampled. The small kernels between the large ones (the norms with thei
 queries and keys) are launched while the kernel before them still runs and wait for its output on the device. A single request's step finds its kept path on
 the device, commits it (the path's KV cells, the drafter's context) and drafts the next step at once, so the host reads
 the tokens and launches the next verify while the GPU works (`GLIMMER_SPEC_CHAIN`). Up to eight requests run batched steps, each request's rows computed as in a step of its own.
+They share a step's rows: every request drafts a best-first tree, and since a tree's first nodes are themselves the
+best-first tree of that size, the engine ranks the nodes of all the trees by path probability and verifies the best 32
+(`GLIMMER_LANE_SHARE`). A request whose drafts are likely to hold gets more of them in that step, so four requests
+accept 4.8 tokens a step each where equal chains of four rows accepted 3.1. The split is made on the device, which also
+commits the kept paths and drafts the next step behind them.
 Prefill attention runs on tensor cores; with the FP8 KV cache it reads the keys and values in FP8 and multiplies in
 FP8 (`GLIMMER_ATTN_FP8`; with `fp8k_nvfp4v` the NVFP4 values are rounded to FP8 in shared memory for them, with
 `nvfp4` both are widened to BF16), and the sliding layers round their BF16 keys and values to FP8 in shared memory

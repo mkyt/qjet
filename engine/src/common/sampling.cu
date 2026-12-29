@@ -249,10 +249,15 @@ __device__ int target_dist(const float* v, int k, float temperature, float top_p
 // L: the merged list's length (k, or 64 with penalties); k: the sampler's top-k.
 __global__ void __launch_bounds__(32) merge_sample_kernel(const Pick* cand, int nseg, int L, int k, float temperature,
                                                           float top_p, float min_p, Penalty pen, const uint64_t* keys,
-                                                          int32_t* out, LogprobSink lp) {
+                                                          int32_t* out, LogprobSink lp, const LaneSampling* ls,
+                                                          const int32_t* rlane) {
   pdl_trigger();
   pdl_wait();
   const int row = blockIdx.x, lane = threadIdx.x;
+  if (ls) {
+    const LaneSampling& x = ls[rlane[row]];
+    k = x.temperature <= 0.f ? 1 : min(x.top_k, L), temperature = x.temperature, top_p = x.top_p, min_p = x.min_p;
+  }
   __shared__ float sv[kMaxK];
   __shared__ int si[kMaxK];
   merge_lists(cand + int64_t(row) * nseg * L, nseg, L, sv, si);
@@ -600,8 +605,19 @@ void sample(const float* logits, int T, int V, float temperature, int top_k, flo
   if (!g_cand) Q27_CUDA(cudaMalloc(&g_cand, sizeof(Pick) * kSampleMaxRows * 32 * kMaxLists * kMaxK));
   launch_pdl(topk_segments_kernel, dim3(nseg, T), dim3(32), 0, s, logits, V, L, g_cand);
   launch_pdl(merge_sample_kernel, dim3(T), dim3(32), 0, s, static_cast<const Pick*>(g_cand), nseg, L, k, temperature,
-             top_p, min_p, pen, keys, out, lp);
+             top_p, min_p, pen, keys, out, lp, static_cast<const LaneSampling*>(nullptr),
+             static_cast<const int32_t*>(nullptr));
   if (lp.n >= 0) launch_pdl(sample_logprobs_kernel, dim3(1), dim3(kThreads), 0, s, logits, V, out, lp);
+}
+
+void sample_lanes(const float* logits, int T, int V, int L, const LaneSampling* ls, const int32_t* rlane,
+                  const uint64_t* keys, int32_t* out, cudaStream_t s) {
+  const int nseg = int(ceil_div(V, kSeg));
+  Q27_CHECK(nseg <= 32 * kMaxLists && T >= 1 && T <= kSampleMaxRows && L >= 1 && L <= kMaxK, "sample_lanes: out of range");
+  if (!g_cand) Q27_CUDA(cudaMalloc(&g_cand, sizeof(Pick) * kSampleMaxRows * 32 * kMaxLists * kMaxK));
+  launch_pdl(topk_segments_kernel, dim3(nseg, T), dim3(32), 0, s, logits, V, L, g_cand);
+  launch_pdl(merge_sample_kernel, dim3(T), dim3(32), 0, s, static_cast<const Pick*>(g_cand), nseg, L, L, 0.f, 1.f, 0.f,
+             Penalty{}, keys, out, LogprobSink{}, ls, rlane);
 }
 
 void count_tokens(uint32_t* counts, const int32_t* ids, int n, int delta, cudaStream_t s) {

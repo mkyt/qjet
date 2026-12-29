@@ -39,5 +39,6 @@ constexpr const char* kVocabEnv = "GLIMMER_DRAFT_VOCAB";  // the file of token i
 // The best-first tree's scores softened, softmax(0.6 score): the selector's stated chances run high, so the nodes go to
 // alternatives near the root more and to long paths less; +2% tokens a step offline (PU-22).
 constexpr float kBestFirstScale = 0.6f;
+constexpr bool kSchedule = false;  // (the target keeps no recurrent states: no schedule of a tree's branches)
 constexpr int kBfRows = kTreeMax;  // (no GDN states to keep: any tree of the verify rows)
 }  // namespace q27::ddims

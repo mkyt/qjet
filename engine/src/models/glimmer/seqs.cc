@@ -31,7 +31,7 @@ GlimmerModel::Seq GlimmerModel::new_seq() const {
 }
 
 void GlimmerModel::set_pos_dev() {
-  chained_ = false;  // (the sequence moved: a draft launched ahead is another position's)
+  unchain();  // (the sequence moved: a draft launched ahead is another position's)
   set_int(pos_dev_, seq_.pos, s_);  // (the value in the launch: no host sync, PU-22)
 }
 

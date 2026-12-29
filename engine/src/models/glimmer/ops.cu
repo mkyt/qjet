@@ -282,12 +282,15 @@ __global__ void __launch_bounds__(kD) qk_prep_kernel(const float* p, int ldp, co
   pdl_trigger();
   const int t = blockIdx.x, d = threadIdx.x;
   const int32_t* pages = kv.pages;
-  int pos = *pos_dev + t;
+  const SpecTree* tree = kv.tree;
+  int pos = *pos_dev, node = t;
   if (kv.rlane) {
     const int z = kv.rlane[t];
-    pages += int64_t(z) * kv.lane_stride, pos = pos_dev[z] + t - kv.lfirst[z];
+    pages += int64_t(z) * kv.lane_stride, pos = pos_dev[z], node = t - kv.lfirst[z];
+    if (tree) tree += z;
   }
-  const int rpos = kv.tree ? *pos_dev + kv.tree->depth[t] : pos;  // (a tree's node: its depth; its cell: pos)
+  const int rpos = pos + (tree ? tree->depth[node] : node);  // (a tree's node: its depth; its cell: pos)
+  pos += node;
   const int h0 = blockIdx.y * kHpb;
   if (rope && h0 < M::kHeads + M::kKvHeads && d < kD / 2) {
     double sn, cn;
@@ -1056,16 +1059,21 @@ __global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* 
   const int g = blockIdx.x, split = blockIdx.z, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   int t0 = (g0 + blockIdx.y) * kQ, nq = min(kQ, T - t0), pos0 = *pos_dev;
   const int32_t* pages = kv.pages;
+  const SpecTree* tree = kv.tree;
+  int n0 = 0, cells = min(T, kTcCells);  // (a tree's first row and its rows)
   if (kv.rlane) {
     t0 = kv.lgroup[g0 + blockIdx.y];
-    const int z = kv.rlane[t0];
-    nq = min(kQ, kv.lfirst[z + 1] - t0), pos0 = pos_dev[z] - kv.lfirst[z], pages += int64_t(z) * kv.lane_stride;
+    if (t0 < 0) return;  // (kv.pass_groups: a pass with fewer groups)
+    const int z = kv.rlane[t0], end = kv.lfirst[z + 1];
+    n0 = kv.lfirst[z], cells = end - n0;
+    nq = min(kQ, (kv.pass_groups ? min(end, prow0 + kDecPassRows) : end) - t0);
+    pos0 = pos_dev[z] - n0, pages += int64_t(z) * kv.lane_stride;
+    if (tree) tree += z;
   }
-  const SpecTree* tree = kv.tree;
-  const int tree0 = pos0;
+  const int tree0 = pos0 + n0;
   const bool live = warp < nq;
   const int t = t0 + min(warp, nq - 1);
-  const int dep = tree ? tree->depth[t] : 0, p = tree ? tree0 + dep : pos0 + t;
+  const int dep = tree ? tree->depth[t - n0] : 0, p = tree ? tree0 + dep : pos0 + t;
   int ks, ke;  // this row's keys of the split
   dec_range(p, window, split, ks, ke);
   int lo, hi;  // the group's keys: the union of its rows' parts
@@ -1073,7 +1081,7 @@ __global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* 
     lo = INT_MAX, hi = -1;
     for (int j = 0; j < nq; j++) {
       int a, b;
-      dec_range(tree0 + tree->depth[t0 + j], window, split, a, b);
+      dec_range(tree0 + tree->depth[t0 - n0 + j], window, split, a, b);
       if (a < b) lo = min(lo, a), hi = max(hi, b - 1);
     }
   } else {
@@ -1097,7 +1105,6 @@ __global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* 
     st_shared4(base + fswz(row, 2 * seg), b), st_shared4(base + fswz(row, 2 * seg + 1), b + 4);
   };
   if (tree && hi >= tree0) {  // the tree's cells (node j at tree0 + j)
-    const int cells = min(T, kTcCells);
     for (int idx = tid; idx < cells * 8; idx += kThr) {
       const int cell = idx / 8, seg = idx % 8;
       const int64_t slot = kv_slot(pages, tree0 + cell, g);
@@ -1174,7 +1181,7 @@ __global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* 
       uint32_t b = base;
       if (tree && pos >= tree0) {
         const int d = pos - tree0;
-        row = d <= dep ? tree->path[t][d] : 0, b = tbase;
+        row = d <= dep ? tree->path[t - n0][d] : 0, b = tbase;
       }
       return b + fswz(row, unit);
     };
@@ -1747,6 +1754,7 @@ namespace {
 bool dec_tc_ = true;  // (GLIMMER_DEC_TC=0: the decode attention on CUDA cores)
 }
 void set_dec_tc(bool on) { dec_tc_ = on; }
+bool dec_tc() { return dec_tc_; }
 
 size_t attention_dec_ws_bytes() { return size_t(kDecPassRows) * M::kHeads * kDecSplits * kDPart * 4; }
 
@@ -1772,6 +1780,17 @@ void attention_dec(const float* q, const float* gate, int ldg, int T, const int3
   // Passes of whole groups, kDecPassRows rows at most (the groups of a batched step: lgroup_host).
   const int groups = kv.rlane ? kv.ngroups : (T + gq - 1) / gq;
   auto first = [&](int gi) { return gi >= groups ? T : kv.rlane ? lgroup_host[gi] : gi * gq; };
+  if (kv.pass_groups) {  // (the groups of each pass from the device, the lanes' rows being split there)
+    Q27_CHECK(dec_tc_ && kv.rlane, "attention_dec: groups split on the device run on tensor cores");
+    for (int r0 = 0, p = 0; r0 < T; r0 += kDecPassRows, p++) {
+      attention_dec_tc_kernel<kAQ><<<dim3(M::kKvHeads, kv.pass_groups, splits), kAQ * 32, kDecTcSmem, s>>>(
+          q, T, pos_dev, window, kv, p * kv.pass_groups, r0, ws);
+      Q27_CUDA(cudaGetLastError());
+      attention_combine_kernel<<<std::min(kDecPassRows, T - r0) * M::kHeads, kD, 0, s>>>(ws, gate, ldg, r0, splits, out);
+      Q27_CUDA(cudaGetLastError());
+    }
+    return;
+  }
   for (int g0 = 0; g0 < groups;) {
     int g1 = g0 + 1;
     while (g1 < groups && first(g1 + 1) - first(g0) <= kDecPassRows) g1++;
@@ -1792,17 +1811,19 @@ void attention_dec(const float* q, const float* gate, int ldg, int T, const int3
   }
 }
 
-__global__ void tree_compact_kernel(KvPlanes kv, const TreeKept* kept) {
-  const int l = blockIdx.x;
+// CTA (layer, K or V, lane).
+__global__ void tree_compact_kernel(KvPlanes kv, int lane_stride, const TreeKept* kept) {
+  const int l = blockIdx.x, z = blockIdx.z;
   const KvType type = KvType(blockIdx.y ? kv.vtype[l] : kv.ktype[l]);
   char* base = static_cast<char*>(blockIdx.y ? kv.v[l] : kv.k[l]);
-  const int32_t* pages = kv.pages[l];
+  const int32_t* pages = kv.pages[l] + int64_t(z) * lane_stride;
   const int cell = kv_row_bytes(type) * M::kKvHeads, words = cell / 4;
   auto at = [&](int pos) {
     return reinterpret_cast<uint32_t*>(base + (int64_t(pages[pos / kPageTokens]) * kPageTokens + pos % kPageTokens) * cell);
   };
   pdl_trigger();
   pdl_wait();
+  kept += z;
   const int m = kept->m, pos0 = kept->pos0;
   for (int k = 1; k < m; k++) {
     const int from = kept->path[k];
@@ -1812,31 +1833,43 @@ __global__ void tree_compact_kernel(KvPlanes kv, const TreeKept* kept) {
   }
 }
 
-void tree_compact(const KvPlanes& kv, const TreeKept* kept, cudaStream_t s) {
-  launch_pdl(tree_compact_kernel, dim3(M::kLayers, 2), dim3(128), 0, s, kv, kept);
+void tree_compact(const KvPlanes& kv, const TreeKept* kept, cudaStream_t s, int lanes, int lane_stride) {
+  launch_pdl(tree_compact_kernel, dim3(M::kLayers, 2, lanes), dim3(128), 0, s, kv, lane_stride, kept);
   Q27_CUDA(cudaGetLastError());
 }
 
-// The kept path: from the root through the child whose token is its parent's draw.
+// The kept path: from the root through the child whose token is its parent's draw. T: the tree's rows (its first nodes),
+// their draws tok; pos0: the root's position. Returns the kept rows.
+__device__ int accept_path(const SpecTree* tree, const int32_t* tok, int T, int pos0, TreeKept* kept, int32_t* map,
+                           int32_t* anchor, TreeResult* host) {
+  const int n = min(int(tree->n), T);
+  volatile TreeResult* h = host;
+  int cur = 0, m = 1, deep = 0, last = tok[0];
+  kept->path[0] = 0, h->out[0] = last;
+  for (int c = 1; c < n; c++) {  // (a child comes after its parent)
+    const int d = tree->depth[c];
+    deep = max(deep, d);
+    if (d == m && tree->path[c][m - 1] == cur && tree->tok[c] == last) {
+      cur = c, last = tok[c];
+      kept->path[m] = c, h->out[m] = last, m++;
+    }
+  }
+  for (int k = m; k < kSpecDepth; k++) kept->path[k] = 0;
+  if (map)
+    for (int k = 0; k < kLaneSlot; k++) map[k] = kept->path[k];
+  kept->m = m, kept->pos0 = pos0, *anchor = last;
+  h->m = m, h->deep = deep, h->rows = T;
+  __threadfence_system();
+  h->seq = h->seq + 1;
+  return m;
+}
+
 __global__ void tree_accept_kernel(const SpecTree* tree, const int32_t* tok, int T, int32_t* pos, TreeKept* kept,
                                    int32_t* block, TreeResult* host) {
   pdl_trigger();
   pdl_wait();
-  const int n = min(int(tree->n), T), pos0 = *pos - T;
-  volatile TreeResult* h = host;
-  int cur = 0, m = 1, deep = 0, last = tok[0];
-  for (int i = 0; i < n; i++) deep = max(deep, int(tree->depth[i]));
-  kept->path[0] = 0, h->out[0] = last;
-  for (int c = 1; c < n; c++)  // (a child comes after its parent)
-    if (tree->depth[c] == m && tree->path[c][m - 1] == cur && tree->tok[c] == last) {
-      cur = c, last = tok[c];
-      kept->path[m] = c, h->out[m] = last, m++;
-    }
-  for (int k = m; k < kSpecDepth; k++) kept->path[k] = 0;
-  kept->m = m, kept->pos0 = pos0, *pos = pos0 + m, block[0] = last;
-  h->m = m, h->deep = deep;
-  __threadfence_system();
-  h->seq = h->seq + 1;
+  const int pos0 = *pos - T;
+  *pos = pos0 + accept_path(tree, tok, T, pos0, kept, nullptr, block, host);
 }
 
 void tree_accept(const SpecTree* tree, const int32_t* tok, int T, int32_t* pos, TreeKept* kept, int32_t* block,
@@ -1844,6 +1877,84 @@ void tree_accept(const SpecTree* tree, const int32_t* tok, int T, int32_t* pos, 
   launch_pdl(tree_accept_kernel, dim3(1), dim3(1), 0, s, tree, tok, T, pos, kept, block, host);
   Q27_CUDA(cudaGetLastError());
 }
+
+// CTA per lane.
+__global__ void lanes_accept_kernel(const SpecTree* trees, const int32_t* tok, LaneSplit x, TreeKept* kept, int32_t* map,
+                                    int32_t* n_kept, int32_t* blocks, TreeResult* host) {
+  pdl_trigger();
+  pdl_wait();
+  const int z = blockIdx.x, r0 = x.lfirst[z], pos0 = x.pos[z];
+  const int m = accept_path(trees + z, tok + r0, x.lfirst[z + 1] - r0, pos0, kept + z, map + kLaneSlot * z,
+                            blocks + kSpecBlock * z, host + z);
+  x.next[z] = pos0 + m, n_kept[z] = m;
+}
+
+void lanes_accept(const SpecTree* trees, const int32_t* tok, int n, const LaneSplit& x, TreeKept* kept, int32_t* map,
+                  int32_t* n_kept, int32_t* blocks, TreeResult* host, cudaStream_t s) {
+  launch_pdl(lanes_accept_kernel, dim3(n), dim3(1), 0, s, trees, tok, x, kept, map, n_kept, blocks, host);
+  Q27_CUDA(cudaGetLastError());
+}
+
+__global__ void lanes_share_kernel(const SpecTree* trees, int n, int R, int pass_groups, LaneSplit x) {
+  __shared__ float lp[kMaxLanes][kShareNodes];
+  __shared__ int kept[kMaxLanes], first[kMaxLanes + 1];
+  const int z = threadIdx.x / kShareNodes, i = threadIdx.x % kShareNodes;
+  pdl_trigger();
+  pdl_wait();
+  const SpecTree* tr = trees + z;
+  const bool node = z < n && i < tr->n;
+  const float v = node ? tr->q[i][0] : -INFINITY;
+  lp[z][i] = v;
+  if (i == 0) kept[z] = 0;
+  __syncthreads();
+  // A node is in when fewer than R come before it: every lane's anchor, then by path probability. A tree's nodes were
+  // added in that order, so each lane gets its first ones.
+  int before = 0;
+  for (int a = 0; a < n; a++)
+    for (int b = 0; b < kShareNodes; b++) {
+      const float w = lp[a][b];
+      const bool root = b == 0, me = i == 0;
+      before += root != me ? root : w > v || (w == v && (b < i || (b == i && a < z)));
+    }
+  const bool in = node && before < R;
+  if (in) atomicAdd(&kept[z], 1);
+  __syncthreads();
+  if (threadIdx.x == 0) {
+    int f = 0;
+    for (int a = 0; a < kMaxLanes; a++) {
+      first[a] = x.lfirst[a] = f;
+      f += a < n ? kept[a] : 0;
+    }
+    first[kMaxLanes] = x.lfirst[kMaxLanes] = f;
+    LaneRows lr;
+    lr.n = n;
+    for (int a = 0; a <= kMaxLanes; a++) lr.row0[a] = uint8_t(first[a]);
+    *x.lr = lr;
+    for (int p = 0; p * kDecPassRows < R; p++) {  // the attention's groups: up to kAQ rows of one lane, in one pass
+      int g = 0;
+      for (int a = 0; a < n; a++) {
+        const int lo = max(first[a], p * kDecPassRows), hi = min(first[a + 1], (p + 1) * kDecPassRows);
+        for (int r = lo; r < hi; r += kAQ) x.lgroup[p * pass_groups + g++] = r;
+      }
+      for (; g < pass_groups; g++) x.lgroup[p * pass_groups + g] = -1;
+    }
+  }
+  __syncthreads();
+  if (z < n && i == 0) x.pos[z] = x.next[z];
+  if (in) {
+    const int row = first[z] + i;
+    x.rlane[row] = z, x.ids[row] = tr->tok[i];
+    x.keys[row] = sample_key(x.seed[z], int64_t(x.next[z]) + 1 + tr->depth[i]);
+  }
+}
+
+void lanes_share(const SpecTree* trees, int n, int R, int pass_groups, const LaneSplit& x, cudaStream_t s) {
+  Q27_CHECK(n >= 1 && n <= kMaxLanes && R >= n && R <= n * kShareNodes && R <= kGemvLaneRows, "lanes_share: out of range");
+  launch_pdl(lanes_share_kernel, dim3(1), dim3(kMaxLanes * kShareNodes), 0, s, trees, n, R, pass_groups, x);
+  Q27_CUDA(cudaGetLastError());
+}
+
+int lane_pass_groups(int n, int R) { return (std::min(R, kDecPassRows) + (kAQ - 1) * n) / kAQ; }
 
 __global__ void set_int_kernel(int32_t* p, int v) { *p = v; }
 

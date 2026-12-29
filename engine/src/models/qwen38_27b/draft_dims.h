@@ -33,5 +33,6 @@ constexpr float kRopeTheta = 1e7f;
 constexpr float kEps = 1e-6f;
 constexpr const char* kVocabEnv = "Q27_DRAFT_VOCAB";  // the file of token ids it drafts from
 constexpr float kBestFirstScale = 1.f;  // the best-first tree's scores: softmax(scale * score)
+constexpr bool kSchedule = true;  // a tree's GDN schedule
 constexpr int kBfRows = kBestFirstMax;  // its rows at most
 }  // namespace q27::ddims

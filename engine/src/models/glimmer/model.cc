@@ -130,7 +130,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
                o_lpv = add("logprob scratch", kMaxTopLogprobs * 8), o_key = add("draw key", 8),
                o_smp = add("sampled", 4);
   size_t o_cap = 0, o_vids = 0, o_bids = 0, o_vkeys = 0, o_vtok = 0, o_rng = 0, o_tree = 0, o_src = 0, o_kept = 0;
-  size_t o_lio = 0, o_ldraft = 0, o_ltok = 0, o_lmap = 0, o_lkept = 0, o_lrng = 0, o_ltrees = 0;
+  size_t o_lio = 0, o_ldraft = 0, o_ltok = 0, o_lmap = 0, o_lkept = 0, o_lrng = 0, o_ltrees = 0, o_lkeep = 0, o_lpath = 0;
   if (opt_.max_seqs > 1) {  // batched steps
     lio_bytes_ = sizeof(LaneIo) + size_t(2 * kMaxLanes) * max_pages_ * 4;
     o_lio = add("batched step upload (page tables, rows)", lio_bytes_);
@@ -139,6 +139,8 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
       o_ldraft = add("batched drafts", size_t(kGemvLaneRows) * 4);
       o_lmap = add("batched draft row map", size_t(kMaxLanes) * kLaneSlot * 4), o_lkept = add("rows kept", kMaxLanes * 4);
       o_lrng = add("batched selector rng", kMaxLanes * 16), o_ltrees = add("batched draft trees", kMaxLanes * sizeof(SpecTree));
+      o_lkeep = add("batched kept paths", kMaxLanes * sizeof(glimmer::TreeKept));
+      o_lpath = add("batched kept rows", size_t(kMaxLanes) * kLaneSlot * 4);
     }
   }
   if (draft_) {
@@ -238,6 +240,10 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
     if (draft_) {
       ldraft_ = act_.at<int32_t>(o_ldraft), lmap_ = act_.at<int32_t>(o_lmap), lkept_ = act_.at<int32_t>(o_lkept);
       lrng_ = act_.at<uint64_t>(o_lrng), ltrees_ = act_.at<SpecTree>(o_ltrees);
+      lkeep_ = act_.at<glimmer::TreeKept>(o_lkeep), lpath_ = act_.at<int32_t>(o_lpath);
+      Q27_CUDA(cudaHostAlloc(&lres_, kMaxLanes * sizeof(glimmer::TreeResult), cudaHostAllocMapped));
+      memset(static_cast<void*>(lres_), 0, kMaxLanes * sizeof(glimmer::TreeResult));
+      Q27_CUDA(cudaHostGetDevicePointer(&lres_dev_, lres_, 0));
       std::vector<int32_t> ident(size_t(kMaxLanes) * kLaneSlot);
       for (size_t i = 0; i < ident.size(); i++) ident[i] = int32_t(i % kLaneSlot);
       Q27_CUDA(cudaMemcpy(lmap_, ident.data(), ident.size() * 4, cudaMemcpyHostToDevice));
@@ -319,6 +325,7 @@ GlimmerModel::~GlimmerModel() {
   clear_graphs();
   if (io_) cudaFreeHost(io_);
   if (tree_res_) cudaFreeHost(tree_res_);
+  if (lres_) cudaFreeHost(lres_);
   if (lio_host_) cudaFreeHost(lio_host_);
   if (mm_host_) cudaFreeHost(mm_host_);
 }
@@ -335,6 +342,7 @@ void GlimmerModel::configure() {
   gemv_tc_ = !(e && *e == '1');
   if (const char* h = getenv("GLIMMER_DRAFT_HEAD_SCALE"); h && *h) lm_in_scale_ = float(atof(h));
   if (const char* l = getenv("GLIMMER_LANE_ROWS"); l && *l) lane_rows_ = std::max(0, atoi(l));
+  if (const char* x = getenv("GLIMMER_LANE_SHARE"); x && *x) lane_share_ = atoi(x) != 0, share_rows_ = atoi(x) > 1 ? atoi(x) : 0;
   if (const char* x = getenv("GLIMMER_SPEC_EXTEND"); x && *x) ext_max_ = std::clamp(atoi(x), 0, kSpecMax - kSpecBlock);
   if (const char* x = getenv("GLIMMER_SPEC_TREE"); x && *x) tree_rows_ = std::clamp(atoi(x), 0, int(kSpecMax));
   if (tree_rows_ == 1) tree_rows_ = 0;
@@ -369,7 +377,7 @@ GKv GlimmerModel::kv_of(int i) const {
   if (lanes_fwd_) {  // (a batched step: the lanes' tables in the upload)
     kv.pages = lio_dev_->tables() + (M::is_global(i) ? 0 : size_t(kMaxLanes) * max_pages_);
     kv.rlane = lanes_kv_.rlane, kv.lfirst = lanes_kv_.lfirst, kv.lgroup = lanes_kv_.lgroup;
-    kv.lane_stride = lanes_kv_.lane_stride, kv.ngroups = lanes_kv_.ngroups;
+    kv.lane_stride = lanes_kv_.lane_stride, kv.ngroups = lanes_kv_.ngroups, kv.pass_groups = lanes_kv_.pass_groups;
   }
   return kv;
 }
@@ -419,7 +427,7 @@ bool GlimmerModel::attn(int i, int T, bool normed) {
   w4a16(L.qkvg, xb_, T, p_);
   attend(i, T);
   w4a16(L.o, ob_, T, y_);
-  if (fuse_norm_ && !lanes_fwd_) {  // (a batched step quantizes the MLP input in slices of 64 rows)
+  if (fuse_norm_ && (!lanes_fwd_ || T <= 64)) {  // (more rows: the MLP input is quantized in slices of 64)
     post_add_norm_quant(x_, y_, L.post_attn_norm, L.pre_ff_norm, T, L.gate.in_scale, aq_, asf_, s_);
     return true;
   }
@@ -538,7 +546,7 @@ void GlimmerModel::mlp_lora(const LinearFp4& l, const uint8_t* q, const uint8_t*
 bool GlimmerModel::mlp(int i, int T, bool quantized, const bf16* next_norm) {
   if (w_.gguf) return mlp_gg(i, T, next_norm);
   const auto& L = w_.layers[i];
-  if (lanes_fwd_) {  // (a batched step: slices of 64 rows on the decode kernels, each row as in a step alone)
+  if (lanes_fwd_ && T > 64) {  // (a batched step: slices of 64 rows on the decode kernels, each row as in a step alone)
     for (int r0 = 0; r0 < T; r0 += 64) mlp_rows(i, r0, std::min(64, T - r0));
     return post_ff(i, T, next_norm);
   }
@@ -583,7 +591,7 @@ bool GlimmerModel::post_ff(int i, int T, const bf16* next_norm) {
 }
 
 void GlimmerModel::chunk(int T, int last_layer) {
-  chained_ = false;
+  unchain();
   embed(ids_, T, x_);
   if (mm_chunk_) put_image_rows(x_, mm_rows_, T, mm_, s_);
   bool normed = false;

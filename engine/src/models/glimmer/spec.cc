@@ -118,7 +118,7 @@ void GlimmerModel::draft_block_host() {
 
 void GlimmerModel::draft_block_ops(bool tree) {
   // The block bids_ (anchor, mask x 15) at the anchor's position; its rows are the embedding's (not normed).
-  chained_ = false;
+  unchain();
   embed(bids_, kSpecBlock, draft_->x_rows(), draft_embed_norm_);
   Q27_CUDA(cudaMemcpyAsync(vids_, bids_, 4, cudaMemcpyDeviceToDevice, s_));
   SpecSampling sp;
@@ -235,8 +235,8 @@ void GlimmerModel::spec_set_masked(int area) {
 }
 
 // The host's wait for a tree step's result (tree_accept's write to mapped memory; the stream runs on behind it).
-void GlimmerModel::tree_wait(int32_t seq) {
-  for (uint32_t n = 1; std::atomic_ref<int32_t>(tree_res_->seq).load(std::memory_order_acquire) != seq; n++)
+void GlimmerModel::tree_wait(glimmer::TreeResult& res, int32_t seq) {
+  for (uint32_t n = 1; std::atomic_ref<int32_t>(res.seq).load(std::memory_order_acquire) != seq; n++)
     if (n % (1u << 16) == 0 && cudaStreamQuery(s_) != cudaErrorNotReady) {  // (done, or an error to report)
       Q27_CUDA(cudaStreamSynchronize(s_));
       break;
@@ -335,7 +335,7 @@ int GlimmerModel::spec_step(int32_t* out, bool ahead) {
              smp.top_k, double(smp.top_p), double(smp.min_p));
     run(key, ops);
     if (tree) {
-      tree_wait(seq);
+      tree_wait(*tree_res_, seq);
       m = tree_res_->m;
       memcpy(out, tree_res_->out, size_t(m) * 4);
       ext_result(seq_, tree_res_->deep, 0, m);
