@@ -4,7 +4,8 @@ SGLang environments (same port, model name, parsers and request options).
 Endpoints: POST /v1/chat/completions, /v1/completions, /v1/responses (Codex), /v1/messages,
 /v1/messages/count_tokens, /tokenize, /detokenize; GET /v1/models, /health, /metrics; GET / POST
 /admin/concurrency (the admission settings, P7-14); GET / POST /admin/engine (stop, start or restart the engine;
-its settings: launch.py), POST /admin/engine/plan (what start settings leave for the context); GET /admin/config, POST /admin/settings (the settings files: the server follows them, reconcile.py);
+its settings: launch.py), POST /admin/engine/plan (what start settings leave for the context); GET /admin/config
+(the settings; the server follows their files, reconcile.py), POST /admin/settings (temporary ones of the running server);
 GET /ui (live stats in the browser: GPU, VRAM, requests, log;
 /ui/stream is its event stream, /ui/state one snapshot as JSON; stats.py); GET /chat (a simple chat page on
 /v1/chat/completions). Streaming everywhere (SSE), reasoning (`<think>`, returned as
@@ -875,7 +876,7 @@ class Server:
         environment as it was, when it cannot be served."""
         if resolved is None:
             try:
-                resolved = config.Config(environ=self.environ.own).resolve(name)  # (not the previous profile's)
+                resolved = self.environ.config().resolve(name)  # (not the previous profile's variables)
             except config.ConfigError as e:
                 raise ApiError(400, f"profile: {e}") from None
         old = self.resolved
@@ -951,11 +952,11 @@ class Server:
 
     def names(self):
         """switching.Names of the settings files as they are (read again when they change)."""
-        seen = self.settings_watch.seen if self.settings_watch else None
+        seen = (self.settings_watch.seen if self.settings_watch else None, self.environ.temporary)
         with self.names_lock:
             if self._names is None or self._names[0] != seen:
                 try:
-                    cfg = config.Config(environ=self.environ.own)
+                    cfg = self.environ.config()
                     entries = {}
                     for name in cfg.names():
                         try:
@@ -1578,7 +1579,7 @@ class Handler(BaseHTTPRequestHandler):
                   "/v1/messages": self.messages, "/v1/messages/count_tokens": self.count_tokens,
                   "/tokenize": self.tokenize, "/detokenize": self.detokenize, "/admin/concurrency": self.concurrency,
                   "/admin/engine": self.engine_control, "/admin/engine/plan": self.engine_plan,
-                  "/admin/settings": self.settings_write}
+                  "/admin/settings": self.settings_change}
         fn = routes.get(path)
         if fn is None:
             return self._error(404, "not found", "not_found")
@@ -1996,27 +1997,29 @@ class Handler(BaseHTTPRequestHandler):
                 "weights": launch.weights_choices(), "device": {"free": device[0], "total": device[1], "source": source}
                 if device else None}
 
-    def settings_write(self, body):
-        """POST /admin/settings {profile, values: {key: value or null}, server: {name: value or null}, base}: writes
-        the settings files (config.write_settings, as the configurator does; a shipped profile is copied first). The
-        server then applies them as any change of the files (reconcile.py: at once, or a restart when the running
-        requests finish). Needs Content-Type: application/json."""
+    def settings_change(self, body):
+        """POST /admin/settings {profile, values: {key: value or null}, server: {name: value or null}, reset}: settings of
+        the running server only (Reconciler.change): no file is written (the configurator does that), and they end when
+        the files change or the server restarts. Applied at once, or by an engine restart when the running requests
+        finish. null: as if the files had no value; reset: back to the files' settings. Needs Content-Type:
+        application/json."""
         if self.headers.get_content_type() != "application/json":
             raise ApiError(415, "send the settings as JSON (Content-Type: application/json)")
-        path = config.user_path(self.srv.environ.own)
-        if body.get("values") and not body.get("profile") and self.srv.resolved:
-            body = dict(body, profile=self.srv.resolved.profile)
+        if unknown := sorted(set(body) - {"profile", "values", "server", "reset"}):
+            raise ApiError(400, f"{unknown[0]}: not one of profile, values, server and reset (the server does not write the "
+                                "settings files: the configurator does)")
+        values, server, profile = body.get("values") or {}, body.get("server") or {}, body.get("profile")
+        if not isinstance(values, dict) or not isinstance(server, dict) or not isinstance(profile, (str, type(None))):
+            raise ApiError(400, "values and server: objects; profile: a name")
+        if self.srv.settings_watch is None:
+            raise ApiError(503, "the server is starting", "overloaded_error")
         try:
-            out = config.write_settings(path, body)
-        except (config.ConfigError, OSError) as e:
-            raise ApiError(400, f"{path}: {e}") from None
-        notes = []
-        for key in (body.get("values") or {}):
-            s = config.BY_KEY.get(key)
-            if s and s.env and self.srv.environ.own.get(s.env):
-                notes.append(f"{s.env} in the environment wins over {key} of the file")
-        HUB.add_log("admin", None, f"written to {path}: " + ", ".join(out["written"] or ["nothing"]))
-        self._json(200, dict(out, file=str(path), notes=notes))
+            out = self.srv.settings_watch.change(profile, values, {k if k.startswith("server.") else f"server.{k}": v for k, v in server.items()},
+                                                 body.get("reset") is True)
+        except config.ConfigError as e:
+            raise ApiError(400, str(e)) from None
+        self._json(200, dict(out, **{k: v for k, v in self.srv.settings_watch.state()["settings"].items()
+                                     if k in ("temporary", "pending", "waiting")}))
 
     def profile_info(self):
         """For the stats page: the profiles, the settings file, and the state of following it (reconcile.py)."""
@@ -2024,7 +2027,7 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         try:
             listed = [{k: e.get(k) for k in ("name", "description", "source", "family", "error")}
-                      for e in config.Config(environ=self.srv.environ.own).profiles()]
+                      for e in self.srv.environ.config().profiles()]
         except config.ConfigError:
             listed = []
         watch = self.srv.settings_watch
@@ -2034,7 +2037,7 @@ class Handler(BaseHTTPRequestHandler):
     def config_settings(self):
         """GET /admin/config: the profiles, and the settings the server started with and where each came from."""
         try:
-            listed = config.Config(environ=self.srv.environ.own if self.srv.environ else None).profiles()
+            listed = (self.srv.environ.config() if self.srv.environ else config.Config()).profiles()
         except config.ConfigError as e:
             listed = {"error": str(e)}
         watch = self.srv.settings_watch
@@ -2055,7 +2058,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def engine_control(self, body):
         """{"action": "start" | "stop" | "restart"}: the engine process with the settings it has (stop frees its VRAM;
-        requests in flight fail with 503). Settings change through the files (POST /admin/settings, reconcile.py).
+        requests in flight fail with 503). Settings: POST /admin/settings, and the files.
         {"action": "switch", "profile": NAME, "force": false}: loads another profile without writing it to the file, as
         a request that names it does (503 while the model is in use; force: requests in flight fail).
         Needs Content-Type: application/json, so that a web page cannot send it with a plain form."""
@@ -2072,7 +2075,7 @@ class Handler(BaseHTTPRequestHandler):
         if action not in ("start", "stop", "restart"):
             raise ApiError(400, "action: start, stop, restart or switch")
         if "settings" in body or "profile" in body:
-            raise ApiError(400, "settings and profiles change in the settings file: POST /admin/settings")
+            raise ApiError(400, "settings: POST /admin/settings (the running server), or the configurator (the settings files)")
         HUB.add_log("admin", None, f"engine {action} requested", level="warn" if action != "start" else "info")
         self._json(200, {"state": self.srv.engine.control(action), "settings": self.srv.launch.settings})
 

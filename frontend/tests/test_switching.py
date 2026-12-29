@@ -487,3 +487,69 @@ def test_choosing_the_files_profile_again_ends_the_switch(make):
     assert config.write_settings(path, {"profile": "x"})["written"] == []
     settle(rec)
     assert srv.resolved.profile == "x" and srv.switched is None and eng.loads[-1] == "x-weights"
+
+
+def test_a_renamed_profile_keeps_its_model_loaded(make):
+    srv, eng, path = make("model_switch = true\nmodel_switch_idle_s = 0\n")
+    rec = follow(srv, path)
+    for n in "xy":  # (their ids are their names)
+        (path.parent / f"profiles/{n}.toml").write_text(f'[model]\nweights = "{n}-weights"\n')
+    settle(rec)
+    eng.ready.wait(5)
+    eng.loads.clear()
+    srv.enter("x")  # (also while a request runs)
+    config.rename_profile(path, "x", "first")
+    settle(rec)
+    assert srv.resolved.profile == server.MODEL_NAME == "first" and eng.loads == [] and rec.pending is None
+    srv.gate.leave()
+    with pytest.raises(server.ApiError, match="no model 'x'"):
+        srv.enter("x")
+    assert generate(srv, "first") == "first"
+    # The profile a request switched to, then the file's while that one is in use.
+    assert generate(srv, "y") == "y"
+    config.rename_profile(path, "y", "second")
+    settle(rec)
+    assert srv.resolved.profile == srv.switched == server.MODEL_NAME == "second"
+    config.rename_profile(path, "first", "x")
+    settle(rec)
+    assert srv.resolved.profile == "second" and eng.loads == ["y-weights"]
+    assert generate(srv, "x") == "x"
+
+
+def test_settings_over_http_are_the_running_servers_only(make, monkeypatch):
+    srv, eng, path = make("")
+    rec = follow(srv, path)
+    before = {f: f.read_text() for f in [path, *path.parent.glob("profiles/*.toml")]}
+    monkeypatch.setattr(server, "API_KEY", None)
+    monkeypatch.setattr(server.Handler, "srv", srv, raising=False)
+    httpd = server.HTTPServer(("127.0.0.1", 0), server.Handler)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+    def post(**body):
+        c = http.client.HTTPConnection("127.0.0.1", httpd.server_address[1], timeout=10)
+        c.request("POST", "/admin/settings", body=json.dumps(body), headers={"Content-Type": "application/json"})
+        r = c.getresponse()
+        out = r.status, json.loads(r.read())
+        c.close()
+        return out
+
+    try:
+        st, d = post(server={"idle_unload_s": 60, "model_switch": True, "model_switch_idle_s": 0})
+        assert st == 200 and d["effect"] == "now" and eng.idle_unload == 60 and srv.switches() and eng.loads == ["x-weights"]
+        assert generate(srv, "y") == "y"  # (they stay with a profile a request switches to)
+        assert srv.setting("server.idle_unload_s") == 60
+        st, d = post(profile="x", values={"request_defaults.temperature": 0.25})
+        assert st == 200 and d["profile"] == "x" and until(eng.ready.is_set) and eng.loads[-1] == "x-weights"
+        assert srv.switched is None and srv.defaults["temperature"] == 0.25
+        srv.gate.leave() if srv.gate.active else None
+        st, d = post(profile="y")
+        assert st == 200 and d["temporary"][0] == {"key": "profile", "value": "y", "file": "x"} and srv.resolved.profile == "y"
+        for bad in ({"save_as": "new"}, {"base": "1"}, {"server": {"port": 1}}, {"profile": "nothing"}):
+            st, d = post(**bad)
+            assert st == 400, (bad, d)
+        st, d = post(reset=True)
+        assert st == 200 and d["temporary"] == [] and srv.resolved.profile == "x" and eng.idle_unload == 0 and not srv.switches()
+        assert {f: f.read_text() for f in before} == before and len(list(path.parent.glob("profiles/*.toml"))) == len(before) - 1
+        assert not rec.waiting and not rec.pending
+    finally:
+        httpd.shutdown()

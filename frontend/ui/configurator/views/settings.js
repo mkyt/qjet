@@ -13,7 +13,7 @@ import {model, pending, newPreset, loadPreset, setValue, startDownload, finished
 import {wantBlock} from "./want.js";
 import {others, current} from "./others.js";
 import {EXTRAS} from "./extras.js";
-import {presetName} from "./name.js";
+import {presetName, renameButton, renamePanel} from "./name.js";
 
 const SOURCES = {default: "default", environment: "fixed by an environment variable"};
 function source(key) {
@@ -162,11 +162,15 @@ export function settingsView(show) {
   const modelRows = S.settings.rows.filter(r => !r.global && r.level === "advanced" && r.group !== "server" && requiresMet(r, values));
   const dirty = keys().length > 0, unnamed = newPreset().problem !== null;
   return html`<div class="panel"><div class="body">
-      <div class="row head"><span class="small muted">Preset</span>${presets()}
+      <div class="row head"><span class="small muted">Preset</span>${presets()}${renameButton(dirty)}
         <span class="small muted">${m?.name || ""}</span>${needs(S.files, S.rate)}</div>
-      ${S.ui.stale && !S.st?.error ? banner("warn", html`<b>The settings files changed</b> since this page read them (the stats page, an editor or another
+      ${renamePanel()}
+      ${S.ui.stale && !S.st?.error ? banner("warn", html`<b>The settings files changed</b> since this page read them (an editor or another
         window). Apply would not overwrite them. <button class="btn link" @click=${() => { ui({applied: null}); loadPreset(S.profile); }}>Read them again</button>
         (your changes here are dropped)`) : nothing}
+      ${S.st?.temporary?.length ? banner("", html`The running server has settings that are in no file (set on its stats page or by a request):
+        <span class="mono">${S.st.temporary.map(t => `${t.key} = ${t.value ?? "unset"}`).join(", ")}</span>.
+        A change you apply here ends them.`) : nothing}
       ${S.settings.notes?.length ? banner("warn", S.settings.notes.map(n => html`${n}<br>`)) : nothing}
       ${m ? html`${current(m)}<h4>What you want</h4>${wantBlock(m)}${estimate(S.plan)}${others(m)}` : nothing}
       ${details(S.ui.advOpen, o => { S.ui.advOpen = o; }, `${m?.name || "Model"} settings`, "only this model's",

@@ -54,6 +54,7 @@ export async function chooseWeights(w) {
 export async function loadPreset(profile) {
   S.ui.stale = false;
   S.ui.saveAs = "";
+  S.ui.renaming = null;
   update({settings: null, values: {}, serverChanges: {}, want: null});
   const [models, settings] = await Promise.all([api.models(S.folder), api.settings(profile).catch(e => ({error: e.message}))]);
   update({models, settings, profile: settings.profile, family: settings.family});
@@ -182,7 +183,7 @@ export async function confirmRemove() {
   await loadModels();
 }
 
-// The files changed while the page is open (the stats page, an editor, another window): with nothing changed here,
+// The files changed while the page is open (an editor, another window): with nothing changed here,
 // the page reads them again; with changes, it says so (Apply would refuse: the hash differs) and offers to reload.
 export async function watchFiles() {
   if (S.view !== "settings" || !S.settings?.hash || S.ui.applying) return;
@@ -193,6 +194,10 @@ export async function watchFiles() {
   }
   const r = await api.hash(S.profile).catch(() => null);
   if (!r) return;
+  if (S.st && JSON.stringify(r.temporary) !== JSON.stringify(S.st.temporary)) {  // (the running server's own settings)
+    S.st.temporary = r.temporary;
+    update();
+  }
   if (r.all !== S.ui.allFiles) {  // (any settings file: one with an error shows at once)
     const first = S.ui.allFiles === undefined;
     S.ui.allFiles = r.all;

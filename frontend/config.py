@@ -7,7 +7,8 @@ A setting comes from, the later winning:
   3. the profile: a file NAME.toml, shipped in frontend/profiles/ or the user's own in profiles/ next to the user's
      file; a profile has all its settings in its file (the rest are the built-in defaults),
   4. the environment (a variable that is set and not empty),
-  5. the stats page and the admin API, until the engine restarts with another profile or the server restarts,
+  5. temporary settings of the running server (the stats page, POST /admin/settings; Reconciler.change): in memory
+     only, until the files change or the server restarts; they do not go over the environment,
   6. for [request_defaults] only: what a request sends (a table such as chat_template_kwargs key by key).
 
 The user's file is QJET_CONFIG, by default config/qjet.toml in the checkout (the Windows package: qjet.toml next to
@@ -34,9 +35,6 @@ Command line (the tray app and start.cmd use it too; --json for machines):
   python frontend/config.py import FILE [--name NAME] [--allow-env] [--replace]   a profile from a file into profiles/
                                                     (--allow-env: one with an [env] table, variables for the engine)
   python frontend/config.py vars [--profile NAME]   by variable: value, source, profiles (the tray app)
-  python frontend/config.py set-vars                write {"profile": NAME, "vars": {VARIABLE: text or null}} (JSON
-                                                    in QJET_SET_REQUEST): global ones in [server], the rest in the
-                                                    profile (a shipped one: into a copy, which becomes the chosen one)
   python frontend/config.py schema                  the settings as Markdown tables (docs/configuration.md)
 """
 
@@ -66,7 +64,7 @@ class ConfigError(ValueError):
 
 class Setting:
     """One setting: its TOML key (section.name), its variable, its type and built-in default (a value, or {family:
-    value}; None: unset, the code decides), what a change takes (now: at once through the admin API; engine: an
+    value}; None: unset, the code decides), what a change takes (now: at once; engine: an
     engine restart; server: a server restart) and a line of documentation."""
 
     def __init__(self, key, env, kind, default=None, apply="engine", doc="", choices=None, lo=None, hi=None,
@@ -395,7 +393,9 @@ class Config:
     """The shipped profiles, the user's file and profiles, and the environment; resolve() gives the settings of a
     profile."""
 
-    def __init__(self, environ=None, path=None, profile_dir=PROFILE_DIR, package=None):
+    def __init__(self, environ=None, path=None, profile_dir=PROFILE_DIR, package=None, temporary=None):
+        """temporary: {profile, or None for [server]: {key: value (None: as if the files had none)}} over the files'
+        values (Environ.temporary)."""
         self.environ = dict(os.environ if environ is None else environ)
         self.path = pathlib.Path(path) if path else user_path(self.environ)
         self.user = read_toml(self.path)
@@ -434,8 +434,29 @@ class Config:
             self.files[f.stem] = f
         for name in self.shipped:
             self.files[name] = pathlib.Path(profile_dir) / f"{name}.toml"
+        self.temporary = temporary or {}
+        for profile, values in self.temporary.items():
+            self.overlay(profile, values)
         if self.global_value("server.model_switch") and (clash := self.id_clash()):
             raise ConfigError(clash)
+
+    def overlay(self, profile, values):
+        """Puts temporary values over a profile's table, or [server]'s (None)."""
+        if profile is None:
+            for key, value in values.items():
+                name = key.split(".", 1)[1]
+                self.server.pop(name, None)
+                if value is not None:
+                    self.server[name] = value
+            return
+        for tables in (self.users, self.shipped):
+            if profile in tables:
+                data = tables[profile] = {k: dict(v) if isinstance(v, dict) else v for k, v in tables[profile].items()}
+                for key, value in values.items():
+                    section, name = key.split(".", 1)
+                    data.setdefault(section, {}).pop(name, None)
+                    if value is not None:
+                        data[section][name] = value
 
     def read_package(self, path):
         """The package's defaults: {server key: value}, [launcher.NAME] over [server]."""
@@ -576,7 +597,9 @@ class Config:
         layers.append(("global", {f"server.{k}": v for k, v in self.server.items()}, {}))
         data, _ = self.table(name)
         vals = {f"{sec}.{k}": v for sec in SECTIONS for k, v in (data.get(sec) or {}).items()}
-        if asked is None:  # (the drafter that is downloaded, models' default_spec: a chosen profile's own is required)
+        changed = self.temporary.get(name) or {}
+        if asked is None and "model.spec" not in changed:  # (the drafter that is downloaded, models' default_spec: a
+            # chosen profile's own is required)
             vals.pop("model.spec", None)
         layers.append((f"profile {name}", vals, data.get("env") or {}))
         values, sources, raw = {}, {}, {}
@@ -586,6 +609,9 @@ class Config:
                     v = dict(values[k], **v)  # (key by key, as a request's own over the profile's)
                 values[k], sources[k] = v, source
             raw.update(env)
+        for k in (*changed, *(self.temporary.get(None) or {})):
+            if k in sources:
+                sources[k] = "temporary"
         envset, shadowed = {}, []
         for s in SCHEMA:
             if s.env and s.key != "profile" and (text := self.env_value(s.env)) is not None:
@@ -710,6 +736,11 @@ class Environ:
                 del self.environ[s.env]
         self.own = {k: v for k, v in self.environ.items()}
         self.applied = {}
+        self.temporary = {}  # Config's: settings of the running server that are in no file (replaced, never changed in place)
+
+    def config(self):
+        """The settings the server follows: the files, its temporary settings and the environment it started with."""
+        return Config(environ=self.own, temporary=self.temporary)
 
     def apply(self, resolved):
         """Sets the variables of a resolved profile, and unsets those the previous profile set that it does not."""
@@ -729,7 +760,7 @@ class Environ:
         return self.applied
 
 
-# ------------------------------------------------------------ writing the settings (the configurator, the stats page)
+# ------------------------------------------------------------ writing the settings (the configurator)
 
 
 def files_hash(path, profile):
@@ -1002,6 +1033,35 @@ def copy_profile(path, name, new, description=None):
     return target
 
 
+def rename_profile(path, name, new):
+    """Another name for a profile of the user's: its file, and `profile` of the user's file when it is the chosen one.
+    Returns its new file."""
+    path = pathlib.Path(path)
+    cfg = Config(environ={}, path=path)
+    target = profile_path(path, new)
+    if name not in cfg.users:
+        cfg.table(name)  # (exists)
+        raise ConfigError(f"{name!r} is a shipped profile: only yours can be renamed")
+    if new == name:
+        return target
+    if os.environ.get("QJET_PROFILE") == name:
+        raise ConfigError(f"QJET_PROFILE={name} of the environment chooses this profile: change it there first")
+    if other := next((n for n in cfg.names() if n != name and n.casefold() == new.casefold()), None):
+        raise ConfigError(f"there is a profile {other!r} already")
+    if cfg.global_value("server.model_switch"):
+        cfg.users[new] = cfg.users.pop(name)
+        if clash := cfg.id_clash():
+            raise ConfigError(clash)
+    cfg.files[name].rename(target)
+    if cfg.user.get("profile") == name:
+        try:
+            set_value(path, "profile", new)
+        except Exception:
+            target.rename(cfg.files[name])
+            raise
+    return target
+
+
 def summary(data):
     """What to look at in a profile from someone else: the weights it downloads, the memory it takes, its [env]."""
     model, engine = data.get("model") or {}, data.get("engine") or {}
@@ -1068,40 +1128,6 @@ def vars_answer(cfg, profile=None):
             "notes": r.notes, "profiles": cfg.profiles(), "vars": out}
 
 
-def set_vars(path, request):
-    """Writes {"profile": NAME, "vars": {VARIABLE: text or null}}: `profile` chosen in the file, the global settings in
-    [server], the others in that profile (default: the one in use; a shipped one gets a copy of the user's, own_name(),
-    which becomes the chosen one). Returns (what was written, the profile written to)."""
-    path = pathlib.Path(path)
-    variables = dict(request.get("vars") or {})
-    name = request.get("profile") or variables.pop("QJET_PROFILE", None)
-    variables.pop("QJET_PROFILE", None)
-    values = {}
-    for var, text in variables.items():  # (all checked before anything is written)
-        s = BY_ENV.get(var)
-        if s is None:
-            raise ConfigError(f"unknown variable {var!r}")
-        values[s.key] = None if text is None or text == "" else s.check(s.from_env(str(text)), var)
-    written = []
-    cfg = Config(path=path)
-    name = name and cfg.canonical(name)
-    target = name or cfg.profile_name()
-    if any(not is_global(BY_KEY[k]) for k in values):
-        own = cfg.own_name(target)
-        if own != target:
-            copy_profile(path, target, own)
-            written.append(f"copy of {target}")
-            target = name = own
-    if name and name != Config(path=path).user.get("profile"):
-        set_value(path, "profile", name)
-        written.append("profile")
-    for key, value in values.items():
-        s = BY_KEY[key]
-        set_value(path, s.key, value, None if is_global(s) else target)
-        written.append(s.key)
-    return written, target
-
-
 # ------------------------------------------------------------ documentation
 
 
@@ -1132,7 +1158,7 @@ def schema_markdown():
                               for f, v in s.default.items())
             else:
                 d = "unset" if s.default is None else f"`{toml_value(s.default)}`"
-            apply = {"now": "at once (admin API)", "engine": "engine restart", "server": "server restart"}[s.apply]
+            apply = {"now": "at once", "engine": "engine restart", "server": "server restart"}[s.apply]
             if s.section == "request_defaults":
                 apply = "the next request"
             meaning = DETAILS.get(s.key) or (s.doc + ("" if s.kind != "choice" else f": {', '.join(f'`{c}`' for c in s.choices)}"))
@@ -1185,7 +1211,6 @@ def main(argv=None):
     p.add_argument("--replace", action="store_true")
     p = sub.add_parser("vars")
     p.add_argument("--profile")
-    sub.add_parser("set-vars")
     sub.add_parser("schema")
     a = ap.parse_args(argv)
     try:
@@ -1193,10 +1218,6 @@ def main(argv=None):
             print(schema_markdown())
             return 0
         path = pathlib.Path(a.config) if a.config else user_path()
-        if a.cmd == "set-vars":
-            written, profile = set_vars(path, json.loads(os.environ.get("QJET_SET_REQUEST") or sys.stdin.read() or "{}"))
-            print(json.dumps({"ok": True, "file": str(path), "written": written, "profile": profile}))
-            return 0
         if a.cmd == "vars":
             print(json.dumps(vars_answer(Config(path=path), a.profile)))
             return 0

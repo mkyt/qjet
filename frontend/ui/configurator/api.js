@@ -37,6 +37,7 @@ export const check = (weights, folder, allQuants) => call("/api/check", {weights
 export const download = (label, profile, values, folder, version) => call("/api/download", {label, profile, values, folder, version}).then(r => r.id);
 export const stopDownload = id => call("/api/download/stop", {id});
 export const remove = (weights, folder, dry, key) => call("/api/remove", {weights, folder, dry, key});
+export const rename = (profile, name) => call("/api/rename", {profile, name});
 export const save = request => call("/api/save", request);
 export const port = (host, number) => call("/api/port", {host, port: number}).then(r => r.state);
 export const tryServer = () => call("/api/try", {});

@@ -75,6 +75,9 @@ test("the name of a new preset", () => {
   assert.match(L.presetNameProblem("my agents", []), /Letters/);
   assert.match(L.presetNameProblem("-x", []), /Letters/);
   assert.match(L.presetNameProblem("Agents", ["agents"]), /already/);
+  assert.equal(L.renameProblem("a", "a", ["a", "b"]), "");
+  assert.equal(L.renameProblem("A", "a", ["a", "b"]), null);
+  assert.match(L.renameProblem("B", "a", ["a", "b"]), /already/);
   for (const [w, name] of [["huihui/Qwen3.8-27B-abliterated-NVFP4", "qwen3.8-27b-abliterated-nvfp4"],
                            ["huihui/Qwen3.8-27B-abliterated-NVFP4@abc123", "qwen3.8-27b-abliterated-nvfp4"],
                            ["unsloth/Qwen4-35B-A3B-GGUF@abc:UD-Q5_K_XL", "qwen4-35b-a3b-ud-q5_k_xl"],

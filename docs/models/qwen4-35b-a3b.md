@@ -65,8 +65,8 @@ headers:
 The configurator's plans size the host RAM from these (`frontend/models/qwen4_moe.toml`). The tokenizer is made from the GGUF's
 vocabulary (the same ids as Qwen3.8-27B's), with the GGUF's chat template (the compatible Jinja template of Qwen4's
 chat protocol), into `$HF_HOME/qjet/gguf/`. A path to the first `.gguf` file works too, with the second next to it.
-The server serves one model at a time: a profile switch (`POST /admin/engine` with `profile`) changes it with an
-engine restart.
+The server serves one model at a time: another profile changes it with an engine restart
+([Switching models by request](../configuration.md#switching-models-by-request), the configurator, the stats page).
 
 ### The NVFP4 release
 

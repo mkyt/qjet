@@ -30,6 +30,7 @@ The page asks (all JSON; GET without a body, POST with one):
   POST /api/versions         {items: [{key, name}], folder}: the versions (commits) of these names in the folder
   POST /api/newer            {key, name, profile, values, folder}: the same, and whether Hugging Face has a newer one
   GET  /api/downloads        the downloads and their progress; POST /api/download/stop {id}
+  POST /api/rename           {profile, name}: another name for a preset of the user's
   POST /api/save             {profile, values, server, save_as, base}: write the settings (base: the files' hash as
                              read, so a change made meanwhile by hand is not overwritten)
   POST /api/try              a few short requests to the running server: output split, tok/s, the draft's acceptance
@@ -537,7 +538,7 @@ class Downloads:
 # ------------------------------------------------------------ writing the settings
 
 
-# (the settings are written by config.write_settings: the stats page writes them the same way)
+# (the settings are written by config.write_settings)
 files_hash, effect, save = config.files_hash, config.effect, config.write_settings
 
 
@@ -669,6 +670,10 @@ class App:
             return None
         return st if time.time() - float(st.get("updated") or 0) < 3 * reconcile.HEARTBEAT_S else None
 
+    def temporary(self):
+        """What the running server has and the files do not (Reconciler.temporary)."""
+        return ((self.server_state() or {}).get("settings") or {}).get("temporary") or []
+
     def env_fixed(self, resolved):
         """({key: {env, value, where}}, notes) of the settings an environment variable fixes: this program's (the
         resolve's sources) and the running server's (its state file: under Docker or another shell its environment
@@ -701,6 +706,7 @@ class App:
                                    "api_key": bool(r.values.get("server.api_key"))}
             except config.ConfigError as e:
                 state["error"] = str(e)
+            state["temporary"] = self.temporary()
             return state
         if route == "/api/folders":
             try:
@@ -735,7 +741,7 @@ class App:
                     "rows": catalog.schema_json(r.family), "hash": files_hash(self.path, profile)}
         if route == "/api/hash":  # (the page asks every few seconds: a change by another page or an editor)
             every = sorted(config.user_profile_dir(self.path).glob("*.toml"))
-            return {"hash": files_hash(self.path, q.get("profile") or None),
+            return {"hash": files_hash(self.path, q.get("profile") or None), "temporary": self.temporary(),
                     "all": files_hash(self.path, None) + "".join(f"{p.name}:{p.stat().st_mtime_ns}:{p.stat().st_size}" for p in every)}
         if route == "/api/downloads":
             return {"downloads": self.downloads.list()}
@@ -781,6 +787,12 @@ class App:
         if route == "/api/remove":
             return remove_checkpoint(self.config(), b.get("weights") or "", b.get("folder") or paths.HF_HUB.parent,
                                      dry=b.get("dry", True) is not False, kind=KINDS[b.get("key") or "model.weights"])
+        if route == "/api/rename":
+            fixed = self.env_fixed(self.config().resolve())[0].get("profile")  # (the running server's environment too)
+            if fixed and fixed["value"] == b.get("profile"):
+                raise config.ConfigError(f"QJET_PROFILE={fixed['value']} of the environment chooses this preset: change it there first")
+            config.rename_profile(self.path, b.get("profile") or "", b.get("name") or "")
+            return {"profile": b["name"]}
         if route == "/api/save":
             return save(self.path, b)
         if route == "/api/try":

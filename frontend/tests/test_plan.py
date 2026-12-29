@@ -142,6 +142,10 @@ def test_the_planner_says_when_there_is_no_engine_library(monkeypatch, tmp_path)
     import threading
     parent, child = mp.Pipe()
     monkeypatch.setenv("QJET_LIB", str(tmp_path))  # (no library there)
+    monkeypatch.syspath_prepend(str(ROOT / "engine/python"))
+    import q27lib
+    monkeypatch.setattr(q27lib, "_lib", None)  # (another test of this process may have loaded it)
+    monkeypatch.setattr(q27lib, "LIB_PATH", q27lib.LIB_PATH)
     (tmp_path / "model").mkdir()
     (tmp_path / "model/config.json").write_text('{"model_type": "qwen3_5"}')
     t = threading.Thread(target=launch.planner, args=(child, str(ROOT / "engine/python")), daemon=True)

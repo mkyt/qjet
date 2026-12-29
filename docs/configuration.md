@@ -43,14 +43,16 @@ profile is shared as its file ([Sharing a profile](#sharing-a-profile)).
 - **Order**, the later winning: the built-in default (some depend on the model: the next tables; the Windows package
   adds its own, [below](#windows-package)) → the global settings → the profile → a variable
   of the environment that is set and not empty (`.env` with Docker) → for `[request_defaults]`, the request's own
-  value. A table such as `chat_template_kwargs` merges key by key; when a
+  value. The [temporary settings](#temporary-settings) of a running server are over the profile's and the global ones, and
+  under the environment's. A table such as `chat_template_kwargs` merges key by key; when a
   request sets its reasoning (`reasoning_effort`, Anthropic `thinking`, `chat_template_kwargs.enable_thinking`),
   the profile's reasoning settings do not apply to it.
 - `GET /admin/config` lists the profiles and each setting in effect with where it came from;
   `python frontend/config.py show` does the same without a server, `list` lists the profiles, `env` prints the
   variables a profile sets, `set KEY VALUE [--profile NAME]` writes one into the file or a profile of yours (keeping their comments),
-  `copy NAME NEW` makes a profile of yours from another, and `export` and `import` share one
-  ([below](#sharing-a-profile)).
+  `copy NAME NEW` makes a profile of yours from another, and `export` and `import` share one ([below](#sharing-a-profile)).
+- **Rename** in the configurator's Settings gives a profile of yours another name, also in `qjet.toml`. The model stays
+  loaded, and its id in the API changes with the name.
 - Unknown keys and bad values are not applied: the server goes on with the settings it has and names the file and the
   key (in the log, `GET /admin/config`, the stats page and `state/qjet.state.json`). At its start it uses the copy of the
   last settings that applied (`state/last-good/`), or stops with the key named when there is none. A profile's `[env]` table passes other variables
@@ -98,7 +100,7 @@ it (keys, types, ranges, the name) and copies it into `profiles/` under its name
 yours of that name). It then prints what to look at before using a profile from someone else: the weights it
 downloads at the start, its context and requests at once, and the pinned host RAM it takes. A profile with an `[env]`
 table, variables passed to the engine that nothing checks, is imported only with `--allow-env`, after you have read
-them. Choose it with `python3 frontend/config.py set profile NAME`, the stats page or the tray app. (Windows package:
+them. Choose it in the configurator, or with `python3 frontend/config.py set profile NAME`. (Windows package:
 `python\python.exe app\frontend\config.py ...` in its folder, or copy the file into `profiles\`; Docker: the same
 commands in the checkout, or `docker compose run --rm serve python frontend/config.py --config /config/qjet.toml ...`.)
 
@@ -136,11 +138,11 @@ The top level and `[server]` of the file: the server and the machine, the same w
 | `port` | `PORT` | `8000` | server restart | Port of the API and the web UI. With Docker, the port published on the host; in the container it stays 8000 |
 | `hf_home` | `HF_HOME` | the Hugging Face default; Windows package: huggingface in its folder | server restart | Hugging Face cache the weights are downloaded to and loaded from (Docker: ./hf, a symlink moves it) |
 | `trusted_origins` | `TRUSTED_ORIGINS` | unset | server restart | Web origins (`scheme://host[:port]`, comma-separated; `*`: any) whose pages may send POST requests from a browser, besides the server's own. The server sends no CORS headers, so such a page can only send them, not read the answers ([Using it from other machines](#using-it-from-other-machines)) |
-| `api_key` | `QJET_API_KEY` | unset | at once (admin API) | API key that every request except `/health` must send, as `Authorization: Bearer KEY` (OpenAI clients, Codex, Anthropic's `ANTHROPIC_AUTH_TOKEN`) or `x-api-key: KEY` (Anthropic's `ANTHROPIC_API_KEY`). Requests from this PC need it too. The stats page and the chat page ask for it once per browser. Unset: no key ([Using it from other machines](#using-it-from-other-machines)) |
+| `api_key` | `QJET_API_KEY` | unset | at once | API key that every request except `/health` must send, as `Authorization: Bearer KEY` (OpenAI clients, Codex, Anthropic's `ANTHROPIC_AUTH_TOKEN`) or `x-api-key: KEY` (Anthropic's `ANTHROPIC_API_KEY`). Requests from this PC need it too. The stats page and the chat page ask for it once per browser. Unset: no key ([Using it from other machines](#using-it-from-other-machines)) |
 | `engine_autostart` | `ENGINE_AUTOSTART` | true; the tray app: false | server restart | 0: the server starts with the engine stopped (no VRAM in use). Requests get 503 until it is started at `/ui` or with `POST /admin/engine`; with `ENGINE_IDLE_UNLOAD_S` above 0, the first generation request loads it instead |
-| `idle_unload_s` | `ENGINE_IDLE_UNLOAD_S` | 0; the tray app: 1800 | at once (admin API) | Seconds without a request after which the engine stops and frees its VRAM; the next generation request loads it again and waits for it ([Unloading when idle](#unloading-when-idle)). 0: off, the engine stays ready |
-| `model_switch` | `QJET_MODEL_SWITCH` | `false` | at once (admin API) | 1: a request whose `model` names another profile loads that model when the one in use is idle, and gets 503 with `Retry-After` while it is not; `GET /v1/models` lists the models that can be named ([Switching models by request](#switching-models-by-request)). 0: `model` is ignored, the model in use answers |
-| `model_switch_idle_s` | `QJET_MODEL_SWITCH_IDLE_S` | `30.0` | at once (admin API) | Seconds after the last response during which the model still counts as in use, so that a client between two requests (an agent running a tool) does not lose it. 0: a request may switch the model as soon as no other runs |
+| `idle_unload_s` | `ENGINE_IDLE_UNLOAD_S` | 0; the tray app: 1800 | at once | Seconds without a request after which the engine stops and frees its VRAM; the next generation request loads it again and waits for it ([Unloading when idle](#unloading-when-idle)). 0: off, the engine stays ready |
+| `model_switch` | `QJET_MODEL_SWITCH` | `false` | at once | 1: a request whose `model` names another profile loads that model when the one in use is idle, and gets 503 with `Retry-After` while it is not; `GET /v1/models` lists the models that can be named ([Switching models by request](#switching-models-by-request)). 0: `model` is ignored, the model in use answers |
+| `model_switch_idle_s` | `QJET_MODEL_SWITCH_IDLE_S` | `30.0` | at once | Seconds after the last response during which the model still counts as in use, so that a client between two requests (an agent running a tool) does not lose it. 0: a request may switch the model as soon as no other runs |
 | `stats_sample_s` | `STATS_SAMPLE_S` | `1.0` | server restart | Seconds between the GPU samples (NVML: utilization, power, clocks, temperature, memory) of the stats page `/ui`; the last 10 minutes are kept. 0: no sampling (the page still shows requests, VRAM and the log) |
 | `api_dump_dir` | `API_DUMP_DIR` | unset | server restart | Debugging: write the body of every POST to this directory, created if missing (to see what a client sends; may contain personal data). In the Windows package, a full path in `qjet.toml` (`server.api_dump_dir`) |
 | `wddm_margin_gib` | `WDDM_MARGIN_GIB` | `0.6` | engine restart | VRAM kept free for the display driver |
@@ -163,8 +165,8 @@ The tables of a profile's file (`[model]` and so on; the top level has `descript
 | `lora` | `QJET_LORA` | all but NemoChonk | none | engine restart | LoRA adapters ([LoRA adapters](models/README.md#lora-adapters)), computed beside the quantized weights: `ORG/NAME[@REVISION]` of a Hugging Face repository, with `:FOLDER` or `:FILE` when it has several, the folder of a PEFT adapter (`adapter_config.json`, `adapter_model.safetensors`) or a `.gguf` adapter. `*SCALE` after one multiplies its effect (`org/adapter*0.5`); several are separated by commas and add up. They apply to every request, and take VRAM from the KV pool. The download script and the Windows package fetch them with the model |
 | `ple_table` | `QWEN4_PLE_TABLE` | Qwen4-35B-A3B | the model's own | engine restart | the file Qwen4-35B-A3B's n-gram table (per-layer token embedding, PLE: 160 million rows of 128) is taken from instead of the model's own, to run a small quantization of the model with a finer table, or a model published without one ([Another n-gram table](models/qwen4-35b-a3b.md#another-n-gram-table)). `ORG/NAME[@REVISION]:QUANT`: a repository of tables (`banyohavlusu23/Qwen4-35B-A3B-PLE-Q8_0-GGUF:Q8_0`), or the table of a model's quantization (`unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K`); without `:QUANT`, the repository's only one. Or the path of a `.gguf` file. Types: IQ4_NL, Q5_0, Q5_1, Q8_0, F16 and BF16. The download script and the Windows package fetch it with the model, and leave out a model's own table in a second file |
 | `mmproj` | `QJET_MMPROJ` | both (GGUF weights) | mmproj-BF16.gguf of the GGUF's repository | engine restart | A GGUF of any model: the mmproj GGUF of the vision tower (images and videos; `VISION`), BF16. Default: the first `mmproj*.gguf` by name next to the model GGUF or in its parent directory (unsloth's `mmproj-BF16.gguf` at the repository's root) |
-| `served_model_name` | `SERVED_MODEL_NAME` | both | the profile's name | at once (admin API) | The model's id: in `/v1/models`, in requests and in responses. Default: the profile's name. With `server.model_switch` each profile needs its own; upper and lower case are the same. The variable is for the profile the settings choose, not for the others |
-| `aliases` |  | both | none | at once (admin API) | Other names a request may give this model with `server.model_switch`, for clients that send a fixed name, such as `["claude-opus-4-8"]`; the response has the id. Each is one profile's |
+| `served_model_name` | `SERVED_MODEL_NAME` | both | the profile's name | at once | The model's id: in `/v1/models`, in requests and in responses. Default: the profile's name. With `server.model_switch` each profile needs its own; upper and lower case are the same. The variable is for the profile the settings choose, not for the others |
+| `aliases` |  | both | none | at once | Other names a request may give this model with `server.model_switch`, for clients that send a fixed name, such as `["claude-opus-4-8"]`; the response has the id. Each is one profile's |
 
 ### `[engine]`: memory and the engine
 
@@ -203,9 +205,9 @@ The tables of a profile's file (`[model]` and so on; the top level has `descript
 
 | Key | Variable | Models | Default | Takes effect | Meaning |
 | --- | --- | --- | --- | --- | --- |
-| `admit_kv` | `ADMIT_KV` | both | `true` | at once (admin API) | 1: a waiting request starts only when the KV pool can take it: free pages plus pages held only by prefix-cache checkpoints must cover the remaining prompts of the running requests, `KV_RESERVE_TOKENS` of output per request, and one more parking area. With nothing running a request always starts. 0: start by count only (a request that later runs out of KV is suspended) |
-| `kv_reserve_tokens` | `KV_RESERVE_TOKENS` | both | `4096` | at once (admin API) | Output tokens per request that `ADMIT_KV` keeps room for (or the request's remaining `max_tokens`, if smaller) |
-| `min_seq_tps` | `MIN_SEQ_TPS` | both | `0.0` | at once (admin API) | Lower bound of tokens per second per request; 0 disables it. Another request does not start if it would push each below this. The prediction uses the measured speed at each number of running requests (decode turns, about the last 10 s); unmeasured counts are scaled from smaller ones by the step time |
+| `admit_kv` | `ADMIT_KV` | both | `true` | at once | 1: a waiting request starts only when the KV pool can take it: free pages plus pages held only by prefix-cache checkpoints must cover the remaining prompts of the running requests, `KV_RESERVE_TOKENS` of output per request, and one more parking area. With nothing running a request always starts. 0: start by count only (a request that later runs out of KV is suspended) |
+| `kv_reserve_tokens` | `KV_RESERVE_TOKENS` | both | `4096` | at once | Output tokens per request that `ADMIT_KV` keeps room for (or the request's remaining `max_tokens`, if smaller) |
+| `min_seq_tps` | `MIN_SEQ_TPS` | both | `0.0` | at once | Lower bound of tokens per second per request; 0 disables it. Another request does not start if it would push each below this. The prediction uses the measured speed at each number of running requests (decode turns, about the last 10 s); unmeasured counts are scaled from smaller ones by the step time |
 | `decode_share` | `DECODE_SHARE` | both | `0.5` | engine restart | Seconds of decoding given to running requests per second of prefill, so output does not stall during a long prefill |
 | `sched_quantum_ms` | `SCHED_QUANTUM_MS` | both | `50.0` | engine restart | Length of a decode turn (with `BATCH_DECODE=0`, the interval between requests' turns; a switch costs about 1 ms) |
 | `batch_decode` | `BATCH_DECODE` | both | `true` | engine restart | 1: requests in decode advance together in one batched speculative step (P6-10; about 2.3x aggregate at 4 requests; each request's tokens are the same as alone). 0: requests take turns |
@@ -226,9 +228,8 @@ The tables of a profile's file (`[model]` and so on; the top level has `descript
 
 ## How settings work
 
-**The settings live in the files; the server follows them.** The configurator, the stats page, the tray app, an editor
-and `config.py set` all change `qjet.toml` or a profile's file, and the running server applies the change by itself
-(it reads the files every second, and takes a change when they have stayed the same for a second, so a half-saved file
+**The settings live in the files; the server follows them and never writes them.** The configurator changes `qjet.toml`
+and the profiles' files (an editor and `config.py set` do too), and the running server applies the change by itself (it reads the files every second, and takes a change when they have stayed the same for a second, so a half-saved file
 is not read). What a change takes depends on the setting (the "Applies" column of the tables above):
 
 - **At once**: the API key, the unload when idle, the scheduler's admission settings and the request defaults.
@@ -249,13 +250,14 @@ is not read). What a change takes depends on the setting (the "Applies" column o
   server's log says so when the file changes, `GET /admin/config` and `qjet.state.json` (`settings.env`,
   `settings.shadowed`) say which variables win, and the configurator marks those settings ("fixed by MAX_SEQS") and
   warns before **Apply** saves a change that would do nothing.
+- What you change on the stats page or through the admin API is in no file ([Temporary settings](#temporary-settings)).
 - `state/` next to `qjet.toml` holds `qjet.state.json` (the server's state, the applied settings and any error, for
   the tray app and the configurator) and `last-good/`, a copy of the settings that last applied.
 
 | | Docker (`serve`, `serve.sh`, `serve.cmd`) | Windows package: `start.cmd` | Windows package: tray app |
 | --- | --- | --- | --- |
 | The file | `config/qjet.toml` and `config/profiles/`, and `.env` next to `compose.yaml` (its variables win) | `qjet.toml` and `profiles\` next to the program | the same files |
-| Changing the file | The configurator (`scripts/configurator.sh`), the stats page, an editor, `frontend/config.py set` | The configurator (`python\python.exe app\frontend\configurator.py --open`), an editor | **Settings** in the tray menu ([the configurator](#configurator)), or an editor |
+| Changing the file | The configurator (`scripts/configurator.sh`), an editor, `frontend/config.py set` | The configurator (`python\python.exe app\frontend\configurator.py --open`), an editor | **Settings** in the tray menu ([the configurator](#configurator)), or an editor |
 | Order | The defaults, `qjet.toml`, then the shell's variables and `.env` | The defaults, the package's (`app\package.toml`), `qjet.toml`, then the environment | the same as `start.cmd` |
 | Address and port | `HOST`, `PORT` in `.env`: the address published on the host | `server.host`, `server.port` | the same as `start.cmd` |
 | Where the weights are | `./hf` (a symlink moves them; `HF_HOME` is `/hf` in the container) | `server.hf_home`, by default `huggingface\` in the folder | the same as `start.cmd` |
@@ -268,6 +270,7 @@ is not read). What a change takes depends on the setting (the "Applies" column o
 - A profile switch restarts the engine on the profile's settings, also of another model or tokenizer: the server
   takes the new model's tokenizer, chat template and request defaults at the same time. The start settings of the
   stats page change the weights only to those of the same model and tokenizer; for others, switch the profile.
+- Up to v0.16.0 the stats page and `POST /admin/settings` wrote into the files.
 - With Docker, a change of `.env` or `compose.yaml` still needs `docker compose up -d serve` (or `scripts/serve.sh up`):
   the container's variables are fixed when it is created. Changes of `config/qjet.toml` and `config/profiles/` apply
   by themselves.
@@ -516,7 +519,8 @@ a request and does not keep the engine loaded.
   503 until a start), shows the time left before an unload and why a load was refused, and changes the time under
   **Unload when idle** in the start settings. From a script:
   `curl -s -X POST localhost:8000/admin/settings -H 'Content-Type: application/json' -d '{"server": {"idle_unload_s": 600}}'`
-  (0: off) writes it into the settings file, and it applies at once, the time running from then.
+  (0: off). It applies at once, the time running from then, and is [temporary](#temporary-settings): to keep it, set it in
+  the configurator.
 
 ### Switching models by request
 
@@ -546,15 +550,16 @@ A model that was [unloaded when idle](#unloading-when-idle) is not in use: the s
 - **When it cannot be served**: weights that are not downloaded or a profile with an error give 400 before anything is
   unloaded. If the load itself fails (too little VRAM), the model before is loaded again and the request gets 503 with
   the reason; requests for the failed one get the same answer for 60 s, without another try.
-- **The settings file stays as it is.** The server starts with the file's profile after a restart. Choosing another profile
-  in the settings, or any on the stats page (also the one the file has), ends the switch.
+- **The settings file stays as it is.** The server starts with the file's profile after a restart. Choosing a profile in the
+  configurator ends the switch; so does **Back to the files' settings** on the stats page.
 - An engine stopped by hand (the stats page, `POST /admin/engine`) stays stopped: requests get 503.
 - `WEIGHTS` in the environment fixes the model for every profile, so requests cannot switch: their `model` is ignored,
   and the log says so at the start. Put the weights in a profile instead. `QJET_PROFILE` only chooses the first one, and
   `SERVED_MODEL_NAME` is the id of that one.
 - `/v1/messages/count_tokens`, `/tokenize` and `/detokenize` follow the same rules, since they need the model's tokenizer.
 
-Both settings are on the stats page (**Switch models by request**) and in the configurator, and apply at once. From a script:
+Both settings are in the configurator and, until the server restarts, on the stats page (**Switch models by request**). They
+apply at once. From a script ([temporary](#temporary-settings) too):
 
 ```bash
 curl -s -X POST localhost:8000/admin/settings -H 'Content-Type: application/json' \
@@ -594,10 +599,9 @@ work, unload the engine (the stats page, `POST /admin/engine`, or `ENGINE_IDLE_U
 
 The page's header shows the running engine's start settings (with the engine stopped, the next start's); clicking
 them opens "Start settings". Its first row is the **profile** ([Settings files and profiles](#settings-files-and-profiles)):
-choosing another one writes it into the settings file, and the server restarts the engine on it when the running
-requests finish, also on another model ([How settings work](#how-settings-work)). The other rows are the profile's
-engine settings; **Save to the settings file** writes the changed ones into the profile (a shipped profile
-stays as it is: the page asks for the name of a new one, `profiles/NAME.toml`, which becomes the one in use):
+choosing another one restarts the engine on it when the running requests finish, also on another model. The other rows
+are the profile's engine settings; **Restart with the changes** restarts the engine with the changed ones when the running
+requests finish. All of these are for the running server only ([Temporary settings](#temporary-settings)):
 
 | Setting | Variable | Values |
 | --- | --- | --- |
@@ -625,10 +629,7 @@ The page also shows when the settings file has an error, when settings wait for 
 the running requests. Changes of `/admin/concurrency` last until the engine restarts (`target_seqs` only while
 `max_seqs` is the same). From a script:
 
-- `POST /admin/settings` with `{"profile": "NAME", "values": {"engine.kv_dtype": "fp8"}, "server": {"idle_unload_s": 600}}`
-  (each part optional; `null` removes a value; `"save_as": "NEW"` names the new profile that changes of a shipped one go
-  into, by default `NAME-custom`): writes the settings files as the page does (`config.py set` does the
-  same from a shell). The answer lists what was written and what it takes (`effect`: `now`, `engine` or `server`).
+- `POST /admin/settings`: [temporary settings](#temporary-settings).
 - `GET /admin/engine`: the state, `profile`, `running` (the running engine's settings), `settings` (the next start's),
   `at_start` (those the service started with), `config_keys` (their keys in the settings files),
   `weights` (null for each weight variant that can be loaded, else why not) and `device` (the free and total memory the
@@ -637,9 +638,33 @@ the running requests. Changes of `/admin/concurrency` last until the engine rest
   `kv_tokens`, `budget`, `device` and `pools` in bytes, `fits`, or `error`), `variants` (the plans with each
   setting's other values), `weights` and `at_start`. `frontend/plan.py` answers the same without a server.
 - `POST /admin/engine` with `{"action": "start" | "stop" | "restart"}`: the engine process, with the settings it has
-  (requests in flight fail with 503). Settings and profiles change through the files (`POST /admin/settings`).
+  (requests in flight fail with 503).
   `{"action": "switch", "profile": "NAME", "force": false}` loads another profile without changing the files
   ([Switching models by request](#switching-models-by-request)).
+
+### Temporary settings
+
+The stats page and the admin API change the running server and no file. Such a change
+
+- applies like a change of the files: at once, or with an engine restart when the running requests finish;
+- lasts until the server restarts or the settings files change (the server then has what the files say), or until **Back to
+  the files' settings** on the stats page. An engine restart, an unload when idle and a switch to another model and back
+  keep it: values of a profile belong to that profile;
+- cannot replace a variable of the server's environment, nor a setting that is read when the server starts (the port).
+
+The stats page lists them under its start settings with the files' values ("Not in the settings files"), and the
+configurator says that there are some. To keep a setting, set it in the configurator. From a script:
+
+```bash
+# another profile, a value of it, and a global setting (each part optional; null: as if the files did not set it)
+curl -s -X POST localhost:8000/admin/settings -H 'Content-Type: application/json' \
+  -d '{"profile": "NAME", "values": {"engine.kv_dtype": "fp8"}, "server": {"idle_unload_s": 600}}'
+# back to the files' settings and profile
+curl -s -X POST localhost:8000/admin/settings -H 'Content-Type: application/json' -d '{"reset": true}'
+```
+
+The answer has `changed` and what the change takes (`effect`: `now` or `engine`), `pending` (a restart that waits for the
+running requests), `waiting` (settings whose files are missing) and `temporary` (all that is not in the files).
 
 ## Chat page
 
@@ -813,7 +838,7 @@ a token that every request must send, so other pages in the browser cannot use i
   host RAM). While the server has a model loaded, the estimate is for the VRAM it frees. **Apply** says first what it takes (at once, an engine restart, a server restart). A change
   that needs files (another checkpoint, a draft model, the vision tower) downloads them first, and the server keeps
   its settings meanwhile. A value set in the file that none of the choices has shows as **Custom** and stays when
-  another choice changes. Changes to the files while the page is open (the stats page, an editor) show at once; with
+  another choice changes. Changes to the files while the page is open (an editor, `config.py set`) show at once; with
   changes of its own not applied yet, the page says so, and **Apply** does not overwrite the files. **Try it** sends
   three short requests to the running server and shows whether the answer comes out apart from the reasoning with no
   control tokens left in it, the decode speed, and the tokens a step of speculative decoding (from the responses' `timings`);

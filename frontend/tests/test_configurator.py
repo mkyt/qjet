@@ -247,3 +247,16 @@ def test_search_adapters_and_tables(monkeypatch):
     found = lambda kind: [r["id"] for r in configurator.search("Qwen/M", "", kind)["results"]]  # noqa: E731
     assert found("lora") == ["b/two", "a/one"]
     assert found("table") == ["d/M-ple8", "c/M-PLE-Q8_0-GGUF"]
+
+
+def test_rename_a_preset(tmp_path, monkeypatch):
+    monkeypatch.delenv("QJET_PROFILE", raising=False)
+    path = tmp_path / "qjet.toml"
+    configurator.save(path, {"profile": "qwen4-35b-gguf", "values": {"engine.max_seqs": 2}})
+    app = configurator.App(path)
+    assert app.post("/api/rename", {"profile": "qwen4-35b-gguf-custom", "name": "agents"}) == {"profile": "agents"}
+    assert app.get("/api/settings", {})["profile"] == "agents"
+    # (the running server's environment chooses it)
+    monkeypatch.setattr(app, "server_state", lambda: {"settings": {"env": [{"key": "profile", "env": "QJET_PROFILE", "value": "agents"}]}})
+    with pytest.raises(config.ConfigError, match="QJET_PROFILE"):
+        app.post("/api/rename", {"profile": "agents", "name": "x"})

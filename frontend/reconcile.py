@@ -1,6 +1,6 @@
-"""The server follows its settings files (qjet.toml and the user's profiles): the configurator, the stats page, an
-editor or `config.py set` change a file, and the server applies the change (docs/configuration.md, "How settings
-work").
+"""The server follows its settings files (qjet.toml and the user's profiles): the configurator, an editor or
+`config.py set` change a file, and the server applies the change (docs/configuration.md, "How settings work"). The
+server itself never writes them.
 
 - A change is noticed by polling (inotify does not see Windows' writes under WSL2's /mnt/c), and taken when the files
   have stayed the same for a moment (not halfway through a save).
@@ -14,6 +14,8 @@ work").
   error at its start.
 - A profile that a request switched to (switching.py) stays in use over the file's `profile`, until that changes or is
   chosen again (config.write_settings touches the file then); its settings are followed as the file's profile's are.
+- Temporary settings (change(): the stats page, POST /admin/settings) are applied the same way, over the files' values,
+  and are in memory only. A change of the files ends them: the server then has what the files say.
 - Settings the server's environment fixes win over the files: a change of one in a file does nothing, so the log says
   so, and the state lists them (settings.env: the configurator marks their rows).
 - The state is also in state/qjet.state.json, for the tray and the configurator (no HTTP needed).
@@ -60,6 +62,11 @@ def diff(old, new):
     if old.profile != new.profile:
         out["profile"] = (old.profile, new.profile)
     return out
+
+
+def resolved_in(cfg, name):
+    """A profile's settings as the server has them (config.resolve: one that nobody chose keeps the model's drafter)."""
+    return cfg.resolve(None if name == cfg.profile_name() else name)
 
 
 effect = config.effect  # (what a change takes: the same function as the configurator's)
@@ -131,7 +138,9 @@ class Reconciler:
         self.tried = 0.0
         self.written = (None, 0.0)
         self.stopping = False
-        self.again = False     # the file was written again as it was, while a request's profile is in use
+        self.again = False     # the file was written again as it was, while the server has something else than it
+        self.changed_for = None  # the files' digest under the temporary settings (another one ends them)
+        self.picked = None     # the temporary profile, chosen by change() (a request's stays when the files change)
         try:                   # the files' values the environment wins over (config.Resolved.notes; logged at the start)
             self.shadowed = env_over(hooks["resolved"]())
         except (KeyError, AttributeError, TypeError):
@@ -146,20 +155,106 @@ class Reconciler:
     def chosen(self):
         """The profile the files (and QJET_PROFILE) name; None also when they have an error."""
         try:
-            return config.Config(environ=self.environ.own).profile_name()
+            return self.environ.config().profile_name()
         except config.ConfigError:
             return None
 
     def resolve(self, again):
         """The settings the server should have, and the file's profile. again: the file was written with the same
         content (its profile chosen again)."""
-        cfg = config.Config(environ=self.environ.own)
-        name, switched = cfg.profile_name(), self.h.get("switched", lambda *_: None)
+        switched = self.h.get("switched", lambda *_: None)
+        if self.changed_for and (again or self.changed_for != self.seen):
+            config.Config(environ=self.environ.own)  # (an error: the server goes on with all it has)
+            if self.environ.temporary or self.picked:
+                self.h["log"]("settings: the files changed, which ends the temporary settings", "info")
+            if self.picked and self.picked == switched():
+                switched(None)
+            self.environ.temporary, self.changed_for, self.picked = {}, None, None
+        cfg = self.environ.config()
+        name = cfg.profile_name()
         over = switched()
-        if over and (again or name != self.file_profile or name == over or over not in cfg.names()):
+        if over and over not in cfg.names() and (new := self.renamed(cfg)):
+            over = switched(new)
+        # (the file's profile renamed: its old name is gone, and no other was chosen)
+        other = name != self.file_profile and self.file_profile in cfg.names()
+        if over and (again or other or name == over or over not in cfg.names()):
             over = switched(None)
         self.file_profile = name
         return cfg.resolve(over or None), name
+
+    def change(self, profile=None, values=None, server=None, reset=False):
+        """Temporary settings, over the files' and in no file: another profile, values of it (default: the one in use) and
+        [server]'s, {key: value (None: as if the files had none)}; reset: first back to the files' settings (and
+        profile). Applied like a change of the files. ConfigError, and nothing changes, for a value that is not valid,
+        that the environment sets, or that needs a server restart. Returns {profile, changed, effect}."""
+        with self.lock:
+            files = config.Config(environ=self.environ.own)
+            old, switched = self.h["resolved"](), self.h.get("switched", lambda *_: None)
+            fixed = {e["key"]: e["env"] for e in env_fixed(old)}
+            name = old.profile if not reset else files.profile_name()
+            if profile:
+                name = files.canonical(profile)
+                files.table(name)  # (ConfigError: no such profile)
+                if name != old.profile and "model.weights" in fixed:
+                    raise config.ConfigError(f"profile {name}: WEIGHTS in the server's environment sets the model, whatever the profile")
+            temporary = {} if reset else {k: dict(v) for k, v in self.environ.temporary.items()}
+            for table, wanted in ((name, values), (None, server)):
+                for key, value in (wanted or {}).items():
+                    s = config.BY_KEY.get(key)
+                    if s is None or config.is_global(s) != (table is None):
+                        raise config.ConfigError(f"unknown setting {key!r}" if s is None else
+                                                 f"{key}: a setting of {'a profile' if table is None else '[server]'}")
+                    if key in fixed:
+                        raise config.ConfigError(f"{key}: {fixed[key]} in the server's environment sets it")
+                    if s.apply == "server":
+                        raise config.ConfigError(f"{key} is read when the server starts: set it in the configurator")
+                    temporary.setdefault(table, {})[key] = None if value is None else s.check(value, key)
+            for table in list(temporary):  # (a value the files have is not a temporary one)
+                if table is None or table in files.names():
+                    base = resolved_in(files, table or name).values
+                    now = resolved_in(config.Config(environ=self.environ.own, temporary=temporary), table or name).values
+                    temporary[table] = {k: v for k, v in temporary[table].items() if now[k] != base[k]}
+                if not temporary[table] or (table is not None and table not in files.names()):
+                    del temporary[table]
+            new = resolved_in(config.Config(environ=self.environ.own, temporary=temporary), name)
+            changes = diff(old, new)
+            if profile or reset:
+                self.picked = None if name == files.profile_name() else name
+                switched(self.picked)
+            self.environ.temporary, self.changed_for = temporary, self.seen if temporary or self.picked else None
+            self.applied = None
+            self.waiting = self.pending = None
+        self.tried = time.monotonic()
+        self.reconcile(self.seen)
+        return {"profile": name, "changed": sorted(changes), "effect": effect(changes)}
+
+    def temporary(self):
+        """[{key, value, file}] of what the server has and its files do not: the profile switched to ("profile") and the
+        temporary settings in use, with the files' values (secret ones masked)."""
+        old, t = self.h["resolved"](), self.environ.temporary
+        over = self.h.get("switched", lambda *_: None)()
+        out = [{"key": "profile", "value": over, "file": self.file_profile}] if over and over != self.file_profile else []
+        mine = [*(t.get(old.profile) or {}), *(t.get(None) or {})] if t else []
+        if not mine:
+            return out
+        try:
+            base = resolved_in(config.Config(environ=self.environ.own), old.profile).values
+        except config.ConfigError:
+            base = {}
+        return out + [{"key": k, "value": config.masked(k, (t.get(old.profile) or {}).get(k, (t.get(None) or {}).get(k))),
+                       "file": config.masked(k, base.get(k))} for k in mine]
+
+    def renamed(self, cfg):
+        """The profile of the user's with the settings in use, whose own is gone: its new name, or None."""
+        old = self.h["resolved"]()
+        for name in cfg.users:
+            try:
+                r = cfg.resolve(name)
+            except config.ConfigError:
+                continue
+            if set(diff(old, r)) == {"profile"} and old.raw_env == r.raw_env:
+                return name
+        return None
 
     def start(self):
         threading.Thread(target=self.run, daemon=True, name="settings-watch").start()
@@ -179,7 +274,7 @@ class Reconciler:
         self.touched = touched
         if digest != self.seen:
             self.seen, self.seen_at = digest, now
-        elif again and self.h.get("switched", lambda *_: None)():
+        elif again and (self.environ.temporary or self.h.get("switched", lambda *_: None)()):
             self.applied, self.again = None, True
         settled = now - self.seen_at >= SETTLE_S
         retry = (self.waiting or self.pending) and now - self.tried >= (RETRY_S if self.waiting else POLL_S)
@@ -208,11 +303,15 @@ class Reconciler:
                 self.shadowed = shadowed
                 for line in shadowed:
                     self.h["log"](f"settings: the environment wins over the file: {line}", "warn")
-            changes = diff(self.h["resolved"](), new)
+            old = self.h["resolved"]()
+            changes = diff(old, new)
             kind = effect(changes)
+            if set(changes) == {"profile"} and old.raw_env == new.raw_env:  # (a new name, the same settings)
+                kind = "now"
             if not changes:
                 self.applied, self.waiting, self.pending = digest, None, None
-                snapshot(self.path, own)
+                if digest != self.changed_for:
+                    snapshot(self.path, own)
                 return
             if kind == "now":
                 self.h["apply_now"](new, list(changes))
@@ -250,6 +349,8 @@ class Reconciler:
         self.applied, self.waiting, self.pending = digest, None, None
         text = ", ".join(f"{k}={config.masked(k, v[1])}" for k, v in sorted(changes.items()))
         self.h["log"](f"settings {what}: {text}", "warn" if what != "applied" else "info")
+        if digest == self.changed_for:  # (the files are as they were: they may even be waiting for their weights)
+            return
         try:
             snapshot(self.path, self.file_profile)
         except OSError as e:
@@ -257,7 +358,7 @@ class Reconciler:
 
     def state(self):
         """The state file's content."""
-        settings = {"file": str(self.path), "applied": self.applied, "error": self.error, "pending": self.pending,
+        settings = {"file": str(self.path), "profile": self.file_profile, "temporary": self.temporary(), "applied": self.applied, "error": self.error, "pending": self.pending,
                     "waiting": {"keys": self.waiting[0], "why": self.waiting[1]} if self.waiting else None,
                     "env": env_fixed(self.h["resolved"]()), "shadowed": self.shadowed}
         return {"pid": os.getpid(), **self.h["status"](), "settings": settings}

@@ -657,7 +657,7 @@ const OPTS = [
 const fmtVal = (k, v) => k === "vram_budget_gib" ? (v == null ? "auto" : `${v} GiB`) :
   k === "max_tokens" ? (v % 1024 ? v.toLocaleString() : `${v / 1024}K`) + (v === 262144 ? " (262,144)" : "") : String(v);
 const planNote = (p) => !p ? "…" : p.unplanned ? "sized at load" : p.error || p.fits === false ? "does not fit" : p.experts ? `${Math.ceil(p.ram.need / 2 ** 30)} GiB RAM${p.tok_s ? ` · ≈${Math.round(p.tok_s / 10) * 10} tok/s` : ""}` : `${fmtTok(p.max_tokens)} · pool ${fmtTok(p.kv_tokens)}`;
-function launchChanges() {  // (from the settings the next load uses: the file's)
+function launchChanges() {  // (from the settings the next load uses)
   const from = L.saved;
   if (!L.form || !from) return [];
   return Object.keys(L.form).filter((k) => L.form[k] !== from[k]).map((k) => `${k} ${fmtVal(k, from[k])} → ${fmtVal(k, L.form[k])}`);
@@ -669,7 +669,7 @@ async function loadLaunch(resetForm) {
     const d = await r.json();
     L.saved = d.settings; L.running = d.running; L.weights = d.weights || {}; L.eng = d.state; L.idle = d.idle_unload_s;
     L.sw = d.model_switch ? d.model_switch_idle_s : null; L.switched = d.switched;
-    L.profile = d.profile; L.why = d.profile_note || ""; L.profiles = d.profiles || []; L.families = d.families || {}; L.quality = d.quality_mode !== false; L.file = d.file; L.watch = d.settings_state || null; L.keys = d.config_keys || {};
+    L.profile = d.profile; L.why = d.profile_note || ""; L.profiles = d.profiles || []; L.families = d.families || {}; L.quality = d.quality_mode !== false; L.file = d.file; L.watch = d.settings_state || null; L.temp = L.watch?.temporary || []; L.keys = d.config_keys || {};
     if (resetForm || !L.form) L.form = { ...d.settings };
   } catch (e) { L.err = String(e); }
   replan();
@@ -690,25 +690,23 @@ function replan() {
 }
 function setForm(k, v) { L.form = { ...L.form, [k]: v }; replan(); }
 
-// Settings are written into the settings file (POST /admin/settings); the server applies them as any change of the
-// file: at once, or by restarting the engine when the running requests finish (reconcile.py).
-async function writeSettings(body, what) {
+// Settings of the running server only (POST /admin/settings): no file is written (the configurator does that). They apply
+// at once, or by restarting the engine when the running requests finish (reconcile.py).
+async function changeSettings(body, what) {
   state.busy = true; drawHeader(); drawLaunch();
   try {
     const r = await fetch("/admin/settings", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    const d = await r.json();
-    if (!r.ok) alert(`${what}: ${d.error?.message || r.status}`);
-    else L.wrote = { ...d, at: Date.now() };
+    if (!r.ok) alert(`${what}: ${(await r.json()).error?.message || r.status}`);
   } catch (e) { alert(`${what}: ${e}`); }
   state.busy = false; drawHeader();
   await loadLaunch(true);
 }
 async function switchProfile(name) {
-  if (name === L.profile && !L.switched) return;
+  if (name === L.profile) return;
   const n = state.tick?.seqs?.length || 0;
-  if (!confirm(`Choose the profile ${name} in ${L.file}? The engine restarts on it` +
+  if (!confirm(`Use the profile ${name} until the server restarts? The engine restarts on it` +
       (n ? ` when the ${n} running request${n > 1 ? "s" : ""} finish` : "") + "; the prefix cache is dropped.")) return;
-  await writeSettings({ profile: name }, `profile ${name}`);
+  await changeSettings({ profile: name }, `profile ${name}`);
 }
 function profileRow() {
   const row = el("div", { class: "choices" });
@@ -753,12 +751,12 @@ const vramTaken = () => L.plan?.device?.source === "nvml" && /not enough VRAM/.t
 setInterval(() => { if (!$("launch").hidden && vramTaken()) replan(); }, 5000);
 // The time without a request before an unload: not a start setting, it changes without touching the engine.
 async function setIdle(seconds) {
-  await writeSettings({ server: { idle_unload_s: seconds } }, "unload when idle");
+  await changeSettings({ server: { idle_unload_s: seconds } }, "unload when idle");
 }
 function idleRow() {
   const row = el("div", { class: "choices" }), values = [0, 300, 1800, 3600];
   for (const v of values) {
-    const b = el("button", { class: "opt", "aria-pressed": String(L.idle === v), type: "button", title: "Written to the settings file; applies at once" },
+    const b = el("button", { class: "opt", "aria-pressed": String(L.idle === v), type: "button", title: "Applies at once" },
       el("b", {}, v ? fmtDur(v) : "off"));
     b.addEventListener("click", () => setIdle(v));
     row.append(b);
@@ -771,7 +769,7 @@ function idleRow() {
 }
 // Whether a request that names another profile loads it, and how long after the last response the model counts as in use.
 async function setSwitch(seconds) {
-  await writeSettings({ server: seconds == null ? { model_switch: false } : { model_switch: true, model_switch_idle_s: seconds } }, "switch models by request");
+  await changeSettings({ server: seconds == null ? { model_switch: false } : { model_switch: true, model_switch_idle_s: seconds } }, "switch models by request");
 }
 function switchRow() {
   const row = el("div", { class: "choices" }), values = [null, 0, 30, 120, 600];
@@ -788,6 +786,16 @@ function switchRow() {
   inp.addEventListener("change", () => { const v = parseFloat(inp.value); if (isFinite(v) && v >= 0) setSwitch(v); });
   row.append(el("label", { class: "opt", style: "cursor:default" }, el("b", {}, "custom "), inp, el("span", { class: "n" }, "s")));
   return row;
+}
+// What the server has over its files: "engine.kv_dtype fp8 (file: nvfp4)" ("": nothing).
+function temporaryText() {
+  const show = (v) => v == null ? "unset" : typeof v === "object" ? JSON.stringify(v) : String(v);
+  return (L.temp || []).map((t) => `${t.key} ${show(t.value)} (file: ${show(t.file)})`).join(" · ");
+}
+async function endTemporary() {
+  const n = state.tick?.seqs?.length || 0, engine = (L.temp || []).some((t) => !t.key.startsWith("server."));
+  if (engine && !confirm("Go back to the files' settings? The engine may restart" + (n ? " when the running requests finish" : "") + ".")) return;
+  await changeSettings({ reset: true }, "the files' settings");
 }
 function drawLaunch() {
   const box = $("opts"), sum = $("plan-sum");
@@ -821,7 +829,7 @@ function drawLaunch() {
   if (L.err) sum.append(el("div", { class: "bad" }, L.err));
   else if (!p) sum.append(el("div", { class: "muted" }, "Planning…"));
   else if (vramTaken()) sum.append(el("div", { class: "bad" }, `Only ${fmtGiB(dev.free)} of ${fmtGiB(dev.total)} of VRAM is free now: other programs are using it. ` +
-    "The choices are planned for what is free now and update when it is released; settings can still be saved for the next load."));
+    "The choices are planned for what is free now and update when it is released; settings can still be chosen for the next load."));
   else if (p.unplanned) sum.append(el("div", { class: "muted" }, `${p.error}: the context is lowered to what fits when it loads (MAX_TOKENS_FIT), or the load is refused.`));
   else if (p.error) sum.append(el("div", { class: "bad" }, `These settings do not fit: ${p.error}`));
   else {
@@ -845,44 +853,34 @@ function drawLaunch() {
       (dev.source === "engine" ? "(the running engine's, before its pools)" : "(now, less an engine's CUDA context: estimated)")));
   }
   const changes = launchChanges();
-  if (changes.length) sum.append(el("div", {}, el("span", { class: "muted" }, "Changes from the settings file: "), changes.join(" · ")));
-  if (L.switched) sum.append(el("div", { class: "muted" }, `A request switched to the profile ${L.switched}; the settings file keeps its own. Choosing a profile here ends that.`));
+  if (changes.length) sum.append(el("div", {}, el("span", { class: "muted" }, "Changes: "), changes.join(" · ")));
+  const temp = temporaryText();
+  if (temp) {
+    const back = el("button", { class: "plain", type: "button", id: "l-files" }, "Back to the files' settings");
+    back.disabled = !!state.busy;
+    back.addEventListener("click", endTemporary);
+    sum.append(el("div", {}, el("span", { class: "muted" }, "Not in the settings files: "), temp, " ", back));
+  }
+  sum.append(el("div", { class: "muted" }, "Changes here last until the server restarts or the settings files change. To keep settings, set them in the configurator."));
   const w = L.watch;
   if (w?.error) sum.append(el("div", { class: "bad" }, `${L.file} has an error, so it is not applied (the server goes on with the settings it has): ${w.error}`));
   if (w?.waiting) sum.append(el("div", { class: "bad" }, `Waiting to apply ${w.waiting.keys.join(", ")}: ${w.waiting.why}`));
   if (w?.pending) sum.append(el("div", { class: "muted" }, `The ${w.pending} restarts with the new settings when the running requests finish.`));
-  if (L.wrote && Date.now() - L.wrote.at < 60000) sum.append(el("div", { class: "muted" },
-    `Written to ${L.wrote.file}: ${L.wrote.written.join(", ") || "nothing changed"}` + (L.wrote.profile && L.wrote.profile !== L.profile ? ` (profile ${L.wrote.profile})` : "") +
-    `. ${{ now: "It applies at once.", engine: "The engine restarts with it when the running requests finish.", server: "The server restarts with it when the running requests finish." }[L.wrote.effect]}`,
-    ...(L.wrote.notes || []).map((n) => el("div", { class: "bad" }, n))));
   drawGo();
 }
 function drawGo() {
   drawHeader();
   const p = L.plan?.plan, eng = state.tick?.engine || L.eng, changes = launchChanges(), running = !!eng && eng !== "stopped";
   const go = $("l-go");
-  go.textContent = changes.length ? "Save to the settings file" : running ? "Restart" : "Start";
-  go.title = changes.length ? `Writes the changes into ${L.file} (those of a shipped profile go into a new one, which you name); the engine restarts with them when the running requests finish` : "";
+  go.textContent = changes.length ? running ? "Restart with the changes" : "Use for the next start" : running ? "Restart" : "Start";
+  go.title = changes.length && running ? "The engine restarts with them when the running requests finish" : "";
   go.disabled = state.busy || !p || (!p.unplanned && (!!p.error || !p.fits)) || ["stopping", "loading"].includes(eng);
-  go.onclick = () => changes.length ? saveForm() : engineAction(running ? "restart" : "start");
+  go.onclick = () => changes.length ? useForm() : engineAction(running ? "restart" : "start");
 }
-async function saveForm() {  // (the start settings that differ from the saved ones, under their keys of the file)
+async function useForm() {  // (the start settings that differ from those in effect, under their keys)
   const from = L.saved, values = {};
   for (const k of Object.keys(L.form)) if (L.form[k] !== from[k] && L.keys[k]) values[L.keys[k]] = L.form[k];
-  const body = { profile: L.profile, values };
-  if (L.profiles.find((p) => p.name === L.profile)?.source !== "user") {  // (a shipped one stays: a new one, named here)
-    const taken = L.profiles.map((p) => p.name.toLowerCase());
-    let name = "", why = `${L.profile} is a shipped profile and stays as it is.`;
-    do {
-      name = prompt(`${why}\nName the new profile your changes are saved as (it is also the model's name in the API):`, name);
-      if (name === null) return;
-      name = name.trim();
-      why = !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) ? "Letters, digits, '.', '-' and '_' only, starting with a letter or a digit."
-        : taken.includes(name.toLowerCase()) ? `There is a profile ${name} already.` : null;
-    } while (why);
-    body.save_as = name;
-  }
-  await writeSettings(body, "save");
+  await changeSettings({ profile: L.profile, values }, "start settings");
 }
 $("l-reset").addEventListener("click", () => { L.form = { ...L.saved }; replan(); });
 function showLaunch(open) {

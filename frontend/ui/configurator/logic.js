@@ -62,6 +62,9 @@ export function presetNameProblem(name, taken) {
   return taken.some(t => t.toLowerCase() === name.toLowerCase()) ? "There is a preset of this name already." : null;
 }
 
+// Why a preset of the user's cannot be called `name` instead ("" while that changes nothing), or null.
+export const renameProblem = (name, now, taken) => (name === now ? "" : presetNameProblem(name, taken.filter(t => t !== now)));
+
 // A name for a preset of these weights, from their repository or file (ORG/NAME@REVISION:QUANT: name-quant), or null.
 export function nameFor(weights, taken) {
   const w = unpinned(weights), path = /\.gguf$/i.test(w) || !/^[\w.-]+\/[\w.-]+(:|$)/.test(w);
