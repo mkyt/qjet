@@ -399,7 +399,7 @@ class GlimmerModel {
   int last_block_ = 1;
   int lane_block_[kMaxLanes] = {};
   // Batched steps: what a step uploads (pinned host staging, one copy to the device), the page tables after it
-  // (lane z's global table at tables + z * max_pages_, the sliding ones from kMaxLanes * max_pages_ on).
+  // (lane z's global table at tables + z * max_pages_, the sliding ones from MAX_SEQS * max_pages_ on).
   struct LaneIo {
     int32_t pos[kMaxLanes];                    // the lanes' positions (their anchors')
     int32_t pos_end[kMaxLanes];                // after the step's rows (the logit bias's position)

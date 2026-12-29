@@ -56,6 +56,7 @@ UI = {
     "engine.prefill_chunk": ("Prefill chunk", "memory", "dev", "tokens", None),
     "engine.state_host_cache": ("Prefix cache in host RAM", "memory", "advanced", "GiB", None),
     "engine.checkpoint_interval": ("Prefix cache checkpoint interval", "memory", "dev", "tokens", None),
+    "engine.ckpt_min_gap": ("Smallest gap between checkpoints", "memory", "advanced", "tokens", {"engine.state_host_cache": ">0"}),
     "engine.act_a4x2": ("Quality mode", "quality", "advanced", None, None),
     "engine.deterministic": ("Bit-identical output", "quality", "advanced", None, None),
     "engine.image_max_pixels": ("Largest image", "multimodal", "advanced", "pixels", {"model.vision": "!off"}),
@@ -110,9 +111,9 @@ def setting_ui(key):
 
 
 def applies(key, family):
-    """Whether a setting means something for a model (config.Setting.family: one family or all)."""
+    """Whether a setting means something for a model (config.Setting.families)."""
     s = config.BY_KEY[key]
-    return s.family in (None, family)
+    return not s.families or family in s.families
 
 
 def schema_json(family=None):
@@ -130,7 +131,7 @@ def schema_json(family=None):
             continue
         choices = model.choices(s.key, s.choices) if model else s.choices
         rows.append({"key": s.key, "env": s.env, "kind": s.kind, "choices": list(choices) if choices else None,
-                     "lo": s.lo, "hi": s.hi, "apply": s.apply, "family": s.family, "global": config.is_global(s),
+                     "lo": s.lo, "hi": s.hi, "apply": s.apply, "families": s.families, "global": config.is_global(s),
                      "default": s.default_for(family) if family else s.default, "doc": s.doc, **setting_ui(s.key),
                      **({"label": "Images"} if images_only and s.key == "model.vision" else {})})
     return rows

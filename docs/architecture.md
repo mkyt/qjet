@@ -434,7 +434,7 @@ output and user message comes from the cache.
 
 ## 10. Scheduler and concurrency
 
-Up to `MAX_SEQS` (8) requests are in the engine at once. One of them owns the "running" state buffers; the others
+Up to `MAX_SEQS` (8; at most 16, Qwen4-35B-A3B 32, NemoChonk 8) requests are in the engine at once. One of them owns the "running" state buffers; the others
 are parked ([§5](#5-memory-plan)). KV pages stay where they are; only the state moves, by an in-place swap with a
 parking area (about 1 ms).
 

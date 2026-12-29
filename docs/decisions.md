@@ -780,6 +780,20 @@ gate without an explicit decision, recorded below with its numbers.
   BF16 matrices are the exception, rounded to MXFP8: it takes 1.9 GB of host memory instead of 3.9, and the 70 image
   questions score the same as with the checkpoint's.
 
+- **PU-29: fewer rows and less waiting in a drafted step.** The drafter's candidates come from its states projected to 512
+  dimensions (`GLIMMER_DRAFT_BASIS`) and are scored again with the whole head: the drafter's head pass takes 80 us instead
+  of 486, for the same tokens a step within 1%. The device commits the accepted path and starts the
+  next draft itself (`GLIMMER_SPEC_CHAIN`): the GPU waits 85 us a step instead of 499. One request: 14.8 to 13.3 ms a
+  step. A drafter limited to the first 128K ids missed 4 to 5% of the tokens.
+- **PU-29: requests that decode together share the verify rows (`GLIMMER_LANE_SHARE`).** Equal chains gave a request 8, 8 or 4
+  rows whatever its text. All the lanes' best-first trees now compete for 16 rows (2 requests), 32 (up to 8) or 4 a request
+  (up to 16): any best part of a best-first tree is one too, so the tokens stay those of a request alone. 4 requests: 3.12
+  to 4.82 tokens a step each. More rows than that cost another pass over the weights.
+- **PM-89: 16 requests at once** (Qwen3.8-27B from [PR #37](https://github.com/mkyt/qjet/pull/37), Muse Glimmer after
+  [PR #36](https://github.com/mkyt/qjet/pull/36)). In-process, 16 against 8 decoding together: Qwen3.8-27B with DSpine 2,000
+  against 1,615 tok/s, Muse Glimmer 1,900 against 1,530 (reasoning) and 1,465 against 1,185 (code); 8 or fewer run as fast as
+  before. 8 stays the default: each of 16 requests runs at about 60% of the speed of one among 8.
+
 ## NemoChonk Nano 95B A7B
 
 - **PN-4: each expert in one place, VRAM or RAM.** A full copy in RAM (46 GiB) makes every VRAM slot free to overwrite,

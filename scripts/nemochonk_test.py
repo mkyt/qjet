@@ -151,6 +151,21 @@ def main():
             got = run(48, [eng.spec_begin((long[:at] + tail)[n0:], max_new=48)])[0]
             check(n0 == at and got == want, f"ckpt: resumed inside the pass (at {n0} of {at}) == from the start{same(got, want)}")
 
+        # A prompt parked part-way keeps its plan: the checkpoint past the point where another request took over is saved.
+        L = prompts[names[2]] * 3
+        at = len(L) // 64 * 64 - 64
+        eng.reset()
+        n0 = eng.prefix_begin(L, at=[at])
+        eng.forward_sample(L[n0:n0 + 128])
+        area = eng.seq_park()
+        eng.forward_sample(B[:64])
+        eng.seq_swap(area)
+        eng.forward_sample(L[n0 + 128:])
+        eng.seq_drop(area)
+        eng.reset()
+        got = eng.prefix_begin(L)
+        check(n0 + 128 < at and got == at, f"ckpt: a prompt parked at {n0 + 128} saves its planned checkpoint ({got} of {at})")
+
     if "lanes" in suites:
         for lanes_n, samp in ((2, False), (eng.max_lanes, False), (eng.max_lanes, True)):
             opts = [dict(temperature=1.0, seed=11 + i) if samp else {} for i in range(lanes_n)]

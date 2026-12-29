@@ -34,7 +34,7 @@ def test_validate():
     lc = settings()
     assert lc.validate({"kv_dtype": "fp8", "vram_budget_gib": 20}) == dict(DEFAULTS, kv_dtype="fp8", vram_budget_gib=20.0)
     assert lc.settings == DEFAULTS  # (validate does not change them)
-    for bad in ({"kv_dtype": "int4"}, {"kv_dtype": "fp16"}, {"max_seqs": 9}, {"max_seqs": 2.0}, {"max_tokens": 1 << 20}, {"vision": True},
+    for bad in ({"kv_dtype": "int4"}, {"kv_dtype": "fp16"}, {"max_seqs": 17}, {"max_seqs": 2.0}, {"max_tokens": 1 << 20}, {"vision": True},
                 {"vram_budget_gib": 2}, {"vram_budget_gib": "auto"}, {"what": 1}, {"weights": "/elsewhere"}):
         with pytest.raises(ValueError):
             lc.validate(bad)

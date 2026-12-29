@@ -273,18 +273,21 @@ class Scheduler:
             n = min(n, len(s.prompt) - 1) // 64 * 64
             if n <= max(s.reusable, s.share_len) + 256 or (o.started and o.fed >= n):
                 continue
-            if o.started and not any(a // 64 * 64 == n for a in o.at):
-                unplanned = max(unplanned, n)
-                continue
+            if o.started:  # (its checkpoints are planned: the last one inside the shared prefix, if that is worth it)
+                cut = max((a // 64 * 64 for a in o.at if a // 64 * 64 <= n), default=0)
+                if n > cut + 256:
+                    unplanned = max(unplanned, n)
+                if cut <= max(s.reusable, s.share_len) + 256 or o.fed >= cut:
+                    continue
+                n = cut
             s.share_with, s.share_len = o, n
         if s.share_with is not None:
             o = s.share_with
             if not o.started:
                 o.at = sorted(set(o.at) | {s.share_len})
             s.reusable = s.share_len
-        elif unplanned > s.reusable:
-            s.reusable = unplanned
-        s.at = self.checkpoints(s.prompt, s.reusable)
+        # (a prefix shared with a started request that saves nothing there: this one saves it for those that follow)
+        s.at = self.checkpoints(s.prompt, max(s.reusable, unplanned))
         # (stats: where the first message ends, the last message and the generation prompt start)
         starts = [i for i, t in enumerate(s.prompt) if t == self.im_start]
         s.marks = (starts[1:2] or [0]) + (starts[-2:-1] or [0]) + (starts[-1:] or [0])
@@ -505,7 +508,7 @@ class Scheduler:
             at = {*starts[:1], *starts[-1:], len(prompt), b, reusable} - {0}
             must = {*starts[:1], reusable} - {0}
         else:
-            at = set(starts[1:2] + starts[-2:])
+            at, b = set(starts[1:2] + starts[-2:]), 0
             if len(starts) >= 2 and starts[-2] + 1 < len(prompt) and prompt[starts[-2] + 1] == self.user:
                 # (positions are rounded down to 64 in the engine: the generation prompt's start can land past the end of
                 # the document and miss a follow-up question that differs only after it)
@@ -519,6 +522,10 @@ class Scheduler:
                 at.add(reusable)
             must = set(starts[1:2]) | ({reusable} if reusable > 0 else set())
         if self.ckpt_min_gap > 0 and len(at) > 1:
+            # (QJET_CKPT_MIN_GAP: fewer checkpoints near the prompt's end. A document's end keeps its own: a retried
+            # prompt then runs the few tokens after it again, where another question would run the whole document.)
+            if b:
+                at = {p for p in at if p in must or not 0 < p - b < self.ckpt_min_gap}
             kept = sorted(must | {max(at)})
             for pos in sorted(at - set(kept), reverse=True):
                 if all(abs(pos - k) >= self.ckpt_min_gap for k in kept):

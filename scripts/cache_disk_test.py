@@ -5,6 +5,8 @@ limit, the time limit, files that cannot be used, and what a second save writes.
     docker compose --profile dev run --rm -e STATE_HOST_CACHE=1 dev python scripts/cache_disk_test.py --weights WEIGHTS
 
 WEIGHTS as the server's (gdnfp4, glimmer, nemochonk, unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL ...). Loads the weights twice.
+With KV_POOL_TOKENS=32768 QJET_KV_RAM_GIB=2 --tokens 32400 --other 6000 (gdnfp4) the pool holds one conversation: the
+other's checkpoints are in host RAM when they are saved and when they are continued.
 """
 
 import argparse
@@ -32,6 +34,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--weights", default="gdnfp4")
     ap.add_argument("--tokens", type=int, default=12000, help="length of the long conversation")
+    ap.add_argument("--other", type=int, default=3000, help="length of the other conversation")
     ap.add_argument("--n", type=int, default=64, help="tokens generated to compare")
     ap.add_argument("--kv-dtype")
     ap.add_argument("--dir", help="where the files go (default: a temporary folder)")
@@ -69,7 +72,7 @@ def main():
     pool = [t for ids in all_ids for t in ids]
     pool = pool * (2 * args.tokens // len(pool) + 1)
     A = pool[:args.tokens]                           # the long conversation
-    B = pool[args.tokens // 2:][:3000]               # another
+    B = pool[args.tokens // 2:][:args.other]         # another
     tail = pool[args.tokens // 3:][:200]             # the next message
     tmp = tempfile.TemporaryDirectory(dir=args.dir)
     path = pathlib.Path(tmp.name) / "cache" / "a.qjc"

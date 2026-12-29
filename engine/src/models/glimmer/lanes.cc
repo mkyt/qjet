@@ -79,7 +79,7 @@ void GlimmerModel::lanes_prepare(const int32_t* lanes, int n, bool drafted_maske
     }
     for (int g = 0; g < T[z]; g += glimmer::kAttnGroup) io.lgroup[ng++] = first[z] + g;
     std::copy(s.gp.begin(), s.gp.end(), io.tables() + size_t(z) * max_pages_);
-    std::copy(s.sp.begin(), s.sp.end(), io.tables() + size_t(kMaxLanes + z) * max_pages_);
+    std::copy(s.sp.begin(), s.sp.end(), io.tables() + size_t(opt_.max_seqs + z) * max_pages_);
     if (D[z] > 0) {
       io.bids[kSpecBlock * nd] = s.last;
       for (int i = 1; i < kSpecBlock; i++) io.bids[kSpecBlock * nd + i] = M::kMask;
@@ -251,10 +251,10 @@ void GlimmerModel::lane_take(int z, Seq& s, const int32_t* tok, int m, int32_t* 
   if (eos) s.left = 0;
 }
 
-// The verify rows of a batched step that shares them. (Measured, 2 to 8 requests: past 16 and 32 rows the kernels take
-// another pass, which more rows a request did not pay for.)
+// The verify rows of a batched step that shares them. (Measured: past 16 and 32 rows the kernels take another pass,
+// which more rows a request did not pay for with 2 to 8 requests; with 12 and 16, 4 rows each beat 2 to 3.)
 int GlimmerModel::shared_rows(int n) const {
-  const int r = share_rows_ > 0 ? share_rows_ * n : n <= 2 ? 16 : 32;
+  const int r = share_rows_ > 0 ? share_rows_ * n : n <= 2 ? 16 : std::max(32, 4 * n);
   return std::clamp(r, n, std::min({n * glimmer::kShareNodes, 64, std::max(kSpecBlock, batch_row_budget(opt_.max_seqs))}));
 }
 
@@ -315,7 +315,7 @@ void GlimmerModel::spec_step_shared(const int32_t* lanes, int n, int32_t* out, i
   // results are in (chained), or after a sync.
   auto tables = [&](int z) {
     std::copy(q[z]->gp.begin(), q[z]->gp.end(), io.tables() + size_t(z) * max_pages_);
-    std::copy(q[z]->sp.begin(), q[z]->sp.end(), io.tables() + size_t(kMaxLanes + z) * max_pages_);
+    std::copy(q[z]->sp.begin(), q[z]->sp.end(), io.tables() + size_t(opt_.max_seqs + z) * max_pages_);
   };
   int L = 1;
   for (int z = 0; z < n; z++) {
@@ -341,7 +341,7 @@ void GlimmerModel::spec_step_shared(const int32_t* lanes, int n, int32_t* out, i
         tables(z);
         const size_t m = size_t(max_pages_ - changed[z]) * 4;
         for (int g = 0; g < 2; g++) {
-          const size_t at = size_t(g * kMaxLanes + z) * max_pages_ + changed[z];
+          const size_t at = size_t(g * opt_.max_seqs + z) * max_pages_ + changed[z];
           Q27_CUDA(cudaMemcpyAsync(lio_dev_->tables() + at, io.tables() + at, m, cudaMemcpyHostToDevice, s_));
         }
       }

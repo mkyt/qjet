@@ -71,7 +71,8 @@ class Setting:
     def __init__(self, key, env, kind, default=None, apply="engine", doc="", choices=None, lo=None, hi=None,
                  family=None, auto=None):
         self.key, self.env, self.kind, self.default, self.apply, self.doc = key, env, kind, default, apply, doc
-        self.choices, self.lo, self.hi, self.family = choices, lo, hi, family
+        self.choices, self.lo, self.hi = choices, lo, hi
+        self.families = (family,) if isinstance(family, str) else family  # the models it is for (None: all)
         self.auto = auto  # what an unset value means, for the documentation (default None)
         self.section, self.name = key.split(".", 1) if "." in key else ("", key)
 
@@ -223,7 +224,7 @@ SCHEMA = [
     S("engine.max_tokens_fit", "MAX_TOKENS_FIT", "bool", True, "engine", "Lower max_tokens to what the KV pool holds "
       "(false: do not start instead)"),
     S("engine.max_seqs", "MAX_SEQS", "int", models.defaults("engine.max_seqs"), "engine", "Requests the engine can run "
-      "at once; more wait (Qwen4-35B-A3B 1..32, the others 1..8)", lo=1, hi=32),
+      "at once; more wait (Qwen4-35B-A3B 1..32, NemoChonk 1..8, the others 1..16)", lo=1, hi=32),
     S("engine.vram_budget_gib", "VRAM_BUDGET_GIB", "float", None, "engine", "VRAM budget of the engine (only lowers the "
       "automatic one)", lo=4, auto="free VRAM minus server.wddm_margin_gib"),
     S("engine.min_kv_tokens", "MIN_KV_TOKENS", "int", 0, "engine", "Do not start if the KV pool would hold fewer tokens", lo=0,
@@ -235,7 +236,9 @@ SCHEMA = [
     S("engine.state_host_cache", "STATE_HOST_CACHE", "float", 4.0, "engine", "GiB of pinned host memory for "
       "prefix-cache checkpoints (0: no prefix cache)", lo=0),
     S("engine.checkpoint_interval", "CHECKPOINT_INTERVAL", "int", 8192, "engine", "Distance between checkpoints inside a "
-      "long prompt (a multiple of 64)", lo=64),
+      "long prompt (a multiple of 64; 0: none)", lo=0),
+    S("engine.ckpt_min_gap", "QJET_CKPT_MIN_GAP", "int", 0, "engine", "Fewer checkpoints near a prompt's end: at least "
+      "this many tokens apart (0: all)", lo=0),
     S("engine.act_a4x2", "Q27_ACT_A4X2", "choice", "off", "engine", "Qwen3.8-27B NVFP4, the quality mode: two-term "
       "NVFP4 activations in every NVFP4 layer (all) or in decode / verify only (decode)",
       choices=("off", "decode", "all"), family="qwen3_5"),
@@ -267,8 +270,8 @@ SCHEMA = [
       "pool goes on into past the VRAM", lo=0, family=QWEN4, auto="0"),
     S("engine.kv_stage_mib", "QWEN4_KV_STAGE_MIB", "int", None, "engine", "Qwen4-35B-A3B with engine.kv_ram_gib: MiB of "
       "VRAM prefill stages host KV pages through", lo=1, family=QWEN4, auto="one sequence's worth"),
-    S("engine.ckpt_kv_ram_gib", "QJET_KV_RAM_GIB", "float", None, "engine", "Qwen4-35B-A3B: GiB of pinned host RAM for "
-      "prefix-cache checkpoints' KV pages instead of dropping them", lo=0, family=QWEN4, auto="0"),
+    S("engine.ckpt_kv_ram_gib", "QJET_KV_RAM_GIB", "float", None, "engine", "Qwen3.8-27B and Qwen4-35B-A3B: GiB of "
+      "pinned host RAM for prefix-cache checkpoints' KV pages instead of dropping them", lo=0, family=("qwen3_5", QWEN4), auto="0"),
     S("engine.cache_disk_gib", "QJET_CACHE_DISK_GIB", "float", None, "engine", "GiB on disk for the prefix cache: written "
       "when the engine stops, read by the next one with the same weights and settings (0: off)", lo=0, auto="0"),
     S("engine.cache_disk_dir", "QJET_CACHE_DISK_DIR", "str", None, "engine", "Folder of engine.cache_disk_gib's files",
@@ -531,8 +534,8 @@ class Config:
         for s in SCHEMA:
             if s.key not in values:
                 values[s.key], sources[s.key] = s.default_for(fam), "default"
-            elif s.family and s.family != fam and sources[s.key] not in ("default",) and values[s.key] is not None:
-                notes.append(f"{s.key}: only for {FAMILY_NAMES.get(s.family, s.family)} (ignored "
+            elif s.families and fam not in s.families and sources[s.key] not in ("default",) and values[s.key] is not None:
+                notes.append(f"{s.key}: only for {' and '.join(FAMILY_NAMES.get(f, f) for f in s.families)} (ignored "
                              f"with {weights})")
         values["profile"], sources["profile"] = name, ("environment" if self.env_value("QJET_PROFILE") else
                                                        "global" if self.user.get("profile") else
@@ -1017,7 +1020,7 @@ def schema_markdown():
             meaning = re.sub(r"(?<!\\)[|]", r"\\|", meaning)  # (a | of the text, not one already escaped)
             which = ""
             if model_column:
-                which = only_for.get(s.key) or {None: "both", QWEN4: "Qwen4-35B-A3B"}.get(s.family, "Qwen3.8-27B")
+                which = only_for.get(s.key) or ", ".join(FAMILY_NAMES[f] for f in s.families or ()) or "both"
                 which += " | "
             out.append(f"| `{keyed(s)}` | {f'`{s.env}`' if s.env else ''} | {which}{d} | {apply} | {meaning} |")
         out.append("")

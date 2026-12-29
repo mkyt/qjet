@@ -25,7 +25,7 @@ def test_every_setting_has_ui():
 def test_models_match_the_code():
     models = catalog.models()
     assert list(models) == list(config.FAMILIES)
-    caps = {"qwen3_5": (262144, 8), "qwen4_moe": (1048576, 32), "muse_glimmer": (1048576, 8), "nemochonk": (1048576, 8)}
+    caps = {"qwen3_5": (262144, 16), "qwen4_moe": (1048576, 32), "muse_glimmer": (1048576, 16), "nemochonk": (1048576, 8)}
     shipped = {p.stem for p in config.PROFILE_DIR.glob("*.toml")}
     for fam, m in models.items():
         assert (m["max_tokens"], m["max_seqs"][1]) == caps[fam], fam

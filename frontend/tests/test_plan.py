@@ -84,7 +84,7 @@ def test_choices_that_cannot_be_taken_say_why(monkeypatch):
     reason = {c["value"]: c["reason"] for c in o["ctx"]}
     assert reason[262144] is None and "at most 262,144" in reason[1048576]
     seqs = {s["value"]: s["reason"] for s in o["seqs"]}
-    assert seqs[8] is None and "1 to 8" in seqs[16]
+    assert seqs[8] is None and seqs[16] is None and "1 to 16" in seqs[32]
     assert o["quality"] is None
     assert "not a GGUF" in plan.want_options(Q27, {"model.weights": "unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL"})["quality"]
     assert "no quality mode" in plan.want_options(Q4, {})["quality"]

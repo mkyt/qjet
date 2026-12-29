@@ -12,6 +12,8 @@ import worker  # noqa: E402
 
 
 class FakeEngine:
+    max_lanes = 8
+
     def __init__(self, free, ckpt_only=0, park=171):
         self.st = {"free_pages": free, "checkpoint_only_pages": ckpt_only, "park_pages": park, "checkpoints": 0,
                    "evicted": 0}
@@ -34,6 +36,7 @@ def scheduler(engine, seqs=8, **cfg):
     s.info = {"vocab": 248320, "lane_cost": 0.25, "prefill_chunk": 16384, "prefill_shared": 4096}
     s.admit_kv, s.kv_reserve, s.min_tps = True, 4096, 0.0
     s.rates, s.blocked, s.held_until = {}, None, (None, 0.0)
+    s.ckpt_min_gap = 0
     s.alive, s.waiting, s.m = [], collections.deque(), collections.Counter()
     s.configure(cfg)
     return s
@@ -363,3 +366,58 @@ def test_share_with_skips_started_leader_without_planned_cut():
     f2 = sch.by_id[3]
     assert f2.share_with is f1 and f2.share_len == 1024
     assert 1024 in f1.at
+
+
+def test_share_with_a_started_leader_takes_the_checkpoint_it_planned():
+    sch = scheduler(FakeEngine(free=10_000))
+    sch.by_id, sch.history, sch.im_start, sch.user, sch.breaks = {}, [], -1, -2, set()
+    shared = list(range(4096))
+    leader = seq(1, 0, ids=shared + [10] * 128, started=True, fed=512)
+    leader.at = [3990]  # (a message ends a little before the prompts part: saved at 3968)
+    sch.alive = [leader]
+    req = {"max_new": 64, "temperature": 0.0, "top_k": 20, "top_p": 0.95}
+    sch.submit(2, {"ids": shared + [20] * 128, **req})
+    assert sch.by_id[2].share_with is leader and sch.by_id[2].share_len == 3968
+
+    # A plan far short of the shared prefix: the follower takes what there is and saves the rest for the next one.
+    leader.at = [1024]
+    sch.waiting.clear()
+    sch.submit(3, {"ids": shared + [30] * 128, **req})
+    f = sch.by_id[3]
+    assert f.share_with is leader and f.share_len == f.reusable == 1024 and 4096 in f.at
+    # One it has passed: nothing to wait for, and the prefix does not count as reusable.
+    leader.fed = 2048
+    sch.waiting.clear()
+    sch.submit(4, {"ids": shared + [40] * 128, **req})
+    f = sch.by_id[4]
+    assert f.share_with is None and f.reusable == 0 and 4096 in f.at
+
+
+def test_checkpoints_at_least_a_gap_apart():
+    sch = scheduler(FakeEngine(free=10_000))
+    sch.im_start, sch.user, sch.breaks = -1, -2, {-3}
+    system, turn = [-1] + [5] * 2999, [-1] + [6] * 99
+    # An agent's turn: the system prompt's end and the prompt's last checkpoint stay, the one 100 tokens before goes.
+    p = system + turn + turn + [-1, 7]
+    assert sch.checkpoints(p, 0) == [3000, 3100, 3200]
+    sch.ckpt_min_gap = 1024
+    assert sch.checkpoints(p, 0) == [3000, 3200]
+    assert sch.checkpoints(p, 3150) == [3000, 3150, 3200]  # (a prefix shared with another request: always)
+    # A document, a blank line, a question: the document's end stays, not the question's.
+    p = system + [-1, -2] + [8] * 5000 + [-3] + [9] * 200 + [-1, 7]
+    assert sch.checkpoints(p, 0) == [3000, 8003]
+    sch.ckpt_min_gap = 0
+    assert sch.checkpoints(p, 0) == [3000, 8003, 8203]
+
+
+def test_a_batched_step_takes_what_the_engine_can_step_together():
+    sch = scheduler(FakeEngine(free=10_000), seqs=16)
+    sch.batch, sch.credit = True, 0.0
+    sch.alive = [seq(i, 64, started=True, fed=64, area=i if i < 11 else None) for i in range(12)]
+    for i, s in enumerate(sch.alive):
+        s.phase, s.last_run = worker.DECODE, float(-i)
+    kind, first = sch.pick()
+    assert kind == "batch" and [s.rid for s in first] == list(range(4, 12))  # (by area, the running one last)
+    for s in first:
+        s.last_run = 1.0
+    assert {0, 1, 2, 3} <= {s.rid for s in sch.pick()[1]}

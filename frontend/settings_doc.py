@@ -138,8 +138,9 @@ DETAILS = {
         "1: start with `MAX_TOKENS` lowered to what the KV pool holds (a multiple of 1,024). 0: fail to start "
         "instead (the service then restarts every 60 s). The engine library (`q27lib.Engine`) defaults to 0"),
     "engine.max_seqs": (
-        "Requests the engine can run at once (Qwen3.8-27B 1–8, Qwen4-35B-A3B 1–32); more wait in a queue. How many "
-        "actually run is decided while "
+        "Requests the engine can run at once (Qwen3.8-27B and Muse Glimmer 1–16, Qwen4-35B-A3B 1–32, "
+        "NemoChonk 1–8); more wait in a queue. Qwen3.8-27B decodes up to 16 together with DSpine, and 8 with DFlash2 or the BF16 KV "
+        "cache, which take turns then. How many actually run is decided while "
         "running (`ADMIT_KV`, `MIN_SEQ_TPS`, `target_seqs` of the admin API). Each request beyond the first has a "
         "189.6 MiB parking area at the top of the KV pool, lent to the KV cache while unused (P7-13), so "
         "`MAX_SEQS=8` costs about 0.25 GiB of fixed per-request buffers. KV pool with gdnfp4, NVFP4 KV and DFlash2: "
@@ -168,7 +169,15 @@ DETAILS = {
         "is idle, or when a checkpoint needs one, while that leaves `QJET_RAM_RESERVE_GIB` of RAM available (with less, "
         "the cache does with the slots it has)"),
     "engine.checkpoint_interval": (
-        "Distance between checkpoints inside a long prompt (a multiple of 64)"),
+        "Distance between checkpoints inside a long prompt (a multiple of 64; 0: none inside it, only those at the "
+        "messages' boundaries and at its end)"),
+    "engine.ckpt_min_gap": (
+        "Tokens at least between the checkpoints of a prompt (0: all are saved). A turn of an agent saves up to four "
+        "within a few hundred tokens of the prompt's end, and with many agents they push each other's out of "
+        "`STATE_HOST_CACHE`. With `1024` a prompt keeps those of the system prompt, of a prefix shared with another "
+        "request and its last one (or the end of a document followed by a question), and the others only that far "
+        "from them; a retried or edited last message then runs up to that many tokens more. Worth setting when "
+        "`q27:prefix_cache_evictions_total` rises quickly with 8 or more agents"),
     "engine.act_a4x2": (
         "Values: `1` / `all`, `2` / `decode`; empty, `0` or `off`: one term. Quality mode: two-term NVFP4 "
         "activations (W4A4x2: the quantization of the activation plus that of what it left, one global scale) into "
@@ -314,7 +323,7 @@ DETAILS = {
         "`libqwen4.so`, with `QWEN4_KV_RAM_GIB`: MiB of VRAM for the prefill staging range (unset: as many pages as "
         "`MAX_TOKENS` may put in host RAM; see `QWEN4_KV_RAM_GIB`). Read at startup"),
     "engine.ckpt_kv_ram_gib": (
-        "Qwen4-35B-A3B: pinned host memory (GiB, allocated as needed) for the KV pages of prefix-cache checkpoints. "
+        "Pinned host memory (GiB, allocated as needed) for the KV pages of prefix-cache checkpoints. "
         "When the KV pool runs out of pages, the least recently used checkpoint's pages move to host RAM instead of "
         "the checkpoint being dropped; a request that resumes it copies them back (the outputs are the same). Needs "
         "`STATE_HOST_CACHE`"),

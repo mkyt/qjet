@@ -36,8 +36,9 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   Q27_CHECK(int(kv) >= 0 && int(kv) <= int(KvType::FP8_NVFP4), "glimmer: KV type bf16, fp8, nvfp4 or fp8k_nvfp4v");
   gk_type_ = kv == KvType::FP8_NVFP4 ? KvType::FP8 : kv, gv_type_ = kv == KvType::FP8_NVFP4 ? KvType::NVFP4 : kv;
   Q27_CHECK(opt_.prefill_chunk >= 1 && opt_.max_tokens >= 1, "glimmer: bad sizes");
-  Q27_CHECK(opt_.max_seqs >= 1 && opt_.max_seqs <= kMaxLanes, "glimmer: MAX_SEQS 1..8");
-  Q27_CHECK(opt_.checkpoint_interval >= kPageTokens, "glimmer: CHECKPOINT_INTERVAL of 64 tokens at least");
+  Q27_CHECK(opt_.max_seqs >= 1 && opt_.max_seqs <= kMaxLanes, "glimmer: MAX_SEQS 1..16");
+  Q27_CHECK(opt_.checkpoint_interval == 0 || opt_.checkpoint_interval >= kPageTokens,
+            "glimmer: CHECKPOINT_INTERVAL of 64 tokens at least, or 0");
   opt_.max_tokens = int(round_up(opt_.max_tokens, kPageTokens));
   configure();
   vram_ = opt_.plan_only ? budget_for(opt_.plan_free, opt_.plan_total) : make_budget();
@@ -132,7 +133,7 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   size_t o_cap = 0, o_vids = 0, o_bids = 0, o_vkeys = 0, o_vtok = 0, o_rng = 0, o_tree = 0, o_src = 0, o_kept = 0;
   size_t o_lio = 0, o_ldraft = 0, o_ltok = 0, o_lmap = 0, o_lkept = 0, o_lrng = 0, o_ltrees = 0, o_lkeep = 0, o_lpath = 0;
   if (opt_.max_seqs > 1) {  // batched steps
-    lio_bytes_ = sizeof(LaneIo) + size_t(2 * kMaxLanes) * max_pages_ * 4;
+    lio_bytes_ = sizeof(LaneIo) + size_t(2 * opt_.max_seqs) * max_pages_ * 4;
     o_lio = add("batched step upload (page tables, rows)", lio_bytes_);
     o_ltok = add("batched step tokens", size_t(kGemvLaneRows) * 4);
     if (draft_) {
@@ -375,7 +376,7 @@ GKv GlimmerModel::kv_of(int i) const {
   if (M::is_global(i)) kv.ktype = gk_type_, kv.vtype = gv_type_;  // (sliding: BF16)
   kv.pages = M::is_global(i) ? gpt_ : spt_;
   if (lanes_fwd_) {  // (a batched step: the lanes' tables in the upload)
-    kv.pages = lio_dev_->tables() + (M::is_global(i) ? 0 : size_t(kMaxLanes) * max_pages_);
+    kv.pages = lio_dev_->tables() + (M::is_global(i) ? 0 : size_t(opt_.max_seqs) * max_pages_);
     kv.rlane = lanes_kv_.rlane, kv.lfirst = lanes_kv_.lfirst, kv.lgroup = lanes_kv_.lgroup;
     kv.lane_stride = lanes_kv_.lane_stride, kv.ngroups = lanes_kv_.ngroups, kv.pass_groups = lanes_kv_.pass_groups;
   }

@@ -162,6 +162,21 @@ def main():
         check(outs[0][0] == 0 and outs[1][0] == b and outs[0][1] == outs[1][1],
               f"ckpt: a plan at {b + 1} and one at {b + 3} (resumed from {outs[1][0]}) give the same tokens")
 
+        # A prompt parked part-way keeps its plan: the checkpoint past the point where another request took over is saved.
+        L = prompts["code-py"] * 3
+        at = len(L) // 64 * 64 - 64
+        eng.reset()
+        n0 = eng.prefix_begin(L, at=[at])
+        eng.forward_sample(L[n0:n0 + 128])
+        area = eng.seq_park()
+        eng.forward_sample(B[:64])
+        eng.seq_swap(area)
+        eng.forward_sample(L[n0 + 128:])
+        eng.seq_drop(area)
+        eng.reset()
+        got = eng.prefix_begin(L)
+        check(n0 + 128 < at and got == at, f"ckpt: a prompt parked at {n0 + 128} saves its planned checkpoint ({got} of {at})")
+
     if "lanes" in suites:
         names = [list(prompts)[i % len(prompts)] for i in range(eng.max_lanes)]
 

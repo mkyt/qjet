@@ -26,7 +26,7 @@ CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16", "fp16"), "spec": 
 # names, or 0 / 2 / 1.
 MIN_BUDGET_GIB = 4.0
 # The values the page shows a plan for, besides the current one.
-VARIANTS = {"max_seqs": tuple(range(1, 9)), "max_tokens": (32768, 65536, 131072, 196608, 262144, 524288, 1048576),
+VARIANTS = {"max_seqs": (*range(1, 9), 12, 16), "max_tokens": (32768, 65536, 131072, 196608, 262144, 524288, 1048576),
             "vram_budget_gib": (None, 20.0, 22.0, 24.0, 26.0, 28.0)}  # (gdnfp4 needs about 19 GiB without a KV pool)
 LM_HEAD_ENV = os.environ.get("Q27_LM_HEAD_CKPT", "")  # (engine_target("quasar") sets it in this process)
 GGUF_ENV = os.environ.get("Q27_GGUF", "")  # (set by hand: the text model from a GGUF, the rest from WEIGHTS)
@@ -356,6 +356,7 @@ class Launch:
         """The plan of settings s and, for each setting, the plans with one value changed (the page's choices)."""
         variants = {"weights": self.weights_list(), **choices_of(self.model), **VARIANTS}
         variants["max_tokens"] = tuple(v for v in VARIANTS["max_tokens"] if v <= models.of(self.model).max_context)
+        variants["max_seqs"] = tuple(v for v in VARIANTS["max_seqs"] if v <= models.of(self.model).facts["max_seqs"][1])
         listed = [s]
         for k, values in variants.items():
             listed += [dict(s, **{k: v}) for v in values]
