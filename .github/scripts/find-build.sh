@@ -22,7 +22,7 @@ has_output() {  # RUN COMMIT
 
 for try in 1 2 3 4 5 6; do
   runs=$(gh api "repos/$repo/actions/workflows/$workflow/runs?branch=main&per_page=50" \
-         -q '.workflow_runs[] | select(.event == "push" or .event == "workflow_dispatch") | "\(.id) \(.head_sha) \(.status) \(.conclusion)"')
+         -q '.workflow_runs[] | select(.event == "push" or (.event == "workflow_dispatch" and (.display_title | startswith("Publish ") | not))) | "\(.id) \(.head_sha) \(.status) \(.conclusion)"')
   while read -r run sha status conclusion; do
     [ -n "$run" ] || continue
     git merge-base --is-ancestor "$sha" "$commit" 2>/dev/null || continue

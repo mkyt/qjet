@@ -3,6 +3,8 @@
 # package of the same code gets the tag's version and becomes an asset of the GitHub Release, with its SHA-256. The
 # runner has no GPU: the engine compiles, the GPU tests are run before tagging.
 name: windows
+# (find-build.sh tells the runs that only publish by this name; empty: GitHub's usual one)
+run-name: ${{ inputs.tag && format('Publish {0}', inputs.tag) || '' }}
 
 on:
   push:
