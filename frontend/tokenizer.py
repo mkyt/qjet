@@ -5,6 +5,7 @@ and encodes to the same ids (frontend/tests/test_tokenizer.py compares them wher
 
 import hashlib
 import json
+import os
 import pathlib
 import re
 from datetime import datetime
@@ -13,6 +14,10 @@ import jinja2
 import jinja2.ext
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from tokenizers import Tokenizer as RustTokenizer
+
+
+# (encode_batch on every core; named, so that a process forked later does not print a warning about it)
+os.environ.setdefault("TOKENIZERS_PARALLELISM", "true")
 
 
 def raise_exception(message):
@@ -65,6 +70,46 @@ BYTE_DECODER = _byte_decoder()
 ESC = "\U0010fffd"
 MARK0 = 0xF0000
 RESULT = ("<tool_response>", "</tool_response>")
+
+
+# A long text is encoded in parts on several cores (Tokenizer._encode), cut after a newline that a letter or a digit
+# follows. No match of these split patterns goes over such a place: the only alternatives that take a newline are
+# " ?[^...]+[\r\n]*" (or "[\r\n/]*"), "\s*[\r\n]+" and the runs of whitespace. LINE_END: how such a pattern ends.
+PART_CHARS = 4000
+LINE_END = re.compile(r"\[\^\\s[^\]]*\]\+\[\\r\\n/?\]\*\|\\s\*\[\\r\\n\]\+\|\\s\+\(\?!\\S\)\|\\s\+$")
+
+
+def splits_at_lines(spec):
+    """Whether a tokenizer.json (as a dict) encodes a text as it encodes the text's parts, cut where PART_CHARS says."""
+    norm, pre = spec.get("normalizer"), spec.get("pre_tokenizer") or {}
+    steps = pre.get("pretokenizers") or []
+    if norm not in (None, {"type": "NFC"}) or [p.get("type") for p in steps] != ["Split", "ByteLevel"]:
+        return False
+    split, level = steps
+    pattern = split.get("pattern", {}).get("Regex", "")
+    end = LINE_END.search(pattern)
+    if not end or split.get("invert") or split.get("behavior") != "Isolated" or level.get("add_prefix_space"):
+        return False
+    head = pattern[:end.start()].replace(r"[^\r\n", "[^")
+    if level.get("use_regex", True) or any(x in head for x in (r"\r", r"\n", r"\s", r"\S", ".", r"\P", r"\W", r"\D")):
+        return False
+    return not any(t.get("lstrip") or t.get("rstrip") or t.get("single_word") or "\n" in t["content"]
+                   for t in spec.get("added_tokens") or [])
+
+
+def parts_of(text, size=PART_CHARS):
+    """text in parts of about `size` characters or more, cut after a newline that a letter or a digit follows."""
+    out, a, n = [], 0, len(text)
+    while n - a > 2 * size:
+        c = text.find("\n", a + size)
+        while 0 <= c < n - 1 and not text[c + 1].isalnum():
+            c = text.find("\n", c + 1)
+        if c < 0 or c >= n - 1:
+            break
+        out.append(text[a:c + 1])
+        a = c + 1
+    out.append(text[a:])
+    return out
 
 
 def fingerprint(path):
@@ -131,6 +176,7 @@ class Tokenizer:
         # Client text is kept as text (prompt_ids): the same tokenizer without added tokens encodes the parts of a
         # rendered prompt that came from the client, so "<|im_start|>" there is "<", "|", "im", ... and not the token.
         spec = json.loads((self.path / "tokenizer.json").read_text(encoding="utf-8"))
+        self.in_parts = splits_at_lines(spec)
         spec.update(added_tokens=[], truncation=None, padding=None, post_processor=None)
         self.plain = RustTokenizer.from_str(json.dumps(spec))
         strings = sorted({t.content for t in added.values()}, key=lambda s: (-len(s), s))
@@ -142,7 +188,14 @@ class Tokenizer:
         self._marked_re = re.compile(ESC + "(.)", re.S)
 
     def encode(self, text):
-        return self.tok.encode(text, add_special_tokens=False).ids
+        return self._encode(self.tok, [text])[0]
+
+    def _encode(self, tok, texts):
+        """The ids of each text by tok, long ones in parts: 152,000 tokens in 8 ms instead of 170."""
+        batch = getattr(tok, "encode_batch_fast", tok.encode_batch)  # (without the offsets)
+        parts = [parts_of(t) if self.in_parts else [t] for t in texts]
+        encs = iter(batch([p for ps in parts for p in ps], add_special_tokens=False))
+        return [[i for _ in ps for i in next(encs).ids] for ps in parts]
 
     def paragraph_breaks(self):
         """Ids of the tokens that end a blank line (whitespace only, two or more newlines): where a document
@@ -253,7 +306,6 @@ class Tokenizer:
         parts.append((len(out), text[at:]))
         unmark = lambda m: self._unmark[m.group(1)]  # noqa: E731
         segs = [self._marked_re.sub(unmark, s) for _, s in parts]
-        encs = self.plain.encode_batch(segs, add_special_tokens=False)
-        for (pos, _), e in reversed(list(zip(parts, encs))):
-            out[pos:pos] = e.ids
+        for (pos, _), ids in reversed(list(zip(parts, self._encode(self.plain, segs)))):
+            out[pos:pos] = ids
         return out
