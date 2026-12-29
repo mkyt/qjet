@@ -506,6 +506,97 @@ def check_table(value):
     return f"{repo}/{name}: {why}" if why else None
 
 
+EXTRA_FILES = 12  # files of a repository whose headers one check reads (the smallest)
+ADAPTER_BYTES = 8e9  # a larger GGUF is a merged model (rank 128 on every projection of a 30B is 2 GB)
+
+
+def lora_facts(repo, commit, snap, files, family):
+    """(None or why not, {rank, base}) of an adapter's files ([weights, config] or [a .gguf]), from the config or the
+    header."""
+    if files[0].endswith(".gguf"):
+        kv, tensors = gguf_header(repo, commit, files[0], snap / files[0])
+        rank = next((min(t[1]) for n, t in tensors.items() if n.endswith(".lora_a")), None)
+        return adapters.check_gguf(kv, family), {"rank": rank, "base": kv.get("general.base_model.0.name")}
+    text = small_file(repo, commit, files[1], snap)
+    c = json.loads(text)
+    return adapters.check_config(text), {"rank": c.get("r"), "base": c.get("base_model_name_or_path")}
+
+
+def extra_compat(what, name, family):
+    """Whether the engines take what a name of model.lora (what "lora": one adapter, for the model `family`) or
+    model.ple_table ("table") stands for, from headers only: {name, repo, ok, why, choices: the adapters or tables in
+    the repository ({which: what follows the colon, file, bytes, download, format, ok (None: not checked), why, rank,
+    base}), which: the one the name stands for (None: one must be chosen)}, or for a path {name, path, missing, ok, why}."""
+    out = {"name": name, "ok": False, "why": None}
+    try:
+        if what == "lora":
+            if not models.of(family).lora:
+                return {**out, "why": f"LoRA adapters are not supported with {models.of(family).name}"}
+            a = adapters.Adapter(name)
+            path, repo, rev, which = a.path, a.repo, a.revision, a.which
+        else:
+            spec = ggufmeta.parse(name)
+            path = spec[1] if spec and spec[0] == "file" else None
+            repo, rev, which = spec[1:] if spec and not path else (*(paths.hf_repo(name) or (None, None)), None)
+            if not path and not repo:
+                return {**out, "why": "a .gguf file or ORG/NAME[@REVISION][:QUANT]"}
+        if path:
+            if not path.exists():
+                return {**out, "path": str(path), "missing": True, "why": "no such file or folder on this system"}
+            if what == "table":
+                why, facts = check_table(name), {}
+            else:
+                f = a.files()
+                files = [f.name] if f.suffix == ".gguf" else [adapters.WEIGHTS, adapters.CONFIG]
+                why, facts = lora_facts(None, None, f.parent if f.suffix == ".gguf" else f, files, family)
+            return {**out, "path": str(path), "ok": why is None, "why": why, **facts}
+    except (OSError, ValueError, KeyError, struct.error) as e:
+        return {**out, "why": str(e).removeprefix("model.lora: ").removeprefix("model.ple_table: ")}
+    try:
+        commit, listing, offline = listing_of(repo, rev or "main")
+    except (OSError, FileNotFoundError) as e:
+        return {**out, "repo": repo, "why": f"cannot reach {HF} and not downloaded ({e})"}
+    snap = paths.HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots" / commit
+    names, sizes = [p for p, _, _ in listing], {p: s for p, s, _ in listing}
+    out.update(repo=repo, commit=commit, offline=offline)
+    found = adapters.found_in(names, which) if what == "lora" else {f: [f] for f in ggufmeta.table_files(names)}
+    choices = [{"which": k if what == "lora" else ggufmeta.file_tag(k), "file": f[0], "files": f, "ok": None, "why": None,
+                "format": "gguf" if f[0].endswith(".gguf") else "peft", "bytes": sum(sizes.get(p, 0) for p in f),
+                "download": missing_bytes(snap, f, sizes)} for k, f in found.items()]
+    try:
+        chosen = adapters.pick(names, which)[0] if what == "lora" else ggufmeta.pick_table(names, which)
+    except ValueError as e:  # (NotThere is one: nothing there, or nothing of this name)
+        chosen = None
+        if which or not choices:
+            out["why"] = str(e)
+
+    def look(c):
+        try:
+            if what == "lora" and c["format"] == "gguf" and c["bytes"] > ADAPTER_BYTES:
+                c["why"] = "a merged model, by its size: choose it as the checkpoint instead"
+            elif what == "lora":
+                c["why"], facts = lora_facts(repo, commit, snap, c["files"], family)
+                c.update(facts)
+            else:
+                c["why"] = ggufmeta.check_table(gguf_header(repo, commit, c["file"], snap / c["file"])[1])
+        except (OSError, ValueError, KeyError, IndexError, struct.error) as e:
+            c["why"] = str(e)
+        c["ok"] = c["why"] is None
+
+    first = sorted(choices, key=lambda c: (c["file"] != chosen, c["bytes"]))[:EXTRA_FILES]
+    with cf.ThreadPoolExecutor(4) as ex:
+        list(ex.map(look, first))
+    for c in choices:
+        del c["files"]
+    hit = next((c for c in choices if c["file"] == chosen), None)
+    if hit:
+        out.update(ok=hit["ok"], why=hit["why"], which=hit["which"])
+    elif not out["why"]:
+        good = any(c["ok"] for c in choices)
+        out.update(which=None, ok=None if good else False, why=None if good else choices[0]["why"])
+    return {**out, "choices": choices}
+
+
 def gguf_compat(repo, commit, snap, names, sizes, quant, all_quants):
     """compat() of a repository of GGUF files: every quantization with its size, and the chosen one's header checked
     (all of them with all_quants: a few MB each)."""
@@ -688,6 +779,10 @@ def main():
     ap.add_argument("--check", action="store_true", help="only check whether the server runs --weights, from its "
                     "headers (nothing downloaded): the model, the format, the size, a GGUF repository's quantizations, "
                     "how the tokenizer and the chat template compare with the model's")
+    ap.add_argument("--check-lora", metavar="NAME", help="only check whether the engine takes a LoRA adapter (one of "
+                    "model.lora, without its scale) for the model --family, and list the repository's")
+    ap.add_argument("--check-table", metavar="NAME", help="the same for an n-gram table of Qwen4-35B-A3B (model.ple_table)")
+    ap.add_argument("--family", default="qwen3_5", choices=config.FAMILIES, help="with --check-lora: the model")
     ap.add_argument("--all-quants", action="store_true", help="with --check: read every quantization's header (a few MB "
                     "each), not only the named one's")
     ap.add_argument("--json", action="store_true", help="one JSON object per line: events repo, plan, start, progress, "
@@ -701,6 +796,13 @@ def main():
         return
     if args.check:
         say_compat(compat(args.weights, args.all_quants))
+        return
+    if args.check_lora or args.check_table:
+        c = extra_compat("lora", args.check_lora, args.family) if args.check_lora else \
+            extra_compat("table", args.check_table, "qwen4_moe")
+        say(f"{c['name']}: " + ("the engine takes it" if c["ok"] else c["why"] or "several, name one after a colon")
+            + "".join(f"\n  {x['which'] or '(at the top)'}: {x['bytes'] / 1e9:.2f} GB, "
+                      f"{'ok' if x['ok'] else x['why'] or 'not checked'}" for x in c.get("choices") or ()), "extra", **c)
         return
     if args.list:
         import configurator

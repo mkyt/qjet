@@ -65,3 +65,58 @@ export function sizeRange(models) {
   const gb = (models || []).map(m => defaultCheckpoint(m)?.size_gb).filter(Boolean);
   return gb.length ? [Math.floor(Math.min(...gb)), Math.ceil(Math.max(...gb))] : null;
 }
+
+// ---- names of other files: LoRA adapters (model.lora) and an n-gram table (model.ple_table). The settings keep them as
+// text, ORG/NAME[@REVISION][:WHICH][*SCALE] or a path; the page shows the parts apart: {name, which, scale}.
+
+const REPO = /^([\w.-]+\/[\w.-]+(?:@[\w.-]+)?)(?::([^:*,]+))?$/;
+const SCALE = /\*\s*([-+]?(?:\d+\.?\d*|\.\d+))$/;
+const SPLIT = /-\d{5}-of-\d{5}$/;
+
+export const isRepo = name => REPO.test(name) && !name.includes(":") && !/^\.{1,2}\//.test(name);
+
+// The quantization a table's file is named by (ggufmeta.file_tag): the folder of a split file, else what follows the last "-".
+export function quantOf(file) {
+  const parts = file.split("/"), stem = parts.pop().replace(/\.gguf$/i, "");
+  if (SPLIT.test(stem) && parts.length) return parts.pop();
+  const words = stem.replace(SPLIT, "").split("-");
+  return words.length > 2 && words.at(-2).toUpperCase() === "UD" ? words.slice(-2).join("-") : words.at(-1);
+}
+
+// The parts of what was typed or pasted as a name: a name with its file and strength, a page of Hugging Face (the
+// repository's or a file's), or a path (Windows' "Copy as path" puts it in quotes). `table`: a file is named by its quantization.
+export function nameParts(text, table = false) {
+  let t = String(text ?? "").trim().replace(/^"(.*)"$/, "$1").trim();
+  const url = t.match(/^(?:https?:\/\/)?(?:www\.)?(?:hf\.co|huggingface\.co)\/([^/?#]+\/[^/?#]+)(?:\/(?:blob|resolve|tree)\/([^/?#]+)(?:\/([^?#]*))?)?/);
+  if (url) {
+    const [, repo, revision, path] = url;
+    let which = decodeURIComponent(path || "").replace(/\/+$/, "");
+    if (/(^|\/)adapter_(model\.safetensors|config\.json)$/.test(which)) which = which.replace(/\/?[^/]*$/, "");
+    if (table && which) which = which.endsWith(".gguf") ? quantOf(which) : which.split("/").pop();
+    return {name: repo + (revision && revision !== "main" ? `@${revision}` : ""), which, scale: ""};
+  }
+  const scale = table ? null : t.match(SCALE);
+  if (scale) t = t.slice(0, scale.index).trim();
+  const repo = /\.gguf$/i.test(t) && table ? null : t.match(REPO);
+  return {name: repo ? repo[1] : t, which: repo?.[2]?.trim() || "", scale: scale ? scale[1] : ""};
+}
+
+// What keeps an entry out of the settings, or null (an empty name: not filled in yet).
+export function nameProblem(row) {
+  if (/[,*]/.test(row.name + row.which)) return "a comma or an asterisk cannot be part of a name";
+  if (row.which.includes(":")) return "a colon cannot be part of a file's name";
+  if (!row.name && row.which) return "name the repository";
+  if (row.scale !== "" && !SCALE.test(`*${row.scale}`)) return "the strength is a number, such as 0.8";
+  return null;
+}
+
+export const fullName = row => row.name + (row.which && isRepo(row.name) ? `:${row.which}` : "");
+
+export const parseLora = text => String(text ?? "").split(",").filter(t => t.trim()).map(t => nameParts(t));
+
+export const formatLora = rows => rows.filter(r => r.name && !nameProblem(r))
+  .map(r => fullName(r) + (r.scale !== "" && Number(r.scale) !== 1 ? `*${r.scale}` : "")).join(",");
+
+export const parseTable = text => (String(text ?? "").trim() ? [nameParts(text, true)] : []);
+
+export const formatTable = rows => (rows[0]?.name && !nameProblem(rows[0]) ? fullName(rows[0]) : "");

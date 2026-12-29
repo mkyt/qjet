@@ -111,6 +111,13 @@ def pick(names, quant):
     return hits[0]
 
 
+def table_files(names):
+    """The files of a repository that may hold Qwen4-35B-A3B's n-gram table, as pick_table looks for them: the tables'
+    own files, else the second of the models' two files, else the models in one file."""
+    seconds = [n for n in names if (m := SPLIT.search(pathlib.PurePosixPath(n).name[:-5])) and int(m[1]) == int(m[2]) == 2]
+    return [n for n in names if is_table_file(n)] or seconds or model_files(names)
+
+
 def pick_table(names, quant):
     """The file of a repository that holds Qwen4-35B-A3B's n-gram table in quantization `quant` (None: the only one):
     a table's own file, else the second of a model's two files (`quant` is then the model's), else a model in one file

@@ -12,6 +12,7 @@ import {requiresMet, effect, changed} from "../logic.js";
 import {model, pending, loadPreset, setValue, startDownload, finished, job} from "../actions.js";
 import {wantBlock} from "./want.js";
 import {others, current} from "./others.js";
+import {EXTRAS} from "./extras.js";
 
 const SOURCES = {default: "default", environment: "fixed by an environment variable"};
 function source(key) {
@@ -168,7 +169,7 @@ export function settingsView(show) {
       ${S.settings.notes?.length ? banner("warn", S.settings.notes.map(n => html`${n}<br>`)) : nothing}
       ${m ? html`${current(m)}<h4>What you want</h4>${wantBlock(m)}${estimate(S.plan)}${others(m)}` : nothing}
       ${details(S.ui.advOpen, o => { S.ui.advOpen = o; }, `${m?.name || "Model"} settings`, "only this model's",
-                settingGroups(modelRows, values, source, setValue))}
+                settingGroups(modelRows, values, source, setValue, EXTRAS))}
       ${details(S.ui.srvOpen, o => { S.ui.srvOpen = o; }, "Server", "address, port, folder, API key", serverSettings())}
       ${tryBlock()}
       ${details(S.ui.allOpen, o => { S.ui.allOpen = o; }, "All settings", "with where each value comes from", html`<div class="scroll">${allSettings()}</div>`)}

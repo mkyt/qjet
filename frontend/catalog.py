@@ -134,6 +134,6 @@ def schema_json(family=None):
         choices = model.choices(s.key, s.choices) if model else s.choices
         rows.append({"key": s.key, "env": s.env, "kind": s.kind, "choices": list(choices) if choices else None,
                      "lo": s.lo, "hi": s.hi, "apply": s.apply, "families": s.families, "global": config.is_global(s),
-                     "default": s.default_for(family) if family else s.default, "doc": s.doc, **setting_ui(s.key),
+                     "default": s.default_for(family) if family else s.default, "auto": s.auto, "doc": s.doc, **setting_ui(s.key),
                      **({"label": "Images"} if images_only and s.key == "model.vision" else {})})
     return rows

@@ -63,19 +63,26 @@ def parse(value):
     return [Adapter(t) for t in (value or "").split(",") if t.strip()]
 
 
-def pick(names, which=None):
-    """The files of the adapter `which` among a repository's: [weights, config] or [a .gguf]. Without `which`: the one at
-    the root, else the only one. NotThere when there is none, ValueError when the choice is open."""
-    found = {}  # (what names it: the files)
+def found_in(names, which=None):
+    """The adapters among a repository's files, by what names each after the colon ("": the one at the root): their
+    files, [weights, config] or [a .gguf]. Without `which` not the merged models beside a GGUF adapter."""
+    found = {}
     for n in sorted(names):
         p = pathlib.PurePosixPath(n)
         if p.name == WEIGHTS and str(p.with_name(CONFIG)) in names:
             found["" if str(p.parent) == "." else str(p.parent)] = [n, str(p.with_name(CONFIG))]
         elif p.suffix == ".gguf" and "mmproj" not in p.name.lower():
             found[n] = [n]
+    if which is None and any("lora" in n.lower() for n in found):
+        found = {n: f for n, f in found.items() if not n.endswith(".gguf") or "lora" in n.lower()}
+    return found
+
+
+def pick(names, which=None):
+    """The files of the adapter `which` among a repository's: [weights, config] or [a .gguf]. Without `which`: the one at
+    the root, else the only one. NotThere when there is none, ValueError when the choice is open."""
+    found = found_in(names, which)
     if which is None:
-        if any("lora" in n.lower() for n in found):  # (a repository of merged models beside the adapter)
-            found = {n: f for n, f in found.items() if not n.endswith(".gguf") or "lora" in n.lower()}
         if "" in found or len(found) == 1:
             return found[""] if "" in found else next(iter(found.values()))
         if found:

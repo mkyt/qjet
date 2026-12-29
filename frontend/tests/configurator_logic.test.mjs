@@ -56,3 +56,41 @@ test("the API name and the checkpoint a first run starts with", () => {
   assert.deepEqual(L.sizeRange([{checkpoints: [c("a", null, {size_gb: 17.4})]}, {checkpoints: [c("b", null, {size_gb: 63.3})]}]), [17, 64]);
   assert.equal(L.sizeRange(null), null);
 });
+
+test("LoRA adapters: the text of the settings and its parts", () => {
+  const text = "a/b,a/b@rev:sub/dir*0.5,/hf/my.gguf*-1";
+  const rows = L.parseLora(text);
+  assert.deepEqual(rows, [{name: "a/b", which: "", scale: ""}, {name: "a/b@rev", which: "sub/dir", scale: "0.5"},
+                          {name: "/hf/my.gguf", which: "", scale: "-1"}]);
+  assert.equal(L.formatLora(rows), text);
+  assert.deepEqual(L.parseLora(null), []);
+  // An entry not filled in, one that cannot be written, and the default strength stay out.
+  assert.equal(L.formatLora([{name: "", which: "", scale: ""}, {name: "/a,b", which: "", scale: ""}, {name: "a/b", which: "x.gguf", scale: "1"}]), "a/b:x.gguf");
+  assert.match(L.nameProblem({name: "/a*b", which: "", scale: ""}), /asterisk/);
+  assert.match(L.nameProblem({name: "a/b", which: "", scale: "1e-7"}), /number/);
+  assert.equal(L.nameProblem({name: "", which: "", scale: ""}), null);
+  // (what follows the colon belongs to a repository: a path has none)
+  assert.equal(L.fullName({name: "C:\\loras\\x", which: "y", scale: ""}), "C:\\loras\\x");
+});
+
+test("names pasted from Hugging Face and Windows", () => {
+  const parts = (t, table) => { const p = L.nameParts(t, table); return [p.name, p.which, p.scale]; };
+  assert.deepEqual(parts("https://huggingface.co/a/b"), ["a/b", "", ""]);
+  assert.deepEqual(parts("https://huggingface.co/a/b/blob/main/step-1/adapter_model.safetensors"), ["a/b", "step-1", ""]);
+  assert.deepEqual(parts("https://huggingface.co/a/b/resolve/main/adapter_config.json?download=true"), ["a/b", "", ""]);
+  assert.deepEqual(parts("hf.co/a/b/blob/0123abc/x%20y.gguf"), ["a/b@0123abc", "x y.gguf", ""]);
+  assert.deepEqual(parts(" a/b:dir * 0.7 "), ["a/b", "dir", "0.7"]);
+  assert.deepEqual(parts('"C:\\loras\\my adapter"'), ["C:\\loras\\my adapter", "", ""]);
+  assert.ok(L.isRepo("a/b@rev") && !L.isRepo("/hf/x") && !L.isRepo("C:\\x") && !L.isRepo("./a"));
+});
+
+test("the n-gram table", () => {
+  assert.deepEqual(L.parseTable("unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K"), [{name: "unsloth/Qwen4-35B-A3B-GGUF", which: "UD-Q6_K", scale: ""}]);
+  assert.equal(L.formatTable(L.parseTable("a/b@rev:Q8_0")), "a/b@rev:Q8_0");
+  assert.equal(L.formatTable(L.parseTable("/hf/tables/ple.gguf")), "/hf/tables/ple.gguf");
+  assert.equal(L.formatTable([]), "");
+  const which = file => L.nameParts(`https://huggingface.co/a/b/blob/main/${file}`, true).which;
+  assert.equal(which("UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf"), "UD-Q6_K");
+  assert.equal(which("Qwen4-35B-A3B-PLE-Q8_0.gguf"), "Q8_0");
+  assert.equal(which("Qwen4-35B-A3B-UD-Q4_K_XL.gguf"), "UD-Q4_K_XL");
+});

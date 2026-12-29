@@ -11,6 +11,7 @@ import {defaultCheckpoint, startCheckpoint, sizeRange, requiresMet} from "../log
 import {model, pending, chooseFamily, loadModels, setValue, weights, startDownload, job} from "../actions.js";
 import {wantBlock} from "./want.js";
 import {others, current} from "./others.js";
+import {EXTRAS} from "./extras.js";
 import {ready, enterReady} from "./ready.js";
 
 const STEPS = ["Where to keep models", "Model", "Download", "Ready"];
@@ -80,7 +81,7 @@ function modelSettings() {
   if (!S.settings) return loading("Reading");
   const values = {...S.settings.values, ...S.values};
   const rows = S.settings.rows.filter(r => !r.global && r.level === "advanced" && !["sampling", "server"].includes(r.group) && requiresMet(r, values));
-  return settingGroups(rows, values, key => (key in S.values ? "changed here" : ""), setValue);
+  return settingGroups(rows, values, key => (key in S.values ? "changed here" : ""), setValue, EXTRAS);
 }
 
 function stepModel() {

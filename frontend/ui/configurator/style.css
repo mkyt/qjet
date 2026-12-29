@@ -132,3 +132,16 @@ h4.first { margin-top: 4px; }
 details.why-not { margin: 4px 0 8px; }
 details.why-not ul { margin: 4px 0 0; padding-left: 18px; }
 td .bad { color: var(--red); }
+
+/* LoRA adapters and the n-gram table (views/extras.js): one line of fields for each, what is known of it below. */
+.set .across { grid-column: 1 / -1; }
+.set .across > .lab { margin-bottom: 6px; }
+.extras { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--subtle); }
+.extra { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr) 76px auto; gap: 4px 8px; align-items: center; }
+.extra.two { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr) auto; }
+.extra.heads { font-size: 11.5px; font-weight: 600; color: var(--dimmed); }
+.extra .meta { grid-column: 1 / -1; color: var(--dimmed); font-size: 11.5px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 4px; }
+.extra .strength { width: 76px; }
+.extra select.wide { width: 100%; }
+.finder .grp { max-height: 420px; overflow-y: auto; background: var(--surface); }
+@media (max-width: 600px) { .extra, .extra.two { grid-template-columns: minmax(0, 1fr) auto; } .extra.heads { display: none; } }

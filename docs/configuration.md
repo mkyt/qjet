@@ -807,6 +807,13 @@ a token that every request must send, so other pages in the browser cannot use i
   three short requests to the running server and shows whether the answer comes out apart from the reasoning with no
   control tokens left in it, the decode speed, and the tokens a step of speculative decoding (from the responses' `timings`);
   below 1.5 it suggests **Speculative decoding: none**, and a broken split points at the checkpoint's template.
+- **LoRA adapters** and Qwen4-35B-A3B's **N-gram table (PLE)**, in the model's own settings (**Customize** in Get started):
+  a line for each adapter with the repository or path, the file or folder in it, and its strength in fields of their
+  own. The first field also takes a whole name or an address of huggingface.co and fills in the others. A name just entered
+  is checked from its headers (whether the engine takes it, its size, rank and base model), the files the
+  repository has become a list to choose from, and a path that is not on this system is named. **Find on Hugging Face**
+  searches the adapters made for the model, or the repositories of tables. From the command line:
+  `scripts/download_weights.py --check-lora ORG/NAME --family qwen3_5`, `--check-table ORG/NAME`.
 - **Models**: every model's checkpoints, which are in the folder, and their downloads. **Use** opens Settings with the
   model's preset and that checkpoint (Apply saves it as a preset of yours). **Remove** says first what it deletes
   (the repository's folder, or one quantization's files of a GGUF repository that holds others; the draft model

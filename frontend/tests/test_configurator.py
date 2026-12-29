@@ -235,3 +235,15 @@ def test_a_checkpoint_says_whether_this_pc_runs_it(monkeypatch, tmp_path):
     small = fits(15.5)
     assert not small["nemochonk"]["ok"] and "16 GiB in all" in small["nemochonk"]["why"]
     assert small["ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS"]["ok"]
+
+
+def test_search_adapters_and_tables(monkeypatch):
+    # /api/search?kind=: adapters by the model tree (unsloth's copy of the model too), tables by their names.
+    hub = {"base_model:adapter:Qwen/M": [{"id": "a/one", "tags": ["lora"], "downloads": 5}, {"id": "a/drafter", "tags": [], "downloads": 99}],
+           "base_model:adapter:unsloth/M": [{"id": "b/two", "tags": ["peft"], "downloads": 7}, {"id": "a/one", "tags": ["lora"], "downloads": 5}],
+           "base_model:Qwen/M": [{"id": "c/M-PLE-Q8_0-GGUF", "tags": ["gguf"], "downloads": 3}, {"id": "c/M-Simple-GGUF", "tags": ["gguf"], "downloads": 9}],
+           None: [{"id": "d/M-ple8", "tags": ["gguf"], "downloads": 4}]}
+    monkeypatch.setattr(configurator, "hub_models", lambda **q: hub[q.get("filter")])
+    found = lambda kind: [r["id"] for r in configurator.search("Qwen/M", "", kind)["results"]]  # noqa: E731
+    assert found("lora") == ["b/two", "a/one"]
+    assert found("table") == ["d/M-ple8", "c/M-PLE-Q8_0-GGUF"]

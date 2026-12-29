@@ -52,18 +52,20 @@ export function control(row, value, change) {
   if (row.kind === "table" || row.kind === "list") {
     return html`<span class="muted small">${JSON.stringify(value ?? null)} (edit the settings file)</span>`;
   }
-  return html`<input type="text" class="wide" .value=${live(String(v))} placeholder=${row.default ?? ""} @change=${set}>`;
+  return html`<input type="text" class="wide" .value=${live(String(v))} placeholder=${row.default ?? row.auto ?? ""} @change=${set}>`;
 }
 
-// Settings in groups: rows [{key, label, group, ...}], values by key, source(key) the text under a label.
-export function settingGroups(rows, values, source, change) {
+// Settings in groups: rows [{key, label, group, ...}], values by key, source(key) the text under a label; special:
+// {key: value => template}, the settings with a control of their own, across both columns.
+export function settingGroups(rows, values, source, change, special = {}) {
   const groups = new Map();
   for (const r of rows) {
     if (!groups.has(r.group)) groups.set(r.group, []);
     groups.get(r.group).push(r);
   }
-  return [...groups].map(([group, rs]) => html`<h4>${group}</h4><div class="set">${rs.map(r =>
-    field(r.label, control(r, values[r.key], v => change(r.key, v)), source(r.key)))}</div>`);
+  return [...groups].map(([group, rs]) => html`<h4>${group}</h4><div class="set">${rs.map(r => r.key in special
+    ? html`<div class="across"><div class="lab">${r.label}<span class="src">${source(r.key)}</span></div>${special[r.key](values[r.key])}</div>`
+    : field(r.label, control(r, values[r.key], v => change(r.key, v)), source(r.key)))}</div>`);
 }
 
 // What the settings need to download: /api/files, or {loading}.
@@ -71,10 +73,11 @@ export function needs(files, lineRate) {
   if (!files) return nothing;
   if (files.loading) return loading("Checking the files these settings need");
   if (files.error) return html`${pill("bad", "cannot check")} <span class="small">${oneLine(files.error)}</span>`;
-  if (!files.bytes) return html`${pill("ok", "in this folder")} <span class="small">nothing to download</span>`;
+  const notes = (files.notes || []).map(n => html`<div class="small">${pill("warn", "note")} ${oneLine(n)}</div>`);
+  if (!files.bytes) return html`${pill("ok", "in this folder")} <span class="small">nothing to download</span>${notes}`;
   const short = files.free != null && files.free < files.bytes + 2 ** 30;
   return html`${pill(short ? "bad" : "info", `${gb(files.bytes)} to download`)}
-    <span class="small">about ${duration(files.bytes / (lineRate || 15e6))}${files.free != null ? `, ${gb(files.free)} free` : ""}${short ? " — not enough space" : ""}</span>`;
+    <span class="small">about ${duration(files.bytes / (lineRate || 15e6))}${files.free != null ? `, ${gb(files.free)} free` : ""}${short ? " — not enough space" : ""}</span>${notes}`;
 }
 
 // Whether a checkpoint with split experts runs here (/api/models' fit): nothing for the other models.

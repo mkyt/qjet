@@ -102,3 +102,48 @@ def test_launch(tmp_path, monkeypatch):
                 self.config(s)
         else:
             assert self.config(s)["env"]["QJET_LORA"] == str(tmp_path)
+
+
+@pytest.fixture
+def repo(monkeypatch, tmp_path):
+    """download_weights.py on a Hub of one repository: repo(files: {name: (bytes, content)}), the content of a .gguf file its
+    (metadata, tensors)."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import download_weights as dw
+    monkeypatch.setattr(paths, "HF_HUB", tmp_path / "hub")
+
+    def make(files):
+        monkeypatch.setattr(dw, "listing_of", lambda repo, rev: ("c" * 40, [(n, b, None) for n, (b, _) in files.items()], False))
+        monkeypatch.setattr(dw, "gguf_header", lambda repo, commit, name, local: files[name][1])
+        monkeypatch.setattr(dw, "small_file", lambda repo, commit, name, snap: json.dumps(files[name][1]).encode())
+        return dw.extra_compat
+    return make
+
+
+def test_check_an_adapter(repo, tmp_path):
+    # download_weights.py --check-lora (the configurator's list of adapters): what a name stands for, and the others there.
+    config = {"peft_type": "LORA", "r": 8, "lora_alpha": 16, "base_model_name_or_path": "Qwen/Qwen3.8-27B"}
+    kv = {"general.architecture": "qwen35", "general.type": "adapter", "adapter.type": "lora"}
+    tensors = {"blk.0.attn_q.weight.lora_a": (0, (5120, 16))}
+    look = repo({"adapter_config.json": (1, config), "adapter_model.safetensors": (100, None), "x/adapter_config.json": (1, config | {"use_dora": True}),
+                 "x/adapter_model.safetensors": (50, None), "a.gguf": (70, (kv, tensors)), "merged-Q4_K_M.gguf": (2e10, None)})
+    c = look("lora", "org/one", "qwen3_5")
+    assert c["ok"] and c["which"] == "" and c["repo"] == "org/one"
+    by = {x["which"]: x for x in c["choices"]}
+    assert by[""]["rank"] == 8 and by[""]["bytes"] == by[""]["download"] == 101 and by["a.gguf"]["rank"] == 16
+    assert "DoRA" in by["x"]["why"] and "merged" in by["merged-Q4_K_M.gguf"]["why"]
+    assert not look("lora", "org/one:x", "qwen3_5")["ok"]
+    assert "another model" in look("lora", "org/one:a.gguf", "qwen4_moe")["why"]
+    assert "not supported" in look("lora", "org/one", "nemochonk")["why"]
+    assert look("lora", str(tmp_path / "none"), "qwen3_5")["missing"]
+    assert "model.lora" not in look("lora", "nonsense", "qwen3_5")["why"]
+    several = repo({f"{d}/{f}": (1, config) for d in "ab" for f in PEFT})("lora", "org/two", "qwen3_5")
+    assert several["ok"] is None and several["which"] is None and [x["which"] for x in several["choices"]] == ["a", "b"]
+
+
+def test_check_a_table(repo, monkeypatch):
+    monkeypatch.setattr(ggufmeta, "check_table", lambda tensors: tensors)
+    look = repo({"m-PLE-Q8_0.gguf": (9, ({}, None)), "m-PLE-F32.gguf": (20, ({}, "type F32"))})
+    c = look("table", "org/t", "qwen4_moe")
+    assert c["ok"] is None and [(x["which"], x["ok"]) for x in c["choices"]] == [("Q8_0", True), ("F32", False)]
+    assert look("table", "org/t:Q8_0", "qwen4_moe")["ok"] and look("table", "org/t:F32", "qwen4_moe")["why"] == "type F32"
