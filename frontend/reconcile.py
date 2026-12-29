@@ -12,6 +12,8 @@ work").
   and tries again, so a download that ends applies them.
 - The settings that applied are copied to state/last-good/; the server starts with that copy when the files have an
   error at its start.
+- A profile that a request switched to (switching.py) stays in use over the file's `profile`, until that changes or is
+  chosen again (config.write_settings touches the file then); its settings are followed as the file's profile's are.
 - Settings the server's environment fixes win over the files: a change of one in a file does nothing, so the log says
   so, and the state lists them (settings.env: the configurator marks their rows).
 - The state is also in state/qjet.state.json, for the tray and the configurator (no HTTP needed).
@@ -111,6 +113,7 @@ class Reconciler:
     - restart_server(): starts the server process again (does not return)
     - servable(resolved), optional: why a server restart with the settings would not start, else None (it waits)
     - status(): the server's own state for the state file ({engine, model, host, port, ...})
+    - switched(name=...), optional: the profile a request switched to, else None; with an argument, sets it
     - log(text, level): the server's log"""
 
     def __init__(self, path, environ, hooks, from_copy=False):
@@ -118,6 +121,8 @@ class Reconciler:
         self.environ, self.h = environ, hooks
         self.lock = threading.Lock()
         self.seen = files_digest(self.path)
+        self.touched = self.mtime()
+        self.file_profile = self.chosen()
         self.applied = None if from_copy else self.seen  # (started from last-good: the files' error is shown)
         self.seen_at = time.monotonic()
         self.error = None      # the files' error (not applied)
@@ -126,10 +131,35 @@ class Reconciler:
         self.tried = 0.0
         self.written = (None, 0.0)
         self.stopping = False
+        self.again = False     # the file was written again as it was, while a request's profile is in use
         try:                   # the files' values the environment wins over (config.Resolved.notes; logged at the start)
             self.shadowed = env_over(hooks["resolved"]())
         except (KeyError, AttributeError, TypeError):
             self.shadowed = []
+
+    def mtime(self):
+        try:
+            return self.path.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def chosen(self):
+        """The profile the files (and QJET_PROFILE) name; None also when they have an error."""
+        try:
+            return config.Config(environ=self.environ.own).profile_name()
+        except config.ConfigError:
+            return None
+
+    def resolve(self, again):
+        """The settings the server should have, and the file's profile. again: the file was written with the same
+        content (its profile chosen again)."""
+        cfg = config.Config(environ=self.environ.own)
+        name, switched = cfg.profile_name(), self.h.get("switched", lambda *_: None)
+        over = switched()
+        if over and (again or name != self.file_profile or name == over or over not in cfg.names()):
+            over = switched(None)
+        self.file_profile = name
+        return cfg.resolve(over or None), name
 
     def start(self):
         threading.Thread(target=self.run, daemon=True, name="settings-watch").start()
@@ -144,9 +174,13 @@ class Reconciler:
 
     def poll(self, now=None):
         now = time.monotonic() if now is None else now
-        digest = files_digest(self.path)
+        digest, touched = files_digest(self.path), self.mtime()
+        again = touched != self.touched and digest == self.seen
+        self.touched = touched
         if digest != self.seen:
             self.seen, self.seen_at = digest, now
+        elif again and self.h.get("switched", lambda *_: None)():
+            self.applied, self.again = None, True
         settled = now - self.seen_at >= SETTLE_S
         retry = (self.waiting or self.pending) and now - self.tried >= (RETRY_S if self.waiting else POLL_S)
         if settled and (digest != self.applied or retry):
@@ -161,7 +195,8 @@ class Reconciler:
                 self.applied = digest
                 return
             try:
-                new = config.Config(environ=self.environ.own).resolve()
+                new, own = self.resolve(self.again)
+                self.again = False
             except config.ConfigError as e:
                 if self.error != str(e):
                     self.h["log"](f"settings not applied (the server goes on with what it has): {e}", "error")
@@ -177,7 +212,7 @@ class Reconciler:
             kind = effect(changes)
             if not changes:
                 self.applied, self.waiting, self.pending = digest, None, None
-                snapshot(self.path, new.profile)
+                snapshot(self.path, own)
                 return
             if kind == "now":
                 self.h["apply_now"](new, list(changes))
@@ -216,7 +251,7 @@ class Reconciler:
         text = ", ".join(f"{k}={config.masked(k, v[1])}" for k, v in sorted(changes.items()))
         self.h["log"](f"settings {what}: {text}", "warn" if what != "applied" else "info")
         try:
-            snapshot(self.path, new.profile)
+            snapshot(self.path, self.file_profile)
         except OSError as e:
             self.h["log"](f"settings: the copy in {state_dir(self.path)} failed: {e}", "warn")
 

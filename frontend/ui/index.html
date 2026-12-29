@@ -668,6 +668,7 @@ async function loadLaunch(resetForm) {
     const r = await fetch("/admin/engine");
     const d = await r.json();
     L.saved = d.settings; L.running = d.running; L.weights = d.weights || {}; L.eng = d.state; L.idle = d.idle_unload_s;
+    L.sw = d.model_switch ? d.model_switch_idle_s : null; L.switched = d.switched;
     L.profile = d.profile; L.profiles = d.profiles || []; L.families = d.families || {}; L.quality = d.quality_mode !== false; L.file = d.file; L.watch = d.settings_state || null; L.keys = d.config_keys || {};
     if (resetForm || !L.form) L.form = { ...d.settings };
   } catch (e) { L.err = String(e); }
@@ -703,7 +704,7 @@ async function writeSettings(body, what) {
   await loadLaunch(true);
 }
 async function switchProfile(name) {
-  if (name === L.profile) return;
+  if (name === L.profile && !L.switched) return;
   const n = state.tick?.seqs?.length || 0;
   if (!confirm(`Choose the profile ${name} in ${L.file}? The engine restarts on it` +
       (n ? ` when the ${n} running request${n > 1 ? "s" : ""} finish` : "") + "; the prefix cache is dropped.")) return;
@@ -768,6 +769,26 @@ function idleRow() {
   row.append(el("label", { class: "opt", style: "cursor:default" }, el("b", {}, "custom "), inp, el("span", { class: "n" }, "min")));
   return row;
 }
+// Whether a request that names another profile loads it, and how long after the last response the model counts as in use.
+async function setSwitch(seconds) {
+  await writeSettings({ server: seconds == null ? { model_switch: false } : { model_switch: true, model_switch_idle_s: seconds } }, "switch models by request");
+}
+function switchRow() {
+  const row = el("div", { class: "choices" }), values = [null, 0, 30, 120, 600];
+  for (const v of values) {
+    const b = el("button", { class: "opt", "aria-pressed": String(L.sw === v), type: "button", title: v == null
+      ? "The model name of a request is ignored: the model in use answers"
+      : "A request that names another profile loads it once no request has run for this long; until then it gets 503" },
+      el("b", {}, v == null ? "off" : v ? `after ${fmtDur(v)}` : "when idle"));
+    b.addEventListener("click", () => setSwitch(v));
+    row.append(b);
+  }
+  const inp = el("input", { type: "number", min: "0", step: "1", placeholder: "s", "aria-label": "Seconds after the last response before a request may switch the model" });
+  if (L.sw != null && !values.includes(L.sw)) inp.value = L.sw;
+  inp.addEventListener("change", () => { const v = parseFloat(inp.value); if (isFinite(v) && v >= 0) setSwitch(v); });
+  row.append(el("label", { class: "opt", style: "cursor:default" }, el("b", {}, "custom "), inp, el("span", { class: "n" }, "s")));
+  return row;
+}
 function drawLaunch() {
   const box = $("opts"), sum = $("plan-sum");
   if (!L.form) { box.replaceChildren(el("div", { class: "empty" }, L.err || "Loading the settings…")); sum.replaceChildren(); return; }
@@ -793,6 +814,7 @@ function drawLaunch() {
     box.append(el("div", o.title ? { class: "k", title: o.title } : { class: "k" }, o.label, o.note ? el("small", {}, o.note) : null), row);
   }
   box.append(el("div", { class: "k" }, "Unload when idle", el("small", {}, "applies at once")), idleRow());
+  box.append(el("div", { class: "k" }, "Switch models by request", el("small", {}, "applies at once")), switchRow());
   // The plan of the settings as chosen.
   const p = L.plan?.plan, dev = L.plan?.device;
   sum.replaceChildren();
@@ -824,6 +846,7 @@ function drawLaunch() {
   }
   const changes = launchChanges();
   if (changes.length) sum.append(el("div", {}, el("span", { class: "muted" }, "Changes from the settings file: "), changes.join(" · ")));
+  if (L.switched) sum.append(el("div", { class: "muted" }, `A request switched to the profile ${L.switched}; the settings file keeps its own. Choosing a profile here ends that.`));
   const w = L.watch;
   if (w?.error) sum.append(el("div", { class: "bad" }, `${L.file} has an error, so it is not applied (the server goes on with the settings it has): ${w.error}`));
   if (w?.waiting) sum.append(el("div", { class: "bad" }, `Waiting to apply ${w.waiting.keys.join(", ")}: ${w.waiting.why}`));

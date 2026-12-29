@@ -48,6 +48,8 @@ class FakeProcess:
 
     def run(self):
         time.sleep(self.load)
+        if self.conn.closed:  # (it died while it loaded)
+            return
         if self.refuse:
             self.conn.send(("refused", self.refuse))
             self.terminate()
@@ -86,6 +88,7 @@ class Client(server.EngineClient):
     def start(self):
         self.starts = getattr(self, "starts", 0) + 1
         server.HUB.engine_starting()
+        self.handles = {}
         parent, child = mp.Pipe()
         self.proc = FakeProcess(child, self.load, self.hold, self.refuse)
         self.conn = parent

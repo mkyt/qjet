@@ -18,6 +18,10 @@
 #port = 8000
 # Seconds without a request before the engine frees its VRAM (0: never).
 #idle_unload_s = 0
+# A request whose "model" names another profile loads that model, once the one in use has been idle for this many
+# seconds (until then: 503).
+#model_switch = true
+#model_switch_idle_s = 30
 
 # Your own profiles: one file each, profiles/NAME.toml next to this file, of the form of the shipped ones in
 # frontend/profiles/ (description, then [model], [engine], [scheduler], [request_defaults], [env]). A profile has all

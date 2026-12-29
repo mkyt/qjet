@@ -846,6 +846,17 @@ gate without an explicit decision, recorded below with its numbers.
   not offered: it would take VRAM from the experts for a precision the model was not trained to have.
 - **PN-12: 128K context by default.** At 262K the KV cache pushes more experts into RAM, and a 32 GB PC swapped.
 
+## Switching models by request
+
+- **PC-11: a model in use is never taken away.** One engine fills the GPU, so a request for another model either waits, takes
+  over or is refused. Waiting has no bound (the other client may go on for hours), and taking over fails the running
+  request and drops its prefix cache, so the server refuses with 503 and `Retry-After`, which clients retry by
+  themselves. In use means a request between its acceptance and the end of its response, or 30 s after the last one: an
+  agent is idle for its tools' time between two requests, and two agents would otherwise reload 20 GB at every turn.
+- **PC-11: only names the server knows switch.** Many clients send a fixed or invented model name, and got the running
+  model before; they still do.
+- **PC-11: the settings file is not written.** A client's request should not change what the server starts with.
+
 ## Not done
 
 - **A megakernel** (the whole step as one persistent kernel). After graphs and PDL, the non-GEMM kernels add

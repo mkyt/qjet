@@ -29,6 +29,8 @@ def test_completions_stream_api_error_stays_valid_sse(monkeypatch):
     srv_obj = types.SimpleNamespace(
         engine=types.SimpleNamespace(on_demand="ok", refused=None),
         local=threading.local(),
+        enter=lambda _model: None,
+        gate=server.switching.Gate(),
         model_gen=0,
         max_tokens=4096,
         vocab=100,

@@ -25,6 +25,14 @@ DETAILS = {
         "Seconds without a request after which the engine stops and frees its VRAM; the next generation request "
         "loads it again and waits for it ([Unloading when idle](#unloading-when-idle)). 0: off, the engine stays "
         "ready"),
+    "server.model_switch": (
+        "1: a request whose `model` names another profile loads that model when the one in use is idle, and gets 503 "
+        "with `Retry-After` while it is not; `GET /v1/models` lists the models that can be named "
+        "([Switching models by request](#switching-models-by-request)). 0: `model` is ignored, the model in use answers"),
+    "server.model_switch_idle_s": (
+        "Seconds after the last response during which the model still counts as in use, so that a client between two "
+        "requests (an agent running a tool) does not lose it. 0: a request may switch the model as soon as no other "
+        "runs"),
     "server.stats_sample_s": (
         "Seconds between the GPU samples (NVML: utilization, power, clocks, temperature, memory) of the stats page "
         "`/ui`; the last 10 minutes are kept. 0: no sampling (the page still shows requests, VRAM and the log)"),

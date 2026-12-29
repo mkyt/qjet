@@ -32,6 +32,8 @@ UI = {
     "server.trusted_origins": ("Trusted web origins", "server", "dev", None, None),
     "server.engine_autostart": ("Load the model at the start", "server", "advanced", None, None),
     "server.idle_unload_s": ("Free the VRAM after idle", "server", "basic", "s", None),
+    "server.model_switch": ("Requests can switch the model", "server", "basic", None, None),
+    "server.model_switch_idle_s": ("Keep a model after its last response", "server", "basic", "s", {"server.model_switch": True}),
     "server.stats_sample_s": ("GPU sampling interval", "server", "dev", "s", None),
     "server.api_dump_dir": ("Write requests to a folder", "server", "dev", None, None),
     "server.wddm_margin_gib": ("VRAM kept for the display", "server", "advanced", "GiB", None),

@@ -59,7 +59,7 @@ function apiKey() {
 function serverSettings() {
   const rows = S.settings.rows.filter(r => r.global && r.level !== "dev" && r.key !== "profile");
   const values = {...S.settings.values, ...S.serverChanges};
-  return html`<div class="set">${rows.map(r => field(r.label,
+  return html`<div class="set">${rows.filter(r => requiresMet(r, values)).map(r => field(r.label,
     r.key === "server.api_key" ? apiKey() : control(r, values[r.key], v => setServer(r.key, v)), source(r.key)))}</div>`;
 }
 

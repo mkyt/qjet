@@ -180,6 +180,10 @@ SCHEMA = [
       "the first request, or from /ui)", auto="true; the tray app: false"),
     S("server.idle_unload_s", "ENGINE_IDLE_UNLOAD_S", "float", 0.0, "now", "Seconds without a request after which the "
       "engine frees its VRAM (0: never)", lo=0, auto="0; the tray app: 1800"),
+    S("server.model_switch", "QJET_MODEL_SWITCH", "bool", False, "now", "Requests switch the model: a request whose `model` "
+      "names another profile loads it, while the model in use is idle (else 503)"),
+    S("server.model_switch_idle_s", "QJET_MODEL_SWITCH_IDLE_S", "float", 30.0, "now", "Seconds after the last response "
+      "before a request may switch the model (0: as soon as no request runs)", lo=0),
     S("server.stats_sample_s", "STATS_SAMPLE_S", "float", 1.0, "server", "Seconds between the GPU samples of /ui (0: none)", lo=0),
     S("server.api_dump_dir", "API_DUMP_DIR", "str", None, "server", "Debugging: write every POST body to this directory"),
     S("server.wddm_margin_gib", "WDDM_MARGIN_GIB", "float", 0.6, "engine", "VRAM kept free for the display driver", lo=0),
@@ -695,6 +699,8 @@ def write_settings(path, request):
             copy_profile(path, profile, new)
             written.append(f"copy of {profile} as {new}")
             profile = new
+    if profile and not values and not server and profile == cfg.user.get("profile"):
+        path.touch()  # (chosen again: a server that a request switched to another profile goes back to it, reconcile.py)
     if profile and profile != Config(environ={}, path=path).user.get("profile"):
         set_value(path, "profile", profile)
         written.append("profile")

@@ -134,6 +134,8 @@ The top level and `[server]` of the file: the server and the machine, the same w
 | `api_key` | `QJET_API_KEY` | unset | at once (admin API) | API key that every request except `/health` must send, as `Authorization: Bearer KEY` (OpenAI clients, Codex, Anthropic's `ANTHROPIC_AUTH_TOKEN`) or `x-api-key: KEY` (Anthropic's `ANTHROPIC_API_KEY`). Requests from this PC need it too. The stats page and the chat page ask for it once per browser. Unset: no key ([Using it from other machines](#using-it-from-other-machines)) |
 | `engine_autostart` | `ENGINE_AUTOSTART` | true; the tray app: false | server restart | 0: the server starts with the engine stopped (no VRAM in use). Requests get 503 until it is started at `/ui` or with `POST /admin/engine`; with `ENGINE_IDLE_UNLOAD_S` above 0, the first generation request loads it instead |
 | `idle_unload_s` | `ENGINE_IDLE_UNLOAD_S` | 0; the tray app: 1800 | at once (admin API) | Seconds without a request after which the engine stops and frees its VRAM; the next generation request loads it again and waits for it ([Unloading when idle](#unloading-when-idle)). 0: off, the engine stays ready |
+| `model_switch` | `QJET_MODEL_SWITCH` | `false` | at once (admin API) | 1: a request whose `model` names another profile loads that model when the one in use is idle, and gets 503 with `Retry-After` while it is not; `GET /v1/models` lists the models that can be named ([Switching models by request](#switching-models-by-request)). 0: `model` is ignored, the model in use answers |
+| `model_switch_idle_s` | `QJET_MODEL_SWITCH_IDLE_S` | `30.0` | at once (admin API) | Seconds after the last response during which the model still counts as in use, so that a client between two requests (an agent running a tool) does not lose it. 0: a request may switch the model as soon as no other runs |
 | `stats_sample_s` | `STATS_SAMPLE_S` | `1.0` | server restart | Seconds between the GPU samples (NVML: utilization, power, clocks, temperature, memory) of the stats page `/ui`; the last 10 minutes are kept. 0: no sampling (the page still shows requests, VRAM and the log) |
 | `api_dump_dir` | `API_DUMP_DIR` | unset | server restart | Debugging: write the body of every POST to this directory, created if missing (to see what a client sends; may contain personal data). In the Windows package, a full path in `qjet.toml` (`server.api_dump_dir`) |
 | `wddm_margin_gib` | `WDDM_MARGIN_GIB` | `0.6` | engine restart | VRAM kept free for the display driver |
@@ -510,6 +512,48 @@ a request and does not keep the engine loaded.
   `curl -s -X POST localhost:8000/admin/settings -H 'Content-Type: application/json' -d '{"server": {"idle_unload_s": 600}}'`
   (0: off) writes it into the settings file, and it applies at once, the time running from then.
 
+### Switching models by request
+
+One model fits the GPU at a time. With `server.model_switch` on (`QJET_MODEL_SWITCH=1`; off by default), a request can
+choose it: when its `model` names another [profile](#settings-files-and-profiles), the server unloads the model in use,
+loads that one, and answers. The request waits for the load (10 to 30 s, by the model and whether its files are in the
+page cache).
+
+A model in use is not taken away. The request gets **503** with a `Retry-After` header, and nothing changes, while
+
+- another request is running, counted from when the server accepts it to the end of its response, or
+- the last response ended less than `model_switch_idle_s` seconds ago (default 30). An agent sends its next request after
+  its tool ran; without this time two clients would take turns loading their models. 0: only running requests count.
+
+A model that was [unloaded when idle](#unloading-when-idle) is not in use: the switch happens at once.
+
+- **Names.** `GET /v1/models` lists what a request can name: the model in use first, then the other profiles whose weights
+  are downloaded (`loaded` tells them apart). The names are the profiles', shipped and yours. A model's own API name
+  (`served_model_name`) works too. When several profiles share one, it means the profile in use, else the settings file's,
+  else the profile of that name. So `qwen3.8-27b` stays on `qwen3.8-27b-gguf` or on your `qwen3.8-27b-custom` while that
+  is in use, and `GET /v1/models` leaves the profile out; a `served_model_name` of its own in your profile tells them apart.
+- **Any other name** is answered by the model in use, so clients that send a fixed name go on working.
+- **While a model loads**, requests for it wait, and requests for another one get 503.
+- **When it cannot be served**: weights that are not downloaded or a profile with an error give 400 before anything is
+  unloaded. If the load itself fails (too little VRAM), the model before is loaded again and the request gets 503 with
+  the reason; requests for the failed one get the same answer for 60 s, without another try.
+- **The settings file stays as it is.** The server starts with the file's profile after a restart. Choosing another profile
+  in the settings, or any on the stats page (also the one the file has), ends the switch.
+- An engine stopped by hand (the stats page, `POST /admin/engine`) stays stopped: requests get 503.
+- `WEIGHTS` in the environment fixes the model for every profile, so a switch gives 400. `QJET_PROFILE` only chooses the
+  first one.
+- `/v1/messages/count_tokens`, `/tokenize` and `/detokenize` follow the same rules, since they need the model's tokenizer.
+
+Both settings are on the stats page (**Switch models by request**) and in the configurator, and apply at once. From a script:
+
+```bash
+curl -s -X POST localhost:8000/admin/settings -H 'Content-Type: application/json' \
+  -d '{"server": {"model_switch": true, "model_switch_idle_s": 60}}'
+# load a profile now, with model_switch on or off ("force": true also while requests run: they fail with 503)
+curl -s -X POST localhost:8000/admin/engine -H 'Content-Type: application/json' \
+  -d '{"action": "switch", "profile": "qwen4-35b"}'
+```
+
 ### Too little VRAM
 
 The engine plans its memory once, when it loads, from the VRAM free at that moment, with other programs counted (NVML; CUDA
@@ -583,6 +627,8 @@ the running requests. Changes of `/admin/concurrency` last until the engine rest
   setting's other values), `weights` and `at_start`. `frontend/plan.py` answers the same without a server.
 - `POST /admin/engine` with `{"action": "start" | "stop" | "restart"}`: the engine process, with the settings it has
   (requests in flight fail with 503). Settings and profiles change through the files (`POST /admin/settings`).
+  `{"action": "switch", "profile": "NAME", "force": false}` loads another profile without changing the files
+  ([Switching models by request](#switching-models-by-request)).
 
 ## Chat page
 

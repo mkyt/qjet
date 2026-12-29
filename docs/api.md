@@ -7,7 +7,7 @@ http://127.0.0.1:8000, with all models.
 
 - **OpenAI-compatible** (chat completions, completions, Responses): base URL `http://127.0.0.1:8000/v1`, any API key,
   model `qwen3.8-27b` (`qwen4-35b-a3b` for Qwen4-35B-A3B; the server takes any model name and answers with the one
-  it runs). Reasoning comes back in both `reasoning_content` and `reasoning`; `reasoning_effort` and
+  it runs; it can also [switch to the model a request names](configuration.md#switching-models-by-request)). Reasoning comes back in both `reasoning_content` and `reasoning`; `reasoning_effort` and
   `chat_template_kwargs.enable_thinking` are honored.
 - **Anthropic-compatible** (messages, count_tokens), e.g. Claude Code:
   `ANTHROPIC_BASE_URL=http://127.0.0.1:8000`, `ANTHROPIC_MODEL=qwen3.8-27b` (or `qwen4-35b-a3b`; the same for the small / fast model),

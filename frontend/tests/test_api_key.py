@@ -48,7 +48,8 @@ def test_key_allowed(monkeypatch):
 def running(monkeypatch):
     monkeypatch.setattr(server, "API_KEY", "secret")
     engine = types.SimpleNamespace(on_demand="ok", refused=None)
-    monkeypatch.setattr(server.Handler, "srv", types.SimpleNamespace(engine=engine, max_tokens=4096, abilities={}), raising=False)
+    monkeypatch.setattr(server.Handler, "srv", types.SimpleNamespace(engine=engine, max_tokens=4096, abilities={}, enter=lambda _model: None,
+                                                                         gate=server.switching.Gate(), model_cards=list, setting=lambda *_: None), raising=False)
     srv = server.HTTPServer(("127.0.0.1", 0), server.Handler)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     yield srv.server_address[1]

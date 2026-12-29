@@ -74,6 +74,8 @@ services:
       QJET_API_KEY: ${QJET_API_KEY:-}              # API key every request but /health must send (unset: none)
       TRUSTED_ORIGINS: ${TRUSTED_ORIGINS:-}        # web origins whose pages may POST from a browser (besides the server's own)
       ENGINE_IDLE_UNLOAD_S: ${ENGINE_IDLE_UNLOAD_S:-}  # seconds without a request before the engine frees its VRAM (0: off)
+      QJET_MODEL_SWITCH: ${QJET_MODEL_SWITCH:-}    # 1: a request whose model names another profile loads it while the server is idle (unset: 0)
+      QJET_MODEL_SWITCH_IDLE_S: ${QJET_MODEL_SWITCH_IDLE_S:-}  # seconds after the last response before such a switch (unset: 30)
       MAX_TOKENS: ${MAX_TOKENS:-}  # unset: 262144
       MAX_TOKENS_FIT: ${MAX_TOKENS_FIT:-}         # 1: lower MAX_TOKENS to what the VRAM fits (since P7-13 MAX_SEQS=8 fits 262144)
       MAX_SEQS: ${MAX_SEQS:-}                      # requests the engine can run at once (fewer while the KV pool is short; more wait); unset: 8 (Qwen4-35B-A3B: 4)
