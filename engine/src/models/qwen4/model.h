@@ -1147,8 +1147,9 @@ class Qwen4Model {
   // tokens up to which the routed experts run as gg_moe_* (every token as a decode step would): a verify block's rows,
   // a batched verify's batch_rows_
   int moe_vec_max_ = kMoeVecMax;
-  // Passes of at least bulk_min_ tokens (QWEN4_BULK_MIN; 0: never): the BF16 residual and block-scaled int8 products of bulk.cu.
-  int bulk_min_ = 1024;
+  // Passes of at least bulk_min_ tokens (QWEN4_BULK_MIN; 0: never, -1: bulk_init picks): the BF16 residual and
+  // block-scaled int8 products of bulk.cu.
+  int bulk_min_ = -1;
   bool bulk_ = false;  // (inside such a layer)
   Out out_ = Out::kLast;                  // the rows a pass's output is for
   bool cut_ = false;                      // a bulk pass whose last layer runs for that row only (run)

@@ -520,6 +520,7 @@ class Scheduler:
             f"min {self.min_tps:g} tok/s per request), decode share {self.share}, quantum {self.quantum * 1000:.0f} ms, "
             f"{'speculative decoding (' + str(self.engine.spec_block) + '-row blocks)' if self.spec else 'no speculative decoding'}, "
             f"{'batched decode steps' if self.batch else 'decode in turns'}")
+        self.warm()
         while True:
             self.poll(block=not self.alive and not self.waiting)
             if not self.waiting or self.held_until[0] is not self.waiting[0]:
@@ -531,6 +532,23 @@ class Scheduler:
                 self.guarded(*job)
             # (stats also once more when the work is done, and after each idle wait)
             self.report(force=not (self.alive or self.waiting))
+
+    def warm(self):
+        """The first calls after a load pay for one-time set-up (kernels, clocks: 0.1 to 0.2 s): paid here, after "ready",
+        by a short and a longer made-up prompt with a few steps each."""
+        e = self.engine
+        for n in (24, min(1100, self.info["prefill_chunk"], e.max_tokens - 64)):
+            e.reset()
+            ids = list(range(1000, 1000 + n))
+            if self.use_spec_api:
+                e.spec_begin(ids, max_new=32, ignore_eos=True)
+                for _ in range(4):
+                    e.spec_step()
+            else:
+                tok = e.forward_sample(ids)
+                for _ in range(4):
+                    tok = e.forward_sample([tok])
+        e.reset()
 
     def report(self, force=False):
         """Metrics and admission settings every 2 s, stats snapshots every STATS_INTERVAL (also from inside a

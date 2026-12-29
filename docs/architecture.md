@@ -673,8 +673,8 @@ trip, which keeps decode in one CUDA graph.
 **The NVFP4 release** (`release.cc`). The safetensors checkpoint is shown to the loader as a set of views under the
 GGUF's tensor names, computed as they are read, so one forward pass and one loader serve both. The BF16 projections
 become Q8_0 blocks; the experts stay NVFP4, as one more block type (`GgType::kNVFP4`): 256 values are their 4-bit codes
-and 16 scales, whose unused sign bits carry the matrix's own scale. Decoding, and prompt passes under 1,024 tokens, run
-them on FP16 tensor cores (`gguf_tile.cu`, below). Longer passes use FP4 tensor cores
+and 16 scales, whose unused sign bits carry the matrix's own scale. Decoding, and prompt passes of a few tokens, run
+them on FP16 tensor cores (`gguf_tile.cu`, below). Passes of 65 tokens or more use FP4 tensor cores
 (`gguf_fp4.cu`), which do twice the products per cycle. An NVFP4 activation alone costs accuracy (perplexity +2.5%), so
 each activation is split into two NVFP4 terms, the second holding what the first rounded off, and the products are
 summed: the accuracy of 8-bit activations, with prefill 15% faster than theirs at 16K tokens. The tiles are built per expert as for
@@ -756,7 +756,8 @@ Around the layers of a step:
 
 **Long prompt passes** (`bulk.cu`, `QWEN4_BULK_MIN`). A Q8_0 product on int8 tensor cores converts and scales its sums
 every 32 values, and the residual of four streams is 32 KiB a token in FP32: with thousands of rows these, not the
-experts, set the time. Passes of 1,024 tokens or more therefore run everything else in other formats:
+experts, set the time. Passes of 65 tokens or more (192 with a GGUF's experts) therefore run everything else in other
+formats:
 
 - The dense products keep 8-bit integers but take one scale per 128 values of both operands instead of 32: a block's
   sum of products is exact, and is converted and scaled once per 128 values, so the tensor cores run near their full

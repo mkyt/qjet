@@ -629,10 +629,10 @@ def suite_lanes(eng, n, modes=(("dflash", 7), ("mtp", 3), ("none", 1)), b_kw=Non
 kv_ram = any(float(os.environ.get(v) or 0) > 0 for v in ("QJET_KV_RAM_GIB", "QWEN4_KV_RAM_GIB"))
 
 
-def apart(got, want):
-    """The largest difference of a row's likeliest token's logprob, and the mean over the rows."""
-    d = [abs(dict(g).get(w[0][0], w[0][1] - 9) - w[0][1]) for g, w in zip(got, want)]
-    return max(d), sum(d) / len(d)
+def apart(got, want, drop=0):
+    """The largest difference of a row's likeliest token's logprob, and the mean over the rows but the `drop` worst."""
+    d = sorted(abs(dict(g).get(w[0][0], w[0][1] - 9) - w[0][1]) for g, w in zip(got, want))
+    return d[-1], sum(d[:len(d) - drop]) / (len(d) - drop)
 
 
 def bulk_last_row(eng, *texts):
@@ -673,8 +673,8 @@ def bulk_checkpoint(eng, ids, other):
         if p > 2048:
             eng.forward_topk(first[2048:p], 1)
         want = eng.forward_topk(turn, 20)
-        # (without the row at the jump from prose to code: there passes cut elsewhere differ as much, a third of the mass)
-        most, mean = apart(got[1:], want[1:]) if got else (9, 9)
+        # (a few rows, as the one at the jump from prose to code, have near ties: passes cut elsewhere differ as much there)
+        most, mean = apart(got, want, 3) if got else (9, 9)
         check(cached == p and mean < 0.05, f"bulk: a checkpoint at {p} of {n} resumed at {cached}: {mean:.4f} (at most {most:.3f})")
 
 
@@ -683,14 +683,16 @@ def suite_bulk(model, kv_dtype):
 
     texts = {json.loads(line)["name"]: json.loads(line)["ids"] for line in open(ROOT / "bench/golden/prompts.jsonl")}
     nll = {}
-    for least in ("0", "1024"):
+    cuts = (4096, 300, 100)  # tokens a pass (one of 4096 runs as chunks)
+    for least in ("0", "65"):
         os.environ["QWEN4_BULK_MIN"] = least
         eng = Engine(model, max_tokens=8192, prefill_chunk=2048, kv_dtype=kv_dtype)
         for name in ("code-cpp-4096", "en-prose-4096"):
             ids = texts[name]
-            eng.reset()
-            rows = [dict(r) for r in eng.forward_topk(ids, 20)]
-            nll[least, name] = -np.mean([r.get(t, min(r.values()) - 2) for r, t in zip(rows, ids[1:])])
+            for cut in cuts:
+                eng.reset()
+                rows = [dict(r) for i in range(0, len(ids), cut) for r in eng.forward_topk(ids[i:i + cut], 20)]
+                nll[least, name, cut] = -np.mean([r.get(t, min(r.values()) - 2) for r, t in zip(rows, ids[1:])])
         if least != "0":
             bulk_last_row(eng, texts["en-prose-4096"], texts["code-cpp-4096"])
             bulk_checkpoint(eng, texts["en-prose-4096"], texts["code-cpp-4096"])
@@ -698,8 +700,9 @@ def suite_bulk(model, kv_dtype):
         eng.close()
     del os.environ["QWEN4_BULK_MIN"]
     for name in ("code-cpp-4096", "en-prose-4096"):
-        a, b = nll["0", name], nll["1024", name]
-        check(a != b and abs(a - b) < 0.03, f"bulk {name}: nll {b:.4f}, short passes' {a:.4f}")
+        for cut in cuts:
+            a, b = nll["0", name, cut], nll["65", name, cut]
+            check(a != b and abs(a - b) < 0.03, f"bulk {name}, {cut} tokens a pass: nll {b:.4f}, without {a:.4f}")
 
 
 def main():

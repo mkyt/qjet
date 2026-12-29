@@ -2231,7 +2231,9 @@ void Qwen4Model::mm(const LinearGg& l, const int8_t* a, const float2* ds, int T,
 // product into a scratch buffer (no second copy of 1.8 GB of weights).
 void Qwen4Model::bulk_init() {
   if (const char* e = getenv("QWEN4_BULK_MIN"); e && *e) bulk_min_ = atoi(e);
-  if (bulk_min_ > 0) bulk_min_ = std::max(bulk_min_, 256);
+  // (By default from where it is faster: it pays from the first tokens with the experts on FP4 tensor cores.)
+  if (bulk_min_ < 0) bulk_min_ = layers_[M::kLayers - 1].gate_e.type == GgType::kNVFP4 ? 65 : 192;
+  if (bulk_min_ > 0) bulk_min_ = std::max(bulk_min_, 65);
   if (bulk_min_ <= 0 || chunk_ < bulk_min_) return void(bulk_min_ = 0);
   std::vector<const LinearGg*> all;
   for (int i = M::kPleLayer; i < M::kLayers; i++) {
@@ -2807,10 +2809,11 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
     tg = ex_ptab_[layer], tu = tg + M::kExperts, td = tg + 2 * M::kExperts;
   }
   // kNVFP4 experts in passes of many tokens: NVFP4 activations too, on FP4 tensor cores.
-  static const int fp4_min = [] {
+  static const int fp4_env = [] {
     const char* e = getenv("QWEN4_MOE_FP4_MIN");
-    return e && *e ? atoi(e) : 1024;
+    return e && *e ? atoi(e) : -1;
   }();
+  const int fp4_min = fp4_env >= 0 ? fp4_env : bulk_ ? 65 : 1024;
   if (fp4_min > 0 && T >= fp4_min && L.gate_e.type == GgType::kNVFP4 && L.up_e.type == GgType::kNVFP4 &&
       L.down_e.type == GgType::kNVFP4) {
     // (the rows' codes, block scales and scales in the q8_1 buffers; the down's block scales after the input's)

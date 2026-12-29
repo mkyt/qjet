@@ -84,7 +84,7 @@ WEIGHTS=qwen4-nvfp4 docker compose up -d serve                                # 
 - **In one place.** The vision tower and the updated MTP layer are part of the release: no `mmproj` GGUF, and
   `QWEN4_SPEC=mtp:5` downloads nothing more.
 - **What the engine runs.** The experts' NVFP4 values as they are; the BF16 projections in Q8_0, converted when the
-  model loads. Prompt passes of 1,024 tokens or more run the experts on FP4 tensor cores
+  model loads. Prompt passes of 65 tokens or more run the experts on FP4 tensor cores
   (`QWEN4_MOE_FP4_MIN`), shorter ones and decoding on int8 tensor cores as a GGUF's.
 - **Compared with `UD-Q4_K_XL`**, in the same build (2026-12-28, RTX 5090 at 400 W, WSL2, the defaults):
 
