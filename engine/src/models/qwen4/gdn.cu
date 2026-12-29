@@ -33,8 +33,6 @@ template <bool kInPlace>
 __global__ void __launch_bounds__(256) gdn_recurrent_lanes_fused_kernel(
     const float* q, const float* k0, const float* k1, const float* v0, const float* v1, const float* g0,
     const float* g1, const float* b0, const float* b1, const qw4::GdnPrev* prev, qw4::GdnLanes L, float* o) {
-  pdl_trigger();
-  pdl_wait();
   constexpr int kRows = M4::kKDim / kGroups;
   const qw4::GdnLanes& D = L.dev ? *L.dev : L;
   const int z = blockIdx.z;
@@ -56,7 +54,9 @@ __global__ void __launch_bounds__(256) gdn_recurrent_lanes_fused_kernel(
   const int64_t soff = L.dev ? int64_t(L.layer) * M4::kVHeads * M4::kKDim * M4::kVDim : 0;
   float* st = D.ssm[z] + soff + int64_t(h) * M4::kKDim * M4::kVDim;
 #pragma unroll
-  for (int i = 0; i < kRows; i++) S[i] = st[(r * kRows + i) * M4::kVDim + c0 + c];
+  for (int i = 0; i < kRows; i++) S[i] = st[(r * kRows + i) * M4::kVDim + c0 + c];  // (the step before's: no wait)
+  pdl_trigger();
+  pdl_wait();
   if (pm > 0) {
     const float* pk = pb ? k1 : k0;
     const float* pv = pb ? v1 : v0;

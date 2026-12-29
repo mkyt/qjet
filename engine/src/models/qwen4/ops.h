@@ -311,6 +311,11 @@ void qsa_page_hits(const int32_t* sel, const int32_t* nsel, int T, int* counts, 
 void moe_route(const float* logits, int ld, int T, int32_t* ids, float* w, cudaStream_t s,
                const int32_t* perm = nullptr, uint32_t* counts = nullptr,
                int* now = nullptr, int layer = 0);
+// The router's product of x [T][kHidden] (T <= 64) with w [257][kHidden] and moe_route; gate: the last row's logits,
+// gate_ld apart. Every token the same arithmetic whatever T. ws: moe_router_ws_bytes(T).
+void moe_router(const float* x, const bf16* w, int T, int32_t* ids, float* ew, float* gate, int gate_ld, float* ws,
+                cudaStream_t s, const int32_t* perm, uint32_t* counts, int* now = nullptr, int layer = 0);
+size_t moe_router_ws_bytes(int T);
 // Routing statistics (QWEN4_ROUTE_STATS): counts [kExperts] += the A assignments eids [A]; uni[0] += the distinct
 // experts among them, uni[1] += 1.
 void moe_count(const int32_t* eids, int A, uint32_t* counts, unsigned long long* uni, cudaStream_t s);
@@ -415,14 +420,13 @@ void df_qk(const float* x, int64_t ld, int nq, int koff, int voff, const float* 
            DfRingType rt = DfRingType::kF32);
 void df_qk_lanes(const float* x, int64_t ld, int nq, int koff, int voff, const float* q_norm, const float* k_norm,
                  const DfLanes& L, int B, float* q, cudaStream_t s, DfRingType rt = DfRingType::kF32);
-// Causal sliding-window attention of the T (<= 8) rows at positions *pos_d + t over the ring: out [T][16][128]
-// (ws: df_attn_ws_floats(splits), the key splits' partials).
-void df_attn(const float* q, const void* ring_k, const void* ring_v, const int* pos_d, int T, float* out, float* ws,
-             cudaStream_t s, DfRingType rt = DfRingType::kF32, int splits = 64, int8_t* oq = nullptr,
-             float2* ods = nullptr);  // (oq, ods: the output as q8_1 [T][2048] there, not in out)
+// Causal sliding-window attention of the B (<= 8) rows of each of n blocks, at positions *pos[z] + t, over their rings:
+// out [n][B][16][128], or (oq) as q8_1. ws: n * df_attn_ws_floats(), the partial sums of the keys.
 void df_attn_lanes(const float* q, const DfLanes& L, int B, float* out, float* ws, cudaStream_t s,
-                   DfRingType rt = DfRingType::kF32, int splits = 64);
-size_t df_attn_ws_floats(int splits = 64);
+                   DfRingType rt = DfRingType::kF32, int8_t* oq = nullptr, float2* ods = nullptr);
+void df_attn(const float* q, void* ring_k, void* ring_v, const int* pos_d, int T, float* out, float* ws, cudaStream_t s,
+             DfRingType rt = DfRingType::kF32, int8_t* oq = nullptr, float2* ods = nullptr);
+size_t df_attn_ws_floats();
 // The 16 largest values of each row of logits [rows][V] (descending, ties: the lower index) -> vals / ids [rows][16].
 // ws: df_top16_ws_floats(rows).
 void df_top16(const float* logits, int rows, int V, float* vals, int32_t* ids, float* ws, cudaStream_t s);

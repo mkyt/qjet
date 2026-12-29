@@ -122,7 +122,6 @@ void Qwen4Model::load_dflash(const std::string& dir) {
     else if (!strcmp(e, "fp32")) df_ring_type_ = qw4::DfRingType::kF32;
     else Q27_CHECK(false, "QWEN4_DF_RING must be fp16 or fp32");
   }
-  df_splits_ = df_ring_type_ == qw4::DfRingType::kF32 ? 64 : 16;
   q8_cat({"fc.weight"}, DF::kCtxIn, df_fc_);
   df_hnorm_ = f32("hidden_norm.weight", kD);
   df_norm_ = f32("norm.weight", kD);
@@ -174,8 +173,8 @@ void Qwen4Model::load_dflash(const std::string& dir) {
   f.drop_cache_all();
   dflash_ = true;
   static const char* kRingNames[] = {"fp32", "fp16"};
-  log("qwen4: DFlash 2 drafter loaded from %s (ring %s, splits %d)", dir.c_str(),
-      kRingNames[int(df_ring_type_)], df_splits_);
+  log("qwen4: DFlash 2 drafter loaded from %s (ring %s)", dir.c_str(),
+      kRingNames[int(df_ring_type_)]);
 }
 
 void Qwen4Model::df_alloc() {
@@ -220,8 +219,7 @@ void Qwen4Model::df_alloc() {
   host_allocs_.push_back(chain_h_);
   Q27_CUDA(cudaEventCreateWithFlags(&ev_chain_, cudaEventDisableTiming));
   df_ws_ = dalloc_t<float>(
-      std::max({size_t(nlanes_) * qw4::df_attn_ws_floats(df_splits_),
-                size_t(std::min(nlanes_, kDfWideLanes)) * qw4::df_attn_ws_floats(), qw4::df_top16_ws_floats(ND)}));
+      std::max(size_t(nlanes_) * qw4::df_attn_ws_floats(), qw4::df_top16_ws_floats(ND)));
 }
 
 void Qwen4Model::df_mm(const LinearGg& l, const float* x, int64_t ld, int T, float* y, cudaStream_t st) {
@@ -282,7 +280,7 @@ void Qwen4Model::df_draft_body(bool chained) {
     prod(L.qkv, df_qkv_);
     qw4::df_qk(df_qkv_, DF::kQkv, DF::kHeads, AQ, AQ + DF::kKvHeads * DF::kHeadDim, L.q_norm, L.k_norm, pos_d_, 0, B,
                df_q_, rk, rv, s_, df_ring_type_);
-    qw4::df_attn(df_q_, rk, rv, pos_d_, B, nullptr, df_ws_, s_, df_ring_type_, 64, df_xq_, df_xds_);
+    qw4::df_attn(df_q_, rk, rv, pos_d_, B, nullptr, df_ws_, s_, df_ring_type_, df_xq_, df_xds_);
     prod(L.o, df_y_);
     qw4::df_conv_norm(df_y_, df_coef_, L.attn_base, B, df_x_, L.post_norm, DF::kEps, 0, df_hn_, s_);
     // the MLP, likewise (after the last layer: the final norm of rows 1..7)
@@ -349,7 +347,7 @@ int Qwen4Model::df_draft_lanes_body(int nd) {
     }
     qw4::df_qk_lanes(df_qkv_, DF::kQkv, DF::kHeads, AQ, AQ + DF::kKvHeads * DF::kHeadDim, L.q_norm, L.k_norm, dl, B,
                      df_q_, s_, df_ring_type_);
-    qw4::df_attn_lanes(df_q_, dl, B, df_ao_, df_ws_, s_, df_ring_type_, n <= kDfWideLanes ? 64 : df_splits_);
+    qw4::df_attn_lanes(df_q_, dl, B, df_ao_, df_ws_, s_, df_ring_type_);
     df_mm(L.o, df_ao_, AQ, R, df_y_);
     qw4::df_conv(df_y_, df_coef_, 1, L.attn_base, R, df_x_, true, s_, B);
     qw4::df_rms_rows(df_x_, kD, R, kD, L.post_norm, DF::kEps, df_hn_, s_);
@@ -364,8 +362,13 @@ int Qwen4Model::df_draft_lanes_body(int nd) {
   quant(df_hn_, kD, n * ND, kD);
   const LinearGg head = dv_head();
   const int lead = dv_lead();
-  mm(head, n * ND, logits_);
-  qw4::df_top16(logits_, n * ND, head.out, df_cv_, df_ci_, df_ws_, s_);
+  if (head_hi_.hi && gg_splits(head.out, kD) == 1) {
+    head_topk(head.w, head_bits_from(head_hi_, -lead, kD), n * ND, head.out, kD, xq_, xds_, DF::kSelK, logits_, head_ws_,
+              df_cv_, df_ci_, s_, kDvRough);
+  } else {
+    mm(head, n * ND, logits_);
+    qw4::df_top16(logits_, n * ND, head.out, df_cv_, df_ci_, df_ws_, s_);
+  }
   qw4::linear_bf16w(df_hn_, kD, df_hproj_, n * ND, DF::kSelRank, kD, df_hp_, ws, wsb, s_, true);
   qw4::df_select_lanes(df_cv_, df_ci_, df_hp_, df_pred_ - lead * DF::kSelRank, df_succ_ - lead * DF::kSelRank, df_lids_, B,
                        n, ND, df_lat_, df_out_, df_conf_, s_, lead);

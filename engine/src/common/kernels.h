@@ -428,7 +428,7 @@ void skinny_gg(GgType type, int M, int N, int K, const int8_t* a, const float2* 
 int skinny_gg_parts(GgType type, int M, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w,
                     const float* c, float beta, float* d, void* ws, size_t ws_bytes, cudaStream_t s, bool reduce);
 int gg_splits(int N, int K);
-// The top k (<= 64) of a Q8_0 head's logits for M <= 8 rows, from a copy of its codes' high 4 bits and the full codes of
+// The top k (<= 64) of a Q8_0 head's logits for M rows, from a copy of its codes' high 4 bits and the full codes of
 // the few ids that can be among them (head_screen.cu); the same picks and values as skinny_gg and topk_rows (for
 // a head that skinny_gg sums in one piece: gg_splits 1). scratch:
 // [M][N]; ws: head_screen_ws_bytes(), zeros before each call (head_screen_make; each call leaves them so).
@@ -436,6 +436,7 @@ int gg_splits(int N, int K);
 // the picks may miss one of the top k (their values are exact).
 struct HeadBits {
   const uint8_t *hi = nullptr, *lo = nullptr;  // bits 7..6 with the scales, bits 5..4
+  const uint32_t* rows = nullptr;              // an id's two constants of the error bound (f16)
 };
 size_t head_screen_bytes(int N, int K);
 HeadBits head_bits(const uint8_t* mem, int N, int K);        // the two planes in head_screen_make's memory
@@ -472,6 +473,12 @@ void gg_moe_grouped_vec_gate_up(GgType type, int A, int experts, int I, int K, c
 void gg_moe_grouped_vec_down(GgType type, int A, int experts, int N, int K, const int8_t* a, const float2* ds,
                              const int4* tiles, const uint8_t* w, float* y, cudaStream_t s,
                              const uint8_t* const* tw = nullptr);
+// One expert for all T tokens (x [T][K]; no routing): the values of gg_moe_gate_up / gg_moe_down, for more than a few
+// tokens (K <= 2048).
+void gg_expert_gate_up(GgType type, int T, int I, int K, const int8_t* a, const float2* ds, const uint8_t* wg,
+                       const uint8_t* wu, int8_t* hq, float2* hds, cudaStream_t s);
+void gg_expert_down(GgType type, int T, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, float* y,
+                    cudaStream_t s);
 // GGUF rows [rows][K] as in the file (src_row_bytes apart; src and out may be mapped host memory) decoded to BF16:
 // gemm_gg with K split when its grid has few CTAs (the splits from M's tile count, N and K): ws holds the splits'
 // partials (too small: no split). The result depends on M's tile count (128 rows), unlike gemm_gg's.

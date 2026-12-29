@@ -1727,23 +1727,6 @@ void Qwen4Model::alloc_buffers() {
   pos_d_ = dalloc_t<int>(1);
   zeros_ = dalloc_t<int32_t>(batch_rows_);
   Q27_CUDA(cudaMemset(zeros_, 0, batch_rows_ * 4));
-  {  // the shared expert's identity map and tile tables (tiles of gg_moe_vec_tile_rows() rows of expert 0)
-    std::vector<int32_t> map(batch_rows_);
-    for (int i = 0; i < batch_rows_; i++) map[i] = i;
-    sh_map_ = dalloc_t<int32_t>(batch_rows_);
-    Q27_CUDA(cudaMemcpy(sh_map_, map.data(), batch_rows_ * 4, cudaMemcpyHostToDevice));
-    const int tr = gg_moe_vec_tile_rows();
-    std::vector<int4> tiles;
-    sh_toff_.assign(batch_rows_ + 1, 0);
-    for (int T = 1; T <= batch_rows_; T++) {
-      sh_toff_[T] = int(tiles.size());
-      const int n = gg_moe_vec_tiles(T, 1);
-      for (int t = 0; t < n; t++)
-        tiles.push_back(t * tr < T ? make_int4(0, t * tr, T, 0) : make_int4(-1, 0, 0, 0));
-    }
-    sh_tiles_ = dalloc_t<int4>(tiles.size());
-    Q27_CUDA(cudaMemcpy(sh_tiles_, tiles.data(), tiles.size() * sizeof(int4), cudaMemcpyHostToDevice));
-  }
   io_ids_ = std::max(C, int(kSpecMax));
   Q27_CUDA(cudaHostAlloc(&h_io_, (size_t(io_ids_) + 2 * kSpecMax * 64 + 2 + kSpecMax) * 4, cudaHostAllocDefault));
 
@@ -1775,7 +1758,7 @@ void Qwen4Model::alloc_buffers() {
   const size_t A = size_t(C) * M::kExpertsUsed;  // routed assignments
   // (8 K splits: of the indexer's rows; of the few rows whose n-gram projections are not on tensor cores)
   lin_ws_bytes_[1] = size_t(C) * 8 * 288 * 4;
-  lin_ws_bytes_[0] = std::min(lin_ws_bytes_[1], size_t(kTcRows) * 8 * kHD * 4);
+  lin_ws_bytes_[0] = std::max(std::min(lin_ws_bytes_[1], size_t(kTcRows) * 8 * kHD * 4), qw4::moe_router_ws_bytes(64));
   std::vector<std::pair<void**, size_t>> parts;  // a buffer's pointer, its offset
   size_t at = 0, most = 0;
   auto group = [&] { at = 0; };
@@ -2338,8 +2321,8 @@ void Qwen4Model::guess_experts(int i, int T) {
   Guess& g = guess_;
   Q27_CUDA(cudaEventRecord(ev_guess_, s_));
   Q27_CUDA(cudaStreamWaitEvent(s3_, ev_guess_, 0));
-  qw4::linear_bf16w(g.x, kD, L.router, T, kRouter, kD, g.logits, g.lin_ws, lin_ws_bytes_[0], s3_, rowwise());
-  qw4::moe_route(g.logits, kRouter, T, g.ids, g.w, s3_, ex_perm_d_.empty() ? nullptr : ex_perm_d_[size_t(i)], nullptr);
+  qw4::moe_router(g.x, L.router, T, g.ids, g.w, g.logits + M::kExperts, kRouter, g.lin_ws, s3_,
+                  ex_perm_d_.empty() ? nullptr : ex_perm_d_[size_t(i)], nullptr);
   qw4::ExpertPlaces x{{L.gate_e.w, L.up_e.w, L.down_e.w}, {}, int64_t(gg_tiled_bytes(L.gate_e.type, M::kExpertInter, kD))};
   if (L.etab)
     for (int m = 0; m < 3; m++) x.tab[m] = L.etab + m * M::kExperts;
@@ -2357,7 +2340,7 @@ void Qwen4Model::weights_ahead(int i, int T) {
     return e && *e ? atoi(e) : 2;
   }();
   const LinearGg& l = i % M::kAttnEvery == M::kAttnEvery - 1 ? layers_[i].qkv : layers_[i].qkvzba;
-  if (min_t <= 0 || T < min_t || T > kAheadRows || lanes_on_ || l.vtiled) return;
+  if (min_t <= 0 || T < min_t || T > kAheadRows || l.vtiled) return;
   Q27_CUDA(cudaEventRecord(ev_ahead_, s_));
   Q27_CUDA(cudaStreamWaitEvent(s4_, ev_ahead_, 0));
   qw4::l2_load(l.w, gg_tiled_bytes(l.type, l.out, l.in), reinterpret_cast<unsigned*>(guess_.lo), s4_);
@@ -2701,36 +2684,29 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
   if (vec && !sh_lora) {  // the shared expert on the side stream, as one expert of gg_moe_* (id 0 for every token)
     fork();
     const uint8_t* up = L.sh_gu.w + gg_tiled_bytes(L.sh_gu.type, M::kSharedInter, kD);
-    // Many rows (batched steps): tiles of rows decode each weight chunk once for the tile (the same per-row
-    // arithmetic as gg_moe_gate_up / gg_moe_down; QWEN4_SH_GRP_MIN, 0 = never).
-    static const int sh_grp_min = [] {
-      if (const char* e = getenv("QWEN4_SH_GRP_MIN"); e && *e) return atoi(e);
-      return 8;
-    }();
-    if (sh_grp_min > 0 && T >= sh_grp_min && T <= batch_rows_) {
-      const int4* tiles = sh_tiles_ + sh_toff_[T];
-      gg_moe_grouped_vec_gate_up(L.sh_gu.type, T, 1, M::kSharedInter, kD, xq_, xds_, sh_map_, tiles, L.sh_gu.w, up,
-                                 shq_, shds_, s2_);
-      gg_moe_grouped_vec_down(L.sh_down.type, T, 1, kD, M::kSharedInter, shq_, shds_, tiles, L.sh_down.w, sh_, s2_);
+    if (T >= 8) {
+      gg_expert_gate_up(L.sh_gu.type, T, M::kSharedInter, kD, xq_, xds_, L.sh_gu.w, up, shq_, shds_, s2_);
+      gg_expert_down(L.sh_down.type, T, kD, M::kSharedInter, shq_, shds_, L.sh_down.w, sh_, s2_);
     } else {
       gg_moe_gate_up(L.sh_gu.type, T, 1, M::kSharedInter, kD, xq_, xds_, zeros_, L.sh_gu.w, up, shq_, shds_, s2_);
       gg_moe_down(L.sh_down.type, T, kD, M::kSharedInter, shq_, shds_, zeros_, L.sh_down.w, sh_, s2_);
     }
   }
-  // router | shared gate (a batched verify: gemv, every row as a single step's)
-  if (T > kTcRows && !rowwise()) {  // (prefill: x as BF16 on tensor cores)
+  // router | shared gate
+  // (the adaptive placement's counts in the routing kernel; graphs_drop when ex_nram_ turns 0 or not)
+  const bool count = ex_cnt_ && ex_nram_ && layer >= 0 && L.etab && T <= moe_vec_max_;
+  const int32_t* perm = !ex_perm_d_.empty() && layer >= 0 && layer < M::kLayers ? ex_perm_d_[size_t(layer)] : nullptr;
+  uint32_t* counts = count ? ex_cnt_ + size_t(layer) * M::kExperts : nullptr;
+  int* now = layer >= 0 ? guess_.now : nullptr;
+  if (T <= 64) {
+    rlog_ld_ = kRouter;
+    qw4::moe_router(x_, L.router, T, eids_, ew_, rlog_ + M::kExperts, rlog_ld_, lin_ws_[0], s_, perm, counts, now, layer);
+  } else {  // (prefill: x as BF16 on tensor cores)
     if (!bulk_) qw4::to_bf16(x_, kD, T, kD, xbf_, s_);  // (else bulk_pre)
     gemm_bf16(T, kRouterPad, kD, xbf_, L.router, 1.f, nullptr, 0.f, rlog_, s_);
     rlog_ld_ = kRouterPad;
-  } else {
-    rlog_ld_ = kRouter;
-    qw4::linear_bf16w(x_, kD, L.router, T, kRouter, kD, rlog_, lin_ws_[0], lin_ws_bytes_[0], s_, rowwise());
+    qw4::moe_route(rlog_, rlog_ld_, T, eids_, ew_, s_, perm, counts, now, layer);
   }
-  // (the adaptive placement's counts in the routing kernel; graphs_drop when ex_nram_ turns 0 or not)
-  const bool count = ex_cnt_ && ex_nram_ && layer >= 0 && L.etab && T <= moe_vec_max_;
-  qw4::moe_route(rlog_, rlog_ld_, T, eids_, ew_, s_,
-                 !ex_perm_d_.empty() && layer >= 0 && layer < M::kLayers ? ex_perm_d_[size_t(layer)] : nullptr,
-                 count ? ex_cnt_ + size_t(layer) * M::kExperts : nullptr, layer >= 0 ? guess_.now : nullptr, layer);
   if (rstat_ && layer >= 0) {
     const int pre = T > moe_vec_max_ ? 1 : 0;
     qw4::moe_count(eids_, T * E, rstat_ + (size_t(pre) * M::kLayers + layer) * M::kExperts,

@@ -27,6 +27,7 @@ void gdn_recurrent_to(const float* q, const float* k, const float* v, const floa
 namespace {
 using M = Qwen4_35B_A3B;
 constexpr int kHD = M::kHc * M::kHidden;
+constexpr int kAllGreedy = -2;  // (a top-k mode of a batched step)
 
 bool is_eos(int32_t t) { return t == Qwen4Model::kEos[0] || t == Qwen4Model::kEos[1]; }
 
@@ -471,12 +472,18 @@ void Qwen4Model::lanes_verify_body(int R, int topk_mode) {
     }
     if (df_par) df_ctx_proj(R, s2_);
   }
-  mm(lm_head_, R, logits_);
+  // (the logits themselves: for the lanes sampled apart)
+  const bool screened = (topk_mode > 0 || topk_mode == kAllGreedy) && head_hi_.hi && !lm_head_.lora;
+  if (screened)
+    head_topk(lm_head_.w, head_hi_, R, M::kVocab, M::kHidden, xq_, xds_, std::max(topk_mode, 1), logits_, head_ws_, top_l_,
+              top_i_, s_);
+  else
+    mm(lm_head_, R, logits_);
   if (dflash_ && !df_par) df_ctx_proj(R);
   if (topk_mode < 0) {
-    qw4::argmax_rows(logits_, R, M::kVocab, top_i_, lin_ws_[0], s_);
+    if (!screened) qw4::argmax_rows(logits_, R, M::kVocab, top_i_, lin_ws_[0], s_);
     Q27_CUDA(cudaMemcpyAsync(lane_top_h_, top_i_, size_t(R) * 4, cudaMemcpyDeviceToHost, s_));
-  } else if (topk_mode > 0) {
+  } else if (topk_mode > 0 && !screened) {
     // The common sampler has scratch for kMaxBatchRows candidate lists.
     for (int i = 0; i < R; i += kMaxBatchRows)
       topk_rows(logits_ + size_t(i) * M::kVocab, std::min(kMaxBatchRows, R - i), M::kVocab, topk_mode,
@@ -524,15 +531,16 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
   if (!drafted) lanes_draft(lanes, n);
   else if (mtp_observe_) mtp_start_ms_ = now_ms();  // exclude host grammar work
   const int R = lanes_.back().r0 + lanes_.back().k;
-  // Determine top-k mode across lanes: greedy (-1), uniform simple sampled (>0), or mixed/complex (0).
-  bool any_greedy = false, all_simple = true;
+  // Determine top-k mode across lanes: greedy (kAllGreedy, -1: some of them), uniform simple sampled (>0), or
+  // mixed/complex (0).
+  bool any_greedy = false, all_greedy = true, all_simple = true;
   int batch_k = -1;
   for (int z = 0; z < n; z++) {
     lane_bind(z);
     if (!smp_dev()) {
       any_greedy = true;
       all_simple = false;
-    } else if (smp_.biased || smp_.masked || penalized() || smp_.logprobs >= 0) {
+    } else if (all_greedy = false; smp_.biased || smp_.masked || penalized() || smp_.logprobs >= 0) {
       all_simple = false;
     } else {
       const int K = spec_temp_ > 0.f ? spec_topk_ : 1;
@@ -541,7 +549,7 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
     }
     lane_bind(z);
   }
-  const int topk_mode = any_greedy ? -1 : (all_simple && batch_k > 0 ? batch_k : 0);
+  const int topk_mode = all_greedy ? kAllGreedy : any_greedy ? -1 : (all_simple && batch_k > 0 ? batch_k : 0);
   lanes_select_all_ = std::all_of(lanes_.begin(), lanes_.end(), [&](const Lane& l) {
     const int pos = l.area < 0 ? pos_ : areas_[l.area].h.pos;
     return (pos + l.k) / M::kGroup <= M::kSelGroups;

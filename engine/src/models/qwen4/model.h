@@ -691,7 +691,7 @@ class Qwen4Model {
   cudaStream_t s3_ = nullptr;
   cudaEvent_t ev_guess_ = nullptr;
   // The next layer's first weights read into L2 beside the end of this one (stream s4_, QWEN4_L2_AHEAD).
-  static constexpr int kAheadRows = 8;  // (more: no gain, a batch of 16 rows or more 3% slower)
+  static constexpr int kAheadRows = 64;
   cudaStream_t s4_ = nullptr;
   cudaEvent_t ev_ahead_ = nullptr;
   bool ahead_open_ = false;
@@ -909,9 +909,6 @@ class Qwen4Model {
   };
   bool dflash_ = false;
   qw4::DfRingType df_ring_type_ = qw4::DfRingType::kF16;
-  // Key splits of the sliding-window attention of a batched step (64 with an FP32 ring, one request or few lanes).
-  int df_splits_ = 16;
-  static constexpr int kDfWideLanes = 3;
   size_t df_ring_elem_bytes() const {
     return df_ring_type_ == qw4::DfRingType::kF32 ? 4 : 2;
   }
@@ -1165,11 +1162,6 @@ class Qwen4Model {
   unsigned long long* runi_ = nullptr;
   std::string rstat_path_;
   void route_stats_dump();
-  // The shared expert as the one expert of gg_moe_grouped_vec_* (batched steps): the identity map [batch_rows_] and
-  // a tile table per row count T, at sh_tiles_ + sh_toff_[T] (built once: they depend on T only).
-  int32_t* sh_map_ = nullptr;
-  int4* sh_tiles_ = nullptr;
-  std::vector<int> sh_toff_;
   // PLE
   int32_t* prow_ = nullptr;
   float *pkn_ = nullptr, *pvalv_ = nullptr, *ple_ws_ = nullptr;  // [vrows_]: ple_early's normed keys and values

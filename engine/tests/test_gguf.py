@@ -307,12 +307,12 @@ def test_head_topk(N, scale):
     raw[N // 2:N // 2 + 64] = raw[:64]  # (equal rows: ties go to the lower id)
     w = tiled("Q8_0", raw, N, K)
     g = torch.Generator(dev).manual_seed(3)
-    x = torch.randn(8, K, device=dev, generator=g) * scale
+    x = torch.randn(64, K, device=dev, generator=g) * scale
     x[1] = 0.0  # (every logit 0)
     q, ds = q8_1(x)
-    hi = torch.empty(N * (K // 256) * 144, dtype=torch.uint8, device=dev)
-    ws = torch.empty(16384, dtype=torch.uint8, device=dev)
-    for M, k in ((1, 1), (1, 20), (3, 16), (8, 64), (8, 20)):
+    hi = torch.empty(N * (K // 256) * 144 + 4 * N, dtype=torch.uint8, device=dev)
+    ws = torch.empty(64 * 2048, dtype=torch.uint8, device=dev)
+    for M, k in ((1, 1), (1, 20), (3, 16), (8, 64), (8, 20), (9, 16), (34, 20), (40, 1), (56, 16), (64, 64)):
         full = run("Q8_0", w, q[:M], ds[:M], N, K)
         v0, i0 = torch.empty(M, k, device=dev), torch.empty(M, k, dtype=torch.int32, device=dev)
         v1, i1 = torch.empty_like(v0), torch.empty_like(i0)

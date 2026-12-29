@@ -710,13 +710,21 @@ per SM that stays on its range of inputs, with the activations staged once, and 
 from a list one after another through rings in shared memory. With a block per tile, every block fills and drains
 its own ring, and the last ones leave DRAM idle.
 
+The attention of such a step (`qsa_attn_steps_kernel`), and the drafter's (`df_attn_kernel`), reads a cell's K and V once for
+all rows of a request: a block has 64 cells of a KV head, a warp per row, and the scores and the weighted sums are products
+on FP16 tensor cores. The cells are cut every 64 whatever their number, so a row's sums do not depend on the other
+rows. The router's product and the shared expert's are built to leave most of the GPU free: what routes the experts is the
+only thing the experts wait for, and it can only start once every block queued before it has a place on an SM.
+
 Around the layers of a step:
 
 - **LM head** (`head_screen.cu`). Sampling needs the 20 largest of 248K logits, not all of them. A copy of the head's high
   4 bits (half the bytes to read) gives every logit with a known error; the ids whose upper bound (8 standard deviations)
   reaches the 20th largest lower bound, some hundreds, are then computed in full, with the bits the whole product has. The
   drafter's candidates, which need not be exact, come from the same kernels reading the high 2 bits only: the 256 best
-  ids by them are computed in full. The copy is stored as two planes of 2 bits for that.
+  ids by them are computed in full. The copy is stored as two planes of 2 bits for that. With 9 to 64 rows their
+  activations do not fit on an SM beside the weights' ring, so a block takes half of the inputs, and the error's deviation is
+  bounded by a constant of the id times one of the row (Cauchy-Schwarz) instead of being summed block by block.
 - **The drafter's vocabulary** (`QWEN4_MTP_VOCAB`). A token the drafter cannot propose ends the accepted run, and the whole
   head costs 0.1 ms a step more than a part of it. The tokenizer's first 98,304 ids hold nearly all tokens of English and code;
   other languages have half of theirs behind them. So a request drafts from a window of the head, those ids and the special

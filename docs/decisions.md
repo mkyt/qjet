@@ -239,6 +239,11 @@ gate without an explicit decision, recorded below with its numbers.
   - With several requests the GPU runs at its 400 W, 500 MHz below its highest clock: work that disappears makes a step
     shorter, idle time that disappears mostly lowers the clock. Joining the experts' two products into one kernel, with a
     counter per tile instead of a wait between them, changed nothing for that reason. Not kept.
+  - So the second stage took work away: the attentions of the model and of the drafter read K and V once for all rows of a
+    request (their share of an 8-request step 0.76 -> 0.30 ms and 0.35 -> 0.12), the head is screened with up to 64 rows, and the
+    router and the shared expert moved from CUDA cores to tensor cores. The last one gained by the blocks it no longer
+    has: the routing kernel stood 10 us a layer behind the shared expert's blocks waiting for a place on an SM. With 8
+    requests a step of 36 rows went from 11.6 to 10.0 ms, with 2 from 6.6 to 5.9.
 - **No MTP head.** In SGLang on the same GPU, MTP beat DFlash2 only on Japanese prose (+17%).
 - **The draft's sampling temperature stays 1.0.** Drawing the draft's walk at 0.7, 0.4 or argmax did not raise
   acceptance beyond noise (argmax lowered it).

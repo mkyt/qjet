@@ -95,6 +95,19 @@ __device__ __forceinline__ uint4 load8_fp4_h(const uint8_t* row, int d0) {
   }
   return make_uint4(o[0], o[1], o[2], o[3]);
 }
+// 8 NVFP4 values (codes w) with their block's E4M3 scale as f16 (exact), 4 half2 words.
+__device__ __forceinline__ uint4 fp4x8_to_f16(uint32_t w, uint32_t scale) {
+  const __half h = __half(__nv_cvt_fp8_to_halfraw(__nv_fp8_storage_t(scale), __NV_E4M3));
+  uint32_t o[4];
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    uint32_t x;
+    asm("{\n .reg .b8 t;\n cvt.u8.u32 t, %1;\n cvt.rn.f16x2.e2m1x2 %0, t;\n}" : "=r"(x) : "r"((w >> (8 * i)) & 0xffu));
+    const __half2 v = __hmul2(*reinterpret_cast<const __half2*>(&x), __halves2half2(h, h));
+    o[i] = *reinterpret_cast<const uint32_t*>(&v);
+  }
+  return make_uint4(o[0], o[1], o[2], o[3]);
+}
 // 8 E4M3 values (two words) as f16 (exact), 4 half2 words.
 __device__ __forceinline__ uint4 fp8x8_to_f16(uint2 w) {
   uint32_t o[4];

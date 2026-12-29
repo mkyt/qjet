@@ -1104,6 +1104,43 @@ struct StreamPlan {
   int ds, ring;        // offsets in shared memory
 };
 
+// The products of a k-step's 32 values: rows f0, f1 with two tokens (their codes b; d the scales, m the sums), added to a.
+template <GgType kT>
+__device__ __forceinline__ void frag_products(const Frag& f0, const Frag& f1, const uint32_t* b, float2 d, float2 m,
+                                              float* a) {
+  if constexpr (kPer16<kT>) {
+    int lo[4], hi[4];
+    mma_s8_k16(lo, f0.w0, f1.w0, b[0]);
+    mma_s8_k16(hi, f0.w1, f1.w1, b[1]);
+    a[0] = fmaf(f0.s1 * d.x, float(hi[0]), fmaf(f0.s0 * d.x, float(lo[0]), a[0]));
+    a[1] = fmaf(f0.s1 * d.y, float(hi[1]), fmaf(f0.s0 * d.y, float(lo[1]), a[1]));
+    a[2] = fmaf(f1.s1 * d.x, float(hi[2]), fmaf(f1.s0 * d.x, float(lo[2]), a[2]));
+    a[3] = fmaf(f1.s1 * d.y, float(hi[3]), fmaf(f1.s0 * d.y, float(lo[3]), a[3]));
+    if constexpr (kMin16<kT>) {
+      int sm[4];
+      mma_sums16(sm, b);
+      a[0] = fmaf(-f0.m1 * d.x, float(sm[2]), fmaf(-f0.m * d.x, float(sm[0]), a[0]));
+      a[1] = fmaf(-f0.m1 * d.y, float(sm[3]), fmaf(-f0.m * d.y, float(sm[1]), a[1]));
+      a[2] = fmaf(-f1.m1 * d.x, float(sm[2]), fmaf(-f1.m * d.x, float(sm[0]), a[2]));
+      a[3] = fmaf(-f1.m1 * d.y, float(sm[3]), fmaf(-f1.m * d.y, float(sm[1]), a[3]));
+    }
+  } else {
+    const uint32_t w[4] = {f0.w0, f1.w0, f0.w1, f1.w1};
+    int c[4];
+    mma_s8_k32(c, w, b);
+    a[0] = fmaf(f0.s0 * d.x, float(c[0]), a[0]);
+    a[1] = fmaf(f0.s0 * d.y, float(c[1]), a[1]);
+    a[2] = fmaf(f1.s0 * d.x, float(c[2]), a[2]);
+    a[3] = fmaf(f1.s0 * d.y, float(c[3]), a[3]);
+    if constexpr (kHasMin<kT>) {
+      a[0] = fmaf(-f0.m, m.x, a[0]);
+      a[1] = fmaf(-f0.m, m.y, a[1]);
+      a[2] = fmaf(-f1.m, m.x, a[2]);
+      a[3] = fmaf(-f1.m, m.y, a[3]);
+    }
+  }
+}
+
 template <GgType kT, int kG, int kS>
 __global__ void __launch_bounds__(kStreamWarps * 32, 1) gg_stream_kernel(GgParams p, StreamPlan f) {
   constexpr int U = gg_unit_bytes(kT), kTile = 16 * U, kMp = 8 * kG, kDs = kHasMin<kT> ? 2 : 1;
@@ -1164,39 +1201,7 @@ __global__ void __launch_bounds__(kStreamWarps * 32, 1) gg_stream_kernel(GgParam
         const uint8_t* xb = xu + 8 * i * arow;
         const uint32_t b[2] = {ld32(xb), ld32(xb + 16)};
         const float2 d = du[4 * i];
-        float* a = acc[i];
-        if constexpr (kPer16<kT>) {
-          int lo[4], hi[4];
-          mma_s8_k16(lo, f0.w0, f1.w0, b[0]);
-          mma_s8_k16(hi, f0.w1, f1.w1, b[1]);
-          a[0] = fmaf(f0.s1 * d.x, float(hi[0]), fmaf(f0.s0 * d.x, float(lo[0]), a[0]));
-          a[1] = fmaf(f0.s1 * d.y, float(hi[1]), fmaf(f0.s0 * d.y, float(lo[1]), a[1]));
-          a[2] = fmaf(f1.s1 * d.x, float(hi[2]), fmaf(f1.s0 * d.x, float(lo[2]), a[2]));
-          a[3] = fmaf(f1.s1 * d.y, float(hi[3]), fmaf(f1.s0 * d.y, float(lo[3]), a[3]));
-          if constexpr (kMin16<kT>) {
-            int sm[4];
-            mma_sums16(sm, b);
-            a[0] = fmaf(-f0.m1 * d.x, float(sm[2]), fmaf(-f0.m * d.x, float(sm[0]), a[0]));
-            a[1] = fmaf(-f0.m1 * d.y, float(sm[3]), fmaf(-f0.m * d.y, float(sm[1]), a[1]));
-            a[2] = fmaf(-f1.m1 * d.x, float(sm[2]), fmaf(-f1.m * d.x, float(sm[0]), a[2]));
-            a[3] = fmaf(-f1.m1 * d.y, float(sm[3]), fmaf(-f1.m * d.y, float(sm[1]), a[3]));
-          }
-        } else {
-          const uint32_t w[4] = {f0.w0, f1.w0, f0.w1, f1.w1};
-          int c[4];
-          mma_s8_k32(c, w, b);
-          a[0] = fmaf(f0.s0 * d.x, float(c[0]), a[0]);
-          a[1] = fmaf(f0.s0 * d.y, float(c[1]), a[1]);
-          a[2] = fmaf(f1.s0 * d.x, float(c[2]), a[2]);
-          a[3] = fmaf(f1.s0 * d.y, float(c[3]), a[3]);
-          if constexpr (kHasMin<kT>) {
-            const float2 m = su[4 * i];
-            a[0] = fmaf(-f0.m, m.x, a[0]);
-            a[1] = fmaf(-f0.m, m.y, a[1]);
-            a[2] = fmaf(-f1.m, m.x, a[2]);
-            a[3] = fmaf(-f1.m, m.y, a[3]);
-          }
-        }
+        frag_products<kT>(f0, f1, b, d, kHasMin<kT> ? su[4 * i] : make_float2(0.f, 0.f), acc[i]);
       }
     }
     __syncwarp();  // (the slot is read: the tile kS steps on takes it)
@@ -2064,6 +2069,128 @@ __device__ __forceinline__ void moe_issue_one(const uint8_t* base, int chunks, i
   cp_async_commit();
 }
 
+// One expert for every token (Qwen4's shared expert), more than a few of them: gg_moe_gate_up's and gg_moe_down's
+// arithmetic (the K split over ks partial sums, added in order) on tensor cores. A CTA takes 32 rows (gate / up, two
+// warps each) or 64 (down) and 16 tokens, their activations staged once and a warp's 16-row tiles streamed through two
+// slots. Few CTAs that do not fill their SMs: the router and the routing kernels run beside them.
+constexpr int kOneToks = 16, kOneWarps = 4;
+template <GgType kT, bool kGateUp>
+__global__ void __launch_bounds__(kOneWarps * 32) gg_expert_one_kernel(GgMoeParams p, int ks) {
+  constexpr int U = gg_unit_bytes(kT), kTile = 16 * U, kDs = kHasMin<kT> ? 2 : 1;
+  extern __shared__ __align__(16) uint8_t smem[];
+  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4, threads = blockDim.x;
+  const int chunks = p.K / kChunk, per = chunks / ks, arow = p.K + 16, kb = p.K / kQ8Block;
+  const int group = kGateUp ? blockIdx.x * 2 + warp % 2 : blockIdx.x * kOneWarps + warp;
+  const int t0 = blockIdx.y * kOneToks, n = min(p.A - t0, kOneToks);
+  const uint8_t* src = (kGateUp && warp >= 2 ? p.w1 : p.w0) + int64_t(group) * chunks * kTile;
+  float* dsc = reinterpret_cast<float*>(smem + kOneToks * arow);  // [K / 32][16] d, then the sums
+  uint8_t* ring = smem + kOneToks * (arow + kb * 4 * kDs) + warp * 2 * kTile;
+  const uint32_t ringa = uint32_t(__cvta_generic_to_shared(ring));
+  auto chunk = [&](int s) { return s % per * ks + s / per; };  // (a partial sum's chunks, one partial after the other)
+  auto issue = [&](int s) {
+    if (s < chunks)
+      for (int i = lane; i < U; i += 32) cp_async16(ringa + s % 2 * kTile + 16 * i, src + int64_t(chunk(s)) * kTile + 16 * i);
+    cp_async_commit();
+  };
+  issue(0), issue(1);
+  pdl_trigger();
+  pdl_wait();
+  for (int i = threadIdx.x; i < n * (p.K / 16); i += threads) {
+    const int tok = i / (p.K / 16), at = i % (p.K / 16);
+    reinterpret_cast<uint4*>(smem + tok * arow)[at] = reinterpret_cast<const uint4*>(p.a + int64_t(t0 + tok) * p.K)[at];
+  }
+  for (int i = threadIdx.x; i < n * kb; i += threads) {
+    const int tok = i / kb, u = i % kb;
+    const float2 v = p.ds[int64_t(t0 + tok) * kb + u];
+    dsc[u * kOneToks + tok] = v.x;
+    if constexpr (kDs == 2) dsc[(kb + u) * kOneToks + tok] = v.y;
+  }
+  __syncthreads();
+  float acc[2][4] = {}, sum[2][4] = {};
+#pragma unroll 1
+  for (int s = 0; s < chunks; s++) {
+    cp_async_wait<1>();
+    __syncwarp();
+    const uint8_t *r0 = ring + s % 2 * kTile + g * U, *r1 = r0 + 8 * U;
+    const int c = chunk(s);
+#pragma unroll
+    for (int u = 0; u < kChunk / 32; u++) {
+      const Frag f0 = decode<kT>(r0, u, t), f1 = decode<kT>(r1, u, t);
+      const float2* du = reinterpret_cast<const float2*>(dsc + (c * 8 + u) * kOneToks + 2 * t);
+      const float2* su = reinterpret_cast<const float2*>(dsc + (kb + c * 8 + u) * kOneToks + 2 * t);
+      const uint8_t* xu = smem + g * arow + c * kChunk + 32 * u + 4 * t;
+#pragma unroll
+      for (int i = 0; i < 2; i++) {
+        const uint32_t b[2] = {ld32(xu + 8 * i * arow), ld32(xu + 8 * i * arow + 16)};
+        frag_products<kT>(f0, f1, b, du[4 * i], kHasMin<kT> ? su[4 * i] : make_float2(0.f, 0.f), acc[i]);
+      }
+    }
+    __syncwarp();
+    issue(s + 2);
+    if ((s + 1) % per == 0)
+#pragma unroll
+      for (int i = 0; i < 2; i++)
+#pragma unroll
+        for (int j = 0; j < 4; j++) sum[i][j] += acc[i][j], acc[i][j] = 0.f;
+  }
+  cp_async_wait<0>();
+  if constexpr (!kGateUp) {
+#pragma unroll
+    for (int i = 0; i < 2; i++)
+#pragma unroll
+      for (int j = 0; j < 4; j++)
+        if (const int tok = 8 * i + 2 * t + j % 2; tok < n)
+          p.y[int64_t(t0 + tok) * p.rows + group * 16 + g + 8 * (j / 2)] = sum[i][j];
+    return;
+  }
+  __syncthreads();
+  float(*fin)[32][2] = reinterpret_cast<float(*)[32][2]>(smem);  // [16 tokens][32 rows][gate, up]
+#pragma unroll
+  for (int i = 0; i < 2; i++)
+#pragma unroll
+    for (int j = 0; j < 4; j++) fin[8 * i + 2 * t + j % 2][warp % 2 * 16 + g + 8 * (j / 2)][warp / 2] = sum[i][j];
+  __syncthreads();
+  for (int tok = warp; tok < n; tok += kOneWarps) {
+    const float gv = fin[tok][lane][0], v = gv / (1.f + expf(-gv)) * fin[tok][lane][1];
+    float am = fabsf(v);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+    const float d = am / 127.f;
+    const int c = am == 0.f ? 0 : int(roundf(v / d));
+    int cs = c;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) cs += __shfl_xor_sync(0xffffffffu, cs, o);
+    p.hq[int64_t(t0 + tok) * p.rows + 32 * blockIdx.x + lane] = int8_t(c);
+    if (lane == 0) {
+      const float d16 = __half2float(__float2half_rn(d));
+      p.hds[int64_t(t0 + tok) * (p.rows / kQ8Block) + blockIdx.x] = make_float2(d16, d16 * float(cs));
+    }
+  }
+}
+
+// The warps of a CTA of gg_moe_gate_up / gg_moe_down (ref_slot: a warp's tiles), which K's split depends on.
+inline int moe_warps(int ref_slot) {
+  constexpr int kRefDyn = 99 * 1024 - int(sizeof(MoeAct)) - kMoeWarps * 2 * 32 * 4;
+  int nw = kMoeWarps;
+  while (nw > 1 && nw * ref_slot > kRefDyn) nw /= 2;
+  return nw;
+}
+
+template <GgType kT, bool kGateUp>
+void launch_expert_one(const GgMoeParams& p, cudaStream_t s) {
+  const int chunks = p.K / kChunk, ks = std::min(moe_ks(chunks), moe_warps((kGateUp ? 2 : 1) * 32 * gg_unit_bytes(kT)));
+  const int smem = std::max(kOneToks * (p.K + 16 + p.K / kQ8Block * 4 * (kHasMin<kT> ? 2 : 1)) + kOneWarps * 2 * 16 * gg_unit_bytes(kT),
+                            kGateUp ? kOneToks * 32 * 8 : 0);
+  Q27_CHECK(smem <= 99 * 1024 && chunks % ks == 0, "gg_expert: K");
+  static const bool set = [] {
+    Q27_CUDA(cudaFuncSetAttribute(gg_expert_one_kernel<kT, kGateUp>, cudaFuncAttributeMaxDynamicSharedMemorySize, 99 * 1024));
+    return true;
+  }();
+  (void)set;
+  launch_pdl(gg_expert_one_kernel<kT, kGateUp>, dim3(unsigned(p.rows / (kGateUp ? 32 : 64)), unsigned((p.A + kOneToks - 1) / kOneToks)),
+             dim3(kOneWarps * 32), size_t(smem), s, p, ks);
+}
+
 // Grouped small-tile fused MoE kernel: each CTA processes one tile of 1..kMoeVecTile tokens assigned to the same
 // expert, loading and decoding each weight chunk ONCE and multiplying against all tokens in the tile.
 // Uses a single 32*U weight slot per warp (even for gate_up) so gate and up pipeline via cp.async while halving
@@ -2201,9 +2328,7 @@ void moe_launch_grouped_vec(int ref_slot, int max_tiles, int rows, int chunks, c
   // Match moe_launch_one's nw/ks across all quant types for bit-exactness; stage activations in smem only when
   // doing so preserves 2 CTAs/SM (<= 49 KiB on sm_120's 100 KiB smem) or when already at 1 CTA/SM.
   constexpr int kMax = 99 * 1024, kHalf = 49 * 1024;
-  constexpr int kRefDyn = kMax - int(sizeof(MoeAct)) - kMoeWarps * 2 * 32 * 4;
-  int nw = kMoeWarps;
-  while (nw > 1 && nw * ref_slot > kRefDyn) nw /= 2;
+  int nw = moe_warps(ref_slot);
   // Qwen4 35B routed down: two K chunks reduce in the same order with
   // four warps, leaving room for three smaller blocks on SM 120.
   if constexpr (!kGateUp && kT == GgType::kQ6K) {
@@ -2495,6 +2620,36 @@ void gg_moe_grouped_vec_down(GgType type, int A, int experts, int N, int K, cons
   case T: moe_launch_grouped_vec<T, false>(32 * gg_unit_bytes(T), max_tiles, N, K / kChunk, s, p); break;
     Q27_GG_TYPES(Q27_GG_GVD)
 #undef Q27_GG_GVD
+  }
+  Q27_CUDA(cudaGetLastError());
+}
+
+void gg_expert_gate_up(GgType type, int T, int I, int K, const int8_t* a, const float2* ds, const uint8_t* wg,
+                       const uint8_t* wu, int8_t* hq, float2* hds, cudaStream_t s) {
+  if (T == 0) return;
+  Q27_CHECK(I % 32 == 0 && K % kChunk == 0 && K <= 2048, "gg_expert_gate_up: I/K");
+  GgMoeParams p{};
+  p.A = T, p.K = K, p.rows = I, p.a = a, p.ds = ds, p.w0 = wg, p.w1 = wu, p.hq = hq, p.hds = hds;
+  switch (type) {
+#define Q27_GG_ONE(T) \
+  case T: launch_expert_one<T, true>(p, s); break;
+    Q27_GG_TYPES(Q27_GG_ONE)
+#undef Q27_GG_ONE
+  }
+  Q27_CUDA(cudaGetLastError());
+}
+
+void gg_expert_down(GgType type, int T, int N, int K, const int8_t* a, const float2* ds, const uint8_t* w, float* y,
+                    cudaStream_t s) {
+  if (T == 0) return;
+  Q27_CHECK(N % 64 == 0 && K % kChunk == 0 && K <= 2048, "gg_expert_down: N/K");
+  GgMoeParams p{};
+  p.A = T, p.K = K, p.rows = N, p.a = a, p.ds = ds, p.w0 = w, p.y = y;
+  switch (type) {
+#define Q27_GG_ONE(T) \
+  case T: launch_expert_one<T, false>(p, s); break;
+    Q27_GG_TYPES(Q27_GG_ONE)
+#undef Q27_GG_ONE
   }
   Q27_CUDA(cudaGetLastError());
 }
