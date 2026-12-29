@@ -273,16 +273,14 @@ def glimmer_strict_grammar(marks, tools, single=False, may_answer=False):
     return checked(f"start: {out}\n{rules}")
 
 
-def nemochonk_grammar(spec, marks, thinking, tools):
-    """The grammar of a NemoChonk answer from its first token: (thinking) the reasoning if the model opens one, then the
-    format or calls of `tools` (tool_list); spec None: calls only. marks: the ids of [THINK], [/THINK], [TOOL_CALLS],
-    [ARGS]."""
+def nemochonk_grammar(spec, marks, tools):
+    """The grammar of a NemoChonk answer from its first token: the reasoning if the model opens one, then the format or
+    calls of `tools` (tool_list); spec None: calls only. marks: the ids of [THINK], [/THINK], [TOOL_CALLS], [ARGS]."""
     think, end, call, args = marks
     out, rules = format_rule(spec) if spec else (None, "")
     ways = (["out"] if spec else []) + (["call+"] if tools else [])
-    lark = f"start: {'think? ' if thinking else ''}/[ \\t\\r\\n]{{0,{LEAD_WS_MAX}}}/ ({' | '.join(ways)})\n"
-    if thinking:
-        lark += f"think: <[{think}]> /(.|\\n)*/ <[{end}]>\n"
+    lark = (f"start: think? /[ \\t\\r\\n]{{0,{LEAD_WS_MAX}}}/ ({' | '.join(ways)})\n"
+            + f"think: <[{think}]> /(.|\\n)*/ <[{end}]>\n")
     if tools:
         one, more = _nemochonk_calls(tools, args)
         lark += f"call: <[{call}]> ({one})\n" + more

@@ -51,16 +51,16 @@ class NemoChonk(Model):
         return nemochonk_chat.NemoChonkParser(thinking, tools, marked=True)
 
     def force(self, choice, thinking, token_id, encode):
-        """With thinking it is grammar()'s, as the model may answer without reasoning."""
-        text = None if thinking else nemochonk_chat.forced_call(*choice)
-        return None if text is None else (None, encode(text))
+        """None: a forced call is grammar()'s, as the model may reason before it or not."""
+        return None
 
     def reasoning(self, token_id, encode):
         return [token_id(nemochonk_chat.THINK)], token_id(nemochonk_chat.THINK_END)
 
     def grammar(self, spec, choice, tools, thinking, token_id, strict=(), single=False):
-        """One grammar from the first token on, `[THINK]...[/THINK]` included, since the model chooses whether to reason. A
-        forced call without thinking is force()'s."""
+        """One grammar from the first token on, `[THINK]...[/THINK]` included, since the model chooses whether to reason.
+        Without thinking too: the model has no such mode (the prompt asks for low effort and the parser leaves the
+        reasoning out), and an answer whose grammar forbids the reasoning is whitespace and repeated words."""
         import structured
 
         mode, name = choice
@@ -70,9 +70,7 @@ class NemoChonk(Model):
         held = any(schema for _, schema in listed)
         if spec is None and not forced:  # (text is free: the grammar starts at the first call)
             return (structured.nemochonk_calls_grammar(ids, listed, single), [ids[2]]) if held else None
-        if forced and not thinking and not held:
-            return None
-        return structured.nemochonk_grammar(None if forced else spec, ids, thinking, listed), None
+        return structured.nemochonk_grammar(None if forced else spec, ids, listed), None
 
     # ------------------------------------------------------------ images
 

@@ -7,7 +7,8 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "frontend"), str(ROOT / "reference")]
-from nemochonk_chat import NEMOCHONK_MARKS, NemoChonkParser, forced_call  # noqa: E402
+import models  # noqa: E402
+from nemochonk_chat import NEMOCHONK_MARKS, NemoChonkParser  # noqa: E402
 from tokenizer import raise_exception, tojson  # noqa: E402
 
 TOOL = {"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}}
@@ -69,11 +70,6 @@ def test_parser(text, thinking, want, step, marked):
     assert got == want
 
 
-def test_forced():
-    assert forced_call("named", "f") == "[TOOL_CALLS]f[ARGS]" and forced_call("required", None) == "[TOOL_CALLS]"
-    assert forced_call("auto", None) is None
-
-
 # ------------------------------------------------------------ structured output (llguidance on the model's own marks)
 
 SMALL = {"[THINK]": 34, "[/THINK]": 35, "[TOOL_CALLS]": 9, "[ARGS]": 32, "</s>": 2}
@@ -107,14 +103,27 @@ def test_grammar(matcher):
 
     marks = [SMALL[t] for t in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]")]
     spec = ("json", {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]})
-    g = structured.nemochonk_grammar(spec, marks, True, [("f", None)])
+    g = structured.nemochonk_grammar(spec, marks, [("f", None)])
     assert matcher(g, '{"a": 1}') and matcher(g, '[THINK]so\n{[/THINK]{"a": 1}')
     assert matcher(g, '[THINK]x[/THINK][TOOL_CALLS]f[ARGS]{"b": 2}')
     assert not matcher(g, "text") and not matcher(g, '[TOOL_CALLS]g[ARGS]{}') and not matcher(g, "[THINK]x")
-    g = structured.nemochonk_grammar(None, marks, True, [("f", None), ("g", None)])  # (tool_choice required)
+    g = structured.nemochonk_grammar(None, marks, [("f", None), ("g", None)])  # (tool_choice required)
     assert matcher(g, '[THINK]x[/THINK][TOOL_CALLS]g[ARGS]{}[TOOL_CALLS]f[ARGS]{"x": [1]}') and not matcher(g, "{}")
-    g = structured.nemochonk_grammar(("choice", ["yes", "no"]), marks, False, [])
-    assert matcher(g, "yes") and not matcher(g, "[THINK]x[/THINK]yes")
+    g = structured.nemochonk_grammar(("choice", ["yes", "no"]), marks, [])
+    assert matcher(g, "yes") and matcher(g, "[THINK]x[/THINK]yes") and not matcher(g, "[THINK]yes")
+
+
+def test_thinking_off_reasons_unseen(matcher):
+    """The model has no answer without reasoning: with thinking off a format or a forced call allows it, and the parser
+    leaves it out."""
+    m = models.of("nemochonk")
+    for spec, choice, answer in ((("json", None), ("auto", None), '{"a": 1}'), (None, ("required", None), "[TOOL_CALLS]f[ARGS]{}"),
+                                 (None, ("named", "f"), "[TOOL_CALLS]f[ARGS]{}")):
+        g, after = m.grammar(spec, choice, [TOOL], False, SMALL.__getitem__)
+        assert after is None and matcher(g, answer) and matcher(g, "[THINK]so[/THINK]" + answer)
+        assert m.force(choice, False, SMALL.__getitem__, list) is None
+    p = NemoChonkParser(False, [TOOL])
+    assert p.feed('[THINK]so[/THINK]{"a": 1}') + p.finish() == [("content", '{"a": 1}')]
 
 
 # ------------------------------------------------------------ the release's directory

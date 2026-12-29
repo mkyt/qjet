@@ -66,8 +66,10 @@ tokens the format does not allow at each step: OpenAI chat `response_format` (`j
 whether or not `strict` is set), the Responses API's `text.format`, vLLM's `structured_outputs` (`json`, `regex`,
 `choice`, `grammar` in Lark or GBNF; chat and completions) and Anthropic's `output_config.format` (or
 `output_format`). With thinking on, the format applies after the reasoning; with tools and `tool_choice: auto` the
-model may call a tool instead. Ask for the format in the prompt too (OpenAI requires it with `json_object`): a small
-model that does not expect JSON may fill it with whitespace. A format that cannot be compiled is a 400. Grammars by
+model may call a tool instead. Ask for the format in the prompt too (OpenAI requires it with `json_object`): the
+masks give the form, not the content, and a model that does not know of the format may answer `{}`. NemoChonk Nano has no
+answer without reasoning: with thinking off it reasons before a format or a forced call as well, and the reasoning is
+left out of the answer (it counts towards `max_tokens`). A format that cannot be compiled is a 400. Grammars by
 [llguidance](https://github.com/guidance-ai/llguidance); a speculative step then costs about 0.35 ms (2.5%) more.
 
 ## Tool choice

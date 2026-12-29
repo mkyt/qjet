@@ -25,11 +25,6 @@ def unmark(text):
     return _MARKED.sub(lambda m: _UNMARK[m.group()], text) if text else text
 
 
-def forced_call(mode, name):
-    """The start of the call a tool_choice forces (None: none)."""
-    return CALL if mode == "required" else f"{CALL}{name}{ARGS}" if mode == "named" else None
-
-
 class NemoChonkParser:
     """chat.OutputParser's events: ("reasoning", text), ("content", text), ("tool_call", {"name", "arguments"}). tools
     None: calls are text. thinking False: the reasoning is not reported. A call that is not a name and one JSON object is

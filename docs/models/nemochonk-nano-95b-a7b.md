@@ -53,7 +53,7 @@ QJET_PROFILE=nemochonk-nano-mxfp4 docker compose up -d serve
   worth) and guesses that continue tables, counters and copied text (up to 31 tokens). Every token is the one plain
   decoding of the request alone gives, also in batches of up to 8 (`scripts/nemochonk_test.py`).
 - **It always reasons.** `reasoning_effort` is low, high or max; with thinking off it reasons briefly and the server
-  leaves the reasoning out.
+  leaves the reasoning out, also before structured output and a forced tool call.
 - **Host RAM decides the speed.** With about 28 GB free the engine reads prompts 4,096 tokens at a time, with a few GB more
   up to 16,384 (5,100 and 8,300 tok/s on a 14.9K-token prompt), and with too little it stops with a message; under WSL2 raise `memory` in `.wslconfig`. The GGUF `IQ3_XXS` (37 GB, profile `nemochonk-nano-gguf`)
   needs about 13 GB and decodes about half as fast. The configurator and the stats page show

@@ -527,17 +527,19 @@ def structured_tests(cl):
         check(f"structured: openai json_schema, thinking {'on' if thinking else 'off'}",
               st == 200 and fits(msg.get("content")) and r["choices"][0]["finish_reason"] == "stop"
               and (bool(msg.get("reasoning_content")) == thinking), json.dumps(r)[:400])
-    # (json_object is for a prompt that asks for JSON, as OpenAI says: without that a model may fill it with whitespace)
-    asked = [{"role": "user", "content": q[0]["content"] + " Answer as a JSON object."}]
-    ev = cl.stream("/v1/chat/completions", {"messages": asked, "response_format": {"type": "json_object"}, "max_tokens": 4096,
-                                            "temperature": 0.7, "seed": 3, "chat_template_kwargs": {"enable_thinking": False}})
-    text = "".join(c["delta"].get("content") or "" for _, e in ev for c in e.get("choices", []))
-    try:
-        good = isinstance(json.loads(text), dict)
-    except ValueError:
-        good = False
-    ends = [c["finish_reason"] for _, e in ev for c in e.get("choices", []) if c.get("finish_reason")]
-    check("structured: openai json_object, stream, sampled: a JSON object", good, f"{ends} {len(ev)} events {text[:300]}")
+    # The masks alone make it an object; what is in it is the model's (`{}` too), unless the prompt asks for JSON.
+    for how, more in (("not asked for", ""), ("asked for", " Answer as a JSON object.")):
+        ev = cl.stream("/v1/chat/completions", {"messages": [{"role": "user", "content": q[0]["content"] + more}],
+                                                "response_format": {"type": "json_object"}, "max_tokens": 4096,
+                                                "temperature": 0.7, "seed": 3, "chat_template_kwargs": {"enable_thinking": False}})
+        text = "".join(c["delta"].get("content") or "" for _, e in ev for c in e.get("choices", []))
+        try:
+            obj = json.loads(text)
+        except ValueError:
+            obj = None
+        ends = [c["finish_reason"] for _, e in ev for c in e.get("choices", []) if c.get("finish_reason")]
+        check(f"structured: openai json_object, stream, sampled, {how}: a JSON object",
+              isinstance(obj, dict) and (bool(obj) or not more) and ends == ["stop"], f"{ends} {len(ev)} events {text[:300]}")
     q2 = [{"role": "user", "content": "Is Kyoto the capital of Japan? Explain."}]
     # (a budget: greedy reasoning can repeat itself until max_tokens, and then there is no answer to look at)
     st, r = cl.post("/v1/chat/completions", {"messages": q2, "structured_outputs": {"choice": ["yes", "no"]}, "max_tokens": 2048,
@@ -566,14 +568,14 @@ def structured_tests(cl):
                                              "response_format": {"type": "json_schema", "json_schema": {"schema": {"type": "nonsense"}}}})
     check("structured: a bad schema gives 400", st == 400 and "nonsense" in r["error"]["message"], str(r))
     # Masked and free requests at once (batched steps) give the greedy text each gives alone.
-    bodies = [{"messages": q, "response_format": rf, "max_tokens": 256, "temperature": 0,
+    bodies = [{"messages": q, "response_format": rf, "max_tokens": room(256), "temperature": 0,
                "chat_template_kwargs": {"enable_thinking": False}},
-              {"messages": [{"role": "user", "content": "Write a haiku about Kyoto."}], "max_tokens": 128, "temperature": 0,
+              {"messages": [{"role": "user", "content": "Write a haiku about Kyoto."}], "max_tokens": room(128), "temperature": 0,
                "chat_template_kwargs": {"enable_thinking": False}},
-              {"messages": q2, "structured_outputs": {"choice": ["yes", "no"]}, "max_tokens": 64, "temperature": 0,
+              {"messages": q2, "structured_outputs": {"choice": ["yes", "no"]}, "max_tokens": room(64), "temperature": 0,
                "chat_template_kwargs": {"enable_thinking": False}},
               {"messages": [{"role": "user", "content": "List five fruits."}], "response_format": {"type": "json_object"},
-               "max_tokens": 256, "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}]
+               "max_tokens": room(256), "temperature": 0, "chat_template_kwargs": {"enable_thinking": False}}]
 
     def text_of(b):
         st, r = cl.post("/v1/chat/completions", b)
