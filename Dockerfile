@@ -22,6 +22,7 @@ ARG BUILD_JOBS=
 RUN --mount=type=cache,target=/build \
     cmake -S /src/engine -B /build -G Ninja -DCMAKE_BUILD_TYPE=Release >/dev/null \
  && cmake --build /build --target q27 qwen4 glimmer nemochonk ${BUILD_JOBS:+-j $BUILD_JOBS} \
+ && install -D /build/libqjet_common.so /opt/q27/libqjet_common.so \
  && install -D /build/libq27.so /opt/q27/libq27.so \
  && install -D /build/libqwen4.so /opt/q27/libqwen4.so \
  && install -D /build/libglimmer.so /opt/q27/libglimmer.so \
@@ -69,10 +70,10 @@ ENV NVIDIA_VISIBLE_DEVICES=all \
     PORT=8000 \
     HF_HUB_OFFLINE=1 \
     HOME=/tmp
-COPY --from=build /opt/q27/libq27.so /opt/q27/libqwen4.so /opt/q27/libglimmer.so /opt/q27/libnemochonk.so /opt/q27/
+COPY --from=build /opt/q27/libqjet_common.so /opt/q27/libq27.so /opt/q27/libqwen4.so /opt/q27/libglimmer.so /opt/q27/libnemochonk.so /opt/q27/
 WORKDIR /work
 COPY LICENSE ./
-# (the notices of the code compiled into libq27.so: libwebm's mkvparser, BSD; NVIDIA's NVDEC headers, MIT)
+# (the notices of the code compiled into libqjet_common.so: libwebm's mkvparser, BSD; NVIDIA's NVDEC headers, MIT)
 COPY engine/src/third_party/libwebm/LICENSE.TXT licenses/libwebm-LICENSE.txt
 COPY engine/src/third_party/libwebm/PATENTS.TXT licenses/libwebm-PATENTS.txt
 COPY engine/src/third_party/nvcodec/LICENSE.txt licenses/nv-codec-headers-LICENSE.txt

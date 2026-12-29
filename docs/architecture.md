@@ -94,17 +94,19 @@ counts toward Windows' "shared GPU memory" without slowing anything down.
   `tokenizer.json`, the chat template renders with jinja2 as transformers sets it up, images are
   resized with PIL and normalized on the GPU, and videos are read and decoded by the engine library itself
   (NVDEC; `frontend/requirements.txt`; `frontend/tests/test_tokenizer.py` and `test_videoproc.py` compare prompts,
-  ids, image grids and video frames with transformers). The serving image (`Dockerfile`) is therefore about 280 MB (an
-  80 MB download): a distroless base (glibc and libstdc++), the CUDA runtime library, `libq27.so` and `libqwen4.so`,
-  Python and those packages (1.21 GB on the nvidia/cuda base image, 456 MB of it the forward-compatibility driver package, which
-  GeForce GPUs do not use; 350 MB on ubuntu:24.04).
+  ids, image grids and video frames with transformers). The serving image (`Dockerfile`) is therefore about 140 MB (a
+  60 MB download): a distroless base (glibc and libstdc++), the CUDA runtime library, the engine libraries (18 MB),
+  Python and those packages. (The nvidia/cuda base image would add 930 MB, 456 MB of it the forward-compatibility
+  driver package, which GeForce GPUs do not use; ubuntu:24.04 70 MB.) The libraries hold machine code for the RTX
+  5090's architecture alone, without PTX, compressed.
 - **The scheduler is Python.** A speculative step takes 12 to 25 ms; the scheduler's decisions take microseconds by
   comparison, and the engine queues the next step before the host reads the previous one ([§6](#6-a-decode-step)).
 - **One library per model architecture.** `engine/src/common/` holds what every model shares: the kernels (GEMMs,
   quantization, GDN, attention, sampling), the loaders of safetensors and GGUF files, the memory pools, video
   decoding and the model-independent part of the C API. `engine/src/models/<model>/` holds a model's forward pass,
   weight loader, drafts and the rest of its C API, and is built into its own library (Qwen3.8-27B: `libq27.so`,
-  `q27.dll`; Qwen4-35B-A3B: `libqwen4.so`, `qwen4.dll`) with the common code linked in. A model's dimensions are a type (`struct Qwen38_27B` of static constexpr
+  `q27.dll`; Qwen4-35B-A3B: `libqwen4.so`, `qwen4.dll`) of about 2 MB, which loads the common code from
+  `libqjet_common.so` / `qjet_common.dll` (10 MB) beside it. A model's dimensions are a type (`struct Qwen38_27B` of static constexpr
   members) that the shared kernels take as a template argument, so each library's kernels are compiled for its sizes;
   those kernels are headers (`common/*.cuh`) that the model's directory instantiates. The block drafter (DFlash 2 and
   DSpine, `engine/src/drafter/`) is likewise built into each library that has one, with the sizes of the model's

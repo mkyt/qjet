@@ -16,8 +16,8 @@ and `scripts/serve.sh` do, how to update, and the Windows package.
   vision tower and the prefix cache pin about 6 GB); 32 GB for the server alone for NemoChonk Nano's MXFP4 release
   (it pins about 24 GB of experts), so a PC with more; 64 GB with the Windows package, where the GPU can use half of the
   RAM ([what fits](models/nemochonk-nano-95b-a7b.md#what-fits)).
-- Disk: the weights of the models you use (23 GB for the default, [Models and downloads](models/README.md#downloads)); 380 MB
-  for the serving image (a 120 MB download) or 100 MB for the Windows package (the development image, for the tests
+- Disk: the weights of the models you use (23 GB for the default, [Models and downloads](models/README.md#downloads)); 140 MB
+  for the serving image (a 60 MB download) or 90 MB for the Windows package (a 43 MB zip; the development image, for the tests
   and benchmarks, is 20 GB).
 - To download the weights on Linux: Python 3.11+ (standard library only) or [uv](https://docs.astral.sh/uv/) for
   `scripts/download-weights.sh`.
@@ -26,7 +26,7 @@ and `scripts/serve.sh` do, how to update, and the Windows package.
 
 The serving image ([Dockerfile](../Dockerfile), published by [a workflow](../.github/workflows/image.yml)) compiles the
 engine libraries in the CUDA devel image and keeps only the result on a distroless base (glibc and libstdc++): the CUDA runtime library (the driver comes
-from the NVIDIA Container Toolkit), the engine libraries (`libq27.so`, `libqwen4.so`, `libglimmer.so`, `libnemochonk.so`), Python and the server's three packages (`frontend/requirements.txt`:
+from the NVIDIA Container Toolkit), the engine libraries (`libq27.so`, `libqwen4.so`, `libglimmer.so`, `libnemochonk.so` and the `libqjet_common.so` they share), Python and the server's three packages (`frontend/requirements.txt`:
 tokenizers, jinja2, pillow). No compiler, PyTorch or transformers. `docker compose up -d --build serve` builds it from the checkout instead (a few minutes the first
 time, then only the engine sources that changed), e.g. after changing the code.
 
@@ -53,7 +53,7 @@ Docker keeps using the image it already has until you ask for a newer one: `dock
 
 ```bash
 git pull                      # the newest compose.yaml and scripts
-docker compose pull serve     # download the newest image (120 MB at most)
+docker compose pull serve     # download the newest image (60 MB at most)
 docker compose up -d serve    # replace the running container with one from the new image
 docker compose logs -f serve  # wait for "engine ready", then Ctrl+C (the server keeps running)
 ```
@@ -129,10 +129,10 @@ package now have the name QJet; the old names keep working for a while, but the 
 
 The same engine and server also run on Windows itself, without WSL2 or Docker, and as fast: decode measured
 326.6 / 1,393 tok/s (one / eight requests) natively against 325.4 / 1,386 under WSL2 on the same day, and the output
-is bit-identical to Linux on the golden set. The package, `qjet-<version>-windows-x64.zip` (100 MB,
+is bit-identical to Linux on the golden set. The package, `qjet-<version>-windows-x64.zip` (43 MB,
 attached to the [releases](https://github.com/mkyt/qjet/releases);
 `scripts/windows/package.ps1` builds it from a checkout), holds the engine libraries `q27.dll` (Qwen3.8-27B),
-`qwen4.dll` (Qwen4-35B-A3B), `glimmer.dll` (Muse Glimmer 1.5 30B) and `nemochonk.dll` (NemoChonk Nano 95B A7B), the embeddable Python from python.org with the server's packages, and
+`qwen4.dll` (Qwen4-35B-A3B), `glimmer.dll` (Muse Glimmer 1.5 30B), `nemochonk.dll` (NemoChonk Nano 95B A7B) and the `qjet_common.dll` they share, the embeddable Python from python.org with the server's packages, and
 the tray app `qjet-tray.exe`, `start.cmd` and `update.cmd`. It needs no VC++ redistributable, CUDA toolkit or administrator rights.
 
 Unzip it anywhere and run `qjet-tray.exe`: an icon appears in the notification area, its color and tooltip show
@@ -144,7 +144,7 @@ server then takes no VRAM until the first request and frees it after 30 minutes 
 first start. To check the download, compare the zip's SHA-256 with the release's, or check its signed
 build provenance with the [GitHub CLI](https://cli.github.com/): `gh attestation verify
 qjet-v0.16.0-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
-`app\engine\build\q27.dll`, `qwen4.dll`, `glimmer.dll` and `nemochonk.dll` in it).
+`app\engine\build\q27.dll`, `qwen4.dll`, `glimmer.dll`, `nemochonk.dll` and `qjet_common.dll` in it).
 
 Or run `start.cmd`, which keeps the server in a console window and loads the engine at once. The first start downloads
 the weights (23 GB for the default, into the folder; an interrupted download resumes), then the server listens on

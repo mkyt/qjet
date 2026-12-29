@@ -98,7 +98,7 @@ jobs:
           set "CUDACXX=%CUDA_DIR%\bin\nvcc.exe"
           set "PATH=%CUDA_DIR%\bin;%PATH%"
           powershell -NoProfile -ExecutionPolicy Bypass -File scripts\windows\package.ps1 -Python python -Version %VERSION% || exit /b 1
-      # The package loads: q27.dll, qwen4.dll, glimmer.dll and nemochonk.dll through ctypes in its own Python, and each exports what
+      # The package loads: q27.dll, qwen4.dll, glimmer.dll and nemochonk.dll (with qjet_common.dll) through ctypes in its own Python, and each exports what
       # engine_api.h requires (no GPU needed).
       - name: Smoke test
         shell: pwsh
@@ -123,6 +123,7 @@ jobs:
           subject-path: |
             dist/${{ env.PKG }}.zip
             dist/qjet-windows-x64/qjet-tray.exe
+            dist/qjet-windows-x64/app/engine/build/qjet_common.dll
             dist/qjet-windows-x64/app/engine/build/q27.dll
             dist/qjet-windows-x64/app/engine/build/qwen4.dll
             dist/qjet-windows-x64/app/engine/build/glimmer.dll

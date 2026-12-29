@@ -51,7 +51,10 @@ def key(cfg, library, environ=os.environ):
     def add(*x):
         h.update(repr(x).encode() + b"\0")
 
-    add("library", hashlib.sha256(pathlib.Path(library).read_bytes()).hexdigest())
+    library = pathlib.Path(library)  # (with the code the models share, which it loads from its own directory)
+    for lib in (library, library.with_name("qjet_common.dll"), library.with_name("libqjet_common.so")):
+        if lib == library or lib.exists():
+            add("library", hashlib.sha256(lib.read_bytes()).hexdigest())
     add("model", files_of(cfg["model"]))
     for d in (cfg.get("draft") or "").split(","):  # (directories, or a word: the model's own MTP block)
         add("draft", files_of(d) if os.path.exists(d) else d)

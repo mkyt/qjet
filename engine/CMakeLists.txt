@@ -10,7 +10,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
-# The strongest compression of the device code. With no PTX and no line table a library takes 12 MB instead of 70-77.
+# The strongest compression of the device code. With no PTX and no line table it takes about a sixth of the space.
 set(CMAKE_CUDA_FLAGS "${CMAKE_CUDA_FLAGS} --expt-relaxed-constexpr --compress-mode=size")
 option(QJET_LINEINFO "Source lines in the device code, for profilers and cuobjdump (the machine code is the same)" OFF)
 if(QJET_LINEINFO)
@@ -22,23 +22,37 @@ if(MSVC)
   add_compile_options("$<$<COMPILE_LANGUAGE:CXX>:${Q27_MSVC_FLAGS}>")
   string(REPLACE ";" "," Q27_MSVC_FLAGS_CSV "${Q27_MSVC_FLAGS}")
   add_compile_options("$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=${Q27_MSVC_FLAGS_CSV}>")
-  # The C ABI in capi.cc carries no export annotations; export everything from q27.dll.
+  # The C ABI in capi.cc carries no export annotations; export every function.
   set(CMAKE_WINDOWS_EXPORT_ALL_SYMBOLS ON)
   # Hybrid CRT: the C++ runtime (vcruntime, msvcp) linked statically and the Universal CRT from the system's
-  # ucrtbase.dll, so q27.dll needs no VC++ redistributable and shares the heap and the environment with Python
-  # (a static UCRT would keep its own copy of the environment, blind to os.environ set after the load).
+  # ucrtbase.dll, so the libraries need no VC++ redistributable and share the heap and the environment with Python and
+  # each other (a static UCRT would keep its own copy of the environment, blind to os.environ set after the load).
   set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
   set(Q27_UCRT "ucrt$<$<CONFIG:Debug>:d>.lib")
 endif()
 
 find_package(CUDAToolkit REQUIRED)
 
-# Phase M: the code shared by every model (src/common) is an object library; each model (architecture) is a shared
-# library with a C ABI of its own (src/models/<model>), used by the Python frontend (which picks the library by the
-# checkpoint's config.json model_type, engine/python/q27lib.py) and by the kernel tests (ctypes). The shared kernels
-# that take a model type as a template argument are headers (src/common/*.cuh), instantiated by each model's library.
-# Include paths keep the layers apart: common sees only common; a model sees common and itself.
-add_library(qjet_common OBJECT
+set(CMAKE_BUILD_RPATH_USE_ORIGIN ON)  # (libqjet_common.so is found beside the model's library, wherever they are copied)
+
+# Phase M: the code shared by every model (src/common) is a library of its own, libqjet_common.so / qjet_common.dll;
+# each model (architecture) is a shared library with a C ABI (src/models/<model>) that loads it from its own directory.
+# The Python frontend picks the model's library by the checkpoint's config.json model_type (engine/python/q27lib.py),
+# and the kernel tests load it too (ctypes). The shared kernels that take a model type as a template argument are
+# headers (src/common/*.cuh), instantiated by each model's library. Include paths keep the layers apart: common sees
+# only common; a model sees common and itself.
+# Only functions may cross the boundary: MSVC does not export variables without annotations, so the state of the C ABI
+# (the last error) is in capi.cc, which each model's library compiles.
+function(qjet_link_options target)
+  # Undefined symbols fail the link (as with MSVC): common/capi.cc refers to every required function of engine_api.h.
+  if(NOT MSVC)
+    target_link_options(${target} PRIVATE "LINKER:--no-undefined")
+  else()
+    target_link_options(${target} PRIVATE "/NODEFAULTLIB:lib${Q27_UCRT}" "/DEFAULTLIB:${Q27_UCRT}")
+  endif()
+endfunction()
+
+add_library(qjet_common SHARED
   src/common/common.cc
   src/common/json.cc
   src/common/safetensors.cc
@@ -68,24 +82,19 @@ add_library(qjet_common OBJECT
   src/common/video_nvdec.cu
   src/common/vision.cu
   src/common/mmproj.cc
-  src/common/capi.cc
 )
 target_include_directories(qjet_common PRIVATE src/common src/third_party src/third_party/libwebm)
-target_link_libraries(qjet_common PRIVATE CUDA::cudart)
+target_link_libraries(qjet_common PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
+qjet_link_options(qjet_common)
 
-# qjet_add_model(<target> <output name> <model directory> <sources...>): a model's library, the common objects linked
-# in.
+# qjet_add_model(<target> <output name> <model directory> <sources...>): a model's library.
 function(qjet_add_model target output dir)
-  add_library(${target} SHARED ${ARGN} $<TARGET_OBJECTS:qjet_common>)
+  add_library(${target} SHARED ${ARGN} src/common/capi.cc)
   set_target_properties(${target} PROPERTIES OUTPUT_NAME ${output})
   target_include_directories(${target} PRIVATE src/models/${dir} src/common src/drafter)
-  target_link_libraries(${target} PRIVATE CUDA::cudart ${CMAKE_DL_LIBS})
-  # Undefined symbols fail the link (as with MSVC): common/capi.cc refers to every required function of engine_api.h.
-  if(NOT MSVC)
-    target_link_options(${target} PRIVATE "LINKER:--no-undefined")
-  else()
-    target_link_options(${target} PRIVATE "/NODEFAULTLIB:lib${Q27_UCRT}" "/DEFAULTLIB:${Q27_UCRT}")
-  endif()
+  target_include_directories(${target} PRIVATE src/third_party)
+  target_link_libraries(${target} PRIVATE qjet_common CUDA::cudart ${CMAKE_DL_LIBS})
+  qjet_link_options(${target})
 endfunction()
 
 # Qwen3.8-27B (config.json model_type qwen3_5): libq27.so / q27.dll.

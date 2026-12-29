@@ -64,7 +64,8 @@ The integration tests under `scripts/` (`decode_consistency.py`, `multiseq_test.
 ```
 engine/       the engine: src/common/ the shared kernels (GEMMs, attention, GDN, GGUF blocks, sampling, video) and
               runtime (memory, loaders, C API); src/models/ each model's forward pass, loader, drafts and vision
-              tower, built as libq27.so, libqwen4.so, libglimmer.so and libnemochonk.so
+              tower, built as libq27.so, libqwen4.so, libglimmer.so and libnemochonk.so, which load
+              libqjet_common.so
 frontend/     the HTTP server (OpenAI / Anthropic APIs, chat template, tool-call parsing, scheduler)
 reference/    PyTorch reference model, golden recordings
 scripts/      weight download, end-to-end tests, benchmarks, quality evaluations, building gdnfp4;
