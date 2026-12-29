@@ -30,7 +30,7 @@ std::vector<Qwen4Model::Region> Qwen4Model::seq_regions() const {
   const int c = par_;
   std::vector<Region> r = {
       {conv_all_[c], size_t(GL) * kConvSt * 4},
-      {ssm_all_[c], size_t(GL) * kSsmSt * 4},
+      {ssm_all_[c], size_t(GL) * ssm_layer_bytes()},
       {ple_hist_[c], size_t(kHD) * M::kPleHist * 4},
       {ple_prev_[c], 8},
       {counts_d_, size_t(M::kVocab) * 4},

@@ -19,11 +19,6 @@
 
 namespace q27 {
 
-template <class Mt>
-void gdn_recurrent_to(const float* q, const float* k, const float* v, const float* g, const float* beta, int T,
-                      int64_t in_stride, const float* st_in, float* st_out, int64_t stride, int layers, float* o,
-                      cudaStream_t s, int few = 0);
-
 namespace {
 using M = Qwen4_35B_A3B;
 constexpr int kHD = M::kHc * M::kHidden;
@@ -500,9 +495,9 @@ void Qwen4Model::lane_commit_body(int n) {
   const int c = par_;
   Q27_CUDA(cudaMemcpyAsync(pos_d_, io_cpos(), sizeof(int), cudaMemcpyHostToDevice, s_));
   qw4::gdn_conv_commit(vraw_ + r * M::kConvDim, V, n, conv_all_[c], conv_all_[c], GL, s_);
-  gdn_recurrent_to<M>(nullptr, vk_[vpar_] + r * M::kKHeads * M::kKDim, vv_[vpar_] + r * M::kVHeads * M::kVDim,
-                      vg_[vpar_] + r * M::kVHeads, vb_[vpar_] + r * M::kVHeads, n, V, ssm_all_[c], ssm_all_[c],
-                      int64_t(kSsmSt), GL, nullptr, s_);
+  qw4::gdn_recurrent_to(nullptr, vk_[vpar_] + r * M::kKHeads * M::kKDim, vv_[vpar_] + r * M::kVHeads * M::kVDim,
+                        vg_[vpar_] + r * M::kVHeads, vb_[vpar_] + r * M::kVHeads, n, V, ssm_all_[c], ssm_all_[c],
+                        int64_t(kSsmSt), GL, nullptr, ssm_type_, s_);
   qw4::ple_commit(ids_d_ + r, n, ple_prev_[c], ple_prev_[c], pkey_ + r * kHD, ple_hist_[c], ple_hist_[c], s_);
   if (dflash_) df_ctx_store(lrow_, n);
   if (mtp_ && mtp_keep_ && n > 1)
@@ -584,7 +579,7 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
     prev.prev_par = fused_vpar_;
     if (fused_ssm_.n) {
       qw4::CommitSsmLanes leftover{};
-      float* cur_ssm[kMaxLanes];
+      void* cur_ssm[kMaxLanes];
       each_lane([&](int z, int, int) { cur_ssm[z] = ssm_all_[par_]; });
       for (int i = 0; i < fused_ssm_.n; i++) {
         int match = -1;
@@ -606,7 +601,8 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
       }
       if (leftover.n) {
         qw4::gdn_recurrent_commit_lanes(nullptr, vk_[fused_vpar_], vv_[fused_vpar_], vg_[fused_vpar_],
-                                        vb_[fused_vpar_], vrows_, int64_t(kSsmSt), M::kGdnLayers, leftover, s_);
+                                        vb_[fused_vpar_], vrows_, int64_t(kSsmSt), M::kGdnLayers, leftover, s_,
+                                        ssm_type_);
       }
       fused_ssm_.n = 0;
     }
@@ -779,7 +775,7 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
     } else {
       fork();
       qw4::gdn_recurrent_commit_lanes(nullptr, vk_[vpar_], vv_[vpar_], vg_[vpar_], vb_[vpar_], vrows_,
-                                      int64_t(kSsmSt), M::kGdnLayers, cssm, s2_);
+                                      int64_t(kSsmSt), M::kGdnLayers, cssm, s2_, ssm_type_);
       ssm_commit_pending_ = true;
     }
   }
