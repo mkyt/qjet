@@ -2717,9 +2717,14 @@ void Qwen4Model::moe(const Layer& L, int T, int layer) {
   const int32_t* perm = !ex_perm_d_.empty() && layer >= 0 && layer < M::kLayers ? ex_perm_d_[size_t(layer)] : nullptr;
   uint32_t* counts = count ? ex_cnt_ + size_t(layer) * M::kExperts : nullptr;
   int* now = layer >= 0 ? guess_.now : nullptr;
-  if (T <= 64) {
+  if (T <= 64 || lanes_on_) {
     rlog_ld_ = kRouter;
-    qw4::moe_router(x_, L.router, T, eids_, ew_, rlog_ + M::kExperts, rlog_ld_, lin_ws_[0], s_, perm, counts, now, layer);
+    for (int r0 = 0; r0 < T; r0 += 64) {
+      const int n = std::min(64, T - r0);
+      qw4::moe_router(x_ + size_t(r0) * kD, L.router, n, eids_ + size_t(r0) * E, ew_ + size_t(r0) * E,
+                      rlog_ + size_t(r0) * rlog_ld_ + M::kExperts, rlog_ld_, lin_ws_[0], s_, perm, counts,
+                      r0 == 0 ? now : nullptr, layer);
+    }
   } else {  // (prefill: x as BF16 on tensor cores)
     if (!bulk_) qw4::to_bf16(x_, kD, T, kD, xbf_, s_);  // (else bulk_pre)
     gemm_bf16(T, kRouterPad, kD, xbf_, L.router, 1.f, nullptr, 0.f, rlog_, s_);
