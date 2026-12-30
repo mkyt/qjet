@@ -32,6 +32,7 @@ document (the longest golden prompt, repeated and rotated per sequence so no two
 
 import argparse
 import datetime
+import hashlib
 import json
 import os
 import pathlib
@@ -357,7 +358,8 @@ def bench(eng, tok, args):
             row = dict(lanes=n, rep=rep, ctx=args.ctx, prompts=names, steps=args.steps, ms_per_step=round(statistics.median(warm), 3),
                        first_ms=[round(x, 1) for x in ms[:3]],
                        tokens_per_step=[round(t / args.steps, 3) for t in toks], total_tok_s=round(tok_s, 1),
-                       lane_rows={str(w): hist[w] for w in sorted(hist)}, row_changes=changes)
+                       lane_rows={str(w): hist[w] for w in sorted(hist)}, row_changes=changes,
+                       token_sha256=hashlib.sha256(json.dumps(outs, separators=(",", ":")).encode()).hexdigest())
             rows.append(row)
             print(json.dumps(row), flush=True)
             if args.profile:
@@ -413,13 +415,14 @@ def main():
     from transformers import AutoTokenizer
 
     from q27lib import Engine, KvFull
-    from qwen27b.weights import DFLASH2, DSPINE, TARGET, engine_target, snapshot
+    from qwen27b.paths import DFLASH2, DSPINE, TARGET, engine_target, snapshot
     if args.draft == "dspine" and args.part != "bench" and not args.widths and not args.rule:
         os.environ.setdefault("Q27_DRAFT_BLOCK", "8")
 
-    tok = AutoTokenizer.from_pretrained(snapshot(*TARGET))
+    model_dir = engine_target(args.weights)
+    tok = AutoTokenizer.from_pretrained(model_dir if (pathlib.Path(model_dir) / "tokenizer.json").is_file() else snapshot(*TARGET))
     t0 = time.time()
-    eng = Engine(engine_target(args.weights), max_tokens=args.max_tokens, kv_dtype=args.kv_dtype, draft=snapshot(*(DSPINE if args.draft == "dspine" else DFLASH2)))
+    eng = Engine(model_dir, max_tokens=args.max_tokens, kv_dtype=args.kv_dtype, draft=snapshot(*(DSPINE if args.draft == "dspine" else DFLASH2)))
     print(f"load {time.time() - t0:.1f} s, max lanes {eng.max_lanes}", flush=True)
     if args.part in ("check", "kvfull"):
         ok = check(eng, tok, args) if args.part == "check" else kvfull(eng, tok, args, KvFull)

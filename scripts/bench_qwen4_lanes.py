@@ -17,7 +17,7 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / p) for p in ("reference", "frontend", "engine/python")]
 from q27lib import Engine
-from qwen27b.paths import gguf_model_dir, qwen4_drafts, qwen4_model
+from qwen27b.paths import gguf_model_dir, qwen4_drafts, qwen4_model, qwen4_model_dir
 from tokenizer import Tokenizer
 
 
@@ -126,7 +126,7 @@ def main():
     depth = args.depth or (3 if args.mtp else 7)
     os.environ["QWEN4_SPEC"] = "none" if args.no_draft else f"{kind}:{depth}"
     print(f"Drafter {os.environ['QWEN4_SPEC']}  {draft or ''}", flush=True)
-    tok = Tokenizer(gguf_model_dir(model))
+    tok = Tokenizer(qwen4_model_dir(model) if Path(model).is_dir() else gguf_model_dir(model))
     tasks = ["Write Python code for", "Explain the history of", "Write a short story about",
              "List practical applications of"]
     topics = ["a weather station", "a chess engine", "space travel", "a train network",

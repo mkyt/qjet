@@ -70,10 +70,11 @@ def main():
     from transformers import AutoTokenizer
 
     from q27lib import Engine
-    from qwen27b.weights import TARGET, draft_snapshot, engine_target, snapshot
+    from qwen27b.paths import TARGET, draft_snapshot, engine_target, snapshot
 
-    tok = AutoTokenizer.from_pretrained(snapshot(*TARGET))
-    eng = Engine(engine_target(args.weights), max_tokens=4096, kv_dtype=args.kv_dtype, draft=draft_snapshot(args.draft))
+    mdir = engine_target(args.weights)
+    tok = AutoTokenizer.from_pretrained(mdir if (pathlib.Path(mdir) / "tokenizer.json").is_file() else snapshot(*TARGET))
+    eng = Engine(mdir, max_tokens=4096, kv_dtype=args.kv_dtype, draft=draft_snapshot(args.draft))
     ok = True
 
     def report(good, what):

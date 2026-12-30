@@ -40,7 +40,7 @@ def main():
         os.environ["Q27_PROFILE"] = "1"
 
     from q27lib import Engine
-    from qwen27b.weights import engine_target
+    from qwen27b.paths import engine_target
 
     ctxs = [int(x) for x in args.ctx.split(",")]
     prompts = [json.loads(line) for line in open(ROOT / "bench/golden/prompts.jsonl")]

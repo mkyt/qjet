@@ -32,7 +32,7 @@ def main():
     os.environ.pop("Q27_PAGES_HIGH", None)
 
     from q27lib import Engine, KvFull
-    from qwen27b.weights import engine_target
+    from qwen27b.paths import engine_target
 
     eng = Engine(engine_target(args.weights), max_tokens=8192, kv_dtype=args.kv_dtype)
     prompts = sorted((json.loads(line)["ids"] for line in open(ROOT / "bench/golden/prompts.jsonl")), key=len)

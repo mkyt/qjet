@@ -37,7 +37,7 @@ def main():
         os.environ.setdefault("QJET_ATTN_TC", "0")
 
     from q27lib import Engine
-    from qwen27b.weights import draft_snapshot, engine_target, snapshot
+    from qwen27b.paths import draft_snapshot, engine_target, snapshot
 
     eng = Engine(engine_target(args.weights), max_tokens=8192, kv_fp8=args.kv_fp8, kv_dtype=args.kv_dtype, draft=draft_snapshot(args.draft))
     prompts = [json.loads(line)["ids"] for line in open(ROOT / "bench/golden/prompts.jsonl")]
