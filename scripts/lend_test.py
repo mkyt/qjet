@@ -36,7 +36,7 @@ def main():
     os.environ.update({"MAX_SEQS": "1", "STATE_HOST_CACHE": "1", "KV_POOL_TOKENS": "40960", "Q27_PAGES_HIGH": "1"})
 
     from q27lib import Engine
-    from qwen27b.weights import engine_target
+    from qwen27b.paths import engine_target
 
     import videoproc
 

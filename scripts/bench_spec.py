@@ -117,7 +117,7 @@ def main():
     from transformers import AutoTokenizer
 
     from q27lib import UNKEYED, Engine
-    from qwen27b.weights import DFLASH2, DSPINE, TARGET, engine_target, snapshot
+    from qwen27b.paths import DFLASH2, DSPINE, TARGET, engine_target, snapshot
 
     def draft_dir(d):
         return snapshot(*{"dflash2": DFLASH2, "dspine": DSPINE}[d]) if d in ("dflash2", "dspine") else d

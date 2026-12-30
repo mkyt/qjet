@@ -75,7 +75,7 @@ def main():
 
     import structured
     from q27lib import Engine
-    from qwen27b.weights import TARGET, draft_snapshot, engine_target, snapshot
+    from qwen27b.paths import TARGET, draft_snapshot, engine_target, snapshot
     from worker import write_mask, write_masks
 
     glimmer = args.weights == "glimmer"
@@ -90,12 +90,14 @@ def main():
         think_end = marks[2]  # (the reasoning message's end)
         tok_json = pathlib.Path(mdir) / "tokenizer.json"
     else:
-        tok = AutoTokenizer.from_pretrained(snapshot(*TARGET))
-        eng = Engine(engine_target(args.weights), max_tokens=4096, kv_dtype=args.kv_dtype,
+        mdir = engine_target(args.weights)
+        tdir = mdir if (pathlib.Path(mdir) / "tokenizer.json").is_file() else snapshot(*TARGET)
+        tok = AutoTokenizer.from_pretrained(tdir)
+        eng = Engine(mdir, max_tokens=4096, kv_dtype=args.kv_dtype,
                      draft=draft_snapshot(args.draft))
         eos = {tok.convert_tokens_to_ids("<|im_end|>"), tok.convert_tokens_to_ids("<|endoftext|>")}
         think_end = tok.convert_tokens_to_ids("</think>")
-        tok_json = pathlib.Path(snapshot(*TARGET)) / "tokenizer.json"
+        tok_json = pathlib.Path(tdir) / "tokenizer.json"
     lltok = llguidance.LLTokenizer(str(tok_json), n_vocab=eng.mask_row(0)[1] * 8, eos_token=sorted(eos))
     ok = True
 

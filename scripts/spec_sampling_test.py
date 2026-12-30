@@ -91,10 +91,11 @@ def main():
     from transformers import AutoTokenizer
 
     from q27lib import UNKEYED, Engine
-    from qwen27b.weights import DFLASH2, DSPINE, TARGET, snapshot
+    from qwen27b.paths import DFLASH2, DSPINE, TARGET, engine_target, snapshot
 
-    tok = AutoTokenizer.from_pretrained(snapshot(*TARGET))
-    eng = Engine(snapshot(*TARGET), max_tokens=1024, draft=snapshot(*(DSPINE if args.draft == "dspine" else DFLASH2)))
+    mdir = engine_target(os.environ.get("WEIGHTS") or "gdnfp4")
+    tok = AutoTokenizer.from_pretrained(mdir if (pathlib.Path(mdir) / "tokenizer.json").is_file() else snapshot(*TARGET))
+    eng = Engine(mdir, max_tokens=1024, draft=snapshot(*(DSPINE if args.draft == "dspine" else DFLASH2)))
     smp = (args.temperature, args.top_k, args.top_p)
     more = dict(min_p=args.min_p, presence=args.presence, frequency=args.frequency)
     report = {"args": vars(args), "tests": [], "differ": []}

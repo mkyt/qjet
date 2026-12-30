@@ -112,7 +112,8 @@ def main():
     size = path.stat().st_size
     check(n >= 2 and n == e.cache_stats()["checkpoints"], f"saved {n} checkpoints, {size / MIB:.0f} MiB in {t_save:.2f} s "
                                                          f"({size / MIB / 1024 / t_save:.2f} GiB/s)")
-    check(path.stat().st_mode & 0o077 == 0, "the file is the owner's only")
+    if os.name != "nt":
+        check(path.stat().st_mode & 0o077 == 0, "the file is the owner's only")
     stamp = path.stat().st_mtime_ns
     check(e.cache_disk_save() == n and path.stat().st_mtime_ns == stamp, "nothing new: not written again")
     ram = run(e, A2)
