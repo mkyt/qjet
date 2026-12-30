@@ -61,7 +61,7 @@ CHATS = [
 
 
 def texts():
-    out = [p.read_text() for p in sorted((ROOT / "bench/golden/sources").glob("*.txt"))]
+    out = [p.read_text(encoding="utf-8") for p in sorted((ROOT / "bench/golden/sources").glob("*.txt"))]
     return out + ["", " ", "a\r\nb\n\n\n  c\t", "<|im_start|>user\nx<|im_end|>", "🎉👍🏽 é \uff71 \U00020bb7", "<think>\n</think>"]
 
 
@@ -103,7 +103,13 @@ def test_images_match_transformers(model):
     """Grids are the same; pixels are those of transformers' PIL backend (its default torchvision backend rounds
     the bicubic resize differently: at most 1 in 255 on about 0.5% of the values of noise, none on the photo)."""
     from PIL import Image
-    from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil
+    try:
+        from transformers.models.qwen2_vl.image_processing_pil_qwen2_vl import Qwen2VLImageProcessorPil
+    except ModuleNotFoundError as e:
+        if e.name != "transformers.models.qwen2_vl.image_processing_pil_qwen2_vl":
+            raise
+        # Transformers 5.3 exposes the PIL implementation under the original name.
+        from transformers.models.qwen2_vl.image_processing_qwen2_vl import Qwen2VLImageProcessor as Qwen2VLImageProcessorPil
 
     mine, pil = ImageProcessor(model), Qwen2VLImageProcessorPil.from_pretrained(model)
     tv = transformers.AutoImageProcessor.from_pretrained(model)
@@ -120,11 +126,12 @@ def test_images_match_transformers(model):
             x = torch.frombuffer(bytearray(imageproc.rgb(buf.getvalue(), (rw, rh))), dtype=torch.uint8).view(rh, rw, 3)
             pv = patchify(x, mine.norm[:3], mine.norm[3:], mine.patch, mine.merge, mine.temporal).numpy()
             a = pil(images=[img], size=size, return_tensors="np")
-            b = tv(images=[img], size=size, return_tensors="np")
+            b = tv(images=[img], size=size, return_tensors="pt")
+            tv_pixels = b["pixel_values"].numpy()
             assert a["image_grid_thw"].tolist() == b["image_grid_thw"].tolist() == [list(g) for g in grids]
             np.testing.assert_allclose(pv, a["pixel_values"], rtol=0, atol=1e-6)
-            assert np.abs(pv - b["pixel_values"]).max() <= 2 / 127.5 + 1e-6
-            assert (pv != b["pixel_values"]).mean() < 0.01
+            assert np.abs(pv - tv_pixels).max() <= 2 / 127.5 + 1e-6
+            assert (pv != tv_pixels).mean() < 0.01
 
 
 def test_token_pieces(toks):

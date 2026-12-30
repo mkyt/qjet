@@ -29,7 +29,9 @@ def planned(weights=RELEASE, ctx=131072, seqs=8, total=39.2, available=None, fre
     (RELEASE, 131072, 8, {}, 21.57, 24.64, 314), (RELEASE, 262144, 8, {}, 20.85, 25.37, 310),
     (RELEASE, 1048576, 8, {}, 16.61, 29.61, 269), (RELEASE, 32768, 1, {"PREFILL_CHUNK": "4096"}, 23.20, 23.02, 326),
     (GGUF, 131072, 8, {}, 24.11, 8.63, 142), (GGUF, 1048576, 8, {}, 19.12, 13.62, 111)])
-def test_the_split_is_the_engines(weights, ctx, seqs, env, vram, ram, tok_s):
+def test_the_split_is_the_engines(weights, ctx, seqs, env, vram, ram, tok_s, monkeypatch):
+    # These engine measurements use Linux RAM limits, including on Windows test hosts.
+    monkeypatch.setattr(moe_plan, "platform", lambda: "linux")
     p = planned(weights, ctx, seqs, **env)
     assert p["experts"]["vram"] / GiB == pytest.approx(vram, abs=0.2) and p["experts"]["ram"] / GiB == pytest.approx(ram, abs=0.2)
     assert p["tok_s"] == pytest.approx(tok_s, abs=3) and p["fits"] and p["ram"]["short"] is None

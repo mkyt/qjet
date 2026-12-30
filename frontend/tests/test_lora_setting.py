@@ -17,12 +17,12 @@ from qwen27b import adapters, ggufmeta, paths  # noqa: E402
 PEFT = ["adapter_config.json", "adapter_model.safetensors"]
 
 
-def test_names():
+def test_names(tmp_path):
     a, b, c = adapters.parse("org/one@v1:ckpt/500 *0.5, org/two*-1 ,org/three")
     assert (a.repo, a.revision, a.which, a.scale) == ("org/one", "v1", "ckpt/500", "0.5")
     assert (b.repo, b.revision, b.which, b.scale) == ("org/two", None, None, "-1")
     assert (c.repo, c.scale) == ("org/three", "")
-    assert adapters.parse("/a/b.gguf*2")[0].path.name == "b.gguf"
+    assert adapters.parse(f"{tmp_path / 'b.gguf'}*2")[0].path == tmp_path / "b.gguf"
     assert adapters.parse("") == adapters.parse(None) == []
     for bad in ("nonsense", "org/one*x", "org/one**2", "*2"):
         with pytest.raises(ValueError, match="model.lora"):
