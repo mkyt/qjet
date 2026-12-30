@@ -205,6 +205,9 @@ def main():
                     now = live[1:] or live
                 elif samp == 2 and steps % 5 == 4 and lanes[live[-1]] is None:
                     now = live[-1:]
+                elif samp == 2 and steps % 5 == 2 and len(live) > 1:
+                    # Replay the same graph shape with different draft rings in each slot.
+                    now = live[1:] + live[:1]
                 new = [eng.spec_step()] if now == live[-1:] and lanes[now[0]] is None else \
                     eng.spec_step_lanes([lanes[z] for z in now])
                 steps += 1

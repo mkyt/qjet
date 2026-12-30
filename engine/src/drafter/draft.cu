@@ -303,7 +303,9 @@ __global__ void __launch_bounds__(kBlock * 32) attn_kernel(const float* q, const
     const int64_t r0 = lr.first(z);
     q += r0 * kHeads * kHeadDim, kb += r0 * kKvHeads * kHeadDim, vb += r0 * kKvHeads * kHeadDim;
     part += r0 * kHeads * kAttnSplits * kPart;
-    ring_k = lane_sel(lanes.ring_k, z), ring_v = lane_sel(lanes.ring_v, z), pos_dev = lanes.pos + z;
+    ring_k = lanes.ring_k_dev ? lanes.ring_k_dev[z] + lanes.ring_off : lane_sel(lanes.ring_k, z);
+    ring_v = lanes.ring_v_dev ? lanes.ring_v_dev[z] + lanes.ring_off : lane_sel(lanes.ring_v, z);
+    pos_dev = lanes.pos + z;
   }
   const int g = blockIdx.x, split = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32, d0 = lane * 4;
   const int pos = *pos_dev;
@@ -400,7 +402,9 @@ __global__ void __launch_bounds__(kT * 8) attn_tc_kernel(const float* q, const f
     const int64_t r0 = lr.first(z);
     q += r0 * kHeads * kHeadDim, kb += r0 * kKvHeads * kHeadDim, vb += r0 * kKvHeads * kHeadDim;
     part += r0 * kHeads * kAttnSplits * kPart;
-    ring_k = lane_sel(lanes.ring_k, z), ring_v = lane_sel(lanes.ring_v, z), pos_dev = lanes.pos + z;
+    ring_k = lanes.ring_k_dev ? lanes.ring_k_dev[z] + lanes.ring_off : lane_sel(lanes.ring_k, z);
+    ring_v = lanes.ring_v_dev ? lanes.ring_v_dev[z] + lanes.ring_off : lane_sel(lanes.ring_v, z);
+    pos_dev = lanes.pos + z;
     tn = lr.rows(z), tk = tn <= kBlock ? kBlock : kMaxBlock;
   }
   __shared__ __align__(16) bf16 sk[2][kTcKeys][kTcRow], sv[2][kTcKeys][kTcRow];
@@ -696,7 +700,8 @@ __global__ void __launch_bounds__(kHeadDim) ctx_write_kernel(const float* kv, co
     const int z = lr.lane(r);
     rl = r - lr.first(z);
     pos_dev = lanes.pos + z, n_dev += z;
-    ring_k = const_cast<bf16*>(lane_sel(lanes.ring_k, z)), ring_v = const_cast<bf16*>(lane_sel(lanes.ring_v, z));
+    ring_k = const_cast<bf16*>(lanes.ring_k_dev ? lanes.ring_k_dev[z] + lanes.ring_off : lane_sel(lanes.ring_k, z));
+    ring_v = const_cast<bf16*>(lanes.ring_v_dev ? lanes.ring_v_dev[z] + lanes.ring_off : lane_sel(lanes.ring_v, z));
   }
   pdl_wait();
   if (n_dev && pos_add + rl >= *n_dev) return;  // (pos_add: a later part of the committed rows)

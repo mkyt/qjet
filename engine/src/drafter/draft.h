@@ -68,6 +68,10 @@ struct DraftLanes {
   const bf16* ring_k[kMaxLanes] = {};
   const bf16* ring_v[kMaxLanes] = {};
   LaneRows lr;
+  // Optional device pointer tables [n] + per-layer element offset for lane-ID-invariant CUDA graphs.
+  const bf16* const* ring_k_dev = nullptr;
+  const bf16* const* ring_v_dev = nullptr;
+  size_t ring_off = 0;
 };
 // The sampling of each lane (the selector's walk) and the lanes' block rows.
 struct SelectLanes {
