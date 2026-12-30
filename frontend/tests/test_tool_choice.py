@@ -131,6 +131,26 @@ def test_force_after_the_reasoning_restarts_from_a_checkpoint():
     assert toks(sch)[-1] == [50, 51, 20, THINK] and q.out[-2:] == [20, THINK]
 
 
+def test_eos_before_required_call_closes_reasoning_and_forces_once():
+    sch = scheduler()
+    q = seq((THINK, [50, 51]))
+    sch.alive, sch.cur = [q], q
+    sch.emit(q, [10, EOS, 12])
+    assert q.out == [10, THINK, 50, 51] and q.force is None
+    assert q.phase == worker.PREFILL and toks(sch) == [[10]]
+    q.phase = worker.DECODE
+    sch.emit(q, [EOS])
+    assert toks(sch) == [[10], [THINK, 50, 51]] and q.dead == "stop"
+
+
+def test_eos_before_required_call_respects_remaining_budget():
+    sch = scheduler()
+    q = seq((THINK, [50, 51]), max_new=3)
+    sch.emit(q, [10, EOS])
+    assert q.out == [10, THINK, 50] and q.dead == "length"
+    assert toks(sch) == [[10], [THINK, 50]] and sch.engine.calls == []
+
+
 def test_force_of_a_parked_request_suspends_its_area():
     sch = scheduler()
     q = seq((THINK, [50]))
