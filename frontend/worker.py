@@ -967,6 +967,9 @@ class Scheduler:
                 cut = True  # (only right after the grammar began: masked steps output what it allows)
                 break
             if t in self.eos and not s.ignore_eos:
+                if s.force is not None:
+                    force = ([s.force[0]] if s.force[0] is not None else []) + list(s.force[1])
+                    break
                 finish = "stop"
                 break
             out.append(t)
