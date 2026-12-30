@@ -1596,7 +1596,7 @@ class Handler(BaseHTTPRequestHandler):
             self._error(e.code, str(e), e.kind, e.retry_after)
         except (AnthropicError, ValueError, KeyError, TypeError) as e:
             self._error(400, f"{type(e).__name__}: {e}" if not isinstance(e, (AnthropicError, ValueError)) else str(e))
-        except (BrokenPipeError, ConnectionResetError, ClientGone):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ClientGone):
             log(f"{path}: client disconnected")
             self.close_connection = True
         except Exception as e:  # noqa: BLE001 - report instead of dropping the connection
