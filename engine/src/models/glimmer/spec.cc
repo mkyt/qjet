@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <climits>
+#include <cstdlib>
 #include <cstring>
 
 #include "model.h"
@@ -67,16 +68,27 @@ int32_t GlimmerModel::spec_begin(const int32_t* ids, int n, const Sampling& smp,
 
 // Runs ops on s_: eagerly the first time a shape (key) is seen, then from its captured graph.
 void GlimmerModel::step_graph(const std::string& key, const std::function<void()>& ops) {
-  StepGraph& g = graphs_[key];
-  if (g.seen++ == 0) {
+  ++graph_calls_;
+  auto it = graphs_.find(key);
+  if (it == graphs_.end()) {
+    static const size_t cap = [] {
+      const char* e = getenv("GLIMMER_GRAPH_CAP");
+      int v = (e && *e) ? atoi(e) : 256;
+      return size_t(std::max(16, v));
+    }();
+    if (graphs_.size() >= cap) {
+      auto victim = std::min_element(graphs_.begin(), graphs_.end(),
+                                     [](const auto& a, const auto& b) { return a.second.used < b.second.used; });
+      if (victim->second.exec) Q27_CUDA(cudaGraphExecDestroy(victim->second.exec));
+      graphs_.erase(victim);
+    }
+    graphs_[key].used = graph_calls_;
     ops();
     return;
   }
+  StepGraph& g = it->second;
+  g.used = graph_calls_;
   if (!g.exec) {
-    if (graphs_.size() > 64) {  // (many sampling settings: start over)
-      for (auto& [k, v] : graphs_)
-        if (v.exec && k != key) cudaGraphExecDestroy(v.exec), v.exec = nullptr;
-    }
     cudaGraph_t graph = nullptr;
     Q27_CUDA(cudaStreamBeginCapture(s_, cudaStreamCaptureModeThreadLocal));
     ops();

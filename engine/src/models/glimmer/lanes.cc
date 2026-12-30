@@ -251,10 +251,9 @@ void GlimmerModel::lane_take(int z, Seq& s, const int32_t* tok, int m, int32_t* 
   if (eos) s.left = 0;
 }
 
-// The verify rows of a batched step that shares them. (Measured: past 16 and 32 rows the kernels take another pass,
-// which more rows a request did not pay for with 2 to 8 requests; with 12 and 16, 4 rows each beat 2 to 3.)
+// Keep small batches within a 32-row GEMM pass. At seven lanes and above, give the trees up to 64 rows.
 int GlimmerModel::shared_rows(int n) const {
-  const int r = share_rows_ > 0 ? share_rows_ * n : n <= 2 ? 16 : std::max(32, 4 * n);
+  const int r = share_rows_ > 0 ? share_rows_ * n : n <= 2 ? 16 : n <= 6 ? 32 : 64;
   return std::clamp(r, n, std::min({n * glimmer::kShareNodes, 64, std::max(kSpecBlock, batch_row_budget(opt_.max_seqs))}));
 }
 
@@ -272,14 +271,14 @@ bool GlimmerModel::lanes_share_ok(const int32_t* lanes, int n) {
   return true;
 }
 
-void GlimmerModel::lanes_draft(const int32_t* lanes, int n) {
+void GlimmerModel::lanes_draft(int n) {
   for (int c0 = 0; c0 < n; c0 += draft_lanes_) {
     const int nc = std::min(draft_lanes_, n - c0);
     DraftLanes dlz;
     dlz.n = nc, dlz.pos = lio_dev_->dpos + c0;
+    dlz.ring_k_dev = lio_dev_->ring_k + c0, dlz.ring_v_dev = lio_dev_->ring_v + c0;
     int rows[kMaxLanes];
-    for (int k = 0; k < nc; k++)
-      dlz.ring_k[k] = lane_ring(lanes[c0 + k], false), dlz.ring_v[k] = lane_ring(lanes[c0 + k], true), rows[k] = kSpecBlock;
+    for (int k = 0; k < nc; k++) rows[k] = kSpecBlock;
     dlz.lr.set(nc, rows);
     SelectLanes sl;
     sl.lr = dlz.lr;
@@ -309,8 +308,8 @@ void GlimmerModel::spec_step_shared(const int32_t* lanes, int n, int32_t* out, i
   LaneIo* d = lio_dev_;
   x.pos = d->pos, x.next = d->dpos, x.lfirst = d->lfirst, x.rlane = d->rlane, x.lgroup = d->lgroup, x.ids = d->vids;
   x.keys = d->keys, x.seed = d->seed, x.lr = &d->split;
-  std::string key = "lanes";
-  for (int z = 0; z < n; z++) key += " " + std::to_string(lanes[z]);
+  // The graph reads the current rings, page tables and sampling data from lio_dev_ on every replay.
+  const std::string key = std::to_string(n);
   // The staging buffer: read by the copies of the last upload, which the stream has passed when the last step's
   // results are in (chained), or after a sync.
   auto tables = [&](int z) {
@@ -331,10 +330,11 @@ void GlimmerModel::spec_step_shared(const int32_t* lanes, int n, int32_t* out, i
       io.smp[z] = LaneSampling{s.smp.temperature, s.smp.top_p, s.smp.min_p, k};
       io.bids[kSpecBlock * z] = s.last;
       for (int i = 1; i < kSpecBlock; i++) io.bids[kSpecBlock * z + i] = M::kMask;
+      io.ring_k[z] = lane_ring(lanes[z], false), io.ring_v[z] = lane_ring(lanes[z], true);
       tables(z);
     }
     Q27_CUDA(cudaMemcpyAsync(lio_dev_, lio_host_, lio_bytes_, cudaMemcpyHostToDevice, s_));
-    run_graph("draft " + key, [&] { lanes_draft(lanes, n); });
+    run_graph("draft " + key, [&] { lanes_draft(n); });
   } else if (any < max_pages_) {
     for (int z = 0; z < n; z++)
       if (changed[z] < max_pages_) {
@@ -367,14 +367,12 @@ void GlimmerModel::spec_step_shared(const int32_t* lanes, int n, int32_t* out, i
     glimmer::tree_compact(kv_planes(), lkeep_, s_, n, max_pages_);
     DraftLanes dlz;  // the drafter's context: the kept rows of every lane (its rows fit the drafter's batch: shared_rows)
     dlz.n = n, dlz.pos = d->pos;
+    dlz.ring_k_dev = d->ring_k, dlz.ring_v_dev = d->ring_v;
     int rows[kMaxLanes] = {};
-    for (int z = 0; z < n; z++) {
-      dlz.ring_k[z] = lane_ring(lanes[z], false), dlz.ring_v[z] = lane_ring(lanes[z], true);
-      rows[z] = R / n + (z < R % n);
-    }
+    for (int z = 0; z < n; z++) rows[z] = R / n + (z < R % n);
     dlz.lr.set(n, rows), dlz.lr.dev = &d->split;
     draft_->append_ctx_lanes(dlz, cap_, lkept_, lpath_, skinny_ws_, kSkinnyWsBytes, s_);
-    if (chain_on_) lanes_draft(lanes, n);
+    if (chain_on_) lanes_draft(n);
   });
   for (int z = 0; z < n; z++) tree_wait(lres_[z], seq[z]);
   unchain();

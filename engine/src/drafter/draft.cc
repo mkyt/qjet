@@ -576,7 +576,11 @@ void Draft::propose_again(const int32_t* block_ids, const SpecSampling& smp, con
 // The layer-l slice of the lanes' context rings.
 static DraftLanes ring_layer(const DraftLanes& lanes, size_t elems, int l) {
   DraftLanes r = lanes;
-  for (int z = 0; z < lanes.n; z++) r.ring_k[z] += elems * l, r.ring_v[z] += elems * l;
+  if (r.ring_k_dev) {
+    r.ring_off = elems * l;
+  } else {
+    for (int z = 0; z < lanes.n; z++) r.ring_k[z] += elems * l, r.ring_v[z] += elems * l;
+  }
   return r;
 }
 
