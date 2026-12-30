@@ -158,16 +158,20 @@ def to_rgb(img):
 
 def resize(img, size, resample="bicubic"):
     """img.resize(size, BICUBIC or LANCZOS), the same pixels, on RESIZE_STRIPS threads (PIL releases the GIL). PIL resizes
-    in two passes, horizontal then vertical, with a uint8 image in between: the horizontal pass runs here on bands
+    in two passes with a uint8 image in between: the horizontal pass runs here on bands
     of rows and the vertical one on bands of columns, each a resize along one axis whose length is the whole
     image's, so its filter coefficients are those of the single call. (Bands of output rows through resize's box
     would not be: the box shifts the filter centers by a rounding error.)"""
     global _pool
     w, h = img.size
     rw, rh = size
+    flt = Image.LANCZOS if resample == "lanczos" else Image.BICUBIC
+    # Pillow 13 can filter vertically first when that makes a smaller intermediate.
+    # Rounding between passes changes pixels, so let Pillow choose in this case.
+    if rw != w and rh != h and w * rh < rw * h:
+        return img.resize(size, flt)
     if _pool is None:
         _pool = ThreadPoolExecutor(RESIZE_STRIPS, thread_name_prefix="resize")
-    flt = Image.LANCZOS if resample == "lanczos" else Image.BICUBIC
     if rw != w:
         img = _bands(img, h, lambda b, n: b.resize((rw, n), flt), rows=True)
     if rh != h:
