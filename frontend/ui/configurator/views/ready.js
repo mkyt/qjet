@@ -5,7 +5,7 @@ import {html, nothing} from "../vendor/lit-html/lit-html.js";
 import {live} from "../vendor/lit-html/directives/live.js";
 import {S, ui, update} from "../store.js";
 import * as api from "../api.js";
-import {seg, field, pill, banner} from "../components.js";
+import {seg, field, help, pill, banner} from "../components.js";
 import {apiName} from "../logic.js";
 import {duration} from "../format.js";
 
@@ -47,6 +47,16 @@ function idle() {
            : "The model loads at the first request and stays loaded (Settings → Server sets a time to free the VRAM).";
 }
 
+// Off unless the user turns it on; what the settings have already is kept.
+function modelSwitch() {
+  const key = "server.model_switch", env = S.settings?.env?.[key];
+  const on = env ? S.settings.values[key] : S.ui.modelSwitch ?? S.settings?.values?.[key];
+  return html`<label class="small"><input type="checkbox" .checked=${live(!!on)} ?disabled=${!!env}
+      @change=${e => ui({modelSwitch: e.target.checked})}> Requests can switch the model</label>
+    ${env ? html`<span class="why env">fixed by ${env.env}</span>` : nothing}
+    ${help(S.settings?.rows?.find(r => r.key === key))}`;
+}
+
 export function ready() {
   const {host, port, key} = S.ui;
   const lan = host !== LOCAL;
@@ -71,6 +81,7 @@ export function ready() {
         <span class="why">${key ? "clients send it as their API key" : lan ? "recommended when other devices can connect" : "optional on this PC"}</span>`)}
       ${key ? field("", html`<input type="text" class="mono key" .value=${live(key)} @change=${e => ui({key: e.target.value.trim() || null})}>
         <button class="btn" @click=${async () => ui({key: await api.newKey()})}>New key</button>`) : nothing}
+      ${field("Models", modelSwitch())}
     </div>
     ${lan ? banner("warn", html`${key ? html`<b>Other devices with the key can use the API.</b> The traffic is not encrypted (plain HTTP): use it on a network you trust.`
                                       : html`<b>Anyone on your network can use the API</b> and its admin page. An API key is recommended.`}

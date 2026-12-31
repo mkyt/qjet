@@ -18,7 +18,7 @@ import {ready, enterReady} from "./ready.js";
 const STEPS = ["Where to keep models", "Model", "Download", "Ready"];
 
 export async function startSetup() {
-  ui({step: 1, host: "127.0.0.1", port: 8000, key: null});
+  ui({step: 1, host: "127.0.0.1", port: 8000, key: null, modelSwitch: null});
   api.models("").then(models => { S.models = S.models || models; update(); }).catch(() => {});  // (the sizes)
   const r = await api.folders();
   S.folders = r.folders.sort((a, b) => b.models.length - a.models.length);
@@ -141,7 +141,8 @@ async function next() {
 async function start() {
   const request = {
     profile: S.profile, values: pending(), save_as: newPreset().needed ? S.ui.saveAs : undefined,
-    server: {host: S.ui.host, port: S.ui.port, hf_home: S.folder, api_key: S.ui.key},
+    server: {host: S.ui.host, port: S.ui.port, hf_home: S.folder, api_key: S.ui.key,
+             model_switch: S.ui.modelSwitch ?? undefined},  // (untouched: as it is)
   };
   try {
     const {profile} = await api.save(request);

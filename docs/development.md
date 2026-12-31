@@ -63,6 +63,23 @@ Qwen3.8-27B needs a server with `Q27_DETERMINISTIC=1`; without it those checks s
 The integration tests under `scripts/` (`decode_consistency.py`, `multiseq_test.py`, `prefix_cache_test.py`, `cache_disk_test.py`,
 `needle_test.py`, `spec_sampling_test.py`, ...) each describe their use in the docstring at the top.
 
+### Adding a setting
+
+A setting is an entry of `config.SCHEMA` (`frontend/config.py`) and a line of `UI` in `frontend/catalog.py` (its label,
+group and level). The configurator is drawn from these: **All settings** has a control for every entry, whatever its
+level, and the level says whether the setting is also among the server's or the model's. `HELP` in the same file is for a line
+under the control where the label does not say what changes. Then regenerate the tables of
+[configuration.md](configuration.md) with `python3 frontend/config.py schema`.
+
+Three tests keep the configurator complete (the `settings` workflow runs them, for pull requests too):
+
+- a setting of the schema without a line in `UI` fails (`test_catalog.py`),
+- a variable of `compose.yaml` or of configuration.md's "Other variables" that is no setting fails, unless `ENV_ONLY` in
+  `frontend/catalog.py` names it with the reason (`test_catalog.py`),
+- every setting is changed through its control on the page, saved, and compared with what the files then say
+  (`test_configurator_settings.py`; it needs Node.js, which the `dev` image does not have: run it on the host with
+  `uv run --with pytest python -m pytest -q frontend/tests/test_configurator_settings.py`).
+
 ## Repository layout
 
 ```

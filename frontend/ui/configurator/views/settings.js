@@ -1,12 +1,12 @@
 // Settings: the preset in use (or another), "what you want", the model's own settings, the server's, and every
-// setting with where its value comes from. Apply writes the files (downloading first what the settings need); the
+// setting of the schema (allSettings: also those no other part shows) with where its value comes from. Apply writes the files (downloading first what the settings need); the
 // server applies them when the running requests finish.
 
 import {html, nothing} from "../vendor/lit-html/lit-html.js";
 import {live} from "../vendor/lit-html/directives/live.js";
 import {S, ui, update} from "../store.js";
 import * as api from "../api.js";
-import {banner, loading, details, field, control, needs, estimate, settingGroups} from "../components.js";
+import {banner, loading, details, field, control, help, needs, estimate, settingGroups} from "../components.js";
 import {gb, duration} from "../format.js";
 import {requiresMet, effect, changed} from "../logic.js";
 import {model, pending, newPreset, loadPreset, setValue, startDownload, finished, job} from "../actions.js";
@@ -58,18 +58,26 @@ function apiKey() {
       : set ? html`<span class="why">set (not shown)</span> <button class="btn link" @click=${fresh}>New key</button>` : nothing}`;
 }
 
+// The control of any setting, by where its change goes: another preset, the server's settings or the preset's.
+function settingControl(r, values) {
+  if (r.key === "profile") return presets();
+  if (r.key === "server.api_key") return apiKey();
+  return control(r, values[r.key], v => (r.global ? setServer : setValue)(r.key, v));
+}
+
 function serverSettings() {
   const rows = S.settings.rows.filter(r => r.global && r.level !== "dev" && r.key !== "profile");
   const values = {...S.settings.values, ...S.serverChanges};
   return html`<div class="set">${rows.filter(r => requiresMet(r, values)).map(r => field(r.label,
-    r.key === "server.api_key" ? apiKey() : control(r, values[r.key], v => setServer(r.key, v)), source(r.key)))}</div>`;
+html`${settingControl(r, values)}${help(r)}`, source(r.key)))}</div>`;
 }
 
+// Every row of the schema, none left out: a new setting can be changed here at once (test_configurator_settings.py).
 function allSettings() {
   const values = {...S.settings.values, ...S.values, ...S.serverChanges};
   const when = {now: "at once", engine: "engine reload", server: "server restart"};
   return html`<table><tr><th>Key</th><th>Value</th><th>From</th><th>Applies</th></tr>${S.settings.rows.map(r => html`
-    <tr><td class="mono">${r.key}</td><td class="mono">${JSON.stringify(values[r.key] ?? null)}</td><td>${source(r.key)}</td><td>${when[r.apply]}</td></tr>`)}</table>`;
+    <tr data-key=${r.key}><td title=${r.doc}><span class="mono">${r.key}</span><div class="muted">${r.label}</div></td><td>${settingControl(r, values)}</td><td>${source(r.key)}</td><td>${when[r.apply]}</td></tr>`)}</table>`;
 }
 
 const another = () => S.profile !== S.models.chosen;  // (not the one in use)
@@ -175,9 +183,9 @@ export function settingsView(show) {
       ${m ? html`${current(m)}<h4>What you want</h4>${wantBlock(m)}${estimate(S.plan)}${others(m)}` : nothing}
       ${details(S.ui.advOpen, o => { S.ui.advOpen = o; }, `${m?.name || "Model"} settings`, "only this model's",
                 settingGroups(modelRows, values, source, setValue, EXTRAS))}
-      ${details(S.ui.srvOpen, o => { S.ui.srvOpen = o; }, "Server", "address, port, folder, API key", serverSettings())}
+      ${details(S.ui.srvOpen, o => { S.ui.srvOpen = o; }, "Server", "address, port, folder, API key, switching models by request", serverSettings())}
       ${tryBlock()}
-      ${details(S.ui.allOpen, o => { S.ui.allOpen = o; }, "All settings", "with where each value comes from", html`<div class="scroll">${allSettings()}</div>`)}
+      ${details(S.ui.allOpen, o => { S.ui.allOpen = o; }, "All settings", "every setting there is, and where its value comes from", html`<div class="scroll">${allSettings()}</div>`)}
       ${presetName()}
       ${downloading()}${applyNote()}
     </div><div class="foot">${unnamed ? html`<span class="note">Name the new preset to apply.</span>` : html`<span class="note mono">${S.st?.config || ""}</span>`}

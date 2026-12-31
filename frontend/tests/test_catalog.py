@@ -2,6 +2,7 @@
 schema, the shipped profiles and the code's limits."""
 
 import pathlib
+import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -14,12 +15,29 @@ import launch  # noqa: E402
 
 
 def test_every_setting_has_ui():
-    assert set(catalog.UI) == set(config.BY_KEY)
+    assert set(catalog.UI) == set(config.BY_KEY) and set(catalog.HELP) <= set(config.BY_KEY)
     for key in catalog.UI:
         ui = catalog.setting_ui(key)
         assert ui["group"] in catalog.GROUPS and ui["level"] in catalog.LEVELS, key
         for other in (ui["requires"] or {}):
             assert other in config.BY_KEY, (key, other)
+
+
+def test_every_variable_is_a_setting_or_named_as_none():
+    """A variable of compose.yaml's serve or of docs/configuration.md is a setting (then the configurator has it), or is
+    in catalog.ENV_ONLY with why it is not one. The development switches are not looked at."""
+    compose = (ROOT / "compose.yaml").read_text(encoding="utf-8").split("\n  serve:\n")[1]
+    names = set(re.findall(r"^      ([A-Z][A-Z0-9_]+):", compose, re.M))
+    docs = (ROOT / "docs/configuration.md").read_text(encoding="utf-8")
+    others = docs.split("\n## Other variables\n")[1].split("\n## ")[0]
+    rows = set(re.findall(r"^\| `([A-Z][A-Z0-9_]+)` \|", others, re.M))
+    assert len(names) > 40 and len(rows) > 15  # (the files read as expected)
+    settings = {s.env for s in config.SCHEMA if s.env}
+    env_only = [v for vs in catalog.ENV_ONLY.values() for v in vs]
+    assert len(env_only) == len(set(env_only)) and not settings & set(env_only)
+    missing = (names | rows) - settings - set(env_only)
+    assert not missing, f"add them to config.SCHEMA and catalog.UI, or to catalog.ENV_ONLY: {sorted(missing)}"
+    assert set(env_only) <= names | rows, "gone from compose.yaml and the documentation"
 
 
 def test_models_match_the_code():

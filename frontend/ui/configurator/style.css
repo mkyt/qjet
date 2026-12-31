@@ -75,6 +75,7 @@ pre { margin: 6px 0 0; padding: 8px 10px; border-radius: 6px; background: var(--
 .set { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 10px 14px; align-items: center; }
 .set .lab { color: var(--sub); font-size: 12.5px; }
 .set .lab .src { display: block; font-size: 11px; color: var(--dimmed); }
+.help { font-size: 11.5px; color: var(--dimmed); margin-top: 3px; }
 .why { font-size: 11.5px; color: var(--dimmed); margin-left: 8px; }
 select, input[type=text], input[type=number] { font: inherit; font-size: 12.5px; padding: 5px 8px; border: 1px solid var(--border-strong); border-radius: 4px; background: var(--surface); color: var(--text); max-width: 100%; }
 input.wide { width: 100%; }

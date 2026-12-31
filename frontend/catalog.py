@@ -23,7 +23,7 @@ import config
 import models as adapters
 
 # How a screen shows each setting: label, group, level (basic: the first screen; advanced: a model's settings; dev:
-# only in the list of all settings), unit, and requires (the setting means something only when another has a value:
+# only in the list of all settings, where every setting can be changed), unit, and requires (the setting means something only when another has a value:
 # {key: value} or {key: "!value"}, "!" for "not", ">0" for a positive number).
 UI = {
     "profile": ("Preset", "model", "basic", None, None),
@@ -95,6 +95,26 @@ UI = {
     "request_defaults.reasoning_effort": ("Reasoning by default", "sampling", "advanced", None, None),
     "request_defaults.chat_template_kwargs": ("Chat template options", "sampling", "dev", None, None),
 }
+# A line under a setting's control, where the label does not say what changes (Settings, and Get started's last step).
+HELP = {
+    "server.model_switch": "On: GET /v1/models lists every downloaded model, and a request that names another one loads "
+                           "it (10 to 30 s; 503 while the model loaded is in use). Off: only the model in use is "
+                           "listed, and it answers whatever name a request sends.",
+}
+# The server's variables that are no settings, so the configurator does not have them: test_catalog.py compares them with
+# compose.yaml and docs/configuration.md ("Other variables"). A variable that a user should choose goes into
+# config.SCHEMA and UI instead.
+ENV_ONLY = {
+    "where things are, or set by the program that starts the server": (
+        "QJET_CONFIG", "SERVE_TAG", "QJET_DEVICE_FREE_BYTES"),
+    "tuning of Qwen3.8-27B's drafts": (
+        "Q27_DRAFT_BLOCK", "Q27_DRAFT_WINDOW", "Q27_DRAFT_QUANT", "Q27_DRAFT_VOCAB", "Q27_SPEC_ADAPT", "Q27_SPEC_ADAPT_BATCH",
+        "Q27_SPEC_ADAPT_BATCH_ALPHA", "Q27_SPEC_ADAPT_HYST", "Q27_SPEC_ADAPT_PERIOD", "Q27_SPEC_CUT", "Q27_SPEC_TREE",
+        "Q27_SPEC_EXTEND", "Q27_BATCH_DEV_ROWS"),
+    "the engine's internals": (
+        "QJET_ATTN_FP8", "QJET_ATTN_FP4_STAGE", "QJET_ATTN_TC_F8", "Q27_LM_HEAD_A4X2", "Q27_MLP_FUSED", "QJET_NVDEC_WAKE",
+        "QJET_ROW_READ_THREADS", "QJET_ROW_READ_SPLIT", "QJET_ROW_READ_STATS"),
+}
 GROUPS = ("server", "model", "memory", "offload", "speculative", "multimodal", "quality", "scheduler", "sampling")
 LEVELS = ("basic", "advanced", "dev")
 
@@ -110,9 +130,9 @@ def known_checkpoints():
 
 
 def setting_ui(key):
-    """How a screen shows a setting: {label, group, level, unit, requires}."""
+    """How a screen shows a setting: {label, group, level, unit, requires, help}."""
     label, group, level, unit, requires = UI[key]
-    return {"label": label, "group": group, "level": level, "unit": unit, "requires": requires}
+    return {"label": label, "group": group, "level": level, "unit": unit, "requires": requires, "help": HELP.get(key)}
 
 
 def applies(key, family):

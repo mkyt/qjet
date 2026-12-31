@@ -1,0 +1,29 @@
+# Checks that every setting and every variable of the server is in the configurator (docs/development.md, "Adding a
+# setting"), for pull requests too. Seconds; needs Python and Node.js (which the runner has), no engine and no weights.
+name: settings
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - frontend/**
+      - compose.yaml
+      - docs/**
+      - .github/workflows/settings.yml
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install pytest
+      - run: node --version  # (the page's tests are skipped without it)
+      - run: python -m pytest -q frontend/tests/test_catalog.py frontend/tests/test_configurator.py frontend/tests/test_configurator_settings.py

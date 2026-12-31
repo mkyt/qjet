@@ -35,6 +35,10 @@ test("changes, their effect, parsing", () => {
   assert.equal(L.parse({kind: "float"}, "1.5"), 1.5);
   assert.equal(L.parse({kind: "bool"}, "false"), false);
   assert.equal(L.parse({kind: "str"}, "abc"), "abc");
+  assert.deepEqual(L.parse({kind: "table"}, '{"a": {"b": true}}'), {a: {b: true}});
+  assert.equal(L.parse({kind: "table"}, ""), null);
+  for (const bad of ["{a: 1}", "[1]", "3", "null", '{"a": {"b": null}}']) assert.equal(L.parse({kind: "table"}, bad), undefined);
+  assert.deepEqual(L.changed({a: ["x"], b: {c: 1}, d: ["y"]}, {a: ["x"], b: {c: 1}, d: ["x"]}), {d: ["y"]});
 });
 
 test("repositories", () => {

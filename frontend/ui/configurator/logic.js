@@ -21,7 +21,7 @@ export function changed(changes, saved) {
   const out = {};
   for (const [key, v] of Object.entries(changes)) {
     const was = saved?.[key];
-    if (v === null ? was != null : v !== was) out[key] = v;
+    if (v === null ? was != null : JSON.stringify(v) !== JSON.stringify(was)) out[key] = v;
   }
   return out;
 }
@@ -33,14 +33,26 @@ export function effect(keys, rows, base = "now") {
     .reduce((worst, a) => (ORDER[a] > ORDER[worst] ? a : worst), base);
 }
 
-// A setting's value from the text of its input.
+// A setting's value from the text of its input (null: the default; undefined: the text is no value of its kind).
 export function parse(row, text) {
   if (text === "" || text == null) return null;
   if (row.kind === "bool") return text === "true";
   if (row.kind === "list") return text.split(",").map(s => s.trim()).filter(Boolean);
   if (row.kind === "int") return Number.isNaN(parseInt(text, 10)) ? null : parseInt(text, 10);
   if (row.kind === "float") return Number.isNaN(parseFloat(text)) ? null : parseFloat(text);
+  if (row.kind === "table") return parseTableValue(text);
   return text;
+}
+
+// A table is typed as JSON; the settings file (TOML) has no null.
+function parseTableValue(text) {
+  const plain = v => v !== null && (typeof v !== "object" || Object.values(v).every(plain));
+  try {
+    const v = JSON.parse(text);
+    return typeof v === "object" && !Array.isArray(v) && plain(v) ? v : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 // A Hugging Face repository from what was pasted (a URL or "owner/name").

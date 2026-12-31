@@ -561,8 +561,8 @@ A model that was [unloaded when idle](#unloading-when-idle) is not in use: the s
   `SERVED_MODEL_NAME` is the id of that one.
 - `/v1/messages/count_tokens`, `/tokenize` and `/detokenize` follow the same rules, since they need the model's tokenizer.
 
-Both settings are in the configurator and, until the server restarts, on the stats page (**Switch models by request**). They
-apply at once. From a script ([temporary](#temporary-settings) too):
+Both settings are in the configurator (**Settings**, **Server**; the first also in **Get started**) and, until the server
+restarts, on the stats page (**Switch models by request**). They apply at once. From a script ([temporary](#temporary-settings) too):
 
 ```bash
 curl -s -X POST localhost:8000/admin/settings -H 'Content-Type: application/json' \
@@ -833,9 +833,9 @@ a token that every request must send, so other pages in the browser cannot use i
   that checks a checkpoint's headers only: whether it runs, its size, whether its tokenizer and chat template are the
   model's, and for a GGUF repository its quantizations with their sizes, each one's header read on request:
   `scripts/download_weights.py --check [--all-quants] --weights ...` from the command line), the download (it goes on if the window closes), then the address, port
-  and API key, and **Start**.
-- **Settings**: the preset in use or another one, the same choices, the server's settings, and every setting with where
-  its value comes from (a setting an environment variable fixes, of the configurator or of the running server, says
+  and API key, whether [requests can switch the model](#switching-models-by-request), and **Start**.
+- **Settings**: the preset in use or another one, the same choices, the server's settings, and **All settings**: every
+  setting there is, each of which can be changed there, with where its value comes from (a setting an environment variable fixes, of the configurator or of the running server, says
   so). Changes to a shipped preset are saved as a new one, which you name; **Rename** gives one of yours another name. When
   the running server has [temporary settings](#temporary-settings), the page lists them; **Apply** ends them. The choices this PC or these weights cannot take are off, with the reason (Qwen3.8-27B's context is at most
   262,144 tokens; Qwen4-35B-A3B's 1M keeps the KV cache in host RAM, sized from the KV's bytes per token: 12 GiB in

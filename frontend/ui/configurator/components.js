@@ -32,7 +32,12 @@ export const field = (label, control, source) => html`
 
 // A setting's control from its row (the schema and catalog.py's UI): change(value or null).
 export function control(row, value, change) {
-  const set = e => change(parse(row, e.target.value));
+  const set = e => {
+    const to = parse(row, e.target.value);
+    e.target.setCustomValidity(to === undefined ? 'An object in JSON, such as {"key": true}' : "");
+    if (to === undefined) e.target.reportValidity();
+    else change(to);
+  };
   const v = value ?? "";
   if (row.kind === "bool") {
     return html`<select @change=${set} .value=${live(v === "" ? "" : String(v))}>
@@ -50,12 +55,15 @@ export function control(row, value, change) {
       ${row.unit ? html`<span class="why">${row.unit}</span>` : nothing}`;
   }
   if (row.kind === "table") {
-    return html`<span class="muted small">${JSON.stringify(value ?? null)} (edit the settings file)</span>`;
+    return html`<input type="text" class="wide mono" .value=${live(value == null ? "" : JSON.stringify(value))}
+      placeholder='{"key": true}' @change=${set}>`;
   }
   const list = row.kind === "list";
   return html`<input type="text" class="wide" .value=${live(list ? (value || []).join(", ") : String(v))}
     placeholder=${row.default ?? row.auto ?? ""} @change=${set}>${list ? html` <span class="why">separated by commas</span>` : nothing}`;
 }
+
+export const help = row => (row?.help ? html`<div class="help">${row.help}</div>` : nothing);
 
 // Settings in groups: rows [{key, label, group, ...}], values by key, source(key) the text under a label; special:
 // {key: value => template}, the settings with a control of their own, across both columns.
@@ -67,7 +75,7 @@ export function settingGroups(rows, values, source, change, special = {}) {
   }
   return [...groups].map(([group, rs]) => html`<h4>${group}</h4><div class="set">${rs.map(r => r.key in special
     ? html`<div class="across"><div class="lab">${r.label}<span class="src">${source(r.key)}</span></div>${special[r.key](values[r.key])}</div>`
-    : field(r.label, control(r, values[r.key], v => change(r.key, v)), source(r.key)))}</div>`);
+    : field(r.label, html`${control(r, values[r.key], v => change(r.key, v))}${help(r)}`, source(r.key)))}</div>`);
 }
 
 // What the settings need to download: /api/files, or {loading}.
