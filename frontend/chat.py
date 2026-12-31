@@ -396,6 +396,50 @@ QWEN4_EFFORT = {"low": "low", "minimal": "low", "medium": "high", "high": "high"
 
 
 THINKING_KEYS = ("enable_thinking", "reasoning_effort")
+NO_REASONING = ("none", "off")  # as a reasoning_effort, of every model
+EFFORT_NAMES = (*NO_REASONING, "minimal", "low", "medium", "high", "xhigh", "max")  # what a request may send
+LEVELS = ("low", "medium", "high", "xhigh", "max")  # the templates' own levels, lowest first
+
+
+def fit_efforts(efforts, takes):
+    """A model's reasoning_effort values for the chat template in use: a level that this template refuses becomes the
+    nearest one it takes (the higher of two). takes(level) -> bool. A template that refuses all: the table as it is."""
+    taken = [e for e in LEVELS if takes(e)]
+    if not taken:
+        return efforts
+
+    def fit(level):
+        if level not in LEVELS or level in taken:
+            return level
+        at = LEVELS.index(level)
+        return min(taken, key=lambda e: (abs(LEVELS.index(e) - at), -LEVELS.index(e)))
+    return {name: fit(level) for name, level in efforts.items()}
+
+
+def levels_of(efforts):
+    """The levels that a model's reasoning_effort values reach, lowest first."""
+    return [e for e in LEVELS if e in efforts.values()]
+
+
+def set_effort(kw, effort, efforts, field="reasoning_effort"):
+    """A request's reasoning effort in kw, as the template's level (none, off: enable_thinking=false, unless kw says).
+    ValueError for a name that no API has; None and "" are not set."""
+    kw.pop("reasoning_effort", None)
+    if effort is None or effort == "":
+        return kw
+    if not isinstance(effort, str) or effort not in EFFORT_NAMES:
+        raise ValueError(f"{field}: {effort!r} is not supported (use {', '.join(EFFORT_NAMES)})")
+    if effort in NO_REASONING:
+        kw.setdefault("enable_thinking", False)
+    elif effort in efforts:
+        kw["reasoning_effort"] = efforts[effort]
+    return kw
+
+
+def request_kwargs(body, efforts):
+    """A copy of a request's chat_template_kwargs, its reasoning_effort as the template's level."""
+    kw = dict(body.get("chat_template_kwargs") or {})
+    return set_effort(kw, kw.get("reasoning_effort"), efforts, "chat_template_kwargs.reasoning_effort")
 
 
 def with_profile(kw, profile, efforts):
@@ -404,25 +448,26 @@ def with_profile(kw, profile, efforts):
     profile's reasoning settings stay (an effort with the profile's enable_thinking=false would conflict)."""
     if not profile:
         return kw
-    base = dict(profile.get("chat_template_kwargs") or {})
+    base = request_kwargs(profile, efforts)
     if any(k in kw for k in THINKING_KEYS):
         for k in THINKING_KEYS:
             base.pop(k, None)
-    elif (effort := profile.get("reasoning_effort")) and not any(k in base for k in THINKING_KEYS):
-        if effort == "none":
-            base["enable_thinking"] = False
-        elif effort in efforts:
-            base["reasoning_effort"] = efforts[effort]
+    elif not any(k in base for k in THINKING_KEYS):
+        set_effort(base, profile.get("reasoning_effort"), efforts)
     base.update(kw)
-    if "reasoning_effort" in base:
-        base["reasoning_effort"] = efforts.get(base["reasoning_effort"], base["reasoning_effort"])
     return base
 
 
-def _thinking(kw, thinking_default, efforts):
-    if "off" in efforts and kw.get("reasoning_effort") == "off":
-        del kw["reasoning_effort"]
-        kw.setdefault("enable_thinking", False)
+def _with_effort(body, effort, field, thinking_default, efforts, profile):
+    """The template's variables of an OpenAI request; its chat_template_kwargs win over its effort."""
+    kw = request_kwargs(body, efforts)
+    asked = set_effort({}, effort, efforts, field)  # (checked also when it does not count)
+    if not any(k in kw for k in THINKING_KEYS):
+        kw.update(asked)
+    return _thinking(with_profile(kw, profile, efforts), thinking_default)
+
+
+def _thinking(kw, thinking_default):
     kw.setdefault("enable_thinking", thinking_default)
     return kw
 
@@ -430,16 +475,7 @@ def _thinking(kw, thinking_default, efforts):
 def template_kwargs(body, thinking_default=True, efforts=REASONING_EFFORT, profile=None):
     """chat_template_kwargs of a request (OpenAI: `chat_template_kwargs`, `reasoning_effort`); efforts: the model's
     reasoning_effort values (REASONING_EFFORT, QWEN4_EFFORT)."""
-    kw = dict(body.get("chat_template_kwargs") or {})
-    effort = body.get("reasoning_effort")
-    if isinstance(effort, str) and "reasoning_effort" not in kw and "enable_thinking" not in kw:
-        if effort == "none":
-            kw["enable_thinking"] = False
-        elif effort in efforts:
-            kw["reasoning_effort"] = efforts[effort]
-    if "reasoning_effort" in kw:
-        kw["reasoning_effort"] = efforts.get(kw["reasoning_effort"], kw["reasoning_effort"])
-    return _thinking(with_profile(kw, profile, efforts), thinking_default, efforts)
+    return _with_effort(body, body.get("reasoning_effort"), "reasoning_effort", thinking_default, efforts, profile)
 
 
 # ---------------------------------------------------------------- Anthropic Messages API
@@ -599,18 +635,22 @@ def anthropic_messages(body):
 
 
 def anthropic_template_kwargs(body, thinking_default=True, efforts=REASONING_EFFORT, profile=None):
-    """`thinking` (enabled / adaptive / disabled) as enable_thinking; `chat_template_kwargs` wins."""
+    """`thinking` (enabled / adaptive / disabled) as enable_thinking, `output_config.effort` as the level (none and off:
+    no reasoning, whatever `thinking` says); `chat_template_kwargs` wins."""
     kw = {}
     th = body.get("thinking")
     if isinstance(th, dict) and th.get("type") in ("enabled", "adaptive", "disabled"):
         kw["enable_thinking"] = th["type"] != "disabled"
     effort = (body.get("output_config") or {}).get("effort") if isinstance(body.get("output_config"), dict) else None
-    # (a template with an effort "off", Qwen4's: another effort conflicts with thinking disabled)
-    off = "off" in efforts and kw.get("enable_thinking") is False
-    if isinstance(effort, str) and effort in efforts and not off:
-        kw["reasoning_effort"] = efforts[effort]
-    kw.update(body.get("chat_template_kwargs") or {})
-    return _thinking(with_profile(kw, profile, efforts), thinking_default, efforts)
+    asked = set_effort({}, effort, efforts, "output_config.effort")
+    qwen4 = "off" in efforts  # (its template refuses an effort with thinking disabled)
+    if not (qwen4 and kw.get("enable_thinking") is False):
+        kw.update(asked)
+    own = request_kwargs(body, efforts)
+    if qwen4 and own.get("enable_thinking") is False and "reasoning_effort" not in own:
+        kw.pop("reasoning_effort", None)
+    kw.update(own)
+    return _thinking(with_profile(kw, profile, efforts), thinking_default)
 
 
 STOP_REASON = {"stop": "end_turn", "length": "max_tokens", "tool_calls": "tool_use", "stop_sequence": "stop_sequence"}
@@ -752,11 +792,5 @@ def responses_messages(body):
 
 
 def responses_template_kwargs(body, thinking_default=True, efforts=REASONING_EFFORT, profile=None):
-    kw = dict(body.get("chat_template_kwargs") or {})
     effort = (body.get("reasoning") or {}).get("effort") if isinstance(body.get("reasoning"), dict) else None
-    if isinstance(effort, str) and "enable_thinking" not in kw and "reasoning_effort" not in kw:
-        if effort == "none":
-            kw["enable_thinking"] = False
-        elif effort in efforts:
-            kw["reasoning_effort"] = efforts[effort]
-    return _thinking(with_profile(kw, profile, efforts), thinking_default, efforts)
+    return _with_effort(body, effort, "reasoning.effort", thinking_default, efforts, profile)

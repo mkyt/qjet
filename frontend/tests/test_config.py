@@ -233,7 +233,10 @@ def test_profile_kwargs_under_the_requests():
     eff = {"chat_template_kwargs": None, "reasoning_effort": "low"}
     assert template_kwargs({}, True, QWEN4_EFFORT, eff) == {"reasoning_effort": "low", "enable_thinking": True}
     assert template_kwargs({"reasoning_effort": "xhigh"}, True, QWEN4_EFFORT, eff)["reasoning_effort"] == "xhigh"
-    assert template_kwargs({}, True, QWEN4_EFFORT, {"reasoning_effort": "none"}) == {"enable_thinking": False}
+    for off in ("none", "off"):
+        assert template_kwargs({}, True, REASONING_EFFORT, {"reasoning_effort": off}) == {"enable_thinking": False}
+    with pytest.raises(config.ConfigError, match="'minimal', 'low'"):
+        config.BY_KEY["request_defaults.reasoning_effort"].check("hihg", "x")
 
 
 def test_sampling_defaults_of_the_profile():

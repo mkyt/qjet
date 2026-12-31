@@ -3,9 +3,14 @@
 import json
 import pathlib
 import sys
+import types
+
+import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
+import models as adapters  # noqa: E402
+import server  # noqa: E402
 from server import (_partial_suffix, normalize_messages, parse_tool_calls,  # noqa: E402
                     split_reasoning)
 
@@ -50,8 +55,9 @@ def test_normalize_messages_parses_arguments():
 
 # ---------------------------------------------------------------- Phase 6: streaming parser, API mapping
 
-from chat import (QWEN4_EFFORT, OutputParser, _convert, anthropic_messages, anthropic_template_kwargs,  # noqa: E402
-                  parse_output, template_kwargs)
+from chat import (QWEN4_EFFORT, REASONING_EFFORT, OutputParser, _convert, anthropic_messages,  # noqa: E402
+                  anthropic_template_kwargs, fit_efforts, levels_of, parse_output, responses_template_kwargs,
+                  template_kwargs)
 
 OUT = ("Let me check the file first.\nThen answer.\n</think>\n\nI'll read it.\n\n<tool_call>\n<function=read_file>\n"
        "<parameter=path>\nsrc/main.py\n</parameter>\n<parameter=limit>\n20\n</parameter>\n</function>\n</tool_call>\n"
@@ -127,6 +133,60 @@ def test_template_kwargs():
     assert template_kwargs({"chat_template_kwargs": {"reasoning_effort": "off"}}, efforts=q) == {"enable_thinking": False}
     assert anthropic_template_kwargs({"thinking": {"type": "disabled"}, "output_config": {"effort": "high"}},
                                      efforts=q) == {"enable_thinking": False}
+
+
+
+@pytest.mark.parametrize("efforts", [m.efforts for m in adapters.ALL], ids=[m.name for m in adapters.ALL])
+def test_reasoning_effort_of_every_api(efforts):
+    apis = [(template_kwargs, lambda v: {"reasoning_effort": v}, "reasoning_effort"),
+            (responses_template_kwargs, lambda v: {"reasoning": {"effort": v}}, "reasoning.effort"),
+            (anthropic_template_kwargs, lambda v: {"output_config": {"effort": v}}, "output_config.effort")]
+    apis += [(f, lambda v: {"chat_template_kwargs": {"reasoning_effort": v}}, "chat_template_kwargs.reasoning_effort")
+             for f, _, _ in apis]
+    for fn, body, field in apis:
+        for v in ("none", "off"):
+            assert fn(body(v), efforts=efforts) == {"enable_thinking": False}
+        for v in ("minimal", "low", "medium", "high", "xhigh", "max"):
+            assert fn(body(v), efforts=efforts) == {"enable_thinking": True, "reasoning_effort": efforts[v]}
+        for v in (None, ""):
+            assert fn(body(v), efforts=efforts) == {"enable_thinking": True}
+        for v in ("hihg", "High", 3, ["low"]):
+            with pytest.raises(ValueError, match=f"^{field}: .* is not supported .use none, off, minimal, low"):
+                fn(body(v), efforts=efforts)
+    # a wrong value is reported also where chat_template_kwargs decides
+    with pytest.raises(ValueError):
+        template_kwargs({"reasoning_effort": "hihg", "chat_template_kwargs": {"enable_thinking": True}}, efforts=efforts)
+    # Messages: none wins over thinking, chat_template_kwargs over both
+    body = {"thinking": {"type": "adaptive"}, "output_config": {"effort": "none"}}
+    assert anthropic_template_kwargs(body, efforts=efforts) == {"enable_thinking": False}
+    body["chat_template_kwargs"] = {"enable_thinking": True}
+    assert anthropic_template_kwargs(body, efforts=efforts) == {"enable_thinking": True}
+
+
+def test_efforts_fit_the_template():
+    levels = REASONING_EFFORT
+    assert fit_efforts(levels, lambda _e: True) == levels and levels_of(levels) == ["low", "medium", "xhigh"]
+    # a template without medium and xhigh: the nearest, the higher of two
+    fitted = fit_efforts(levels, lambda e: e in ("low", "high"))
+    assert fitted == {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "high", "max": "high"}
+    assert levels_of(fitted) == ["low", "high"]
+    assert fit_efforts(QWEN4_EFFORT, lambda e: e == "low")["off"] == "off"
+    assert fit_efforts(levels, lambda _e: False) == levels  # (nothing to go by: the request's error says why)
+
+
+def test_the_template_says_which_efforts_it_takes():
+    import jinja2
+    from tokenizer import Tokenizer, raise_exception
+    tok = object.__new__(Tokenizer)
+    env = jinja2.Environment()
+    env.globals["raise_exception"] = raise_exception
+    tok.special, tok._takes = {}, {}
+    tok.template = env.from_string("{% if reasoning_effort not in ['low', 'high'] %}{{ raise_exception('no') }}{% endif %}")
+    assert [e for e in ("low", "medium", "high", "xhigh", "max") if tok.takes_effort(e)] == ["low", "high"]
+    srv = object.__new__(server.Server)
+    srv.engine = types.SimpleNamespace(cfg={"model_type": "qwen3_5", "env": {}})
+    srv.tok = tok
+    assert srv.efforts["medium"] == "high" and srv.abilities["reasoning_efforts"] == ["low", "high"]
 
 
 def test_anthropic_messages():

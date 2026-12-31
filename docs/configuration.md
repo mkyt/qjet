@@ -224,7 +224,7 @@ The tables of a profile's file (`[model]` and so on; the top level has `descript
 | `presence_penalty` |  | both | `0.0` | the next request | presence_penalty |
 | `frequency_penalty` |  | both | `0.0` | the next request | frequency_penalty |
 | `max_tokens` |  | both | up to the context limit | the next request | Output tokens of a request that sets none (OpenAI chat and Responses; Anthropic requests always set it; completions: 16) |
-| `reasoning_effort` |  | both | the model's default | the next request | reasoning_effort of a request that does not set its reasoning (none: no reasoning) |
+| `reasoning_effort` |  | both | the model's default | the next request | reasoning_effort of a request that does not set its reasoning (none, off: no reasoning): `none`, `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` |
 | `chat_template_kwargs` |  | both | unset | the next request | chat_template_kwargs, merged key by key under the request's own |
 
 ## How settings work

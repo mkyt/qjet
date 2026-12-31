@@ -173,6 +173,7 @@ class Tokenizer:
         added = self.tok.get_added_tokens_decoder()
         self.added = set(added)
         self._pieces = {}
+        self._takes = {}
         # Client text is kept as text (prompt_ids): the same tokenizer without added tokens encodes the parts of a
         # rendered prompt that came from the client, so "<|im_start|>" there is "<", "|", "im", ... and not the token.
         spec = json.loads((self.path / "tokenizer.json").read_text(encoding="utf-8"))
@@ -232,6 +233,16 @@ class Tokenizer:
         """The prompt text of chat messages (transformers' apply_chat_template with tokenize=False)."""
         return self.template.render(**{**self.special, "messages": messages, "tools": tools, "documents": None,
                                        "add_generation_prompt": add_generation_prompt, **kwargs})
+
+    def takes_effort(self, level):
+        """Whether the chat template renders with this reasoning_effort (some raise for a level they do not know)."""
+        if level not in self._takes:
+            try:
+                self.render([{"role": "user", "content": "Hi"}], enable_thinking=True, reasoning_effort=level)
+                self._takes[level] = True
+            except Exception:  # noqa: BLE001 - whatever the template raises
+                self._takes[level] = False
+        return self._takes[level]
 
     def prompt_ids(self, messages, tools=None, add_generation_prompt=True, post=None, **kwargs):
         """The prompt ids of chat messages, with what the client wrote kept as text: an added token's string

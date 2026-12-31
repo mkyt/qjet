@@ -61,7 +61,7 @@ from launch import (CONFIG_KEYS, ENGINE_ENV_DEFAULTS, Launch, default_spec_of, e
 from stats import HUB, request_meta  # noqa: E402
 from chat import (MARKS, REASONING_EFFORT, STOP_REASON, AnthropicError,  # noqa: E402,F401
                   OutputParser, _partial_suffix, mark_strings, anthropic_messages, anthropic_template_kwargs,
-                  forced_call, new_id, normalize_messages,
+                  fit_efforts, forced_call, levels_of, new_id, normalize_messages,
                   openai_call, parse_output, parse_tool_calls, responses_messages, responses_template_kwargs,
                   split_reasoning, template_kwargs, thinking_signature, tool_choice_of, tool_schemas)
 
@@ -807,10 +807,11 @@ class Generation:
 # ---------------------------------------------------------------- HTTP
 
 
-def abilities_of(model, vision):
+def abilities_of(model, vision, efforts=None):
+    """efforts: the model's, fitted to the chat template in use (a model that is not loaded: its adapter's)."""
     seen = (vision or "off") != "off"
     return {"input_modalities": ["text", *(["image", *(["video"] if model.video else [])] if seen else [])],
-            "reasoning_efforts": [e for e in ("low", "medium", "high", "xhigh", "max") if model.efforts.get(e) == e]}
+            "reasoning_efforts": levels_of(efforts or model.efforts)}
 
 
 def model_card(name, shown, max_tokens, abilities):
@@ -1067,13 +1068,14 @@ class Server:
 
     @property
     def efforts(self):
-        """The reasoning_effort values of the engine's model."""
-        return self.model.efforts
+        """The reasoning_effort values of the engine's model, for the chat template in use (chat.fit_efforts)."""
+        takes = getattr(getattr(self, "tok", None), "takes_effort", None)
+        return fit_efforts(self.model.efforts, takes) if takes else self.model.efforts
 
     @property
     def abilities(self):
         """For /v1/models (the chat page's controls): what the model reads, and its reasoning efforts, lowest first."""
-        return abilities_of(self.model, (self.engine.cfg.get("env") or {}).get("VISION", "off"))
+        return abilities_of(self.model, (self.engine.cfg.get("env") or {}).get("VISION", "off"), self.efforts)
 
     @property
     def marks(self):

@@ -53,7 +53,7 @@ the names that clients send to them:
 | Request | Qwen3.8-27B | Qwen4-35B-A3B | Muse Glimmer 1.5 30B | NemoChonk Nano 95B A7B |
 | --- | --- | --- | --- | --- |
 | not set | `xhigh` | `high` | `xhigh` | `high` |
-| `none` | no reasoning | no reasoning | no reasoning | `low`, hidden |
+| `none`, `off` | no reasoning | no reasoning | no reasoning | `low`, hidden |
 | `minimal` | `low` | `low` | `low` | `low` |
 | `low` | `low` | `low` | `low` | `low` |
 | `medium` | `medium` | `high` | `medium` | `high` |
@@ -64,13 +64,13 @@ the names that clients send to them:
 - **All checkpoints of a model take the same values**, safetensors and GGUF. Checked with the chat templates of the
   NVFP4 checkpoints (Qwen3.8-27B: nvidia's, QUASAR, `gdnfp4`, unsloth's and two fine-tunes; Qwen4-35B-A3B: RadixArk's;
   Muse Glimmer: meta-models') and of unsloth's GGUF files of these three models. NemoChonk Nano always uses the
-  server's own template. A fine-tune with a changed template can differ: a level its template refuses is a 400.
+  server's own template. A fine-tune can come with a changed template: if that refuses a level of the table, the
+  server uses the nearest level it takes.
 - **What the model sees:** Qwen3.8-27B gets an instruction for `low` and `xhigh`, and none for `medium`. Qwen4-35B-A3B
   gets the level's name. Muse Glimmer gets a reasoning strength: 8, 32, 256 or 512 for `low`, `medium`, `high` and
   `xhigh`. NemoChonk Nano gets the level as a model setting; it always reasons, so with `none` it reasons at `low` and
   the server leaves that out of the answer.
-- **Another value is ignored**, and the model reasons at its default. This includes `off`, which only Qwen4-35B-A3B
-  knows (as `none`).
+- **Another value is a 400** that lists the values above.
 
 Where a request sets it:
 
@@ -78,8 +78,8 @@ Where a request sets it:
 | --- | --- | --- |
 | Chat completions | `reasoning_effort` | `"reasoning_effort": "none"` |
 | Responses | `reasoning.effort` | `"reasoning": {"effort": "none"}` |
-| Messages | `output_config.effort` | `"thinking": {"type": "disabled"}` (`none` as an effort is ignored) |
-| All three | `chat_template_kwargs.reasoning_effort` (`none` and unknown values are a 400) | `"chat_template_kwargs": {"enable_thinking": false}` |
+| Messages | `output_config.effort` | `"thinking": {"type": "disabled"}` or `"output_config": {"effort": "none"}` |
+| All three | `chat_template_kwargs.reasoning_effort` (wins over the fields above) | `"chat_template_kwargs": {"enable_thinking": false}` |
 
 For requests that set neither, `reasoning_effort` under `[request_defaults]` in the
 [settings](configuration.md#profile-settings) is the default. `GET /v1/models` lists a model's own levels in

@@ -302,8 +302,8 @@ SCHEMA = [
     S("request_defaults.frequency_penalty", None, "float", 0.0, "now", "frequency_penalty", lo=-2, hi=2),
     S("request_defaults.max_tokens", None, "int", None, "now", "Output tokens of a request that sets none (OpenAI chat "
       "and Responses; Anthropic requests always set it; completions: 16)", lo=1, auto="up to the context limit"),
-    S("request_defaults.reasoning_effort", None, "str", None, "now", "reasoning_effort of a request that does not set "
-      "its reasoning (none: no reasoning)", auto="the model's default"),
+    S("request_defaults.reasoning_effort", None, "choice", None, "now", "reasoning_effort of a request that does not set "
+      "its reasoning (none, off: no reasoning)", choices=("none", "off", "minimal", "low", "medium", "high", "xhigh", "max"), auto="the model's default"),
     S("request_defaults.chat_template_kwargs", None, "table", None, "now", "chat_template_kwargs, merged key by key "
       "under the request's own"),
 ]
