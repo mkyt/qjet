@@ -860,7 +860,8 @@ a token that every request must send, so other pages in the browser cannot use i
 - **Models**: every model's checkpoints, which are in the folder, and their downloads. **Use** opens Settings with the
   model's preset and that checkpoint (Apply saves it as a preset of yours). **Remove** says first what it deletes
   (the repository's folder, or one quantization's files of a GGUF repository that holds others; the draft model
-  stays) and which presets use it; the checkpoint of the preset in use is not removed.
+  stays) and which presets use it; the checkpoint of the preset in use is not removed. The size is what it frees: a file
+  that another version, repository or folder shares (a hard link) counts nothing.
 
 ### Updating
 

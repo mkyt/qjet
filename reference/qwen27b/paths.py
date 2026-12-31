@@ -6,6 +6,9 @@ import json
 import os
 import pathlib
 import re
+import shutil
+import stat
+import sys
 import tempfile
 
 from . import ggufmeta
@@ -234,7 +237,6 @@ def _made_dir(kind, src, title, write):
         try:
             os.replace(tmp, out)
         except OSError:  # (another process made it first)
-            import shutil
             shutil.rmtree(tmp, ignore_errors=True)
         return out
     raise OSError(f"cannot write the model directory of {src} ({HF_HUB.parent / 'qjet'})")
@@ -659,24 +661,68 @@ VARIANT_REPOS = {"gdnfp4": GDNFP4, "nvidia": TARGET, "quasar": QUASAR, "bf16": B
 
 
 def _blob_key(path: pathlib.Path):
-    """What a snapshot entry's bytes are: the blob a link points to, else the file itself (a hard link to a blob, as
-    scripts/download_weights.py --fix-links leaves them on Windows, has the blob's device and inode)."""
-    if path.is_symlink():
-        return ("link", str(path.resolve()))
+    """What a file's bytes are, through links: the same for a blob, a symbolic link to it and a hard link to it (as
+    scripts/download_weights.py --fix-links leaves them on Windows)."""
     st = path.stat()
-    return ("inode", st.st_dev, st.st_ino)
+    return st.st_dev, st.st_ino
 
 
-def _tree_bytes(folder: pathlib.Path) -> int:
-    """The bytes of the files under a folder, each file once (blobs and the hard links to them)."""
-    seen, total = set(), 0
-    for f in folder.rglob("*"):
-        if f.is_file() and not f.is_symlink():
-            st = f.stat()
-            if (st.st_dev, st.st_ino) not in seen:
-                seen.add((st.st_dev, st.st_ino))
-                total += st.st_size
-    return total
+def _freed(files) -> int:
+    """The bytes that deleting these files frees: of each file whose hard links are all among them (not the shared store's
+    small lists)."""
+    links = {}
+    for f in files:
+        if f.is_file() and not f.is_symlink() and f.suffix != ".refs":
+            links.setdefault(_blob_key(f), []).append(f)
+    return sum(st.st_size for found in links.values() for st in [found[0].stat()] if st.st_nlink <= len(found))
+
+
+def _store_files(base: pathlib.Path, keys) -> list[pathlib.Path]:
+    """The files with these bytes (_blob_key) in the store that the cache's repositories share (huggingface_hub 2:
+    hub/blobs/<2 digits>/<hash>, a repository's blobs being links to them) when no repository but `base` uses them, with
+    their lists of links (<hash>.refs) and the links of `base`. As huggingface_hub, without a readable list a file
+    stays."""
+    store, out = HF_HUB / "blobs", []
+    if not (store / ".huggingface-shared-blobs").is_file():
+        return out
+    for f in store.glob("[0-9a-f][0-9a-f]/*"):
+        if not re.fullmatch("[0-9a-f]{64}", f.name) or not f.is_file() or _blob_key(f) not in keys:
+            continue
+        refs = f.with_name(f.name + ".refs")
+        try:
+            links = [HF_HUB / line for line in refs.read_text(encoding="utf-8").splitlines() if line]
+        except (OSError, UnicodeError):
+            continue
+        links = [x for x in links if os.path.lexists(x)]
+        if all(x.parent == base / "blobs" for x in links):
+            out += [*links, f, refs]
+    return out
+
+
+def _delete(path):
+    """Deletes a file, a read-only one too: huggingface_hub makes its files read-only, and Windows refuses to delete
+    such a file. (The attribute belongs to the file, so hard links that stay become writable.)"""
+    try:
+        os.unlink(path)
+    except PermissionError:
+        mode = os.lstat(path).st_mode
+        if mode & stat.S_IWRITE:
+            raise
+        os.chmod(path, mode | stat.S_IWRITE)
+        try:
+            os.unlink(path)
+        except OSError:
+            os.chmod(path, mode)
+            raise
+
+
+def _delete_tree(folder):
+    def failed(function, path, _):
+        if function not in (os.unlink, os.remove):
+            raise  # (the error being handled)
+        _delete(path)
+
+    shutil.rmtree(folder, **{"onexc" if sys.version_info >= (3, 12) else "onerror": failed})
 
 
 def name_parts(name: str, kind: str = "weights"):
@@ -742,7 +788,8 @@ def removal(weights: str, kind: str = "weights") -> dict:
     """What removing a downloaded checkpoint deletes from HF_HUB: {"repo", "paths", "bytes", "whole"}. The
     repository's folder, unless it is a GGUF repository that keeps other quantizations: then only this one's files (all
     parts) and the blobs no other file of the repository uses; its vision projector and MTP file stay with the others,
-    and a file hard-linked from another quantization's (download_weights.py links the same bytes) frees no bytes.
+    and a file with a hard link elsewhere (download_weights.py links the same bytes) frees no bytes. The blobs in the
+    store that repositories share go too when no other repository uses them (_store_files).
     Draft models and other repositories stay. ValueError for a .gguf file outside the cache, FileNotFoundError when it
     is not downloaded. ORG/NAME:QUANT of a repository of Qwen4-35B-A3B's n-gram tables: that table. ORG/NAME@COMMIT when
     the repository has other versions here: that version's files. kind: name_parts'."""
@@ -766,11 +813,16 @@ def removal(weights: str, kind: str = "weights") -> dict:
     base = HF_HUB / f"models--{repo.replace('/', '--')}"
     if not base.is_dir():
         raise FileNotFoundError(f"{repo} is not in {HF_HUB}")
-    whole = {"repo": repo, "paths": [str(base)], "bytes": _tree_bytes(base), "whole": True}
+
+    def whole():
+        files = [f for f in base.rglob("*") if f.is_file()]
+        store = [f for f in _store_files(base, {_blob_key(f) for f in files}) if base not in f.parents]
+        return {"repo": repo, "paths": [str(p) for p in [base, *store]], "bytes": _freed(files + store), "whole": True}
+
     if not spec:
         rev = None if weights in VARIANT_REPOS else r[1]
         if not rev or len(list(base.glob("snapshots/*"))) < 2:
-            return whole
+            return whole()
         spec = ("repo", repo, rev, None)
     snap = base / "snapshots" / commit_of(repo, spec[2], spec[3], kind)
     files = [f.relative_to(snap).as_posix() for f in snap.rglob("*") if os.path.lexists(f) and not f.is_dir()]
@@ -787,7 +839,7 @@ def removal(weights: str, kind: str = "weights") -> dict:
          for f in ggufmeta.model_files(names) + [n for n in names if ggufmeta.is_table_file(n)]
          if not (s == snap and f in mine)]
     if not others:
-        return whole
+        return whole()
     rest = [f for f in files if f not in mine]
     if any(s != snap for s in base.glob("snapshots/*")) and (repo, snap.name) != QWEN4_MTP[:2] and \
             not any(f.endswith(".safetensors") or ggufmeta.is_table_file(f) for f in rest) and not ggufmeta.model_files(rest):
@@ -795,22 +847,13 @@ def removal(weights: str, kind: str = "weights") -> dict:
     gone = [snap / f for f in mine if os.path.lexists(snap / f)]
     keys = {_blob_key(p) for p in gone if p.exists()}
     kept = {_blob_key(e) for e in base.glob("snapshots/**/*") if e.is_file() and e not in gone}
-    blobs = [b for b in (base / "blobs").glob("*")
-             if b.is_file() and (("link", str(b.resolve())) in keys or _blob_key(b) in keys)
-             and ("link", str(b.resolve())) not in kept and _blob_key(b) not in kept]
-    seen, total = set(), 0
-    for p in gone + blobs:  # (a file another quantization's file links to frees nothing: the n-gram table)
-        if p.exists() and not p.is_symlink() and _blob_key(p) not in kept:
-            st = p.stat()
-            if (st.st_dev, st.st_ino) not in seen:
-                seen.add((st.st_dev, st.st_ino))
-                total += st.st_size
-    return {"repo": repo, "paths": [str(p) for p in gone + blobs], "bytes": total, "whole": False}
+    blobs = [b for b in (base / "blobs").glob("*") if b.is_file() and _blob_key(b) in keys - kept]
+    blobs = list(dict.fromkeys(blobs + _store_files(base, keys - kept)))
+    return {"repo": repo, "paths": [str(p) for p in gone + blobs], "bytes": _freed(gone + blobs), "whole": False}
 
 
 def remove(weights: str, kind: str = "weights") -> dict:
     """Deletes what removal(weights) lists, and the record of the version in use when it was that one; returns the list."""
-    import shutil
     plan = removal(weights, kind)
     parts = name_parts(weights, kind)
     if parts and parts[2] and not plan["whole"]:
@@ -819,11 +862,11 @@ def remove(weights: str, kind: str = "weights") -> dict:
             ref.unlink()
     for p in map(pathlib.Path, plan["paths"]):
         if p.is_dir() and not p.is_symlink():
-            shutil.rmtree(p)
+            _delete_tree(p)
         elif os.path.lexists(p):
-            p.unlink()
+            _delete(p)
     if not plan["whole"]:
         for snap in (HF_HUB / f"models--{plan['repo'].replace('/', '--')}").glob("snapshots/*"):  # (a version all gone)
             if not any(not f.is_dir() or f.is_symlink() for f in snap.rglob("*")):
-                shutil.rmtree(snap)
+                _delete_tree(snap)
     return plan
