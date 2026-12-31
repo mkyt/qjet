@@ -73,7 +73,7 @@ void GlimmerModel::step_graph(const std::string& key, const std::function<void()
   if (it == graphs_.end()) {
     static const size_t cap = [] {
       const char* e = getenv("GLIMMER_GRAPH_CAP");
-      int v = (e && *e) ? atoi(e) : 256;
+      int v = (e && *e) ? atoi(e) : 64;  // (a graph takes 1 to 2 MiB of VRAM)
       return size_t(std::max(16, v));
     }();
     if (graphs_.size() >= cap) {

@@ -251,9 +251,11 @@ void GlimmerModel::lane_take(int z, Seq& s, const int32_t* tok, int m, int32_t* 
   if (eos) s.left = 0;
 }
 
-// Keep small batches within a 32-row GEMM pass. At seven lanes and above, give the trees up to 64 rows.
+// The verify rows of a batched step that shares them. (Measured at 400 W: past 16 and 32 rows the kernels take another
+// pass. With 8 requests 64 rows are 7% faster on reasoning and 14% slower on code; past 8, where 4 rows a request take
+// that pass anyway, 64 are 10 to 19% faster on reasoning and within 1.5% on code.)
 int GlimmerModel::shared_rows(int n) const {
-  const int r = share_rows_ > 0 ? share_rows_ * n : n <= 2 ? 16 : n <= 6 ? 32 : 64;
+  const int r = share_rows_ > 0 ? share_rows_ * n : n <= 2 ? 16 : n <= 8 ? 32 : 64;
   return std::clamp(r, n, std::min({n * glimmer::kShareNodes, 64, std::max(kSpecBlock, batch_row_budget(opt_.max_seqs))}));
 }
 

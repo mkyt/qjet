@@ -957,7 +957,8 @@ class Scheduler:
         self.send("drafts", s.rid, s.drafted, s.draft_accepted)
 
     def emit(self, s, toks, logprobs=None):
-        """Tokens of a step: stops at EOS and at max_new, and at the token a forced output follows (force); the rest goes
+        """Tokens of a step: stops at EOS and at max_new, and at the token a forced output follows (force; at EOS that
+        token is forced too); the rest goes
         to the server (with their logprobs, when the request asked for them), after forced tokens not sent yet.
         Structured output: the tokens go through the grammar; at the end of the reasoning it starts to apply, and the
         rest of that step (sampled without the masks) stays only as far as the grammar allows it."""
@@ -967,8 +968,8 @@ class Scheduler:
                 cut = True  # (only right after the grammar began: masked steps output what it allows)
                 break
             if t in self.eos and not s.ignore_eos:
-                if s.force is not None:
-                    force = ([s.force[0]] if s.force[0] is not None else []) + list(s.force[1])
+                if s.force is not None:  # (it ends before the reasoning does: the reasoning is closed for the forced call)
+                    force = [s.force[0], *s.force[1]]
                     break
                 finish = "stop"
                 break

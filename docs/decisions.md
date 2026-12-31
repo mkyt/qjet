@@ -307,6 +307,10 @@ gate without an explicit decision, recorded below with its numbers.
   never go on. Off by default, because the prompts' text ends up on the disk.
 - **States kept in FP32.** A BF16 state halves the checkpoint (and SGLang measured no quality loss), but FP32 keeps
   a resumed request bit-identical to an uncached one, which makes the cache testable exactly.
+  Qwen4 can keep them in 16 bits since [PR #39](https://github.com/mkyt/qjet/pull/39) (`QWEN4_SSM_DTYPE`): the state is
+  rounded after every token, so resumed requests stay identical there too. It is as fast as FP32, and the NLL on 74K tokens
+  moves by +0.0002 (FP16) and +0.0019 (BF16), both within the noise. FP32 stays the default: the gain is memory, for more
+  checkpoints or for 32 requests, which few need.
 - **P4-6: where checkpoints are taken.** Prefill chunks are cut at the checkpoint positions the caller gives
   (message boundaries, the end of the last generation) and every 8K tokens, keeping the last four interval
   checkpoints and skipping one within 64 tokens of another. The draft's context ring is filled with the 2,048
@@ -795,6 +799,11 @@ gate without an explicit decision, recorded below with its numbers.
   [PR #36](https://github.com/mkyt/qjet/pull/36)). In-process, 16 against 8 decoding together: Qwen3.8-27B with DSpine 2,000
   against 1,615 tok/s, Muse Glimmer 1,900 against 1,530 (reasoning) and 1,465 against 1,185 (code); 8 or fewer run as fast as
   before. 8 stays the default: each of 16 requests runs at about 60% of the speed of one among 8.
+- **PM-91: 64 shared rows from nine requests, not from seven** ([PR #41](https://github.com/mkyt/qjet/pull/41)). A step of 64
+  rows costs another pass over the weights. In-process, temperature 1.0, 64 rows against 4 a request: 9 to 12 requests gain 10 to
+  19% on reasoning and lose at most 2% on code, but 8 requests gain 8% on reasoning and lose 13% on code, so up to eight
+  keep 32. The PR's graphs, which no longer depend on the order of the requests, need 12 instead of 92 MiB of VRAM when
+  requests come and go. The cache holds 64 of them: 256 could take 250 MiB and more.
 
 ## NemoChonk Nano 95B A7B
 
@@ -889,13 +898,17 @@ gate without an explicit decision, recorded below with its numbers.
 - **P6-64: a release publishes the build of main.** A tag's run compiled the same code again, for 10 minutes, and what it
   published was not the build that had been tested. It now takes main's build of the same files: the image gets the
   version as another name, and in the Windows package only `app\VERSION` changes.
+- **P6-65: the package's scripts are tested as its Python runs them.** The embeddable Python leaves a script's own
+  directory out of `sys.path`. From v0.15.1 to v0.17.0 `config.py` did not add it, and the tray app could not start the
+  server; the tests before a release had started `server.py` directly. A test runs the scripts with `python -I`, which
+  behaves the same, and the package's build runs `config.py` as the tray does.
 
 ## Not done
 
 - **A megakernel** (the whole step as one persistent kernel). After graphs and PDL, the non-GEMM kernels add
   about 1 ms to an 11 to 12 ms step, which bounds the gain.
-- **Adaptive verify width, MTP, BF16 GDN states** (`GDN_STATE_DTYPE`): designed, not built (see above for MTP and
-  the state precision).
+- **For Qwen3.8-27B: adaptive verify width, MTP, BF16 GDN states** (`GDN_STATE_DTYPE`): designed, not built (see above for
+  MTP and the state precision).
 - **FP4 for P V in prefill attention** (SageAttention3 style): changes quality; not tried.
 - **Decode attention for several long requests at once.** Four requests with long contexts each are slower per
   request than the bandwidth allows ([benchmarks.md](benchmarks.md#known-weak-spots)).

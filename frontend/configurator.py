@@ -571,8 +571,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.end_headers()
+            self.wfile.write(data)
+        except ConnectionError:  # (the page was closed or reloaded meanwhile)
+            self.close_connection = True
 
     def allowed(self):
         """The token, and no other site's page (a browser sends Origin with a POST; it must be this server's)."""

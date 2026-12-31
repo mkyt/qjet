@@ -260,3 +260,15 @@ def test_rename_a_preset(tmp_path, monkeypatch):
     monkeypatch.setattr(app, "server_state", lambda: {"settings": {"env": [{"key": "profile", "env": "QJET_PROFILE", "value": "agents"}]}})
     with pytest.raises(config.ConfigError, match="QJET_PROFILE"):
         app.post("/api/rename", {"profile": "agents", "name": "x"})
+
+
+def test_a_closed_page_is_no_error():
+    """The reply to a page that is gone (Windows: ConnectionAbortedError) ends the connection, without a second reply."""
+    class Gone:
+        def write(self, data):
+            raise ConnectionAbortedError(10053, "aborted")
+
+    h = object.__new__(configurator.Handler)
+    h.wfile, h.request_version, h.requestline, h.close_connection = Gone(), "HTTP/1.1", "", False
+    h.reply(200, {})
+    assert h.close_connection

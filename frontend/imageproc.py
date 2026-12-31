@@ -17,9 +17,11 @@ import math
 import pathlib
 from concurrent.futures import ThreadPoolExecutor
 
+import PIL
 from PIL import Image
 
 RESIZE_STRIPS = 8  # threads of a resize (PIL releases the GIL); the result is that of one resize call
+VERTICAL_FIRST = int(PIL.__version__.split(".")[0]) >= 13  # (resize)
 _pool = None
 
 
@@ -158,7 +160,7 @@ def to_rgb(img):
 
 def resize(img, size, resample="bicubic"):
     """img.resize(size, BICUBIC or LANCZOS), the same pixels, on RESIZE_STRIPS threads (PIL releases the GIL). PIL resizes
-    in two passes with a uint8 image in between: the horizontal pass runs here on bands
+    in two passes, horizontal then vertical, with a uint8 image in between: the horizontal pass runs here on bands
     of rows and the vertical one on bands of columns, each a resize along one axis whose length is the whole
     image's, so its filter coefficients are those of the single call. (Bands of output rows through resize's box
     would not be: the box shifts the filter centers by a rounding error.)"""
@@ -166,9 +168,9 @@ def resize(img, size, resample="bicubic"):
     w, h = img.size
     rw, rh = size
     flt = Image.LANCZOS if resample == "lanczos" else Image.BICUBIC
-    # Pillow 13 can filter vertically first when that makes a smaller intermediate.
-    # Rounding between passes changes pixels, so let Pillow choose in this case.
-    if rw != w and rh != h and w * rh < rw * h:
+    # Pillow 13 may take the vertical pass first when that makes the smaller image in between, which rounds to other
+    # pixels: such a size is left to it. (12, the server's version, always takes the horizontal one first.)
+    if VERTICAL_FIRST and rw != w and rh != h and w * rh < rw * h:
         return img.resize(size, flt)
     if _pool is None:
         _pool = ThreadPoolExecutor(RESIZE_STRIPS, thread_name_prefix="resize")
