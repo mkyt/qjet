@@ -193,6 +193,12 @@ def test_glimmer_gguf_model_dir(tmp_path, monkeypatch):
     tokens = list(vocab["tokenizer.ggml.tokens"])
     tokens[200023] = "<|other|>"
     assert "200023: <|message|>" in ggufmeta.vocabulary_problem({**GLIMMER_KV, **vocab, "tokenizer.ggml.tokens": tokens})
+    # (some GGUFs name Llama 4's pre-tokenizer, the same pattern: the same tokenizer; for another model it stays unknown)
+    llama4 = {**GLIMMER_KV, **vocab, "tokenizer.ggml.pre": "llama4"}
+    assert ggufmeta.vocabulary_problem(llama4) is None
+    assert ggufmeta.tokenizer_json(llama4) == ggufmeta.tokenizer_json({**GLIMMER_KV, **vocab})
+    assert "expected 200023: <|message|>" in ggufmeta.vocabulary_problem({**llama4, "tokenizer.ggml.tokens": tokens})
+    assert "pre llama4" in ggufmeta.vocabulary_problem({**llama4, "general.architecture": "qwen35"})
     hub, commit = tmp_path / "hub", "e" * 40
     snap = hub / "models--org--g-GGUF" / "snapshots" / commit
     snap.mkdir(parents=True)

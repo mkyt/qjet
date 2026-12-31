@@ -436,7 +436,10 @@ def tokenizer_json(kv):
         n = kv["tokenizer.ggml.token_type"].index(1)  # (the special tokens come first)
         tokens = kv["tokenizer.ggml.tokens"]
         return tekken.tokenizer_json(tokens[:n], tokens[n:], [m.split(" ", 1) for m in kv["tokenizer.ggml.merges"]], pattern)
-    if kv.get("tokenizer.ggml.model") != "gpt2" or kv.get("tokenizer.ggml.pre") not in PRETOKENIZERS:
+    pre = kv.get("tokenizer.ggml.pre")
+    if pre == "llama4" and model_type(kv) == "muse_glimmer":  # (some GGUFs of Muse Glimmer say so: the same pattern)
+        pre = "inkling2"
+    if kv.get("tokenizer.ggml.model") != "gpt2" or pre not in PRETOKENIZERS:
         raise ValueError(f"not a vocabulary the server knows (tokenizer.ggml.model {kv.get('tokenizer.ggml.model')}, "
                          f"pre {kv.get('tokenizer.ggml.pre')})")
     tokens, types, merges = kv["tokenizer.ggml.tokens"], kv["tokenizer.ggml.token_type"], kv["tokenizer.ggml.merges"]
@@ -447,14 +450,14 @@ def tokenizer_json(kv):
         elif ty in (3, 4):  # (control, user-defined)
             added.append({"id": i, "content": t, "single_word": False, "lstrip": False, "rstrip": False,
                           "normalized": False, "special": not TEXT_TOKENS.fullmatch(t)})
-    if kv["tokenizer.ggml.pre"] == "inkling2":
+    if pre == "inkling2":
         bos = kv["tokenizer.ggml.bos_token_id"]
         return _glimmer_tokenizer(tokens[bos], bos, vocab, added, merges)
     byte_level = {"add_prefix_space": False, "trim_offsets": False, "use_regex": False}
     return {"version": "1.0", "truncation": None, "padding": None, "added_tokens": added,
             "normalizer": {"type": "NFC"},
             "pre_tokenizer": {"type": "Sequence", "pretokenizers": [
-                {"type": "Split", "pattern": {"Regex": PRETOKENIZERS[kv["tokenizer.ggml.pre"]]}, "behavior": "Isolated",
+                {"type": "Split", "pattern": {"Regex": PRETOKENIZERS[pre]}, "behavior": "Isolated",
                  "invert": False},
                 dict(type="ByteLevel", **byte_level)]},
             "post_processor": dict(type="ByteLevel", **byte_level), "decoder": dict(type="ByteLevel", **byte_level),
