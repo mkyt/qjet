@@ -138,7 +138,7 @@ profile of `config/qjet.toml` (or `QJET_PROFILE`), with `WEIGHTS` and `SPEC` of 
 - **Other GGUF files.** A GGUF is named as llama.cpp's `-hf` names it: `ORG/NAME:QUANT`, `ORG/NAME@REVISION:QUANT`, or
   a path to a `.gguf` file. Every unsloth quantization of Qwen3.8-27B runs except `UD-Q8_K_XL`, and fine-tunes of it
   as GGUF too; of Muse Glimmer 1.5 30B, every one that fits except `BF16` (`Q8_0`, 29.6 GB, leaves no room
-  for the KV cache; `NVFP4` has not been run yet); of Qwen4-35B-A3B, every one from `UD-IQ1_S` to `Q8_0` except `UD-Q8_K_XL` (BF16 experts), those past
+  for the KV cache); of Qwen4-35B-A3B, every one from `UD-IQ1_S` to `Q8_0` except `UD-Q8_K_XL` (BF16 experts), those past
   `UD-Q4_K_XL` with host RAM for the full context (only `UD-Q4_K_XL` is measured)
   ([GGUF files](qwen3.8-27b.md#gguf-files), [Muse Glimmer](muse-glimmer-1.5-30b.md#gguf-files),
   [Qwen4-35B-A3B](qwen4-35b-a3b.md)).
