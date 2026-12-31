@@ -55,3 +55,24 @@ def test_schema_json_for_a_model():
     for fam in ("qwen4_moe", "muse_glimmer"):  # (DSpine is a drafter of Qwen3.8-27B only)
         assert {r["key"]: r for r in catalog.schema_json(fam)}["model.spec"]["choices"] == ["dflash2", "none"]
     assert {r["key"]: r for r in catalog.schema_json("qwen4_moe")}["model.drafter"]["choices"] == ["dflash:7", "mtp:5", "none"]
+
+
+def test_the_documented_reasoning_efforts_are_the_servers():
+    """The table of docs/api.md ("Reasoning effort"): what each model makes of a request's value."""
+    import models as adapters
+    from chat import template_kwargs
+    text = (ROOT / "docs/api.md").read_text(encoding="utf-8").split("## Reasoning effort")[1]
+    rows = [[c.strip() for c in line.strip("|").split("|")] for line in text.split("\n\n")[2].splitlines()]
+    models = [next(m for m in adapters.ALL if m.name == name) for name in rows[0][1:]]
+    assert len(models) == len(adapters.ALL)
+    seen = set()
+    for value, *cells in rows[2:]:
+        value = value.strip("`")
+        seen.add(value)
+        for model, cell in zip(models, cells):
+            kw = template_kwargs({} if value == "not set" else {"reasoning_effort": value}, efforts=model.efforts)
+            if value == "none":
+                assert kw == {"enable_thinking": False}
+            elif value != "not set":  # (then the template's own default)
+                assert kw == {"enable_thinking": True, "reasoning_effort": cell.strip("`")}, (model.name, value)
+    assert seen == {"not set", "none"} | {e for m in models for e in m.efforts} - {"off"}

@@ -169,7 +169,7 @@ Compared with Qwen3.8-27B:
 | Speculative decoding | The drafter `QWEN4_SPEC` names is loaded alone (default `dflash:7`, DFlash 2; `mtp:5` suits prose, and makes the download take the MTP GGUF), none with `SPEC=none`. The other drafter's VRAM goes to the KV: with both loaded (FP32 indexer keys) the context was 126,976 tokens, with DFlash 2 alone 199,680 |
 | Sampling | Greedy or sampled (lossless with the drafts; a seed gives the same tokens with or without drafts and in any batch), top-k / top-p / min-p, presence / frequency penalties, `logit_bias`, `min_tokens`, `ignore_eos`, logprobs, stop strings, `tool_choice` |
 | Structured output | `response_format`, `structured_outputs`, the Responses / Anthropic formats (the grammar masks every verify row, as with Qwen3.8-27B) |
-| `reasoning_effort` | `xhigh`, `high` (the default), `low`, `off` / `none` (no reasoning); `medium` is `high` |
+| `reasoning_effort` | `xhigh`, `high` (the default), `low`, `off` / `none` (no reasoning); `medium` is `high` ([all values](../api.md#reasoning-effort)) |
 | Images and videos | The vision tower of unsloth's `mmproj-BF16.gguf` (`VISION`, `IMAGE_MAX_PIXELS`, `IMAGE_TOKENS` as with Qwen3.8-27B; its workspace, 0.4 GiB for 4 MP images, is not shared with the prefill's buffers) |
 
 Tests that need the weights: `scripts/qwen4_test.py` checks the engine (speculative steps against plain decoding,

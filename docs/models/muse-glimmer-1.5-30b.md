@@ -120,7 +120,7 @@ logprobs, logit bias or penalties decode one token per step.
 
 The chat API takes the model's message format: the reasoning (`reasoning_content`), text for the user, and tool calls
 (`<atem:function_calls>`, one per message, parallel calls as consecutive messages); `reasoning_effort` is `low`,
-`medium`, `high` or `xhigh` (the template's default). The template has no thinking switch: thinking off
+`medium`, `high` or `xhigh` (the template's default; [all values](../api.md#reasoning-effort)). The template has no thinking switch: thinking off
 (`enable_thinking: false`, `reasoning_effort: "none"`) renders an empty reasoning message, so the model answers or calls
 a tool at once; the server renders the history's assistant turns with the same empty reasoning, so a conversation's
 next turn reuses the cached outputs. The sampling defaults are the checkpoint's (temperature 1.0, top_p

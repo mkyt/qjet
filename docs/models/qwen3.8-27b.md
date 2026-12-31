@@ -126,7 +126,8 @@ the server would not run:
   ids of the end-of-turn, vision and reasoning marks), or no chat template (`tokenizer.chat_template`);
 - a file split in parts (`-00001-of-0000N`; `llama-gguf-split --merge` makes one file).
 
-The server checks the same when it starts. Prompts are rendered with the GGUF's chat template
+The server checks the same when it starts. [`reasoning_effort`](../api.md#reasoning-effort) works the same with every
+checkpoint. Prompts are rendered with the GGUF's chat template
 (`tokenizer.chat_template`) and its special tokens, as llama.cpp does. unsloth's differs from the original's: it
 merges several system and developer messages, takes `reasoning_effort: high` as `xhigh`, and refuses tool-call
 arguments given as a JSON string (the server always passes them parsed). The engine runs the text model only

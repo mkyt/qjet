@@ -35,6 +35,7 @@ script reads a checkpoint's headers first and refuses weights the engine cannot 
 | Images / videos | yes / yes | yes / yes | yes / yes | yes / no |
 | Speculative decoding (`SPEC`) | DSpine, or DFlash2 | DFlash 2, or MTP | DFlash 2 | MTP |
 | KV cache types (default first) | `nvfp4`, `fp8k_nvfp4v`, `fp8`, `bf16` | `fp8`, `nvfp4`, `fp8k_nvfp4v`, `fp16` | `fp8`, `fp8k_nvfp4v`, `nvfp4`, `bf16` | `fp8`, `fp8k_nvfp4v`, `nvfp4` |
+| [Reasoning effort](../api.md#reasoning-effort) (default first) | `xhigh`, `medium`, `low`, none | `high`, `xhigh`, `low`, none | `xhigh`, `high`, `medium`, `low`, none | `high`, `max`, `low` |
 | [LoRA adapters](#lora-adapters) | yes | yes, but not on the routed experts | yes | no |
 | Host RAM of the PC, at least | 16 GB | 16 GB (32 GB for 1M tokens) | 16 GB | about 28 GB free for the release, 13 GB for the GGUF `IQ3_XXS` |
 | Shipped profiles | `qwen3.8-27b-nvfp4`, `qwen3.8-27b-gguf` | `qwen4-35b-nvfp4`, `qwen4-35b-gguf`, `qwen4-35b-gguf-1m` | `muse-glimmer-30b-nvfp4`, `muse-glimmer-30b-gguf` | `nemochonk-nano-mxfp4`, `nemochonk-nano-gguf` |

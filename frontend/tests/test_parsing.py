@@ -205,8 +205,8 @@ def test_compose_passes_the_documented_settings():
     other = docs[docs.index("\n## Other variables"):docs.index("\n### Attention numerics")]
     names = set(re.findall(r"`([A-Z][A-Z0-9_]+)`", "\n".join(re.findall(r"^\| ([^|]+) \|", other, re.M))))
     names |= {s.env for s in config.SCHEMA if s.env}  # (the settings of the file: a variable each)
-    # (the ports line; the image's tag and HF_HOME; the server sets it; the Windows package's)
-    outside = {"HOST", "PORT", "SERVE_TAG", "QJET_DEVICE_FREE_BYTES", "HF_HOME", "OPEN_UI"}
+    # (the ports line; the image's tag and HF_HOME; the server sets it; the Windows package's; Windows only)
+    outside = {"HOST", "PORT", "SERVE_TAG", "QJET_DEVICE_FREE_BYTES", "HF_HOME", "OPEN_UI", "QJET_ROW_READ_SPLIT"}
     assert names > outside
     assert not {n for n in names - outside if not re.search(rf"^\s+{n}: ", compose, re.M)}
 

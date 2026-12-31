@@ -224,7 +224,7 @@ The tables of a profile's file (`[model]` and so on; the top level has `descript
 | `presence_penalty` |  | both | `0.0` | the next request | presence_penalty |
 | `frequency_penalty` |  | both | `0.0` | the next request | frequency_penalty |
 | `max_tokens` |  | both | up to the context limit | the next request | Output tokens of a request that sets none (OpenAI chat and Responses; Anthropic requests always set it; completions: 16) |
-| `reasoning_effort` |  | both | the model's default (high) | the next request | reasoning_effort of a request that does not set its reasoning (none: no reasoning) |
+| `reasoning_effort` |  | both | the model's default | the next request | reasoning_effort of a request that does not set its reasoning (none: no reasoning) |
 | `chat_template_kwargs` |  | both | unset | the next request | chat_template_kwargs, merged key by key under the request's own |
 
 ## How settings work
@@ -678,9 +678,9 @@ llama.cpp's `llama-server`). It is one file with no external resources, served b
 - Streaming, the reasoning folded away (open while the model thinks), Markdown with tables and code blocks (with a
   copy button), and each reply's tokens, decode rate, prompt and cached tokens and accepted drafts (from `timings`).
 - Images and videos: the attach button, paste or drop. They are sent as data URLs.
-- Thinking: off (`chat_template_kwargs.enable_thinking: false`) or the reasoning effort, `low`, `medium` or `xhigh`
-  (the default; `chat_template_kwargs.reasoning_effort`). It is one setting for all chats and can change within a
-  conversation, from the next reply. The chat template puts the effort's instruction at the head of the prompt (none
+- Thinking: off (`chat_template_kwargs.enable_thinking: false`) or one of the [model's reasoning efforts](api.md#reasoning-effort), for
+  Qwen3.8-27B `low`, `medium` or `xhigh` (the default; `chat_template_kwargs.reasoning_effort`). It is one setting for all chats and can change within a
+  conversation, from the next reply. Its chat template puts the effort's instruction at the head of the prompt (none
   for `medium` and off, which therefore share a head), so a change to another head reads the conversation again
   unless the prefix cache still holds it from an earlier use of that setting.
 - A system prompt, temperature, top-p and max tokens (empty: the server's defaults).

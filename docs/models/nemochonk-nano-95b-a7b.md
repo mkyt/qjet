@@ -81,7 +81,7 @@ drafts and other requests do not change what is sampled. Requests with penalties
 token per step.
 
 The server renders prompts with its own template of the release's format (`reference/qwen27b/templates/nemochonk.jinja`).
-`reasoning_effort` is `low`, `high` (the default) or `max`; thinking off (`enable_thinking: false`) is `low`, whose
+`reasoning_effort` is `low`, `high` (the default) or `max` ([all values](../api.md#reasoning-effort)); thinking off (`enable_thinking: false`) is `low`, whose
 reasoning is not returned. The sampling defaults are the release's (temperature 1.0, top_p 1.0, min_p 0.005).
 
 ## What fits

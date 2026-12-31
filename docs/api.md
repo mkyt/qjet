@@ -8,7 +8,7 @@ http://127.0.0.1:8000, with all models.
 - **OpenAI-compatible** (chat completions, completions, Responses): base URL `http://127.0.0.1:8000/v1`, any API key,
   model: the name of the [profile](configuration.md#settings-files-and-profiles) in use, such as `qwen3.8-27b-nvfp4`
   (`GET /v1/models` has it). By default the server takes any model name and answers with the model it runs; it can also
-  [switch to the model a request names](configuration.md#switching-models-by-request), and then a name it does not know is a 404. Reasoning comes back in both `reasoning_content` and `reasoning`; `reasoning_effort` and
+  [switch to the model a request names](configuration.md#switching-models-by-request), and then a name it does not know is a 404. Reasoning comes back in both `reasoning_content` and `reasoning`; [`reasoning_effort`](#reasoning-effort) and
   `chat_template_kwargs.enable_thinking` are honored.
 - **Anthropic-compatible** (messages, count_tokens), e.g. Claude Code:
   `ANTHROPIC_BASE_URL=http://127.0.0.1:8000`, `ANTHROPIC_MODEL=qwen3.8-27b-nvfp4` and `ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen3.8-27b-nvfp4` (the
@@ -44,6 +44,46 @@ likely tokens of each step. Chat completions and completions also take OpenAI's 
 to 300 entries; added to the logits before everything else) and vLLM's `min_tokens` (no end of sequence before that
 many tokens) and `ignore_eos` (generate to `max_tokens`; the end-of-sequence tokens count but their text is left out).
 Accepted but without effect: `repetition_penalty`. `n > 1` is rejected.
+
+## Reasoning effort
+
+`reasoning_effort` says how much a model reasons before it answers. Each model has its own levels, and the server maps
+the names that clients send to them:
+
+| Request | Qwen3.8-27B | Qwen4-35B-A3B | Muse Glimmer 1.5 30B | NemoChonk Nano 95B A7B |
+| --- | --- | --- | --- | --- |
+| not set | `xhigh` | `high` | `xhigh` | `high` |
+| `none` | no reasoning | no reasoning | no reasoning | `low`, hidden |
+| `minimal` | `low` | `low` | `low` | `low` |
+| `low` | `low` | `low` | `low` | `low` |
+| `medium` | `medium` | `high` | `medium` | `high` |
+| `high` | `xhigh` | `high` | `high` | `high` |
+| `xhigh` | `xhigh` | `xhigh` | `xhigh` | `max` |
+| `max` | `xhigh` | `xhigh` | `xhigh` | `max` |
+
+- **All checkpoints of a model take the same values**, safetensors and GGUF. Checked with the chat templates of the
+  NVFP4 checkpoints (Qwen3.8-27B: nvidia's, QUASAR, `gdnfp4`, unsloth's and two fine-tunes; Qwen4-35B-A3B: RadixArk's;
+  Muse Glimmer: meta-models') and of unsloth's GGUF files of these three models. NemoChonk Nano always uses the
+  server's own template. A fine-tune with a changed template can differ: a level its template refuses is a 400.
+- **What the model sees:** Qwen3.8-27B gets an instruction for `low` and `xhigh`, and none for `medium`. Qwen4-35B-A3B
+  gets the level's name. Muse Glimmer gets a reasoning strength: 8, 32, 256 or 512 for `low`, `medium`, `high` and
+  `xhigh`. NemoChonk Nano gets the level as a model setting; it always reasons, so with `none` it reasons at `low` and
+  the server leaves that out of the answer.
+- **Another value is ignored**, and the model reasons at its default. This includes `off`, which only Qwen4-35B-A3B
+  knows (as `none`).
+
+Where a request sets it:
+
+| API | Level | No reasoning |
+| --- | --- | --- |
+| Chat completions | `reasoning_effort` | `"reasoning_effort": "none"` |
+| Responses | `reasoning.effort` | `"reasoning": {"effort": "none"}` |
+| Messages | `output_config.effort` | `"thinking": {"type": "disabled"}` (`none` as an effort is ignored) |
+| All three | `chat_template_kwargs.reasoning_effort` (`none` and unknown values are a 400) | `"chat_template_kwargs": {"enable_thinking": false}` |
+
+For requests that set neither, `reasoning_effort` under `[request_defaults]` in the
+[settings](configuration.md#profile-settings) is the default. `GET /v1/models` lists a model's own levels in
+`reasoning_efforts`. To cap the reasoning at a number of tokens instead, use a thinking budget.
 
 ## Thinking budget
 
