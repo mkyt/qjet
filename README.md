@@ -1,7 +1,7 @@
 <h1>
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/qjet-logo-dark.svg">
-  <img alt="QJet" src="docs/images/qjet-logo-light.svg" width="340">
+  <img alt="QJet" src="docs/images/qjet-logo-light.svg" width="560">
 </picture>
 </h1>
 
