@@ -51,6 +51,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag || github.ref_name }}
           BUILD_IF_NONE: ${{ !inputs.tag }}
+        shell: bash  # (with pipefail: a failed build of main ends this run)
         run: |
           .github/scripts/find-build.sh image.yml "$TAG" | tee found
           if [ "$BUILD_IF_NONE" != true ] && grep -q '^run=$' found; then
