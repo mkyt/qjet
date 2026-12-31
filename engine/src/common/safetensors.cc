@@ -24,6 +24,8 @@
 namespace q27 {
 namespace {
 
+constexpr int kGgmlNvfp4 = 40, kGgmlNvfp4Rows = 200;  // ggml's NVFP4; the engine's (GgType::kNVFP4)
+
 std::string slurp(const std::string& path) {
   std::ifstream f(fs_path(path), std::ios::binary);
   if (!f) fail("cannot open " + path);
@@ -111,6 +113,9 @@ std::pair<int, int> ggml_block(int type) {
     case 19: return {256, 50};  // IQ1_S
     case 29: return {256, 56};  // IQ1_M
     case 39: return {32, 17};   // MXFP4 (an E8M0 scale and 32 E2M1 codes)
+    case 15: return {256, 292}; // Q8_K
+    case 43: return {1, 1};     // F8_E4M3 (its scale: the tensor .scale)
+    case kGgmlNvfp4: return {64, 36};  // NVFP4 (4 E4M3 scales, one per 16 values, and 64 E2M1 codes)
   }
   return {0, 0};
 }
@@ -242,6 +247,81 @@ void SafeTensors::open_gguf(const std::string& path) {
     ti.offset = data + int64_t(r.offset);
     Q27_CHECK(tensors_.emplace(r.name, std::move(ti)).second, "duplicate tensor: " + r.name);
   }
+  for (const auto& r : raw)
+    if (r.type == kGgmlNvfp4) view_nvfp4(r.name);
+}
+
+namespace {
+
+// The low nibbles of 8 bytes (or the high ones, shifted down) as 4: nibble 2 i of the result is byte i's.
+uint32_t pack_nibbles(uint64_t x) {
+  x &= 0x0F0F0F0F0F0F0F0Full;
+  x = (x | (x >> 4)) & 0x00FF00FF00FF00FFull;
+  x = (x | (x >> 8)) & 0x0000FFFF0000FFFFull;
+  return uint32_t(x | (x >> 16));
+}
+
+}  // namespace
+
+// ggml's NVFP4 (blocks of 64 values: 4 E4M3 scales, one per 16, then the codes; of each 16, byte j has value j in its
+// low nibble and value 8 + j in its high one) as the engine's rows (kernels.h GgType::kNVFP4: per 256 values 128 bytes
+// of codes, the even value in the low nibble, the 16 scales and the matrix's fp32 scale). The file's scale is the
+// tensor "<name without .weight>.scale" (one value, or one per expert of a 3-d tensor; none: 1).
+void SafeTensors::view_nvfp4(const std::string& name) {
+  TensorInfo& t = tensors_.at(name);
+  const int64_t cols = t.shape.back(), rows = cols ? t.numel() / cols : 0;
+  Q27_CHECK(cols % 256 == 0, "NVFP4 rows are not a multiple of 256 values: " + name);
+  Q27_CHECK(t.offset <= t.file_size && t.nbytes <= t.file_size - t.offset, "truncated tensor data: " + name);
+  const size_t dot = name.rfind(".weight");
+  const std::string sname = (dot == std::string::npos ? name : name.substr(0, dot)) + ".scale";
+  std::vector<float> scales{1.f};
+  if (has(sname)) {
+    const TensorInfo& s = info(sname);
+    const int64_t n = s.numel();
+    Q27_CHECK(s.ggml == 0 && (n == 1 || (t.shape.size() == 3 && n == t.shape[0])),
+              sname + ": expected F32, one value or one per expert");
+    scales.resize(size_t(n));
+    read(sname, scales.data());
+  }
+  // (the tiles hold a scale as f16 * 2^-12: a normal f16)
+  for (float g : scales) Q27_CHECK(g == 0.f || (g * 4096.f >= 6.2e-5f && g * 4096.f <= 65000.f), sname + ": out of range");
+  const int fd = t.fd;
+  const int64_t at0 = t.offset, src_row = t.row_bytes, row = cols / 256 * 148;
+  const int64_t per_scale = scales.size() > 1 ? rows / int64_t(scales.size()) : rows;
+  t.fd = -1, t.ggml = kGgmlNvfp4Rows, t.row_bytes = row, t.nbytes = rows * row;
+  views_.emplace(name, [=, scales = std::move(scales)](int64_t begin, int64_t len, void* dst) {
+    Q27_CHECK(begin % row == 0 && len % row == 0, "NVFP4 view: whole rows");
+    const int64_t r0 = begin / row, n = len / row;
+    const int64_t chunk = std::max<int64_t>(1, (4 << 20) / std::max<int64_t>(1, src_row));
+    std::vector<uint8_t> raw;
+    uint8_t* o = static_cast<uint8_t*>(dst);
+    for (int64_t done = 0; done < n; done += chunk) {
+      const int64_t k = std::min(chunk, n - done);
+      raw.resize(size_t(k * src_row));
+      pread_all(fd, raw.data(), k * src_row, at0 + (r0 + done) * src_row);
+      drop_cached(fd, at0 + (r0 + done) * src_row, k * src_row);
+      const uint8_t* s = raw.data();
+      for (int64_t r = r0 + done; r < r0 + done + k; r++) {
+        const float g = scales[size_t(per_scale ? r / per_scale : 0)];
+        for (int64_t u = 0; u < cols / 256; u++, o += 148, s += 4 * 36) {
+          for (int b = 0; b < 4; b++) {
+            const uint8_t* blk = s + 36 * b;
+            for (int q = 0; q < 4; q++) {
+              // (unsigned scales; 0x7F is no number and counts as 0, as ggml's)
+              const uint8_t e = blk[q] & 0x7F;
+              o[128 + 4 * b + q] = e == 0x7F ? 0 : e;
+              uint64_t x;
+              std::memcpy(&x, blk + 4 + 8 * q, 8);
+              const uint32_t lo = pack_nibbles(x), hi = pack_nibbles(x >> 4);
+              std::memcpy(o + 32 * b + 8 * q, &lo, 4);
+              std::memcpy(o + 32 * b + 8 * q + 4, &hi, 4);
+            }
+          }
+          std::memcpy(o + 144, &g, 4);
+        }
+      }
+    }
+  });
 }
 
 int64_t TensorInfo::numel() const {

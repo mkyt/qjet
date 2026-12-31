@@ -221,6 +221,7 @@ SIGNATURES = {
     "q27t_gemm_gg": ([I, I, I, I, P, P, P, P, F, P], I),
     "q27t_gemm_gg_split": ([I, I, I, I, P, P, P, P, P, SZ], I),
     "q27t_gg_dequant": ([I, P, I, I, I64, P], I),
+    "q27t_read_tensor": ([ctypes.c_char_p, ctypes.c_char_p, P, P, P], I),
     "q27t_quant_q8_1_vtiled": ([P, I64, I, P, P], I),
     "q27t_silu_mul_quant_q8_1": ([P, P, I64, I, I, P, P], I),
     "q27t_rmsnorm_quant_q8_1": ([P, P, I, F, P, P, P], I),

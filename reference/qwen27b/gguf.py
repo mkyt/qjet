@@ -36,7 +36,8 @@ GGML_TYPES = {
     30: ("BF16", 1, 2), 2: ("Q4_0", 32, 18), 3: ("Q4_1", 32, 20), 10: ("Q2_K", 256, 84), 16: ("IQ2_XXS", 256, 66),
     17: ("IQ2_XS", 256, 74), 22: ("IQ2_S", 256, 82), 18: ("IQ3_XXS", 256, 98), 21: ("IQ3_S", 256, 110),
     19: ("IQ1_S", 256, 50), 29: ("IQ1_M", 256, 56), 7: ("Q5_1", 32, 24),
-    6: ("Q5_0", 32, 22),
+    6: ("Q5_0", 32, 22), 15: ("Q8_K", 256, 292), 39: ("MXFP4", 32, 17),
+    40: ("NVFP4_BLOCKS", 64, 36),  # (ggml's; the file's scale is a tensor of its own, .scale)
     200: ("NVFP4", 256, 148),  # (the engine's own: 128 bytes of E2M1 codes, 16 E4M3 scales, an fp32 scale; no GGUF has it)
 }
 TYPE_IDS = {v[0]: k for k, v in GGML_TYPES.items()}
@@ -117,6 +118,15 @@ class GGUFFile:
         info = self.tensors[name]
         start = self.data_start + info.offset
         return self.data[start:start + info.nbytes].reshape(*info.shape[:-1], info.row_bytes)
+
+    def scaled(self, name, x: torch.Tensor) -> torch.Tensor:
+        """x, the decoded tensor, with the file's scale of it (NVFP4: the tensor .scale, one value or one per
+        expert; other types keep their scales in the blocks)."""
+        sname = name.removesuffix(".weight") + ".scale"
+        if self.tensors[name].type_name != "NVFP4_BLOCKS" or sname not in self.tensors:
+            return x
+        s = torch.from_numpy(np.array(self.raw(sname))).view(torch.float32).to(x.device)
+        return x * s if s.numel() == 1 else x * s.reshape(-1, *([1] * (x.dim() - 1)))
 
 
 # ---------------------------------------------------------------- decoders (ggml-quants.c)
@@ -416,14 +426,42 @@ def _iq1_m(b):
     return torch.cat(out, -1)
 
 
+def _e2m1(codes):
+    v = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6], device=codes.device)
+    return v[codes & 7] * (1 - 2 * (codes >> 3)).float()
+
+
+def _ue4m3(s):
+    e, m = s >> 3, (s & 7).float() / 8
+    return torch.where(e > 0, (1 + m) * torch.exp2(e.float() - 7), m * 2.0 ** -6)
+
+
+def _q8_k(b):
+    """ggml's Q8_K: an fp32 scale, 256 int8 codes, 16 int16 sums (not read)."""
+    d = b[..., 0:4].contiguous().view(torch.float32)
+    return b[..., 4:260].view(torch.int8).float() * d
+
+
+def _mxfp4(b):
+    """ggml's MXFP4: an E8M0 scale, then byte j holds value j (low nibble) and value 16 + j (high)."""
+    s = torch.exp2(b[..., 0:1].float() - 127)
+    q = b[..., 1:17].long()
+    return _e2m1(torch.cat((q & 15, q >> 4), -1)) * s
+
+
+def _nvfp4_blocks(b):
+    """ggml's NVFP4 without the matrix's scale: 4 unsigned E4M3 scales, one per 16 values, then 32 bytes of codes;
+    of each 16, byte j holds value j (low nibble) and value 8 + j (high). 0x7F counts as 0."""
+    s = b[..., 0:4].long() & 127
+    s = torch.where(s == 127, 0.0, _ue4m3(s))
+    q = b[..., 4:36].long().unflatten(-1, (4, 8))
+    return (_e2m1(torch.cat((q & 15, q >> 4), -1)) * s[..., None]).flatten(-2)
+
+
 def _dq_nvfp4(b):
     codes = b[..., :128].long()
-    v = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6])
-    q = torch.stack([codes & 15, codes >> 4], -1).flatten(-2)
-    q = v[q & 7] * (1 - 2 * (q >> 3)).float()
-    s = b[..., 128:144].long() & 127
-    e, m = s >> 3, (s & 7).float() / 8
-    s = torch.where(e > 0, (1 + m) * torch.exp2(e.float() - 7), m * 2.0 ** -6)
+    q = _e2m1(torch.stack([codes & 15, codes >> 4], -1).flatten(-2))
+    s = _ue4m3(b[..., 128:144].long() & 127)
     g = b[..., 144:].contiguous().view(torch.float32)
     return q * (s * g).repeat_interleave(16, -1)
 
@@ -431,7 +469,8 @@ def _dq_nvfp4(b):
 _DECODERS = {"Q8_0": _q8_0, "IQ4_NL": _iq4_nl, "IQ4_XS": _iq4_xs, "Q4_K": _q4_k, "Q5_K": _q5_k, "Q6_K": _q6_k,
              "Q3_K": _q3_k, "Q4_0": _q4_0, "Q4_1": _q4_1, "Q2_K": _q2_k, "IQ2_XXS": _iq2_xxs, "IQ2_XS": _iq2_xs,
              "IQ2_S": _iq2_s, "IQ3_XXS": _iq3_xxs, "IQ3_S": _iq3_s, "IQ1_S": _iq1_s, "IQ1_M": _iq1_m,
-             "Q5_1": _q5_1, "Q5_0": _q5_0, "NVFP4": _dq_nvfp4}
+             "Q5_1": _q5_1, "Q5_0": _q5_0, "NVFP4": _dq_nvfp4,
+             "Q8_K": _q8_k, "MXFP4": _mxfp4, "NVFP4_BLOCKS": _nvfp4_blocks}
 
 
 def dequantize(raw: torch.Tensor, type_name: str) -> torch.Tensor:
@@ -540,7 +579,7 @@ class GGUFCheckpoint:
         src, fn = self.names[name]
         info = self.gguf.tensors[src]
         raw = torch.from_numpy(np.ascontiguousarray(self.gguf.raw(src).reshape(-1, info.row_bytes))).to(device)
-        x = dequantize(raw, info.type_name).reshape(info.shape)
+        x = self.gguf.scaled(src, dequantize(raw, info.type_name).reshape(info.shape))
         return fn(x) if fn is not None else x
 
     def embed_rows(self, ids: torch.Tensor, device="cpu") -> torch.Tensor:

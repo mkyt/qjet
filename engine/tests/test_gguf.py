@@ -1,6 +1,9 @@
 """GGUF block weights (Phase G): the tiled layout and the skinny GEMM against the reference decoders
 (reference/qwen27b/gguf.py, checked against gguf-py) and q8_1 activations."""
 
+import ctypes
+import struct
+
 import numpy as np
 import pytest
 import torch
@@ -11,10 +14,11 @@ from qwen27b.quant import quant_act_q8_1
 
 dev = "cuda"
 TYPES = ["Q4_K", "Q5_K", "Q6_K", "Q3_K", "IQ4_XS", "IQ4_NL", "Q8_0", "Q4_0", "Q4_1", "Q2_K", "IQ2_XXS", "IQ2_XS",
-         "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "NVFP4"]
+         "IQ2_S", "IQ3_XXS", "IQ3_S", "IQ1_S", "IQ1_M", "NVFP4", "Q5_1", "Q8_K", "MXFP4"]
 F16_AT = {"Q4_K": (0, 2), "Q5_K": (0, 2), "Q6_K": (208,), "Q3_K": (108,), "IQ4_XS": (0,), "IQ4_NL": (0,), "Q8_0": (0,),
           "Q4_0": (0,), "Q4_1": (0, 2), "Q2_K": (80, 82), "IQ2_XXS": (0,), "IQ2_XS": (0,), "IQ2_S": (0,),
-          "IQ3_XXS": (0,), "IQ3_S": (0,), "IQ1_S": (0,), "IQ1_M": (), "NVFP4": (), "Q5_1": (0, 2), "Q5_0": (0,)}
+          "IQ3_XXS": (0,), "IQ3_S": (0,), "IQ1_S": (0,), "IQ1_M": (), "NVFP4": (), "Q5_1": (0, 2), "Q5_0": (0,),
+          "Q8_K": (), "MXFP4": ()}
 WS = 64 << 20
 
 
@@ -35,6 +39,11 @@ def random_rows(name, N, K, seed=0):
         for k in range(4):
             sc[:, k] = (sc[:, k] & 0x0FFF) | (((h >> (4 * k)) & 0xF) << 12)
         blocks[:, 48:56] = sc.view(np.uint8)
+    if name == "Q8_K":  # (an fp32 scale)
+        d = rng.uniform(-0.02, 0.02, len(blocks)).astype("<f4")
+        blocks[:, 0:4] = np.frombuffer(d.tobytes(), np.uint8).reshape(-1, 4)
+    if name == "MXFP4":  # (E8M0 scales around 1/128)
+        blocks[:, 0] = rng.integers(117, 124, len(blocks))
     if name == "NVFP4":  # (positive scales, no NaN; the matrix's scale exact in the f16 the tiles hold, * 2^12)
         blocks[:, 128:144] = blocks[:, 128:144] % 127
         blocks[:, 144:] = np.frombuffer(np.float32(np.float16(0.731) / 4096).tobytes(), np.uint8)
@@ -401,3 +410,42 @@ def test_head_topk(N, scale):
         call("q27t_head_topk", w, hi, M, N, K, q, ds, k, torch.empty(M, N, device=dev), ws, v1, i1, 2048)
         assert torch.equal(torch.gather(full, 1, i1.long()), v1) and bool((v1[:, :-1] >= v1[:, 1:]).all())
         assert torch.equal(i0[:, 0], i1[:, 0]), (M, k)
+
+
+def write_gguf(path, tensors):
+    """A GGUF file without metadata: {name: (ggml type, row-major shape, bytes)}."""
+    def string(x):
+        return struct.pack("<Q", len(x)) + x.encode()
+
+    head, data = b"GGUF" + struct.pack("<IQQ", 3, len(tensors), 0), b""
+    for name, (type_id, shape, raw) in tensors.items():
+        head += string(name) + struct.pack("<I", len(shape)) + struct.pack(f"<{len(shape)}Q", *reversed(shape))
+        head += struct.pack("<IQ", type_id, len(data))
+        data += raw + bytes(-len(raw) % 32)
+    path.write_bytes(head + bytes(-len(head) % 32) + data)
+
+
+def read_tensor(path, name):
+    n, t = ctypes.c_int64(), ctypes.c_int()
+    call("q27t_read_tensor", str(path).encode(), name.encode(), None, ctypes.byref(n), ctypes.byref(t))
+    out = torch.empty(n.value, dtype=torch.uint8)
+    call("q27t_read_tensor", str(path).encode(), name.encode(), out, ctypes.byref(n), ctypes.byref(t))
+    return t.value, out
+
+
+@pytest.mark.parametrize("shape,scale", [((48, 512), [0.37]), ((48, 512), None), ((3, 16, 512), [0.5, 0.013, 1.7])])
+def test_gguf_nvfp4_reads_as_engine_rows(tmp_path, shape, scale):
+    """ggml's NVFP4 (type 40) with its .scale tensor comes out of the reader as the engine's NVFP4 rows."""
+    rng = np.random.default_rng(len(shape))
+    rows, K = int(np.prod(shape[:-1])), shape[-1]
+    blocks = rng.integers(0, 256, (rows * K // 64, 36), dtype=np.uint8)  # (all codes: 0x7F and sign bits too)
+    tensors = {"blk.0.x.weight": (40, shape, blocks.tobytes())}
+    if scale is not None:
+        tensors["blk.0.x.scale"] = (0, (len(scale),), np.array(scale, "<f4").tobytes())
+    write_gguf(tmp_path / "a.gguf", tensors)
+    kind, got = read_tensor(tmp_path / "a.gguf", "blk.0.x.weight")
+    assert kind == TYPE_IDS["NVFP4"]
+    want = dequantize(torch.from_numpy(blocks.reshape(rows, -1)), "NVFP4_BLOCKS")
+    if scale is not None:
+        want = want * torch.tensor(scale).repeat_interleave(rows // len(scale))[:, None]
+    torch.testing.assert_close(dequantize(got.reshape(rows, -1), "NVFP4"), want, rtol=1e-6, atol=0)

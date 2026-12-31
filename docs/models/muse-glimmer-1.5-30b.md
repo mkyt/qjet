@@ -57,8 +57,8 @@ checkpoint. The tokenizer, the chat template and the end-of-turn tokens come fro
 
 - **Which files run.** One file of llama.cpp's `muse-glimmer` architecture with the block types of
   [Qwen3.8-27B's GGUFs](qwen3.8-27b.md#gguf-files), also mixed from tensor to tensor. Measured: unsloth's `UD-Q4_K_XL`
-  and `UD-IQ2_XXS` (10.7 GB). BF16 files, NVFP4 inside a GGUF (unsloth's `NVFP4`) and files split in parts are refused
-  before the download.
+  and `UD-IQ2_XXS` (10.7 GB). BF16 files and files split in parts are refused before the
+  download. NVFP4 inside a GGUF (unsloth's `NVFP4`) is read, but has not been run with this model yet.
 - **The same numbers as llama.cpp.** Against llama.cpp on the same file, KL 0.0043 for `UD-Q4_K_XL` (6,656 positions,
   top-1 97.0%) and 0.0076 for `UD-IQ2_XXS` (2,560 positions).
 - **Not the same model as the NVFP4 checkpoint, to the digit.** The two are different quantizations: KL 0.02–0.07

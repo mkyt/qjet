@@ -125,7 +125,8 @@ scripts/download-weights.sh && docker compose up -d serve
   table is refused at the start and by the download, with a message naming the setting.
 - **Other publishers' quantizations** run when their types are ones the engine reads: the token embedding and the small
   matrices of the indexer and the n-gram layer (`indexer.*_proj`, `ple_key`, `ple_value`) in any GGUF block type or
-  BF16, the other matrices in block types. MXFP4 and BF16 projections or experts are refused.
+  BF16, the other matrices in block types (MXFP4 and NVFP4 among them, not yet run with this model). BF16 projections
+  or experts are refused.
   `scripts/download_weights.py --check --all-quants --weights ORG/NAME` says which run.
 - **Checked** with the table of `UD-Q4_K_XL` rewritten in other types: in Q8_0 and BF16, and with the model in one file,
   the outputs are the same bit for bit.

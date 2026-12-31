@@ -99,6 +99,11 @@ class Weights {
     LinearFp4* q4 = nullptr;  // non-null: a BF16 matrix quantized to NVFP4 at load into this layer (fp4_from_bf16)
     const LinearFp8* from8 = nullptr;  // (q4) the source is this FP8 layer on the device, not BF16 (fp4_from_fp8)
     bool f32 = false;  // per-channel scales (BF16 or F32, [out] or [out][1]) stored as f32
+    int fill = 0;      // (f32) > 0: the tensor's one F32 value, repeated (a GGUF FP8 matrix's scale)
+    // GGUF F8_E4M3 [out][in] (gg_fp8): rows from f8_v0 on (>= 0) and, with f8_cols, the columns from the tiled
+    // value-head order to the grouped one.
+    bool gg_f8 = false, f8_cols = false;
+    int f8_v0 = -1;
     // GGUF (load_gguf): 1 blocks tiled on the device, 2 F32 -> BF16 on the device, 3 blocks decoded to BF16 (on the
     // device, or in pinned host memory: the embedding), 4 blocks decoded and quantized to NVFP4 (q4, the lm_head's
     // copy for the draft model).
@@ -150,6 +155,9 @@ class Weights {
   // GGUF planning: one tensor of gg (as Job::gg), its device / host location bound to dst.
   void gg_job(const SafeTensors& gg, const std::string& name, Pool& pool, const void** dst, int kind, int v0 = -1,
               int fx = 0);
+  // A GGUF F8_E4M3 matrix (e4m3 values, one scale in .scale) as FP8 with per-channel scales: the input is quantized per
+  // token.
+  void gg_fp8(const SafeTensors& gg, const std::string& name, Pool& dev, LinearQ& l, int v0, bool tiled_cols);
   void gg_linear(const SafeTensors& gg, const std::string& name, Pool& dev, LinearGg& l, int v0 = -1);
   float gg_amax(const Job& j, cudaStream_t s);  // the largest |value| of a block tensor (kind 4)
   void load_gguf(Job& j, void* const* stage, cudaEvent_t* done, int& cur, size_t stage_bytes, void*& dtmp,

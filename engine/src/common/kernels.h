@@ -352,18 +352,18 @@ void skinny_bf16(int M, int N, int K, const bf16* a, const bf16* w, float alpha,
 // E2M1 values with an E4M3 scale per 16 and an fp32 scale per matrix. Its 256 values "in the file": 128 bytes of codes
 // (the even value in the low nibble), the 16 E4M3 scales, the matrix's scale.
 enum class GgType : int {
-  kQ4_0 = 2, kQ4_1 = 3, kQ8_0 = 8, kQ2K = 10, kQ3K = 11, kQ4K = 12, kQ5K = 13, kQ6K = 14, kIQ2XXS = 16, kIQ2XS = 17,
-  kIQ3XXS = 18, kIQ1S = 19, kIQ4NL = 20, kIQ3S = 21, kIQ2S = 22, kIQ4XS = 23, kIQ1M = 29,
+  kQ4_0 = 2, kQ4_1 = 3, kQ5_1 = 7, kQ8_0 = 8, kQ2K = 10, kQ3K = 11, kQ4K = 12, kQ5K = 13, kQ6K = 14, kQ8K = 15, kIQ2XXS = 16, kIQ2XS = 17,
+  kIQ3XXS = 18, kIQ1S = 19, kIQ4NL = 20, kIQ3S = 21, kIQ2S = 22, kIQ4XS = 23, kIQ1M = 29, kMXFP4 = 39,
   kNVFP4 = 200
 };
 // Every supported type, for switches: X(type) per type.
 // _A and _B: halves of them that take about as long to compile (gguf_stream.cuh).
 #define Q27_GG_TYPES_A(X)                                                                                            \
   X(GgType::kQ4_0) X(GgType::kQ4_1) X(GgType::kQ8_0) X(GgType::kQ2K) X(GgType::kQ3K) X(GgType::kQ4K) X(GgType::kQ5K) \
-  X(GgType::kQ6K) X(GgType::kIQ2XXS)
+  X(GgType::kQ6K) X(GgType::kIQ2XXS) X(GgType::kQ5_1)
 #define Q27_GG_TYPES_B(X)                                                                                         \
   X(GgType::kIQ2XS) X(GgType::kIQ3XXS) X(GgType::kIQ1S) X(GgType::kIQ4NL) X(GgType::kIQ3S) X(GgType::kIQ2S)       \
-  X(GgType::kIQ4XS) X(GgType::kIQ1M) X(GgType::kNVFP4)
+  X(GgType::kIQ4XS) X(GgType::kIQ1M) X(GgType::kNVFP4) X(GgType::kQ8K) X(GgType::kMXFP4)
 #define Q27_GG_TYPES(X) Q27_GG_TYPES_A(X) Q27_GG_TYPES_B(X)
 bool gg_supported(int ggml_type);
 // Bytes of a row's 256 values in the tiled layout (gguf.cu): padded to words, the blocks of 32 (Q8_0, IQ4_NL, Q4_0,
@@ -388,6 +388,9 @@ __host__ __device__ constexpr int gg_unit_bytes(GgType t) {
     case GgType::kIQ4XS: return 136;
     case GgType::kIQ1M: return 56;
     case GgType::kNVFP4: return 144;
+    case GgType::kQ5_1: return 192;
+    case GgType::kQ8K: return 272;
+    case GgType::kMXFP4: return 144;
   }
   return 0;
 }
@@ -412,6 +415,9 @@ __host__ __device__ constexpr int gg_source_bytes(GgType t) {
     case GgType::kIQ4XS: return 136;
     case GgType::kIQ1M: return 56;
     case GgType::kNVFP4: return 148;
+    case GgType::kQ5_1: return 8 * 24;
+    case GgType::kQ8K: return 292;  // (an fp32 scale, 256 codes, 16 int16 sums)
+    case GgType::kMXFP4: return 8 * 17;
   }
   return 0;
 }

@@ -38,11 +38,10 @@ class NotThere(ValueError):
 _SCALAR = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
 # The ggml types the engine runs (kernels.h GgType, and F32 for the norms and the GDN's small tensors); the others
 # (F16 / BF16 matrices among them: unsloth's UD-Q8_K_XL) are refused before a download.
-ENGINE_TYPES = {0: "F32", 2: "Q4_0", 3: "Q4_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K",
+ENGINE_TYPES = {0: "F32", 2: "Q4_0", 3: "Q4_1", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K",
                 16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S",
-                23: "IQ4_XS", 29: "IQ1_M"}
-GGML_NAMES = {1: "F16", 6: "Q5_0", 7: "Q5_1", 9: "Q8_1", 15: "Q8_K", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0",
-              39: "MXFP4", **ENGINE_TYPES}
+                23: "IQ4_XS", 29: "IQ1_M", 15: "Q8_K", 39: "MXFP4", 40: "NVFP4"}
+GGML_NAMES = {1: "F16", 6: "Q5_0", 9: "Q8_1", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 43: "F8_E4M3", **ENGINE_TYPES}
 
 
 def parse(weights):
@@ -263,6 +262,10 @@ def header(path):
 QWEN4_FLOATS = re.compile(r"^token_embd\.weight$|\.(indexer\.[qk]_proj|ple_conv1d|ple_key|ple_value)\.weight$")
 
 
+# F8_E4M3 (43, a scale in the tensor .scale): the matrices of Qwen3.8-27B the engine also reads in it
+QWEN35_F8 = re.compile(r"\.(attn_q|attn_k|attn_v|attn_output|attn_qkv|attn_gate|ssm_out)\.weight$")
+
+
 def model_type(kv):
     """The model_type a GGUF header stands for (ARCHS), or None."""
     return ARCHS.get(kv.get("general.architecture"))
@@ -317,17 +320,18 @@ def check(kv, tensors):
                    f"{kv.get('nemochonk.expert_count')} experts; expected 3072, 40, 512)"
         if kv.get("split.no", 0) != 0:
             return f"expected the first of {split} files (this one is {kv.get('split.no', 0) + 1})"
-        bad = sorted({type_name(t) for t, _ in tensors.values() if t not in ENGINE_TYPES and t not in (1, 30, 39)})
+        bad = sorted({type_name(t) for t, _ in tensors.values() if t not in ENGINE_TYPES and t not in (1, 30)})
         return f"block types the engine does not run: {', '.join(bad)}" if bad else None
     else:
         return f"not a model the server runs (architecture {arch}, {dims[0]} wide, {dims[1]} layers; expected " \
                "Qwen3.8-27B's text model, qwen35 5120 wide with 64 layers, Qwen4-35B-A3B, qwen4exp, Muse Glimmer " \
                "1.5 30B, muse-glimmer, or NemoChonk Nano, nemochonk)"
     bad = sorted({GGML_NAMES.get(t, f"type {t}") for n, (t, _) in tensors.items()
-                  if t not in ENGINE_TYPES and not n.startswith(skip) and not (floats and t in (1, 30) and floats.search(n))})
+                  if t not in ENGINE_TYPES and not n.startswith(skip) and not (floats and t in (1, 30) and floats.search(n))
+                  and not (arch == "qwen35" and t == 43 and QWEN35_F8.search(n))})
     if bad:
         return f"block types the engine does not run: {', '.join(bad)} (it runs " \
-               f"{', '.join(v for v in ENGINE_TYPES.values() if '_' in v or v.startswith('IQ'))})"
+               f"{', '.join(v for v in ENGINE_TYPES.values() if '_' in v or v.startswith('IQ') or v.endswith('FP4'))})"
     return None
 
 

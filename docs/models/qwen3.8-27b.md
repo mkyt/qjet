@@ -118,10 +118,11 @@ the chat template and the end-of-turn tokens from the GGUF's header (once per fi
 the server would not run:
 
 - another model than Qwen3.8-27B's text model (architecture, width, layers);
-- block types the engine does not run. It runs Q4_0, Q4_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ1_S, IQ1_M, IQ2_XXS,
-  IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL and IQ4_XS (and F32 for the norms and the GDN's small tensors), but no F16 or
-  BF16 matrices. Of unsloth's files every one qualifies except `UD-Q8_K_XL` (BF16 attention projections and
-  `lm_head`);
+- block types the engine does not run. It runs Q4_0, Q4_1, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, Q8_K, IQ1_S,
+  IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS, MXFP4 and NVFP4 (and F32 for the norms and the GDN's
+  small tensors), and F8_E4M3 for the attention and GDN projections, but no F16 or BF16 matrices. NVFP4 and F8_E4M3
+  keep a matrix's scale in the tensor `<name>.scale` (NVFP4 without one: 1). Of unsloth's files every one qualifies
+  except `UD-Q8_K_XL` (BF16 attention projections and `lm_head`);
 - another vocabulary than Qwen's (the byte-level BPE with Qwen's pre-tokenizer, its 248,044 normal tokens and the
   ids of the end-of-turn, vision and reasoning marks), or no chat template (`tokenizer.chat_template`);
 - a file split in parts (`-00001-of-0000N`; `llama-gguf-split --merge` makes one file).
@@ -137,6 +138,11 @@ bit for bit the original model's; an `F16` or `F32` mmproj is refused).
 Smaller files cost quality: golden KL to the BF16 original (13 prompts, 35,328 positions, KV bf16) is 0.0076 for
 `UD-Q4_K_XL`, 0.0103 for `UD-Q4_K_M` and 0.090 for `UD-IQ3_XXS` (top-1 agreement 96.0 / 95.2 / 85.6%), within 0.001 of
 llama.cpp's on the same files.
+
+**NVFP4 and F8_E4M3** were measured on `nvidia/Qwen3.8-27B-NVFP4` converted by llama.cpp's `convert_hf_to_gguf.py`, with
+the matrices the checkpoint leaves in BF16 rewritten as Q8_0: golden KL to the BF16 original (13 prompts up to 4,096
+tokens, 18,944 positions, KV bf16) 0.0151 with the FP8 projections kept as F8_E4M3 and 0.0147 with them as Q8_0
+(`--fp8-as-q8`). The activations are 8-bit (the NVFP4 checkpoint's are 4-bit). Speed was not measured.
 
 The weights take about the VRAM of their file (17.7 GB for `UD-Q4_K_XL`, 21.0 GB for `UD-Q5_K_XL`, 29.0 GB for
 `Q8_0`), so the larger ones leave less for the KV pool (the engine lowers `MAX_TOKENS` to what fits, `MAX_TOKENS_FIT`), and

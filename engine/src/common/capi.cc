@@ -8,6 +8,7 @@
 #include "capi.h"
 #include "kernels.h"
 #include "lora.h"
+#include "safetensors.h"
 #include "spec.h"
 #include "video.h"
 
@@ -263,6 +264,16 @@ int q27t_gg_moe_tile(int A, int topk, int experts, int I, int N, const float* x,
 }
 int q27t_gg_moe_tiles16(int A, int experts) { return gg_moe_tiles16(A, experts); }
 int q27t_gg_moe_fp4_tiles(int terms, int A, int experts) { return gg_moe_fp4_tiles(terms, A, experts); }
+// A tensor of a checkpoint or GGUF file as the loaders read it (host memory, no CUDA): its ggml type, its bytes into dst
+// (null: the size only).
+int q27t_read_tensor(const char* path, const char* name, uint8_t* dst, int64_t* nbytes, int* type) {
+  return kernel([&] {
+    const SafeTensors f(path);
+    const TensorInfo& t = f.info(name);
+    *nbytes = t.nbytes, *type = t.ggml;
+    if (dst) f.read(name, dst);
+  });
+}
 int q27t_gg_dequant(int type, const uint8_t* src, int rows, int K, int64_t src_row_bytes, bf16* out) {
   return kernel([&] { gg_dequant(GgType(type), src, rows, K, src_row_bytes, out, ts()); });
 }

@@ -60,15 +60,17 @@ template <GgType kT>
 constexpr bool kPer16 = kT == GgType::kQ6K || kT == GgType::kQ3K || kT == GgType::kQ2K || kT == GgType::kIQ2XS ||
                         kT == GgType::kIQ2S || kT == GgType::kIQ1M || kT == GgType::kNVFP4;
 template <GgType kT>
-constexpr bool kHasMin = kT == GgType::kQ4K || kT == GgType::kQ5K || kT == GgType::kQ4_1;  // a minimum per 32
+constexpr bool kHasMin = kT == GgType::kQ4K || kT == GgType::kQ5K || kT == GgType::kQ4_1 ||
+                         kT == GgType::kQ5_1;  // a minimum per 32
 template <GgType kT>
 constexpr bool kMin16 = kT == GgType::kQ2K;  // a minimum per 16 (with kPer16)
-// The types decode_x reads (the ones added after UD-Q4_K_XL's seven, and kNVFP4).
+// The types decode_x reads (the ones added after UD-Q4_K_XL's seven).
 template <GgType kT>
 constexpr bool kDecodeX = kT == GgType::kQ4_0 || kT == GgType::kQ4_1 || kT == GgType::kQ2K ||
                           kT == GgType::kIQ2XXS || kT == GgType::kIQ2XS || kT == GgType::kIQ2S ||
                           kT == GgType::kIQ3XXS || kT == GgType::kIQ3S || kT == GgType::kIQ1S || kT == GgType::kIQ1M ||
-                          kT == GgType::kNVFP4;
+                          kT == GgType::kNVFP4 || kT == GgType::kQ5_1 || kT == GgType::kQ8K ||
+                          kT == GgType::kMXFP4;
 
 // get_scale_min_k4 of sub-block j (0..7) of the 12 packed bytes q.
 __device__ __forceinline__ void scale_min_k4(int j, const uint8_t* q, int& sc, int& m) {
@@ -148,6 +150,21 @@ __device__ __forceinline__ Frag decode_x(const R& r, int u, int t) {
     f.w0 = q & 0x0F0F0F0Fu, f.w1 = (q >> 4) & 0x0F0F0F0Fu;
     f.s0 = f.s1 = r.f(4 * u);
     f.m = -r.f(4 * u + 2);
+  } else if constexpr (kT == GgType::kQ5_1) {
+    // 4 bits from the nibbles, the fifth from the block's word: bit j is value j's
+    const uint32_t q = r.w(64 + 16 * u + 4 * t), qh = r.w(8 * u + 4);
+    auto fifth = [&](int at) { return ((((qh >> at) & 0xFu) * 0x00204081u) & 0x01010101u) << 4; };
+    f.w0 = (q & 0x0F0F0F0Fu) | fifth(4 * t), f.w1 = ((q >> 4) & 0x0F0F0F0Fu) | fifth(16 + 4 * t);
+    f.s0 = f.s1 = r.f(8 * u);
+    f.m = -r.f(8 * u + 2);
+  } else if constexpr (kT == GgType::kQ8K) {
+    f.w0 = r.w(16 + 32 * u + 4 * t), f.w1 = r.w(32 + 32 * u + 4 * t);
+    f.s0 = f.s1 = __uint_as_float(r.w(0));
+  } else if constexpr (kT == GgType::kMXFP4) {
+    // a block's byte j: value j in the low nibble, value 16 + j in the high one
+    const int2 v = e2m1_lookup(r.w(16 + 16 * u + 4 * t));
+    f.w0 = uint32_t(v.x), f.w1 = uint32_t(v.y);
+    f.s0 = f.s1 = __uint_as_float(r.b(u) << 23) * 0.5f;  // (E8M0: 2^(e - 127); the codes are twice the values)
   } else if constexpr (kT == GgType::kQ2K) {
     const int n = u >> 2, j = u & 3;
     f.w0 = (r.w(16 + 32 * n + 4 * t) >> (2 * j)) & 0x03030303u;

@@ -114,11 +114,40 @@ def ref_q5_1(b):
     return y
 
 
-REFS = {"Q4_K": ref_q4_k, "Q5_K": ref_q5_k, "Q6_K": ref_q6_k, "Q3_K": ref_q3_k, "IQ4_XS": ref_iq4_xs,
+def ref_q8_k(b):
+    d = np.frombuffer(bytes(b[:4]), "<f4")[0]
+    return [d * int(v) for v in np.frombuffer(bytes(b[4:260]), np.int8)]
+
+
+E2M1 = [0, 0.5, 1, 1.5, 2, 3, 4, 6, 0, -0.5, -1, -1.5, -2, -3, -4, -6]
+
+
+def ref_mxfp4(b):
+    d = np.float32(2.0 ** (b[0] - 127))
+    y = [0.0] * 32
+    for j in range(16):
+        y[j], y[j + 16] = np.float32(E2M1[b[1 + j] & 0xF]) * d, np.float32(E2M1[b[1 + j] >> 4]) * d
+    return y
+
+
+def ref_nvfp4_blocks(b):
+    y = [0.0] * 64
+    for s in range(4):
+        x = b[s] & 0x7F
+        e, m = x >> 3, x & 7
+        d = np.float32(0 if x == 0x7F else (1 + m / 8) * 2.0 ** (e - 7) if e else m / 8 * 2.0 ** -6)
+        for j in range(8):
+            q = b[4 + 8 * s + j]
+            y[16 * s + j], y[16 * s + 8 + j] = np.float32(E2M1[q & 0xF]) * d, np.float32(E2M1[q >> 4]) * d
+    return y
+
+
+REFS = {"Q8_K": ref_q8_k, "MXFP4": ref_mxfp4, "NVFP4_BLOCKS": ref_nvfp4_blocks, "Q4_K": ref_q4_k, "Q5_K": ref_q5_k, "Q6_K": ref_q6_k, "Q3_K": ref_q3_k, "IQ4_XS": ref_iq4_xs,
         "IQ4_NL": ref_iq4_nl, "Q8_0": ref_q8_0, "Q5_1": ref_q5_1}
 # byte offsets of the f16 scales (kept finite and small; random bytes elsewhere)
 F16_AT = {"Q4_K": (0, 2), "Q5_K": (0, 2), "Q6_K": (208,), "Q3_K": (108,), "IQ4_XS": (0,), "IQ4_NL": (0,), "Q8_0": (0,),
-          "Q5_1": (0, 2)}
+          "Q5_1": (0, 2),
+          "Q8_K": (), "MXFP4": (), "NVFP4_BLOCKS": ()}
 
 
 @pytest.mark.parametrize("name", sorted(REFS))
@@ -128,6 +157,8 @@ def test_decoder_matches_ggml_scalar(name):
     blocks = rng.integers(0, 256, (6, nb), dtype=np.uint8)
     for o in F16_AT[name]:
         blocks[:, o:o + 2] = np.frombuffer(rng.uniform(-0.01, 0.01, 6).astype("<f2").tobytes(), np.uint8).reshape(6, 2)
+    if name == "Q8_K":
+        blocks[:, :4] = np.frombuffer(rng.uniform(-0.01, 0.01, 6).astype("<f4").tobytes(), np.uint8).reshape(6, 4)
     got = dequantize(torch.from_numpy(blocks.reshape(2, -1)), name)  # 2 rows of 3 blocks
     want = np.array([REFS[name]([int(v) for v in b]) for b in blocks], dtype=np.float32).reshape(2, -1)
     assert got.shape == (2, 3 * n)

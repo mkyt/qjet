@@ -1112,7 +1112,8 @@ void Model::gemm_w(const char* what, const LinearGg& l, int T, float* out, bool 
   const float beta = residual ? 1.f : 0.f;
   const auto* a = reinterpret_cast<const int8_t*>(aq_);
   if (T <= kSkinnyMaxM && skinny_)
-    skinny_gg(l.type, T, l.out, l.in, a, ads_, l.w, c, beta, out, skinny_ws_, kSkinnyWsBytes, s_);
+    skinny_gg(l.type, T, l.out, l.in, a, ads_, l.w, c, beta, out,
+              static_cast<uint8_t*>(skinny_ws_) + kSkinnyCounterBytes, kSkinnyWsBytes - kSkinnyCounterBytes, s_);
   else
     gemm_gg(l.type, T, l.out, l.in, a, ads_, l.w, c, beta, out, s_);
 }

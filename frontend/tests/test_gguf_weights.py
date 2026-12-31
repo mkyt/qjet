@@ -164,11 +164,19 @@ QWEN4_TENSORS = {"token_embd.weight": (20, (7, 2048)), "blk.0.ffn_down_exps.weig
 GLIMMER_KV = {"general.architecture": "muse-glimmer", "muse-glimmer.embedding_length": 6656, "muse-glimmer.block_count": 52}
 
 
+def test_fp8_matrices_of_the_27b():
+    kv = {"general.architecture": "qwen35", "qwen35.embedding_length": 5120, "qwen35.block_count": 64}
+    ok = {"blk.3.attn_q.weight": (43, (12288, 5120)), "blk.0.ssm_out.weight": (43, (5120, 6144))}
+    assert ggufmeta.check(kv, ok) is None
+    assert "F8_E4M3" in ggufmeta.check(kv, {"blk.0.ffn_down.weight": (43, (5120, 17408))})
+
+
 def test_glimmer_header_checks():
     tensors = {"blk.0.ffn_down.weight": (12, (6656, 19968)), "blk.0.attn_q.weight": (14, (6656, 6656))}
     assert ggufmeta.check(GLIMMER_KV, tensors) is None and ggufmeta.model_type(GLIMMER_KV) == "muse_glimmer"
     assert "BF16" in ggufmeta.check(GLIMMER_KV, dict(tensors, x=(30, (1, 6656))))  # (unsloth's BF16)
-    assert ggufmeta.check(GLIMMER_KV, dict(tensors, x=(40, (1, 6656))))  # (its NVFP4 in a GGUF)
+    assert ggufmeta.check(GLIMMER_KV, dict(tensors, x=(40, (1, 6656)))) is None  # (its NVFP4 in a GGUF)
+    assert "F8_E4M3" not in ggufmeta.ENGINE_TYPES.values() and ggufmeta.check(GLIMMER_KV, dict(tensors, x=(43, (1, 6656))))
     assert "split into 2 files" in ggufmeta.check(dict(GLIMMER_KV, **{"split.count": 2}), tensors)
     assert "not Muse Glimmer 1.5 30B" in ggufmeta.check(dict(GLIMMER_KV, **{"muse-glimmer.block_count": 40}), tensors)
     assert ggufmeta.model_files(["m-UD-Q4_K_XL.gguf", "dflash-m-Q8_0.gguf", "mmproj-m-BF16.gguf"]) == ["m-UD-Q4_K_XL.gguf"]

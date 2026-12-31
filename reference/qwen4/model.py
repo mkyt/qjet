@@ -117,7 +117,7 @@ class Checkpoint:
         """The tensor in GGUF shape (rows = output features), fp32."""
         f = self.where[name]
         info = f.tensors[name]
-        return self._decode(f.raw(name), info, device).reshape(info.shape)
+        return f.scaled(name, self._decode(f.raw(name), info, device).reshape(info.shape))
 
     def rows(self, name, ids, device="cpu") -> torch.Tensor:
         """Rows `ids` of a 2-D table (get_rows), decoded without decoding the table."""
@@ -129,7 +129,10 @@ class Checkpoint:
         """Expert e of a 3-D [experts, out, in] tensor, fp32 [out, in]."""
         f = self.where[name]
         info = f.tensors[name]
-        return self._decode(f.raw(name)[e], info, device).reshape(info.shape[1:])
+        x = self._decode(f.raw(name)[e], info, device).reshape(info.shape[1:])
+        if info.type_name == "NVFP4_BLOCKS":  # (a scale per expert)
+            x = f.scaled(name, x.new_ones(info.shape[0], 1, 1))[e] * x
+        return x
 
 
 # ---------------------------------------------------------------- building blocks

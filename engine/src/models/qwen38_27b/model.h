@@ -542,6 +542,9 @@ class Model {
   bool mlp_fused_ = true;   // prefill MLP gate | up + silu * up + NVFP4 quantization in one GEMM (Q27_MLP_FUSED)
   static constexpr int kSkinnyMaxM = 64;              // decode and verify-sized GEMMs use skinny.cu
   static constexpr size_t kSkinnyWsBytes = 32 << 20;  // split-K partials (up to 64 rows) and counters
+  // The start of skinny_ws_: the FP8 / NVFP4 kernels' split-K counters, which every call of theirs leaves at zero. The
+  // GGUF block GEMMs write their partials behind it (one model has both: FP8 matrices in a GGUF).
+  static constexpr size_t kSkinnyCounterBytes = 16 << 10;
   void* skinny_ws_ = nullptr;
   void* attn_ws_ = nullptr;  // split-KV partials of attention_decode
   void* fa_stage_ = nullptr;  // NVFP4 KV: the context rounded to E4M3 for the prefill attention (P7-8)

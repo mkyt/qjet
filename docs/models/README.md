@@ -16,7 +16,7 @@ llama.cpp runs. Both load as they are: nothing is converted on disk.
 
 | Model | safetensors | GGUF |
 | --- | --- | --- |
-| [Qwen3.8-27B](qwen3.8-27b.md#weights) | **Yes**: NVFP4 (`gdnfp4`, `nvidia`, `quasar`, and other NVFP4 checkpoints and fine-tunes, `ORG/NAME`) | **Yes**: llama.cpp's quantizations from IQ1 to Q8_0, fine-tunes too |
+| [Qwen3.8-27B](qwen3.8-27b.md#weights) | **Yes**: NVFP4 (`gdnfp4`, `nvidia`, `quasar`, and other NVFP4 checkpoints and fine-tunes, `ORG/NAME`) | **Yes**: llama.cpp's quantizations from IQ1 to Q8_0, NVFP4 and F8_E4M3, fine-tunes too |
 | [Qwen4-35B-A3B](qwen4-35b-a3b.md#weights) | **Yes**: NVFP4 experts (`qwen4-nvfp4`, RadixArk's release) | **Yes**: unsloth's quantizations from `UD-IQ1_S` to `Q8_0`, except `UD-Q8_K_XL`; others' in the same types; the n-gram table from [another file](qwen4-35b-a3b.md#another-n-gram-table) if you like |
 | [Muse Glimmer 1.5 30B](muse-glimmer-1.5-30b.md#weights) | **Yes**: NVFP4 (`glimmer`, meta-models' checkpoint) | **Yes**: llama.cpp's quantizations, for example unsloth's `UD-Q4_K_XL` |
 | [NemoChonk Nano 95B A7B](nemochonk-nano-95b-a7b.md#weights) | **Yes**: MXFP4 (`nemochonk`, Mistral's release) | **Yes**: for example `IQ3_XXS`, for a PC with less host RAM |
@@ -137,8 +137,8 @@ profile of `config/qjet.toml` (or `QJET_PROFILE`), with `WEIGHTS` and `SPEC` of 
   model in use, and to another model with its profile (an engine restart).
 - **Other GGUF files.** A GGUF is named as llama.cpp's `-hf` names it: `ORG/NAME:QUANT`, `ORG/NAME@REVISION:QUANT`, or
   a path to a `.gguf` file. Every unsloth quantization of Qwen3.8-27B runs except `UD-Q8_K_XL`, and fine-tunes of it
-  as GGUF too; of Muse Glimmer 1.5 30B, every one that fits except `BF16` and `NVFP4` (`Q8_0`, 29.6 GB, leaves no room
-  for the KV cache); of Qwen4-35B-A3B, every one from `UD-IQ1_S` to `Q8_0` except `UD-Q8_K_XL` (BF16 experts), those past
+  as GGUF too; of Muse Glimmer 1.5 30B, every one that fits except `BF16` (`Q8_0`, 29.6 GB, leaves no room
+  for the KV cache; `NVFP4` has not been run yet); of Qwen4-35B-A3B, every one from `UD-IQ1_S` to `Q8_0` except `UD-Q8_K_XL` (BF16 experts), those past
   `UD-Q4_K_XL` with host RAM for the full context (only `UD-Q4_K_XL` is measured)
   ([GGUF files](qwen3.8-27b.md#gguf-files), [Muse Glimmer](muse-glimmer-1.5-30b.md#gguf-files),
   [Qwen4-35B-A3B](qwen4-35b-a3b.md)).
