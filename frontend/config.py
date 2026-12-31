@@ -48,7 +48,10 @@ import re
 import sys
 import tomllib
 
-import models
+# (the Windows package's Python does not put a script's own directory there: its ._pth file)
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+
+import models  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 PROFILE_DIR = ROOT / "frontend/profiles"

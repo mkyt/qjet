@@ -1,8 +1,10 @@
 """The settings files (config.py): profiles, layers, the environment, writing, sharing a profile and the schema
 against the code. (The settings of older versions: test_migrate_config.py.)"""
 
+import json
 import pathlib
 import re
+import subprocess
 import sys
 
 import pytest
@@ -444,3 +446,17 @@ def test_rename_a_profile(tmp_path, monkeypatch):
     with pytest.raises(config.ConfigError, match="QJET_PROFILE"):
         config.rename_profile(c.path, "Agents", "x")
     assert set(config.Config(environ={}, path=c.path).users) == {"Agents", "c"} and config.Config(environ={}, path=c.path).resolve().profile == "Agents"
+
+
+def test_the_scripts_the_windows_package_runs_find_their_modules(tmp_path):
+    """The package's Python (its ._pth file) does not put a script's directory in sys.path; neither does -I. The tray
+    app runs `config.py --json vars` before each start of the server."""
+    def run(script, *args):
+        return subprocess.run([sys.executable, "-I", str(ROOT / script), *args], capture_output=True, text=True, cwd=tmp_path)
+
+    p = run("frontend/config.py", "--config", str(tmp_path / "qjet.toml"), "--json", "vars")
+    assert p.returncode == 0, p.stderr
+    assert "PORT" in json.loads(p.stdout)["vars"]
+    for script in ("frontend/configurator.py", "frontend/migrate_config.py", "scripts/download_weights.py"):
+        p = run(script, "--help")
+        assert p.returncode == 0, p.stderr
