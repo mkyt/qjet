@@ -400,7 +400,7 @@ void Qwen4Model::load_table(const SafeTensors& f, const std::string& path) {
 void Qwen4Model::load(const std::string& model_path, const std::string& table_path) {
   const std::unique_ptr<SafeTensors> file =
       qw4::is_release(model_path) ? qw4::open_release(model_path, false) : std::make_unique<SafeTensors>(model_path);
-  SafeTensors ft(table_path);
+  if (is_basalt(model_path)) qw4::map_basalt(*file);
   const SafeTensors& f = *file;
   const Json& m = f.gguf_meta();
   auto meta_int = [&](const std::string& k) {
@@ -504,7 +504,8 @@ void Qwen4Model::load(const std::string& model_path, const std::string& table_pa
   const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
   log("qwen4: weights loaded in %.1f s", s);
   f.drop_cache_all();  // (the device copies are the ones kept: no 25 GB of page cache beside the pinned table)
-  load_table(ft, table_path);
+  if (table_path == model_path) load_table(f, table_path);
+  else load_table(SafeTensors(table_path), table_path);
 }
 
 // The adapters (lora.h). The engine's matrices are the GGUF's: value heads tiled, qkv | z | b | a in one.

@@ -188,15 +188,47 @@ struct GgufCursor {
   }
 };
 
+struct Section {
+  std::string name;
+  int64_t start, bytes;
+};
+
+// The directory of a single-file Basalt v2 pack.
+std::vector<Section> basalt_sections(int fd) {
+  const int64_t size = file_size(fd);
+  struct Header { char magic[8]; uint32_t version, count; int64_t bytes; } h;
+  pread_all(fd, &h, sizeof(h), 0);
+  Q27_CHECK(!std::memcmp(h.magic, "BASALTMF", 8) && h.version == 2 && h.count <= 511 && size == h.bytes,
+            "expected complete single-file Basalt v2 model");
+  std::vector<Section> out;
+  std::set<std::string> seen;
+  for (uint32_t i = 0; i < h.count; ++i) {
+    struct Entry { char name[64]; int64_t start, bytes; } e;
+    pread_all(fd, &e, sizeof(e), 64 + 128 * i);
+    const std::string name(e.name, std::find(e.name, e.name + 64, char(0)));
+    Q27_CHECK(!name.empty() && seen.insert(name).second && e.start >= 65536 && e.start <= size && e.bytes >= 0 && e.bytes <= size - e.start,
+              "bad Basalt section " + name);
+    out.push_back({name, e.start, e.bytes});
+  }
+  return out;
+}
+
 }  // namespace
 
-void SafeTensors::open_gguf(const std::string& path) {
+void SafeTensors::open_gguf(const std::string& path, const std::string& section) {
   gguf_ = true;
   meta_.kind = Json::Object;
   const int fd = open_ro(path);
   if (fd < 0) fail("cannot open " + path);
   fds_.push_back(fd);
   GgufCursor c{fd, file_size(fd)};
+  int64_t base = 0;  // (the GGUF's first byte: its section's in a Basalt pack)
+  if (!section.empty()) {
+    const auto all = basalt_sections(fd);
+    const auto s = std::find_if(all.begin(), all.end(), [&](const Section& x) { return x.name == section; });
+    Q27_CHECK(s != all.end(), path + ": the pack has no section " + section);
+    base = s->start, c.pos = base, c.size = base + s->bytes;
+  }
   Q27_CHECK(std::memcmp(c.take(4), "GGUF", 4) == 0, path + ": not a GGUF file");
   const uint32_t version = c.get<uint32_t>();
   Q27_CHECK(version == 2 || version == 3, path + ": GGUF version " + std::to_string(version));
@@ -228,7 +260,7 @@ void SafeTensors::open_gguf(const std::string& path) {
   int64_t align = 32;
   if (meta_.has("general.alignment")) align = meta_["general.alignment"].as_int();
   Q27_CHECK(align > 0 && align <= 65536, path + ": invalid alignment");
-  const int64_t data = (c.pos + align - 1) / align * align;
+  const int64_t data = base + (c.pos - base + align - 1) / align * align;
   for (auto& r : raw) {
     TensorInfo ti;
     ti.dtype = "GGML";
@@ -243,7 +275,10 @@ void SafeTensors::open_gguf(const std::string& path) {
       ti.row_bytes = row / bv * bb;
       ti.nbytes = row ? elements / row * ti.row_bytes : 0;
     }  // (other types: listed, never read)
-    Q27_CHECK(r.offset <= uint64_t(c.size), "invalid GGUF tensor offset: " + r.name);
+    Q27_CHECK(r.offset <= uint64_t(c.size - base), "invalid GGUF tensor offset: " + r.name);
+    if (!section.empty())
+      Q27_CHECK(data <= c.size && r.offset <= uint64_t(c.size - data) &&
+                    ti.nbytes <= c.size - data - int64_t(r.offset), "tensor exceeds section: " + r.name);
     ti.offset = data + int64_t(r.offset);
     Q27_CHECK(tensors_.emplace(r.name, std::move(ti)).second, "duplicate tensor: " + r.name);
   }
@@ -335,8 +370,64 @@ int64_t TensorInfo::numel() const {
   return n;
 }
 
-SafeTensors::SafeTensors(const std::string& dir, bool skip_missing) : dir_(dir) {
+void SafeTensors::open_basalt(const std::string& path) {
+  const int fd = open_ro(path);
+  Q27_CHECK(fd >= 0, "cannot open " + path);
+  fds_.push_back(fd);
+  const int64_t size = file_size(fd);
+  for (const auto& [name, start, bytes] : basalt_sections(fd)) {
+    tensors_["basalt/" + name] = {"U8", {bytes}, fd, start, bytes, size};
+  }
+  config_ = Json::parse(section_text("basalt/meta", 32 << 20));
+  gguf_ = true;
+  meta_.kind = Json::Object;
+  for (const auto& [key, value] : config_["gguf_kv"].obj)
+    if (value.kind != Json::Array) meta_.obj[key] = value;
+
+  // "gguf" is a raw pool. Its directory lives in meta, not in the pool itself.
+  for (const auto& [name, entry] : config_["tensors"].obj) {
+    TensorInfo t = info("basalt/gguf");
+    t.dtype = "GGML";
+    t.ggml = int(entry["type_id"].as_int());
+    const auto [values, bytes] = ggml_block(t.ggml);
+    t.shape.clear();
+    for (const auto& d : entry["shape"].arr) t.shape.push_back(d.as_int());
+    std::reverse(t.shape.begin(), t.shape.end());
+    const auto off = entry["offset"].as_int(), len = entry["bytes"].as_int();
+    Q27_CHECK(values && !t.shape.empty() && t.numel() > 0 && t.shape.back() % values == 0 &&
+                  off >= 0 && off <= t.nbytes && len > 0 && len <= t.nbytes - off &&
+                  len % bytes == 0 && len / bytes == t.numel() / values,
+              "invalid or unsupported Basalt tensor " + name + " (" + entry["type"].as_str() + ")");
+    t.offset += off;
+    t.nbytes = len;
+    t.row_bytes = t.shape.back() / values * bytes;
+    tensors_.emplace("pool/" + name, std::move(t));
+  }
+}
+
+std::string SafeTensors::section_text(const std::string& name, int64_t limit) const {
+  const auto len = info(name).nbytes;
+  Q27_CHECK(len > 0 && len <= limit, "invalid section size: " + name);
+  std::string s(size_t(len), '\0');
+  read(name, s.data());
+  return s;
+}
+
+void SafeTensors::add_alias(const std::string& name, const std::string& source) {
+  const auto& t = info(source);
+  Q27_CHECK(t.fd >= 0 && tensors_.emplace(name, t).second, "invalid tensor alias: " + name);
+}
+
+SafeTensors::SafeTensors(const std::string& dir, bool skip_missing, const std::string& section) : dir_(dir) {
   try {
+    if (!section.empty()) {
+      open_gguf(dir, section);
+      return;
+    }
+    if (is_basalt(dir)) {
+      open_basalt(dir);
+      return;
+    }
     if (dir.size() > 5 && dir.compare(dir.size() - 5, 5, ".gguf") == 0) {
       open_gguf(dir);
       return;

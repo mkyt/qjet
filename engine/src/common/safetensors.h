@@ -5,6 +5,7 @@
 // with params.json as config(). A path ending in ".safetensors" is that one file, without a config().
 #pragma once
 
+#include <cctype>
 #include <functional>
 #include <map>
 #include <string>
@@ -27,10 +28,18 @@ struct TensorInfo {
   int64_t numel() const;
 };
 
+inline bool is_basalt(const std::string& path) {
+  if (path.size() < 7) return false;
+  auto suffix = path.substr(path.size() - 7);
+  for (auto& c : suffix) c = char(std::tolower(static_cast<unsigned char>(c)));
+  return suffix == ".basalt";
+}
+
 class SafeTensors {
  public:
   // skip_missing: shards that are not there are left out (their tensors are then not in the checkpoint).
-  explicit SafeTensors(const std::string& dir, bool skip_missing = false);
+  // section: non-empty opens a GGUF stored inside that section of a single-file Basalt pack.
+  explicit SafeTensors(const std::string& dir, bool skip_missing = false, const std::string& section = {});
   ~SafeTensors();
   SafeTensors(const SafeTensors&) = delete;
   SafeTensors& operator=(const SafeTensors&) = delete;
@@ -49,6 +58,9 @@ class SafeTensors {
   // Adds a tensor computed from others: read / read_range call fill(begin, len, dst) for its bytes.
   using Fill = std::function<void(int64_t, int64_t, void*)>;
   void add_view(const std::string& name, TensorInfo info, Fill fill);
+  // Expose an existing file-backed tensor under a model-specific name.
+  void add_alias(const std::string& name, const std::string& source);
+  std::string section_text(const std::string& name, int64_t limit) const;
   // Advises the OS to drop a read range from the page cache (Linux; a no-op elsewhere): for data copied into memory
   // the process keeps (e.g. a pinned table), so that it does not take the RAM twice.
   void drop_cache(const std::string& name, int64_t begin, int64_t len) const;
@@ -60,7 +72,8 @@ class SafeTensors {
   Json config_;
   bool gguf_ = false;
   Json meta_;  // GGUF: key -> number / string / bool (arrays are skipped)
-  void open_gguf(const std::string& path);
+  void open_gguf(const std::string& path, const std::string& section = {});
+  void open_basalt(const std::string& path);
   void view_nvfp4(const std::string& name);  // a GGUF NVFP4 tensor as the engine's rows (type 200)
   std::vector<int> fds_;
   std::map<std::string, TensorInfo> tensors_;

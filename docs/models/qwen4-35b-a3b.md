@@ -68,6 +68,22 @@ chat protocol), into `$HF_HOME/qjet/gguf/`. A path to the first `.gguf` file wor
 The server serves one model at a time: another profile changes it with an engine restart
 ([Switching models by request](../configuration.md#switching-models-by-request), the configurator, the stats page).
 
+### Local Basalt packs
+
+Set `WEIGHTS` to the path of a single-file Qwen4-35B-A3B `.basalt` v2 pack with v6 NVFP4 experts.
+The engine reads the n-gram table and embedded vision tower from the file. DFlash 2 still uses its separate
+checkpoint. Use `SPEC=none` to run without a drafter. Loading the pack's MTP block is unsupported.
+
+The loader uses the pack's tokenizer and prefers its chat template. For packs without a template it uses the
+Apache-2.0 Qwen4 template from the unsloth GGUF, with the source revision recorded in
+`reference/qwen27b/templates/qwen4.jinja`. Row-scaled INT8 and FP8 matrices are adapted to Q8_0 during loading.
+When GDN combines Q6_K projections with BF16 rows it converts both to Q8_0.
+
+For a compatibility check before downloading weights, pass a byte-range reader and the file size to
+`qwen27b.ggufmeta.read_basalt(read_at, size)`. The callback takes an offset and a length. Only the directory and
+JSON metadata are read. Pass the returned pair to `ggufmeta.basalt_problem(*pair)` for a rejection reason or
+`None`. The engine validates the dense index and expert layout when it opens the file.
+
 ### The NVFP4 release
 
 [RadixArk/Qwen4-35B-A3B-NVFP4](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4) has the routed experts in NVFP4,
