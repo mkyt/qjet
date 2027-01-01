@@ -114,8 +114,8 @@ Windows package: `profile` in `qjet.toml`, or **Settings** in the tray menu):
 | Qwen4-35B-A3B, NVFP4 | `qwen4-nvfp4` | RadixArk's release without its BF16 n-gram table (26.4 GB; its MTP layer and vision tower are in it), the GGUF's 11.5 GB table and the DFlash 2 drafter | 38.7 GB |
 | Muse Glimmer 1.5 30B, NVFP4 | `glimmer` | meta-models' NVFP4 checkpoint (17.4 GB) and its DFlash 2 drafter (1.9 GB) | 19.3 GB |
 | Muse Glimmer 1.5 30B, GGUF | `unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL` | the GGUF file (15.7 GB), its mmproj GGUF (the vision tower, 3.9 GB) and the DFlash 2 drafter | 21.4 GB |
-| NemoChonk Nano 95B A7B, MXFP4 | `nemochonk` | Mistral's release (its MTP block and vision tower are in it) | 63 GB |
-| NemoChonk Nano 95B A7B, GGUF | `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS` | the GGUF, for a PC with less host RAM | 37 GB |
+| NemoChonk Nano 95B A7B, MXFP4 | `nemochonk` | Mistral's release (63.3 GB, its vision tower is in it) and a DFlash 2 drafter (1.1 GB) | 64 GB |
+| NemoChonk Nano 95B A7B, GGUF | `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS` | the GGUF (37 GB, for a PC with less host RAM), its mmproj GGUF and the DFlash 2 drafter | 41.5 GB |
 
 ```bash
 scripts/download-weights.sh --profile qwen4-35b-gguf     # its weights and drafter into ./hf

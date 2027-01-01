@@ -1,5 +1,5 @@
 """NemoChonk Nano 95B A7B (Mistral 5 Nano; libnemochonk: the release or a GGUF): Mistral's chat format
-(nemochonk_chat.py), images without videos, the checkpoint's MTP block or a DFlash 2 drafter, experts split between VRAM and host
+(nemochonk_chat.py), images without videos, a DFlash 2 drafter or the checkpoint's MTP block, experts split between VRAM and host
 RAM (moe_plan.py)."""
 
 import os
@@ -13,7 +13,7 @@ class NemoChonk(Model):
     name_pattern = "nemochonk"
     # KV: FP8, what the release is trained for. Context: its KV takes VRAM from the experts, and they RAM from a PC with
     # 32 GB for the server. Prefill: a pass reads the experts in host memory once, so the longest one.
-    defaults = {"model.spec": "mtp", "model.vision": "disk",
+    defaults = {"model.spec": "dflash2", "model.vision": "disk",
                 "engine.kv_dtype": "fp8", "engine.max_tokens": 131072, "engine.max_seqs": 8, "engine.prefill_chunk": 16384,
                 "request_defaults.top_k": 0}
     visions = ("disk", "host", "off")
@@ -28,6 +28,16 @@ class NemoChonk(Model):
     def prefill_chunk(self, model):
         """The engine takes a shorter one when host memory is short. A GGUF runs in chunks as the other models."""
         return 2048 if str(model).endswith(".gguf") else self.defaults["engine.prefill_chunk"]
+
+    def default_spec(self, downloaded):
+        """dflash2; the checkpoint's MTP block while the drafter is not downloaded (weights from before it was the default)."""
+        return "dflash2" if downloaded(self.drafter("dflash2")) else "mtp"
+
+    def spec_note(self, spec):
+        if spec == "mtp":
+            return ("the DFlash 2 drafter (the default) is not downloaded, so the checkpoint's MTP block drafts: "
+                    "scripts/download-weights.sh gets the drafter (1.1 GB), or set SPEC=mtp to keep the MTP block")
+        return None
 
     def engine_files(self, weights, path, gguf, spec, env):
         from qwen27b.paths import engine_source

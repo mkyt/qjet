@@ -18,7 +18,7 @@ Contents: [Specification](#specification) · [Weights](#weights) · [How it runs
 | Context | 131,072 tokens by default, up to 1,048,576 with fewer experts in VRAM |
 | KV cache | FP8 by default, 5,805 bytes per token |
 | Requests at once | 8 |
-| Speculative decoding | MTP, up to 3 tokens a step (default), or DFlash 2, up to 15 (`SPEC=dflash2`), and lookup |
+| Speculative decoding | DFlash 2, up to 15 tokens a step (default), or MTP, up to 3 (`SPEC=mtp`), and lookup |
 | Images and videos | images only |
 | Host RAM | about 28 GB free for the release, about 13 GB for the GGUF `IQ3_XXS` ([What fits](#what-fits)) |
 | Profiles | `nemochonk-nano-mxfp4`, `nemochonk-nano-gguf` |
@@ -49,11 +49,11 @@ QJET_PROFILE=nemochonk-nano-mxfp4 docker compose up -d serve
 - **Experts in VRAM and in host RAM.** The routed experts take 46 GiB: about half stay in VRAM, the others in pinned
   host memory, each in one place only. In decode steps the CPU computes the ones in RAM while the GPU computes its own,
   with the same bits, and the experts a conversation uses move into VRAM as it goes.
-- **Speculative decoding** with the checkpoint's MTP block (up to 3 tokens a step, as many as their probabilities are
+- **Speculative decoding** with a DFlash 2 drafter (up to 15 tokens a step, as many as their probabilities are
   worth) and guesses that continue tables, counters and copied text (up to 31 tokens). Every token is the one plain
   decoding of the request alone gives, also in batches of up to 8 (`scripts/nemochonk_test.py`).
-- **Or a DFlash 2 drafter** (`SPEC=dflash2`, a 1.1 GB download), 9% faster than MTP over nine kinds of text
-  ([measured](#mtp-or-dflash-2)).
+- **Or the checkpoint's MTP block** (`SPEC=mtp`, nothing more to download): 9% slower over nine kinds of text, 4% faster in
+  Japanese ([measured](#mtp-or-dflash-2)).
 - **It always reasons.** `reasoning_effort` is low, high or max; with thinking off it reasons briefly and the server
   leaves the reasoning out, also before structured output and a forced tool call.
 - **Host RAM decides the speed.** With about 28 GB free the engine reads prompts 4,096 tokens at a time, with a few GB more
@@ -76,15 +76,16 @@ The KV cache is FP8 as the release is trained (`KV_DTYPE=fp8`), or `fp8k_nvfp4v`
 VRAM and leave it to the experts. That matters for long contexts: 2 GiB at 1M tokens, 0.3 GiB at 128K. Decoding is no
 faster for it, but less host RAM is needed, and a PC short of it can keep longer prompt passes ([measured](#kv-cache-types)).
 
-Speculative decoding (`SPEC=mtp`, the default) drafts up to 3 tokens per step with the checkpoint's MTP block, for a single
+Speculative decoding (`SPEC=dflash2`, the default) drafts up to 15 tokens per step with a DFlash 2 drafter, for a single
 request no more than their probabilities promise; a single request's steps also continue tables, counters and copied text
-by up to 31 tokens (`NEMOCHONK_LOOKUP`). Up to 8 requests decode in one batched step, each with its own drafts. Every row's token is drawn with its position's key, so
-drafts and other requests do not change what is sampled. Requests with penalties, logit bias or logprobs decode one
-token per step.
+by up to 31 tokens (`NEMOCHONK_LOOKUP`). Up to 8 requests decode in one batched step, each with its own drafts. Every
+row's token is drawn with its position's key, so drafts and other requests do not change what is sampled. Requests with
+penalties, logit bias or logprobs decode one token per step.
 
-<a id="mtp-or-dflash-2"></a>**MTP or DFlash 2.** `SPEC=dflash2` drafts with [tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2)
-instead: blocks of 16, of which a step verifies the tokens likely enough (`NEMOCHONK_DRAFT_SURE`), and the same lookup. The engine then
-leaves the MTP block out, so it needs 1.2 GiB less memory in all. Measured in-process with the release (RTX 5090 at 400 W,
+<a id="mtp-or-dflash-2"></a>**MTP or DFlash 2.** The default drafts with [tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2)
+in blocks of 16, of which a step verifies the tokens likely enough (`NEMOCHONK_DRAFT_SURE`), and the lookup. `SPEC=mtp`
+drafts up to 3 tokens with the checkpoint's MTP block instead; so does the server, with a note in its log, until the
+drafter is downloaded. With the drafter the engine leaves the MTP block out, so it needs 1.2 GiB less memory in all. Measured in-process with the release (RTX 5090 at 400 W,
 FP8 KV, temperatures 0 to 1 with fixed seeds), the text being the same in every case:
 
 | tok/s | MTP | DFlash 2 |
@@ -93,6 +94,13 @@ FP8 KV, temperatures 0 to 1 with fixed seeds), the text being the same in every 
 | - CSV to JSON / edits / structured / code / math | | +54% / +16% / +9% / +7% / +5% |
 | - conversation, tools / English prose / Japanese | | +4% / −1% / −4% |
 | 2 / 4 / 8 requests, sum | 366 / 439 / 436 | 433 / 551 / 574 |
+
+With the GGUF (`IQ3_XXS`) the drafter gains more. Through the server, greedy, 500 tokens, one run each, again the same text:
+
+| tok/s, code / JSON / prose / Japanese | MTP | DFlash 2 |
+| --- | --- | --- |
+| One request | 163 / 131 / 149 / 113 | 200 / 164 / 168 / 135 (+13 to +25%) |
+| The four at once, each | 67 / 55 / 60 / 49 | 94 / 70 / 73 / 63 (+22 to +40%) |
 
 Another drafter of the same shape can be named with `QJET_DRAFT_MODEL` ([Another DFlash 2
 drafter](README.md#another-dflash-2-drafter)). NemoChonk has two families of them: those with 16 heads that read the features
@@ -134,8 +142,8 @@ at `/health` and in the answer to requests (503), with what to change.
 
 ## Speed
 
-`WEIGHTS=nemochonk` (Mistral's release, `QJET_PROFILE=nemochonk-nano-mxfp4`) with its defaults: FP8 KV cache, MTP drafts and
-lookup, `MAX_SEQS=8`, `MAX_TOKENS=131072`. Measured on 2026-12-27 on the code before v0.15.0 (GSM8K at an earlier
+`WEIGHTS=nemochonk` (Mistral's release, `QJET_PROFILE=nemochonk-nano-mxfp4`) with FP8 KV cache, `SPEC=mtp`
+(the default until DFlash 2 [replaced it](#mtp-or-dflash-2)) and lookup, `MAX_SEQS=8`, `MAX_TOKENS=131072`. Measured on 2026-12-27 on the code before v0.15.0 (GSM8K at an earlier
 commit), the same GPU and 400 W power limit. WSL2 has 40 GB of RAM (Core Ultra 9 285K, DDR5-4800): 21.7 GiB of the
 experts are in VRAM, 24.6 GiB in host memory, and prompts run in passes of 16,384 tokens.
 

@@ -9,7 +9,7 @@ max_tokens = 1048576
 max_seqs = [1, 8]
 kv_dtypes = ["fp8", "fp8k_nvfp4v", "nvfp4"]
 kv_note = "FP8 is the type the release is trained with; the smaller ones leave more VRAM to the experts."
-specs = ["mtp", "dflash2", "none"]
+specs = ["dflash2", "mtp", "none"]
 host_ram = false
 quality_mode = false
 video = false                          # images only
@@ -47,7 +47,7 @@ eps = 1e-6
 nvfp4 = true
 
 [files]
-dflash2 = 1.2
+dflash2 = 1.1
 
 [split]                                # what the engine takes besides the experts (moe_plan.py), measured with its logs
 layers = 29                            # layers with experts, the MTP block's included

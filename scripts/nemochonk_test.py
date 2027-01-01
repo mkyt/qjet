@@ -57,7 +57,8 @@ def main():
     from q27lib import Engine, lib
 
     t0 = time.time()
-    eng = Engine(args.model, max_tokens=args.max_tokens, prefill_chunk=args.prefill_chunk, kv_dtype=args.kv_dtype, draft=args.draft)
+    eng = Engine(args.model, max_tokens=args.max_tokens, prefill_chunk=args.prefill_chunk, kv_dtype=args.kv_dtype,
+                 draft=args.draft or "mtp")  # (the word the server passes for SPEC=mtp)
     mem = eng.device_memory()
     print(f"loaded in {time.time() - t0:.0f} s, {mem['free'] / 2**30:.2f} GiB of VRAM free", flush=True)
     prompts = {}

@@ -38,8 +38,8 @@ double env_double(const char* name, double dflt) {
 extern "C" {
 
 // model_dir: the release's directory or a GGUF file. kv_type: KvType (kernels.h); BF16,
-// which there is none of, is FP8 (the callers' default). draft_dir: a DFlash2 drafter's checkpoint, or null (the
-// release's own MTP block drafts).
+// which there is none of, is FP8 (the callers' default). draft_dir: a DFlash2 drafter's checkpoint; null, empty or
+// the word "mtp" (what the server passes for SPEC=mtp): the release's own MTP block drafts.
 // From the environment: MAX_SEQS (1), STATE_HOST_CACHE (GiB, 0: no prefix cache), CHECKPOINT_INTERVAL (8192),
 // KV_POOL_TOKENS (0: a full sequence, 32K more with several sequences or the prefix cache).
 void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type, const char* draft_dir) {
@@ -48,7 +48,7 @@ void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int k
     Q27_CHECK(lora_env().empty(), "NemoChonk Nano: LoRA adapters are not supported");
     NemoChonkModel::Options o;
     o.path = model_dir;
-    if (draft_dir) o.draft_dir = draft_dir;
+    if (draft_dir && *draft_dir && std::string(draft_dir) != "mtp") o.draft_dir = draft_dir;
     if (max_tokens > 0) o.max_tokens = max_tokens;
     Q27_CHECK(kv_type >= 0 && kv_type <= int(KvType::FP8_NVFP4), "unknown KV type");
     if (KvType(kv_type) != KvType::BF16) o.kv = KvType(kv_type);

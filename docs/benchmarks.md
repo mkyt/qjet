@@ -63,8 +63,8 @@ v0.15.1, measured the same hour with the same scripts:
 The runs of a prompt differ: with these prompts single decode runs spread by 10 to 30%, so compare the means. Results:
 [results/](results/) `20261229-*-v0151.json` and `*-v0160.json`.
 
-NemoChonk Nano (`nemochonk`) was measured on 2026-12-27, before v0.15.0, in WSL2 with 40 GB of RAM. It always reasons, so
-its rows include the reasoning and do not compare with the others' one by one:
+NemoChonk Nano (`nemochonk`) was measured on 2026-12-27, before v0.15.0, with its MTP block (`SPEC=mtp`), in WSL2
+with 40 GB of RAM. It always reasons, so its rows include the reasoning and do not compare with the others' one by one:
 
 | Through the server | NemoChonk Nano 95B A7B |
 | --- | ---: |

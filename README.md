@@ -78,8 +78,8 @@ scripts/serve.sh up --profile qwen4-35b-gguf
 | `qwen4-35b-gguf`, `qwen4-35b-gguf-1m` | Qwen4-35B-A3B, GGUF `UD-Q4_K_XL` | 37.9 GB |
 | `muse-glimmer-30b-nvfp4` | Muse Glimmer 1.5 30B, safetensors NVFP4 | 19.3 GB |
 | `muse-glimmer-30b-gguf` | Muse Glimmer 1.5 30B, GGUF `UD-Q4_K_XL` | 21.4 GB |
-| `nemochonk-nano-mxfp4` | NemoChonk Nano 95B A7B, safetensors MXFP4 | 63 GB |
-| `nemochonk-nano-gguf` | NemoChonk Nano 95B A7B, GGUF `IQ3_XXS` | 37 GB |
+| `nemochonk-nano-mxfp4` | NemoChonk Nano 95B A7B, safetensors MXFP4 | 64 GB |
+| `nemochonk-nano-gguf` | NemoChonk Nano 95B A7B, GGUF `IQ3_XXS` | 41.5 GB |
 
 Other quantizations and fine-tunes: [Downloads](docs/models/README.md#downloads).
 

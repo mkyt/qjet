@@ -29,11 +29,11 @@ part of it) comes without the shards of its BF16 n-gram table (21 GB); the table
 default that of the tested GGUF (11.5 GB), and the drafter as above.
 NemoChonk Nano 95B A7B (--weights nemochonk or its repository, 63 GB; the MTP block and the vision
 tower are part of it; a GGUF of it is named like any): the release alone, or the GGUF with the repository's mmproj GGUF
-(not with VISION=off) and its MTP GGUF (not with --no-draft).
+(not with VISION=off) and its MTP GGUF (SPEC=mtp only).
 Muse Glimmer 1.5 30B (--weights glimmer or its repository): the checkpoint, or a GGUF (muse-glimmer, one file) with the
 repository's mmproj GGUF (not with VISION=off), and the model's DFlash 2 drafter (paths.GLIMMER_DFLASH2; not with
 --no-draft).
-With SPEC=dflash2 NemoChonk Nano gets its DFlash 2 drafter (paths.NEMOCHONK_DFLASH2) and no MTP GGUF. QJET_DRAFT_MODEL
+NemoChonk Nano gets its DFlash 2 drafter (paths.NEMOCHONK_DFLASH2), with SPEC=mtp the repository's MTP GGUF instead. QJET_DRAFT_MODEL
 (model.draft_model) names another DFlash 2 drafter than a model's tested one: its config.json and the headers of its
 tensors are checked first (qwen27b/drafters.py), and only its config and weights are downloaded.
 The LoRA adapters QJET_LORA (model.lora) names come with the main checkpoint: of their repositories only the
@@ -1014,8 +1014,8 @@ def main():
             add((*pin, None, None))
 
     def spec_of(family):
-        """SPEC; unset, dflash2 for a model that model.draft_model names a drafter for (models' start_spec)."""
-        return os.environ.get("SPEC") or ("dflash2" if draft_model and "dflash2" in models.of(family).specs else None)
+        """SPEC; unset, the model's default, or dflash2 when model.draft_model names a drafter (models' start_spec)."""
+        return os.environ.get("SPEC") or ("dflash2" if draft_model and "dflash2" in models.of(family).specs else models.of(family).defaults["model.spec"])
 
     def add_table(value):
         """Qwen4-35B-A3B's n-gram table that a QWEN4_PLE_TABLE value names: checked (a file) or added to pins."""

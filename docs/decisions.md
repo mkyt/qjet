@@ -875,9 +875,10 @@ gate without an explicit decision, recorded below with its numbers.
   not offered: it would take VRAM from the experts for a precision the model was not trained to have.
 - **PN-12: 128K context by default.** At 262K the KV cache pushes more experts into RAM, and a 32 GB PC swapped.
 
-- **PN-15 to PN-17: a DFlash 2 drafter beside the MTP block, not instead of it.** Blocks of 16 with a cut at the drafter's own
-  probabilities give 9% more tokens per second than MTP for one request and 18 to 32% for several, with less memory. MTP stays the
-  default: it comes with the release, and Japanese is 4% slower with the drafter.
+- **PN-15 to PN-17: a DFlash 2 drafter by default, the MTP block as the other choice.** Blocks of 16 with a cut at the drafter's own
+  probabilities give 9% more tokens per second than MTP for one request and 18 to 32% for several, with less memory. It costs
+  a 1.1 GB download, and Japanese is 4% slower, so MTP can still be chosen. Weights downloaded before keep starting, with MTP,
+  until the drafter is there: the shipped profiles leave `spec` unset.
 - **PN-17: another DFlash 2 drafter is checked from its headers, by shape and by meaning.** The repositories differ in more than
   dimensions: features read before or after a norm, another mask embedding, layers without rotary positions, scaled scores.
   Such a drafter would load and have almost no draft accepted, which looks like a slow engine, so what `config.json` says of

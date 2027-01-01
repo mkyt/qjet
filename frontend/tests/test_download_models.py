@@ -56,10 +56,12 @@ def test_the_drafter_is_the_models(hub, monkeypatch, capsys):
     hub.repos.update({"org/glimmer-tune": "muse_glimmer", "org/qwen-tune": "qwen3_5"})
     for weights, drafter in (("gdnfp4", paths.DSPINE), ("org/qwen-tune", paths.DSPINE), ("glimmer", paths.GLIMMER_DFLASH2),
                              (paths.GLIMMER[0], paths.GLIMMER_DFLASH2), ("org/glimmer-tune", paths.GLIMMER_DFLASH2),
-                             ("nemochonk", None)):
+                             ("nemochonk", paths.NEMOCHONK_DFLASH2)):
         got = hub("--no-check", "--weights", weights, capsys=capsys)
-        assert got[1:] == ([drafter[0]] if drafter else []), (weights, got)
+        assert got[1:] == [drafter[0]], (weights, got)
         assert len(hub("--no-check", "--no-draft", "--weights", weights, capsys=capsys)) == 1, weights
+    monkeypatch.setenv("SPEC", "mtp")  # (the MTP block is in the release)
+    assert len(hub("--no-check", "--weights", "nemochonk", capsys=capsys)) == 1
     monkeypatch.setenv("SPEC", "dflash2")
     assert hub("--no-check", "--weights", "gdnfp4", capsys=capsys)[1:] == [paths.DFLASH2[0]]
     assert hub("--no-check", "--weights", "gdnfp4", "--also", "glimmer", capsys=capsys)[1:] == [paths.DFLASH2[0], paths.GLIMMER[0]]

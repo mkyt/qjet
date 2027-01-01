@@ -202,9 +202,9 @@ SCHEMA = [
     S("model.spec", "SPEC", "choice", models.defaults("model.spec"), "engine", "Speculative "
       "decoding: dspine, dflash2 or none (DSpine is Qwen3.8-27B's only; Qwen4-35B-A3B: dflash2, on with the drafter of "
       "model.drafter, or none; Muse Glimmer: dflash2, on with its DFlash 2 drafter, or none; dspine there means dflash2; "
-      "NemoChonk: mtp, the checkpoint's own block, dflash2 or none)",
+      "NemoChonk: dflash2, mtp, the checkpoint's own block, or none)",
       choices=("dspine", "dflash2", "mtp", "none"), auto="dspine (dflash2 when only DFlash2 is downloaded); Muse Glimmer: "
-      "dflash2 when its drafter is downloaded, else none"),
+      "dflash2 when its drafter is downloaded, else none; NemoChonk: dflash2, or mtp until its drafter is downloaded"),
     S("model.drafter", "QWEN4_SPEC", "str", None, "engine", "Qwen4-35B-A3B: the drafter, loaded alone: dflash:D (D 1..7) "
       "or mtp:D", family=QWEN4, auto="dflash:7"),
     S("model.draft_model", "QJET_DRAFT_MODEL", "str", None, "engine", "Another DFlash 2 drafter than the model's own, with spec "

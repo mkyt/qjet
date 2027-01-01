@@ -75,7 +75,7 @@ DETAILS = {
         "`dspine` (speculative decoding with the DSpine draft, `tencent/Qwen3.8-27B-DSpine-b16`: blocks of up to 16, "
         "adaptive width; Qwen3.8-27B only), `dflash2` (the DFlash2 draft, blocks of 8; Qwen4-35B-A3B: the drafter "
         "`drafter` names, Muse Glimmer: its DFlash 2 drafter), `mtp` (NemoChonk: the MTP block of the checkpoint, up to 3 "
-        "drafts per step; `dflash2` is its DFlash 2 drafter instead, blocks of 16) or `none`. A `dspine` of a Qwen4-35B-A3B or Muse Glimmer "
+        "drafts per step, instead of its default, a DFlash 2 drafter with blocks of 16) or `none`. A `dspine` of a Qwen4-35B-A3B or Muse Glimmer "
         "profile counts as `dflash2`. Unset with only DFlash2 downloaded "
         "(a checkout from before DSpine became the default), the server uses DFlash2 and logs a warning; "
         "`scripts/download-weights.sh` gets DSpine"),

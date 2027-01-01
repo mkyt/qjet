@@ -192,7 +192,11 @@ def test_settings(tmp_path):
 def test_start_settings(monkeypatch):
     monkeypatch.setattr(launch, "family", lambda w: "nemochonk")
     monkeypatch.setenv("WEIGHTS", "nemochonk")
-    assert launch.env_settings()["spec"] == launch.default_spec_of("nemochonk") == "mtp"
+    for here, spec in ((False, "mtp"), (True, "dflash2")):  # (the MTP block until the drafter is downloaded, with a note)
+        monkeypatch.setattr(launch, "downloaded", lambda pin: here)
+        assert launch.env_settings()["spec"] == launch.default_spec_of("nemochonk") == spec
+        assert bool(models.of("nemochonk").spec_note(spec)) == (not here)
+    monkeypatch.setattr(launch, "downloaded", lambda pin: False)
     monkeypatch.setenv("QJET_DRAFT_MODEL", "org/d")
     assert launch.env_settings()["spec"] == launch.default_spec_of("nemochonk") == "dflash2"
 
@@ -234,6 +238,8 @@ def test_download(hub, monkeypatch, capsys):
     def planned():
         main("--weights", "nemochonk", "--dry-run")
         return [x for x in capsys.readouterr().out.splitlines() if "would download" in x and "mistralai" not in x]
+    assert len(planned()) == 1  # (the default)
+    monkeypatch.setenv("SPEC", "none")
     assert planned() == []
     monkeypatch.setenv("SPEC", "dflash2")
     assert len(planned()) == 1
