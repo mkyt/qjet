@@ -218,6 +218,8 @@ def gguf_model_dir(gguf) -> pathlib.Path:
     tokens and the sampling defaults), config.json (model_type and the GGUF) and the image processors' configs. Made
     once per file, under $HF_HOME/qjet/gguf/ (a temporary directory when that cannot be written)."""
     gguf = pathlib.Path(gguf).resolve()
+    # Early Basalt builds cached a text-only chat template under the bare stem with the same GGUF_DIR_VERSION.
+    # Keep a Basalt-only suffix so those caches are skipped without rebuilding GGUF directories.
     return _made_dir("gguf", gguf, gguf.stem + ("-v3" if gguf.suffix.lower() == ".basalt" else ""), _write_gguf_dir)
 
 
