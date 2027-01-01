@@ -45,9 +45,11 @@ export function control(row, value, change) {
   }
   if (row.choices) {
     const extra = v !== "" && !row.choices.includes(String(v)) ? [String(v)] : [];
+    const name = c => row.labels?.[c] ?? c;
     return html`<select @change=${set} .value=${live(String(v))}>
-      <option value="">default${row.default != null ? ` (${row.default})` : ""}</option>
-      ${[...row.choices, ...extra].map(c => html`<option>${c}</option>`)}</select>`;
+      <option value="">default${row.default != null ? ` (${name(row.default)})` : ""}</option>
+      ${row.choices.map(c => html`<option value=${c}>${name(c)}</option>`)}
+      ${extra.map(c => html`<option value=${c}>${c} (not supported by this model)</option>`)}</select>`;
   }
   if (row.kind === "int" || row.kind === "float") {
     return html`<input type="number" class="num" .value=${live(String(v))} placeholder=${row.default ?? "auto"}

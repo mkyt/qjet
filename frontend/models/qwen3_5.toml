@@ -9,6 +9,7 @@ profiles = { safetensors = "qwen3.8-27b-nvfp4", gguf = "qwen3.8-27b-gguf" }
 max_tokens = 262144
 max_seqs = [1, 16]
 kv_dtypes = ["nvfp4", "fp8k_nvfp4v", "fp8", "bf16"]
+kv_note = "NVFP4 holds 1.8 times the tokens of FP8 for a little accuracy; FP8 K + NVFP4 V is between the two."
 specs = ["dspine", "dflash2", "none"]
 host_ram = false                       # no KV or weights in host RAM (besides the prefix cache and the vision tower)
 quality_mode = true                    # engine.act_a4x2
@@ -16,6 +17,12 @@ quality_mode = true                    # engine.act_a4x2
 # qwen27b/ggufmeta.py's vocabulary_digest and template_digest.
 vocabulary = "ba662deb2fb7e41c"
 added_tokens = "79b5241ba45633e3"
+
+[kv_bytes_per_token]                   # by engine.kv_dtype
+nvfp4 = 18432
+fp8k_nvfp4v = 25600
+fp8 = 32768
+bf16 = 65536
 
 [templates]                            # chat templates by digest
 c3cf9e34abf4f9e3 = "Qwen's original"

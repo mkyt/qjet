@@ -69,6 +69,7 @@ def test_schema_json_for_a_model():
     assert {r["key"]: r for r in catalog.schema_json("nemochonk")}["model.spec"]["choices"] == ["mtp", "none"]
     rows = {r["key"]: r for r in catalog.schema_json("nemochonk")}  # (no BF16 KV; images, no videos)
     assert rows["engine.kv_dtype"]["choices"] == ["nvfp4", "fp8k_nvfp4v", "fp8"] and rows["model.vision"]["choices"] == ["disk", "host", "off"]
+    assert rows["engine.kv_dtype"]["labels"]["fp8"] == "FP8, 5.67 KiB per token"
     assert rows["model.vision"]["label"] == "Images" and not any(k.startswith("engine.video_") for k in rows)
     for fam in ("qwen4_moe", "muse_glimmer"):  # (DSpine is a drafter of Qwen3.8-27B only)
         assert {r["key"]: r for r in catalog.schema_json(fam)}["model.spec"]["choices"] == ["dflash2", "none"]
@@ -96,3 +97,15 @@ def test_the_documented_reasoning_efforts_are_the_servers():
                 assert kw == {"enable_thinking": True, "reasoning_effort": cell.strip("`")}, (model.name, value)
     assert seen == {"not set", *EFFORT_NAMES}
     assert all(set(EFFORT_NAMES) - {"none", "off"} <= set(m.efforts) for m in models)
+
+
+def test_kv_types_of_each_model():
+    """The page offers a model's own KV types only, each with its name and size, and says what they mean for it."""
+    got = {}
+    for fam, m in catalog.models().items():
+        row = {r["key"]: r for r in catalog.schema_json(fam)}["engine.kv_dtype"]
+        assert set(row["labels"]) == set(row["choices"]) == set(m["kv_dtypes"]) == set(m["kv_bytes_per_token"]), fam
+        assert row["default"] == m["kv_dtypes"][0] and row["help"] == m["kv_note"], fam
+        got[fam] = set(row["choices"])
+    assert [fam for fam, types in got.items() if "int8" in types] == ["muse_glimmer"]
+    assert [fam for fam, types in got.items() if "fp16" in types] == ["qwen4_moe"]

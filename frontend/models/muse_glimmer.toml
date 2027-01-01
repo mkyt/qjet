@@ -8,6 +8,7 @@ profiles = { safetensors = "muse-glimmer-30b-nvfp4", gguf = "muse-glimmer-30b-gg
 max_tokens = 1048576
 max_seqs = [1, 16]
 kv_dtypes = ["int8", "fp8", "fp8k_nvfp4v", "nvfp4", "bf16"]
+kv_note = "For the 13 layers that see the whole context. INT8 is more accurate than FP8 and faster at long contexts; NVFP4 holds 1.8 times the tokens and is less accurate. BF16 does not hold a context of 1M tokens."
 specs = ["dflash2", "none"]
 host_ram = false
 quality_mode = false
@@ -15,6 +16,13 @@ quality_mode = false
 # qwen27b/ggufmeta.py's vocabulary_digest and template_digest.
 vocabulary = "a15967ab52cb49be"
 added_tokens = "7a3e64a98a2feb3f"
+
+[kv_bytes_per_token]                   # by engine.kv_dtype
+int8 = 6864
+fp8 = 6656
+fp8k_nvfp4v = 5200
+nvfp4 = 3744
+bf16 = 13312
 
 [templates]                            # chat templates by digest
 ea996e9c9830d740 = "the original"

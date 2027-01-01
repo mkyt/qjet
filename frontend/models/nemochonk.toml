@@ -8,6 +8,7 @@ profiles = { safetensors = "nemochonk-nano-mxfp4", gguf = "nemochonk-nano-gguf" 
 max_tokens = 1048576
 max_seqs = [1, 8]
 kv_dtypes = ["fp8", "fp8k_nvfp4v", "nvfp4"]
+kv_note = "FP8 is the type the release is trained with; the smaller ones leave more VRAM to the experts."
 specs = ["mtp", "none"]
 host_ram = false
 quality_mode = false

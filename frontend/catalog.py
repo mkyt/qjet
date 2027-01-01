@@ -7,9 +7,10 @@ A model's file:
   family, name, summary (lines for its card), base_repos (Hugging Face repositories its derivatives name as their base
   model), default_profile (the shipped profile a choice of the model starts from), profiles (the shipped profile of each
   format, safetensors and gguf: what weights run with when no profile is chosen), max_tokens,
-  vram_max_tokens (the longest context without host RAM, when lower), max_seqs = [low, high], kv_dtypes, specs,
+  vram_max_tokens (the longest context without host RAM, when lower), max_seqs = [low, high], kv_dtypes, kv_note (what the
+  types mean for the model, under the choice), specs,
   drafters (model.drafter values), video (false: images only), [split] (experts split between VRAM and host RAM: moe_plan.py), host_ram (whether host RAM can take KV or weights), quality_mode (engine.act_a4x2),
-  [kv_bytes_per_token] (by engine.kv_dtype: plan.py sizes the KV in host RAM from it, moe_plan.py the KV), vocabulary and added_tokens
+  [kv_bytes_per_token] (by engine.kv_dtype: the labels of the choice; plan.py sizes the KV in host RAM from it, moe_plan.py the KV), vocabulary and added_tokens
   (digests of the tokenizer: qwen27b/ggufmeta.py's vocabulary_digest), [templates] ({digest: name} of the chat
   templates known), [files] (GB another choice downloads: dspine, dflash2, mtp, mmproj) and [[checkpoints]]: weights
   (the WEIGHTS value), label, repo, format (nvfp4, gguf), size_gb, vram_gib (GiB of VRAM the weights take: plan.py
@@ -129,6 +130,14 @@ def known_checkpoints():
     return {c["weights"]: (fam, c) for fam, m in models().items() for c in m.get("checkpoints", [])}
 
 
+KV_NAMES = {"nvfp4": "NVFP4", "fp8k_nvfp4v": "FP8 K + NVFP4 V", "fp8": "FP8", "int8": "INT8", "bf16": "BF16", "fp16": "FP16"}
+
+
+def kv_labels(model):
+    """{engine.kv_dtype value: how the page names it, with its size} of a model's KV types."""
+    return {t: f"{KV_NAMES[t]}, {model.facts['kv_bytes_per_token'][t] / 1024:.3g} KiB per token" for t in model.kv_dtypes}
+
+
 def setting_ui(key):
     """How a screen shows a setting: {label, group, level, unit, requires, help}."""
     label, group, level, unit, requires = UI[key]
@@ -158,5 +167,6 @@ def schema_json(family=None):
         rows.append({"key": s.key, "env": s.env, "kind": s.kind, "choices": list(choices) if choices else None,
                      "lo": s.lo, "hi": s.hi, "apply": s.apply, "families": s.families, "global": config.is_global(s),
                      "default": s.default_for(family) if family else s.default, "auto": s.auto, "doc": s.doc, **setting_ui(s.key),
+                     **({"labels": kv_labels(model), "help": model.facts["kv_note"]} if model and s.key == "engine.kv_dtype" else {}),
                      **({"label": "Images"} if images_only and s.key == "model.vision" else {})})
     return rows
