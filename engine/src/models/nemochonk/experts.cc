@@ -37,18 +37,36 @@ NemoChonkModel::Split NemoChonkModel::split_experts(size_t fr) const {
     p.all += p.eb[i] * kE, p.widest = std::max(p.widest, p.eb[i]);
   }
   // (load-time staging: a batch of experts as stored, and tiled)
-  // MXFP4 experts in host memory are the CPU's in a step (expert_tier.h); with a few slots free in both memories, for moves.
+  // Experts in host memory are the CPU's in a step (expert_tier.h), when it takes their formats; with a few slots free in
+  // both memories, for moves: kMost for each of the formats' classes at most, by their layers.
   const char* ce = getenv("NEMOCHONK_CPU_EXPERTS");
   bool tier = (!ce || !*ce || atoi(ce) != 0) && nc::CpuExperts::supported();
-  for (const Layer& L : layers_)
-    for (const nc::Linear& x : L.ex) tier = tier && (!L.moe || (x.mx && x.f == nc::Mx::W4));
-  constexpr int kSpare = nc::ExpertMoves::kMost;
+  std::vector<std::pair<nc::ExpertKind, int>> classes;  // .. and their layers
+  std::vector<size_t> bytes;
+  p.cls.assign(layers_.size(), 0);
+  int moes = 0;
+  for (size_t i = 0; i < layers_.size(); i++) {
+    const Layer& L = layers_[i];
+    if (!L.moe) continue;
+    moes++;
+    const nc::ExpertKind k = expert_kind(L);
+    tier = tier && (k.gg ? joins(true) && nc::CpuExperts::supported(k) : L.ex[0].mx && L.ex[1].mx && L.ex[0].f == nc::Mx::W4 && L.ex[1].f == nc::Mx::W4);
+    size_t c = 0;
+    while (c < classes.size() && !(classes[c].first == k)) c++;
+    if (c == classes.size()) classes.emplace_back(k, 0), bytes.push_back(p.eb[i]);
+    classes[c].second++, p.cls[i] = int(c);
+  }
+  size_t spare = 0;
+  for (size_t c = 0; c < classes.size(); c++) {
+    const int n = classes.size() == 1 ? nc::ExpertMoves::kMost : std::max(4, nc::ExpertMoves::kMost * classes[c].second / moes);
+    p.spares.push_back({n, bytes[c]}), spare += size_t(n) * bytes[c];
+  }
   const size_t staging = 2 * p.widest * nc::Weights::kExpertBatch + (size_t(64) << 20);
   double room = double(fr) - margin * kGiB - double(staging);
   if (vb && *vb) room = std::min(room, atof(vb) * kGiB);
   if (const char* b = getenv("VRAM_BUDGET_GIB"); b && *b)  // (of the whole engine: what the rest took is gone)
     room = std::min(room, atof(b) * kGiB - double(free_at_start_ - std::min(fr, free_at_start_)) - double(staging));
-  if (tier && room < double(p.all)) room -= double(p.widest * kSpare);
+  if (tier && room < double(p.all)) room -= double(spare);
   room = std::max(room, 0.0);
   const double share = std::min(1.0, room / double(p.all));
   p.nv.assign(layers_.size(), 0);
@@ -56,8 +74,15 @@ NemoChonkModel::Split NemoChonkModel::split_experts(size_t fr) const {
     if (layers_[i].moe) p.nv[i] = std::min(kE, int(share * kE)), p.vram += p.eb[i] * size_t(p.nv[i]);
   p.ram = p.all - p.vram;
   p.tier = tier && p.ram && p.vram;
-  p.spare = p.tier ? p.widest * kSpare : 0;
+  p.spare = p.tier ? spare : 0;
   return p;
+}
+
+nc::ExpertKind NemoChonkModel::expert_kind(const Layer& L) {
+  nc::ExpertKind k;
+  k.gg = !L.ex[0].mx && !L.ex[1].mx;
+  if (k.gg) k.up = L.ex[0].gt, k.down = L.ex[1].gt;
+  return k;
 }
 
 void NemoChonkModel::place_experts() {
@@ -67,8 +92,7 @@ void NemoChonkModel::place_experts() {
   for (size_t i = 0; i < layers_.size(); i++)
     if (layers_[i].moe) moe_.push_back(int(i));
   const Split split = split_experts(fr);
-  const auto& [eb, nv, all, widest, vram, ram, spare, tier] = split;
-  constexpr int kSpare = nc::ExpertMoves::kMost;
+  const auto& [eb, nv, cls, spares, all, widest, vram, ram, spare, tier] = split;
   expert_vram_ = vram, expert_ram_ = ram;
   log("nemochonk: %.2f GiB of routed experts: %.2f GiB in VRAM, %.2f GiB in pinned host memory", all / kGiB, vram / kGiB,
       ram / kGiB);
@@ -107,7 +131,11 @@ void NemoChonkModel::place_experts() {
   };
   std::future<void> ahead = read(0);
   nc::ExpertTier::Places at_;
-  at_.layers = int(moe_.size()), at_.tab = tab;
+  at_.tab = tab;
+  for (int i : moe_) {
+    const Layer& L = layers_[size_t(i)];
+    at_.layers.push_back({expert_kind(L), L.ex[0].bytes(), int64_t(eb[size_t(i)]), cls[size_t(i)]});
+  }
   at_.vram.assign(entries, nullptr), at_.host.assign(entries, nullptr);
   size_t used = 0, l = 0, at = 0;
   for (int i : moe_) {
@@ -153,14 +181,29 @@ void NemoChonkModel::place_experts() {
   Q27_CUDA(cudaFree(tiled));
   Q27_CUDA(cudaMemcpy(tab, tab_h.data(), 2 * entries * sizeof(tab_h[0]), cudaMemcpyHostToDevice));
   if (!tier) return;
-  at_.up_bytes = layers_[size_t(moe_[0])].ex[0].bytes(), at_.bytes = int64_t(eb[size_t(moe_[0])]);
   for (size_t k = 0; k < entries; k++) at_.uses.push_back(uses_a_token(k));
   auto* sv = static_cast<uint8_t*>(dalloc(spare, "routed experts"));
-  for (int k = 0; k < kSpare; k++)
-    at_.spare_vram.push_back(sv + size_t(k) * widest), at_.spare_host.push_back(ex_host_ + ram + size_t(k) * widest);
+  size_t o = 0;
+  for (const auto& [n, bytes] : spares) {
+    at_.spare_vram.emplace_back(), at_.spare_host.emplace_back();
+    for (int k = 0; k < n; k++, o += bytes) at_.spare_vram.back().push_back(sv + o), at_.spare_host.back().push_back(ex_host_ + ram + o);
+  }
   const char* th = getenv("NEMOCHONK_CPU_THREADS");
   const int hw = int(std::thread::hardware_concurrency());
   const int threads = th && *th ? std::max(1, atoi(th)) : std::clamp(hw - 2, 1, 12);
+  size_t slot = 0, hosts = 0;
+  for (const auto& y : at_.layers)
+    if (y.kind.gg) slot = std::max(slot, (nc::ColumnCopies::bytes_of(y.kind.down) + 4095) / 4096 * 4096);
+  for (const uint8_t* p : at_.host) hosts += p != nullptr;
+  if (slot) {
+    // (ordinary memory that only makes it faster: those used most, and what the prefix cache and other programs may want
+    // stays free)
+    const char* cg = getenv("NEMOCHONK_CPU_COPIES_GIB");
+    at_.copies = std::min(hosts, size_t(std::max(0.0, cg && *cg ? atof(cg) : 4.0) * kGiB) / slot);
+    constexpr size_t kFree = size_t(6) << 30;
+    while (at_.copies && !host_ram_fits(at_.copies * slot + kFree)) at_.copies -= (at_.copies + 15) / 16;
+    log("nemochonk: %.2f GiB of host memory for copies of %zu of its %zu experts for the CPU", double(at_.copies * slot) / kGiB, at_.copies, hosts);
+  }
   tier_ = std::make_unique<nc::ExpertTier>(std::move(at_), threads);
   tier_->set_moves(adapt_);
   log("nemochonk: the CPU computes a step's experts in host memory (%d threads)", threads);

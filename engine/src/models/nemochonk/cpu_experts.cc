@@ -8,6 +8,7 @@
 #include <intrin.h>
 #endif
 
+#include "cpu_gguf.h"
 #include "expert_math.h"
 #include "mx.h"
 #include "nemochonk.h"
@@ -27,6 +28,10 @@ constexpr int kSegSteps = mx_seg(Mx::W4) / 32;
 constexpr int kUpTiles = M::kExpertInter / 16;
 constexpr int kUpChunk = 16;                // tiles a piece of work
 constexpr int kUpChunks = kUpTiles / kUpChunk, kDownChunks = M::kLatent / kColRows;
+constexpr int kGgUp = 8, kGgDown = 2;       // .. of GGUF types: tiles of either matrix
+constexpr int kGgCols = M::kLatent / kGgColRows;  // .. by columns
+constexpr int kColsMost = 6;                // rows of activations up to which that is the faster way
+static_assert(kGgUp % 2 == 0 && kGgUp <= kUpChunk);
 
 struct Cpu {
   bool avx2 = false, vnni = false;
@@ -211,9 +216,9 @@ NC_TARGET("avx2,fma,bmi") void columns(const uint8_t* w, int K, const ActRow& a,
   for (int g = 0; g < kG; g++) _mm256_storeu_ps(out + 8 * g, t[g]);
 }
 
-// The activation function of 32 values (ops.cu relu2f), then an int8 block (mx.cuh store_mi8).
-NC_TARGET("avx2,fma") void relu2_block(const float* x, int8_t* q, uint8_t* e) {
-  __m256 v[4], mx = _mm256_setzero_ps();
+// The activation function of 32 values (ops.cu relu2f) -> v, and the largest result.
+NC_TARGET("avx2,fma") inline float relu2_32(const float* x, __m256* v) {
+  __m256 mx = _mm256_setzero_ps();
   const __m256 zero = _mm256_setzero_ps();
   for (int i = 0; i < 4; i++) {
     const __m256 t = _mm256_loadu_ps(x + 8 * i);
@@ -227,14 +232,38 @@ NC_TARGET("avx2,fma") void relu2_block(const float* x, int8_t* q, uint8_t* e) {
   }
   __m128 m = _mm_max_ps(_mm256_castps256_ps128(mx), _mm256_extractf128_ps(mx, 1));
   m = _mm_max_ps(m, _mm_movehl_ps(m, m)), m = _mm_max_ss(m, _mm_shuffle_ps(m, m, 1));
-  const uint32_t u = uint32_t(_mm_cvtsi128_si32(_mm_castps_si128(m)));
+  return _mm_cvtss_f32(m);
+}
+NC_TARGET("avx2,fma") inline void pack_block(const __m256i* c, int8_t* q) {
+  const __m256i a = _mm256_packs_epi32(c[0], c[1]), b = _mm256_packs_epi32(c[2], c[3]);
+  const __m256i o = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(a, b), _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+  _mm256_storeu_si256(reinterpret_cast<__m256i*>(q), o);
+}
+// Then a q8_1 block (common/q8_1.cuh): halves away from zero, of values >= 0; its factor as the products use it.
+NC_TARGET("avx2,fma,f16c") void relu2_block_q8(const float* x, int8_t* q, float* d16) {
+  __m256 v[4];
+  const float most = relu2_32(x, v), d = most / 127.f;
+  __m256i c[4];
+  for (int i = 0; i < 4; i++) {
+    const __m256 y = most == 0.f ? _mm256_setzero_ps() : _mm256_div_ps(v[i], _mm256_set1_ps(d));
+    const __m256 t = _mm256_round_ps(y, _MM_FROUND_TO_ZERO | _MM_FROUND_NO_EXC);
+    const __m256 up = _mm256_and_ps(_mm256_cmp_ps(_mm256_sub_ps(y, t), _mm256_set1_ps(0.5f), _CMP_GE_OQ), _mm256_set1_ps(1.f));
+    c[i] = _mm256_cvttps_epi32(_mm256_add_ps(t, up));
+  }
+  pack_block(c, q);
+  *d16 = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtps_ph(_mm_set_ss(d), _MM_FROUND_TO_NEAREST_INT)));
+}
+// Then an int8 block (mx.cuh store_mi8).
+NC_TARGET("avx2,fma") void relu2_block(const float* x, int8_t* q, uint8_t* e) {
+  __m256 v[4];
+  const float most = relu2_32(x, v);
+  uint32_t u;
+  memcpy(&u, &most, 4);
   const int s = std::min(std::max(int(u >> 23) - 6, 1), 253);
   const __m256 inv = _mm256_set1_ps(scale_of(uint8_t(254 - s)));
   __m256i c[4];
   for (int i = 0; i < 4; i++) c[i] = _mm256_cvtps_epi32(_mm256_mul_ps(v[i], inv));  // (0 .. 128)
-  const __m256i a = _mm256_packs_epi32(c[0], c[1]), b = _mm256_packs_epi32(c[2], c[3]);
-  const __m256i o = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(a, b), _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
-  _mm256_storeu_si256(reinterpret_cast<__m256i*>(q), o);
+  pack_block(c, q);
   *e = uint8_t(s);
 }
 
@@ -245,7 +274,7 @@ struct CpuExperts::Work {
     ActRow in, mid;
   };
   const CpuJob* jobs = nullptr;
-  int n = 0;
+  int n = 0, up = 0, down = 0;       // jobs; the pieces of one
   std::vector<int> first;            // a job's first row in `rows`
   std::vector<Row*> rows;
   std::vector<std::unique_ptr<Row>> own;
@@ -269,6 +298,7 @@ CpuExperts::~CpuExperts() {
 }
 
 bool CpuExperts::supported() { return cpu().avx2; }
+bool CpuExperts::supported(const ExpertKind& k) { return supported() && (!k.gg || (gg_cpu_supported(k.up) && gg_cpu_supported(k.down))); }
 
 void CpuExperts::active(bool on) {
   if (active_.load(std::memory_order_relaxed) == on) return;
@@ -300,15 +330,16 @@ void CpuExperts::loop() {
 }
 
 void CpuExperts::help(Work& w) {
-  const int up = w.n * kUpChunks, all = up + w.n * kDownChunks;
+  const int up = w.n * w.up, all = up + w.n * w.down;
   for (int k; (k = w.next.fetch_add(1, std::memory_order_relaxed)) < all;) {
     if (k < up) {
-      const int j = k / kUpChunks, t0 = k % kUpChunks * kUpChunk;
+      const int j = k / w.up;
       const CpuJob& job = w.jobs[j];
+      const int tiles = job.kind.gg ? kGgUp : kUpChunk, t0 = k % w.up * tiles;
       alignas(32) float x[kUpChunk * 16];
       alignas(32) int8_t q[kUpChunk * 16];
       uint8_t e[kUpChunk / 2];
-      for (int r = 0; r < job.n; r++) {
+      for (int r = 0; r < job.n && !job.kind.gg; r++) {
         Work::Row& row = *w.rows[size_t(w.first[size_t(j)] + r)];
         rows(job.up, M::kLatent, t0, t0 + kUpChunk, row.in, x);
         for (int b = 0; b < kUpChunk / 2; b++) relu2_block(x + b * 32, q + b * 32, e + b);
@@ -316,12 +347,54 @@ void CpuExperts::help(Work& w) {
         const int b0 = t0 / 2;
         prepare(q - b0 * 32, e - b0, b0, b0 + kUpChunk / 2, row.mid);
       }
+      if (job.kind.gg) {
+        // (all rows at once: the weights are decoded once)
+        constexpr int kMost = 4;
+        alignas(32) float xs[kMost][kUpChunk * 16];
+        for (int r0 = 0; r0 < job.n; r0 += kMost) {
+          const int n = std::min(kMost, job.n - r0);
+          const int8_t* in[kMost];
+          const float* ds[kMost];
+          float* to[kMost];
+          for (int r = 0; r < n; r++) in[r] = job.q[r0 + r], ds[r] = job.d[r0 + r], to[r] = xs[r];
+          gg_cpu_rows(job.kind.up, cpu().vnni, job.up, M::kLatent, t0, t0 + tiles, n, in, ds, to);
+          for (int r = 0; r < n; r++) {
+            ActRow& mid = w.rows[size_t(w.first[size_t(j)] + r0 + r)]->mid;
+            for (int b = 0; b < tiles / 2; b++) relu2_block_q8(xs[r] + b * 32, mid.q + (t0 / 2 + b) * 32, mid.s + t0 / 2 + b);
+          }
+        }
+      }
       w.left[size_t(j)].fetch_sub(1, std::memory_order_release);
     } else {
-      const int j = (k - up) / kDownChunks, c = (k - up) % kDownChunks;
+      const int j = (k - up) / w.down, c = (k - up) % w.down;
       const CpuJob& job = w.jobs[j];
+      const bool cols = job.cols && job.n <= kColsMost;
+      if (cols && c >= kGgCols) {
+        w.done.fetch_add(1, std::memory_order_release);
+        continue;
+      }
       while (w.left[size_t(j)].load(std::memory_order_acquire) > 0) _mm_pause();
-      for (int r = 0; r < job.n; r++)
+      if (cols) {
+        const int64_t bytes = gg_columns_bytes(job.kind.down, M::kExpertInter);
+        for (int r = 0; r < job.n; r++) {
+          const ActRow& mid = w.rows[size_t(w.first[size_t(j)] + r)]->mid;
+          gg_cpu_columns(job.kind.down, cpu().vnni, job.cols + c * bytes, M::kExpertInter, mid.q, mid.s, job.out[r] + c * kGgColRows);
+        }
+      } else if (job.kind.gg) {
+        constexpr int kMost = 4;
+        for (int r0 = 0; r0 < job.n; r0 += kMost) {
+          const int n = std::min(kMost, job.n - r0);
+          const int8_t* in[kMost];
+          const float* ds[kMost];
+          float* to[kMost];
+          for (int r = 0; r < n; r++) {
+            const ActRow& mid = w.rows[size_t(w.first[size_t(j)] + r0 + r)]->mid;
+            in[r] = mid.q, ds[r] = mid.s, to[r] = job.out[r0 + r] + c * kGgDown * 16;
+          }
+          gg_cpu_rows(job.kind.down, cpu().vnni, job.down, M::kExpertInter, c * kGgDown, (c + 1) * kGgDown, n, in, ds, to);
+        }
+      }
+      for (int r = 0; r < job.n && !job.kind.gg; r++)
         columns(job.down + int64_t(c) * (M::kExpertInter / 32) * kColRecord, M::kExpertInter, w.rows[size_t(w.first[size_t(j)] + r)]->mid,
                 job.out[r] + c * kColRows);
     }
@@ -334,14 +407,18 @@ void CpuExperts::run(const CpuJob* jobs, int n) {
   Work& w = *work_;
   while (busy_.load(std::memory_order_acquire)) _mm_pause();
   w.jobs = jobs, w.n = n;
+  const bool gg = jobs[0].kind.gg;  // (a model's experts are all of either kind)
+  w.up = gg ? kUpTiles / kGgUp : kUpChunks, w.down = gg ? kGgCols : kDownChunks;
+  for (int j = 0; j < n && gg; j++)
+    if (!jobs[j].cols || jobs[j].n > kColsMost) w.down = M::kLatent / 16 / kGgDown;
   if (n > w.room) w.left.reset(new std::atomic<int>[size_t(n)]), w.room = n;
   w.first.resize(size_t(n));
   int at = 0;
   for (int j = 0; j < n; j++) w.first[size_t(j)] = at, at += jobs[j].n;
   while (int(w.own.size()) < at) w.own.push_back(std::make_unique<Work::Row>()), w.rows.push_back(w.own.back().get());
   for (int j = 0; j < n; j++) {
-    w.left[size_t(j)].store(kUpChunks, std::memory_order_relaxed);
-    for (int r = 0; r < jobs[j].n; r++) prepare(jobs[j].q[r], jobs[j].e[r], 0, M::kLatent / 32, w.rows[size_t(w.first[size_t(j)] + r)]->in);
+    w.left[size_t(j)].store(w.up, std::memory_order_relaxed);
+    for (int r = 0; r < jobs[j].n && !jobs[j].kind.gg; r++) prepare(jobs[j].q[r], jobs[j].e[r], 0, M::kLatent / 32, w.rows[size_t(w.first[size_t(j)] + r)]->in);
   }
   w.next.store(0, std::memory_order_relaxed), w.done.store(0, std::memory_order_relaxed);
   epoch_.fetch_add(1);  // (odd: there is work)
@@ -350,7 +427,7 @@ void CpuExperts::run(const CpuJob* jobs, int n) {
     cv_.notify_all();
   }
   help(w);
-  while (w.done.load(std::memory_order_acquire) < n * (kUpChunks + kDownChunks)) _mm_pause();
+  while (w.done.load(std::memory_order_acquire) < n * (w.up + w.down)) _mm_pause();
   epoch_.fetch_add(1);
 }
 

@@ -30,8 +30,8 @@ Design: [architecture.md](../architecture.md#16-nemochonk-nano-95b-a7b).
 | `WEIGHTS` | Format | Download | |
 | --- | --- | ---: | --- |
 | `nemochonk` | safetensors, MXFP4 | 63 GB | Mistral's release, with its MTP block and vision tower |
-| `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS` | GGUF | 37 GB | less host RAM, about half the decode speed (measured) |
-| `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:QUANT` | GGUF | 27–53 GB | `UD-IQ2_XXS`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `UD-Q3_K_XL`, `UD-Q4_K_XL` (speed not measured) |
+| `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS` | GGUF | 37 GB | less host RAM, and the faster one: 15% more for one request, 35% for four |
+| `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:QUANT` | GGUF | 27–53 GB | `UD-IQ2_XXS`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `UD-Q3_K_XL`, `UD-Q4_K_XL` (speed not measured; slower where the other matrices are K-quants, [below](#gguf-types)) |
 
 NemoChonk Nano 95B A7B (Mistral 5 Nano, preview) has its own engine library (`libnemochonk.so`). `WEIGHTS=nemochonk` (or
 the profile `nemochonk-nano-mxfp4`) serves Mistral's release, 63 GB: the routed experts in MXFP4, the other matrices in FP8.
@@ -58,19 +58,25 @@ QJET_PROFILE=nemochonk-nano-mxfp4 docker compose up -d serve
   leaves the reasoning out, also before structured output and a forced tool call.
 - **Host RAM decides the speed.** With about 28 GB free the engine reads prompts 4,096 tokens at a time, with a few GB more
   up to 16,384 (5,100 and 8,300 tok/s on a 14.9K-token prompt), and with too little it stops with a message; under WSL2 raise `memory` in `.wslconfig`. The GGUF `IQ3_XXS` (37 GB, profile `nemochonk-nano-gguf`)
-  needs about 13 GB and decodes about half as fast. The configurator and the stats page show
+  needs about 13 GB and is faster, since fewer of its experts are in RAM ([measured](#mtp-or-dflash-2)). The configurator and the stats page show
   [what fits](#what-fits) before a load.
 
 ## Settings and behavior
 
 The model is larger than the card, so the routed experts (45 GiB in MXFP4) are split: as many as fit stay in VRAM, the
-others in pinned host memory, where the CPU computes them in decode steps (a GGUF's the GPU reads over PCIe;
-`NEMOCHONK_VRAM_MARGIN_GIB`, `NEMOCHONK_EXPERTS_VRAM_GIB`). The experts used most move into VRAM as the server runs
+others in pinned host memory, where the CPU computes them in decode steps
+(`NEMOCHONK_VRAM_MARGIN_GIB`, `NEMOCHONK_EXPERTS_VRAM_GIB`). The experts used most move into VRAM as the server runs
 (`NEMOCHONK_ADAPT`). With a 32 GB card the release needs about 28 GB of free host RAM; under WSL2, which takes half of the
 PC's memory by default, raise `memory` in `.wslconfig` when the engine says it is short. A longer context (`MAX_TOKENS`, up to
 1,048,576; 131,072 by default), more requests and longer prompt chunks take VRAM from the experts: where host RAM is short
 of them, the engine shortens the chunks (its log says so), which slows long prompts. The vision tower (`VISION=disk`, the default) stays on the disk and is read when an
 image comes.
+
+<a id="gguf-types"></a>**GGUF types.** The same holds for a GGUF whose experts are IQ2, IQ3 or IQ4_XS blocks and whose other
+matrices are those, Q4_K or Q8_0 (or not quantized), as ISTA-DASLab's `IQ3_XXS`, and for one with MXFP4 experts
+(`UD-Q4_K_XL`). With free RAM the CPU also keeps up to 4 GiB of second copies that it reads faster
+(`NEMOCHONK_CPU_COPIES_GIB`). With other types (the other unsloth files: Q2_K, Q3_K, Q5_K or Q6_K among the matrices) the GPU reads
+the experts in RAM over PCIe, which takes about twice as long a step.
 
 The KV cache is FP8 as the release is trained (`KV_DTYPE=fp8`), or `fp8k_nvfp4v` or `nvfp4`, which take 17% and 35% less
 VRAM and leave it to the experts. That matters for long contexts: 2 GiB at 1M tokens, 0.3 GiB at 128K. Decoding is no
@@ -95,12 +101,14 @@ FP8 KV, temperatures 0 to 1 with fixed seeds), the text being the same in every 
 | - conversation, tools / English prose / Japanese | | +4% / −1% / −4% |
 | 2 / 4 / 8 requests, sum | 366 / 439 / 436 | 433 / 551 / 574 |
 
-With the GGUF (`IQ3_XXS`) the drafter gains more. Through the server, greedy, 500 tokens, one run each, again the same text:
+With the GGUF (`IQ3_XXS`), through the server, greedy, 500 tokens, one run each, again the same text for both drafters:
 
 | tok/s, code / JSON / prose / Japanese | MTP | DFlash 2 |
 | --- | --- | --- |
-| One request | 163 / 131 / 149 / 113 | 200 / 164 / 168 / 135 (+13 to +25%) |
-| The four at once, each | 67 / 55 / 60 / 49 | 94 / 70 / 73 / 63 (+22 to +40%) |
+| One request | 335 / 339 / 316 / 268 | 388 / 381 / 315 / 273 (0 to +16%) |
+| The four at once, each | 144 / 142 / 134 / 119 | 189 / 177 / 155 / 141 (+16 to +31%) |
+| One request, the release | | 326 / 296 / 292 / 270 |
+| The four at once, each, the release | | 144 / 117 / 118 / 109 |
 
 Another drafter of the same shape can be named with `QJET_DRAFT_MODEL` ([Another DFlash 2
 drafter](README.md#another-dflash-2-drafter)). NemoChonk has two families of them: those with 16 heads that read the features
@@ -115,15 +123,15 @@ reasoning is not returned. The sampling defaults are the release's (temperature 
 The configurator and the stats page say before a load whether the model runs on this PC: how many of its experts stay
 in VRAM, how many go to host RAM, the free host RAM that takes and the decode speed (`frontend/moe_plan.py`, from the
 sizes in `frontend/models/nemochonk.toml`, or a GGUF's header; within 0.2 GiB of the engine's log in the six settings
-it was checked with). With 32 GB of VRAM, 8 requests at once and enough RAM for the longest prompt passes:
+it was checked with). With 32 GB of VRAM, 8 requests at once, `SPEC=mtp` and enough RAM for the longest prompt passes:
 
 | Weights | Context | Experts in host RAM | Free host RAM | Decode, one conversation (tok/s) |
 | --- | ---: | ---: | ---: | ---: |
 | `nemochonk` | 128K | 24.6 GiB | 30 GiB | 314 |
 | `nemochonk` | 256K | 25.4 GiB | 30 GiB | 310 |
 | `nemochonk` | 1M | 29.6 GiB | 35 GiB | 269 |
-| GGUF `IQ3_XXS` | 128K | 8.6 GiB | 13 GiB | 142 |
-| GGUF `IQ3_XXS` | 1M | 13.6 GiB | 18 GiB | 111 |
+| GGUF `IQ3_XXS` | 128K | 9.6 GiB | 14 GiB | 314 |
+| GGUF `IQ3_XXS` | 1M | 14.5 GiB | 19 GiB | 281 |
 
 The release also runs with about 1 GiB less, in shorter prompt passes (a WSL2 of 32 GB). The speeds were measured on one
 PC (an RTX 5090 at 400 W, a Core Ultra 9 285K).
@@ -161,7 +169,7 @@ other's stream was 0.59 s. With 32 GB for WSL2 the passes shrink to 4,096 tokens
 to the first token for the same two prompts.
 
 The model always reasons, so the decode runs return the reasoning (`enable_thinking` true): most of their 1,024 tokens
-are reasoning about the task, also for JSON. These numbers cannot be compared row by row with the other models', which
+are reasoning about the task, also for JSON. The GGUF `IQ3_XXS` reads a 15,000-token prompt at 7,800 tok/s (in-process, after the first). These numbers cannot be compared row by row with the other models', which
 answer directly.
 
 ## KV cache types

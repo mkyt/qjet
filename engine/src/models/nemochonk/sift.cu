@@ -6,6 +6,7 @@
 #include <cmath>
 #include <vector>
 
+#include "gguf_decode.cuh"
 #include "launch.cuh"
 #include "mx_gemm.cuh"
 #include "spec.h"
@@ -68,24 +69,42 @@ __device__ __forceinline__ void block_reduce(float (&v)[N]) {
 
 // ---- the copy
 
-// 4 values of row `row` from column c (a multiple of 4) of the MXFP8 tiles.
-__device__ __forceinline__ float4 weights4(const uint8_t* w, int row, int c) {
-  const uint8_t* t = w + (row / 16) * kTile;
-  const int r0 = row % 8, j = row / 8 % 2, st = c / 32, h = c % 32 / 16, t4 = c % 16 / 4;
-  const uint32_t x = *reinterpret_cast<const uint32_t*>(t + st * 512 + (r0 * 4 + t4) * 16 + 4 * (j + 2 * h));
-  const float s = e8m0_value(t[kSteps * 512 + st / 4 * 64 + row % 16 * 4 + st % 4]);
-  const float4 f = e4m3x4_to_float4(x);
-  return make_float4(f.x * s, f.y * s, f.z * s, f.w * s);
-}
+// The GGUF types whose matrices get a copy.
+#define NC_SIFT_TYPES(X)                                                                                               \
+  X(GgType::kQ8_0) X(GgType::kQ6K) X(GgType::kQ5K) X(GgType::kQ4K) X(GgType::kQ4_0) X(GgType::kIQ4XS) X(GgType::kIQ4NL)
+
+// at(w, row, c): 4 values of row `row` from column c (a multiple of 4) of the matrix's tiles.
+template <GgType kT>
+struct GgWeights {
+  __device__ static __forceinline__ float4 at(const uint8_t* w, int row, int c) {
+    const uint8_t* unit = w + ((int64_t(row / 16) * (K / 256) + c / 256) * 16 + row % 16) * gg_unit_bytes(kT);
+    const Frag f = decode<kT>(unit, c % 256 / 32, c % 16 / 4);
+    const bool h = c % 32 >= 16;
+    const uint32_t v = h ? f.w1 : f.w0;
+    const float s = h ? f.s1 : f.s0, m = h && kMin16<kT> ? f.m1 : f.m;
+    return make_float4(float(int8_t(v)) * s - m, float(int8_t(v >> 8)) * s - m, float(int8_t(v >> 16)) * s - m, float(int8_t(v >> 24)) * s - m);
+  }
+};
+struct MxWeights {
+  __device__ static __forceinline__ float4 at(const uint8_t* w, int row, int c) {
+    const uint8_t* t = w + (row / 16) * kTile;
+    const int r0 = row % 8, j = row / 8 % 2, st = c / 32, h = c % 32 / 16, t4 = c % 16 / 4;
+    const uint32_t x = *reinterpret_cast<const uint32_t*>(t + st * 512 + (r0 * 4 + t4) * 16 + 4 * (j + 2 * h));
+    const float s = e8m0_value(t[kSteps * 512 + st / 4 * 64 + row % 16 * 4 + st % 4]);
+    const float4 f = e4m3x4_to_float4(x);
+    return make_float4(f.x * s, f.y * s, f.z * s, f.w * s);
+  }
+};
 
 // Thread per 4 columns: their RMS over every kEvery-th row.
 constexpr int kEvery = 8;
+template <class W>
 __global__ void sift_columns_kernel(const uint8_t* w, float* rms) {
   const int c = (blockIdx.x * blockDim.x + threadIdx.x) * 4;
   if (c >= K) return;
   double q[4] = {0, 0, 0, 0};
   for (int r = 0; r < V; r += kEvery) {
-    const float4 v = weights4(w, r + r / kEvery % kEvery, c);
+    const float4 v = W::at(w, r + r / kEvery % kEvery, c);
     q[0] += v.x * v.x, q[1] += v.y * v.y, q[2] += v.z * v.z, q[3] += v.w * v.w;
   }
   for (int i = 0; i < 4; i++) rms[c + i] = float(sqrt(q[i] / (V / kEvery)));
@@ -93,6 +112,7 @@ __global__ void sift_columns_kernel(const uint8_t* w, float* rms) {
 
 // Block (tile, r0): rows r0 and r0 + 8; threads (step, t4): 8 values a row.
 constexpr int kBuild = kSteps * 4;
+template <class W>
 __global__ void sift_quant_kernel(Sift f) {
   const int tile = blockIdx.x / 8, r0 = blockIdx.x % 8, st = threadIdx.x / 4, t4 = threadIdx.x % 4;
   uint32_t word = 0;
@@ -101,7 +121,7 @@ __global__ void sift_quant_kernel(Sift f) {
     float y[8];
     for (int h = 0; h < 2; h++) {
       const int c = st * 32 + h * 16 + t4 * 4;
-      const float4 v = weights4(f.w, row, c);
+      const float4 v = W::at(f.w, row, c);
       const float u[4] = {v.x, v.y, v.z, v.w};
       for (int k = 0; k < 4; k++) y[4 * h + k] = f.col[c + k] > 0.f ? u[k] / f.col[c + k] : 0.f;
     }
@@ -134,7 +154,7 @@ __global__ void sift_quant_kernel(Sift f) {
     float sv = 0.f, m[1] = {0.f};
     if (threadIdx.x < kSp) {
       const int c = f.spidx[threadIdx.x];
-      const float4 v = weights4(f.w, row, c & ~3);
+      const float4 v = W::at(f.w, row, c & ~3);
       const float u[4] = {v.x, v.y, v.z, v.w};
       sv = u[c & 3] / f.spcol[threadIdx.x], m[0] = fabsf(sv);
     }
@@ -358,6 +378,59 @@ __global__ void __launch_bounds__(kSegs * 32) sift_exact_kernel(Sift f, const ui
   }
 }
 
+// .. of a GGUF matrix, 8 a round of a warp, over all of K (skinny_gg's sums of a matrix of so many rows).
+template <GgType kT>
+__global__ void __launch_bounds__(256) sift_exact_gg_kernel(Sift f, const int8_t* q, const float2* ds, int T, Work* w, float* logits) {
+  pdl_trigger();
+  pdl_wait();
+  constexpr int U = gg_unit_bytes(kT), kChunks = K / 256;
+  const int lane = threadIdx.x % 32, r0 = lane / 4, t4 = lane % 4;
+  uint32_t sum = 0;
+  for (int g = 0; g * 8 < T;) {
+    const int n = w->count[g];
+    int at = 0;
+    if (lane == 0) at = *const_cast<volatile int32_t*>(w->taken + g) < n ? atomicAdd(w->taken + g, 8) : n;
+    at = __shfl_sync(0xffffffffu, at, 0);
+    if (at >= n) {
+      g++;
+      continue;
+    }
+    const int i = at + r0, p = i < n ? w->list[g][i] : -1, r = max(p, 0) % 8;
+    const uint8_t* unit = f.w + (int64_t(max(p, 0) / 8) * kChunks * 16 + r) * U;
+    // (the units of the chunk two on, on their way into the L1 cache, which does not hold those of a whole round)
+    auto touch = [&](int c) {
+      if (c < kChunks)
+#pragma unroll
+        for (int o = t4 * 32; o < U; o += 128) sum ^= ld32(unit + c * 16 * U + o) ^ ld32(unit + (c * 16 + 8) * U + o);
+    };
+    const int ta = min(g * 8 + 2 * t4, T - 1), tb = min(g * 8 + 2 * t4 + 1, T - 1);
+    const uint8_t* x = reinterpret_cast<const uint8_t*>(q) + int64_t(min(g * 8 + r0, T - 1)) * K + 4 * t4;
+    const float2 *da = ds + int64_t(ta) * (K / 32), *db = ds + int64_t(tb) * (K / 32);
+    float acc[4] = {0.f, 0.f, 0.f, 0.f};
+    touch(0), touch(1);
+#pragma unroll 1
+    for (int c = 0; c < kChunks; c++) {
+      touch(c + 2);
+      const uint8_t* a = unit + c * 16 * U;
+#pragma unroll
+      for (int h = 0; h < 8; h++) {
+        const int k = c * 8 + h;
+        const Frag f0 = decode<kT>(a, h, t4), f1 = decode<kT>(a + 8 * U, h, t4);
+        const uint32_t b[2] = {ld32(x + 32 * k), ld32(x + 32 * k + 16)};
+        const float2 u = da[k], v = db[k];
+        frag_products<kT>(f0, f1, b, make_float2(u.x, v.x), make_float2(u.y, v.y), acc);
+      }
+    }
+    if (p < 0) continue;
+#pragma unroll
+    for (int j = 0; j < 4; j++) {
+      const int t = g * 8 + 2 * t4 + j % 2;
+      if (t < T) logits[int64_t(t) * V + p / 8 * 16 + r + 8 * (j / 2)] = acc[j];
+    }
+  }
+  if (sum == 0x7f3a90c5u) *const_cast<volatile int32_t*>(w->taken + kGroups - 1) = w->taken[kGroups - 1];  // (else the compiler drops the reads)
+}
+
 // Block per row: the best score of the listed pairs (w null: of all).
 __global__ void race_kernel(const float* logits, int r0, float temperature, const uint64_t* keys, const Work* w, int32_t* out) {
   pdl_trigger();
@@ -421,7 +494,31 @@ __global__ void draft_probs_kernel(const float* logits, const int32_t* ids, cons
 }
 
 constexpr size_t up(size_t n) { return (n + 255) / 256 * 256; }
+
+template <class W>
+void launch_columns(const Sift& f, cudaStream_t s) { sift_columns_kernel<W><<<dim3(K / 4 / 256), dim3(256), 0, s>>>(f.w, f.col); }
+template <class W>
+void launch_quant(const Sift& f, cudaStream_t s) { sift_quant_kernel<W><<<dim3(kPairs), dim3(kBuild), 0, s>>>(f); }
+void launch_exact(const Sift& f, const SiftAct& x, int T, Work* w, float* logits, cudaStream_t s) {
+  if (!f.gg) {
+    launch_pdl(sift_exact_kernel, dim3(340), dim3(kSegs * 32), 0, s, f, x.a.q, x.a.e, T, w, logits);
+    return;
+  }
+  switch (f.gt) {
+#define NC_CASE(G) \
+  case G: launch_pdl(sift_exact_gg_kernel<G>, dim3(170), dim3(256), 0, s, f, x.q8, x.ds, T, w, logits); break;
+    NC_SIFT_TYPES(NC_CASE)
+#undef NC_CASE
+    default: Q27_CHECK(false, "sift: type");
+  }
+}
 }  // namespace
+
+bool sift_takes(GgType t) {
+#define NC_CASE(G) t == G ||
+  return NC_SIFT_TYPES(NC_CASE) false;
+#undef NC_CASE
+}
 
 size_t sift_ws_bytes() { return sizeof(Work) + size_t(Sift::kRows) * kSiftTopPool * 8; }
 size_t sift_bytes() {
@@ -429,13 +526,26 @@ size_t sift_bytes() {
          2 * up(size_t(kSp) * 4);
 }
 
-Sift sift_build(const uint8_t* w, uint8_t* mem, uint8_t* ws, const float* const* norms, int n, cudaStream_t s) {
+Sift sift_build(const uint8_t* w, const GgType* gt, uint8_t* mem, uint8_t* ws, const float* const* norms, int n, cudaStream_t s) {
   Sift f;
-  f.w = w, f.ws = ws;
+  f.w = w, f.ws = ws, f.gg = gt != nullptr;
+  if (gt) f.gt = *gt;
+  void (*columns)(const Sift&, cudaStream_t) = launch_columns<MxWeights>;
+  void (*quant)(const Sift&, cudaStream_t) = launch_quant<MxWeights>;
+  if (gt) {
+    Q27_CHECK(sift_takes(*gt) && gg_splits(V, K) == 1, "sift: a GGUF matrix");
+    switch (*gt) {
+#define NC_CASE(G) \
+  case G: columns = launch_columns<GgWeights<G>>, quant = launch_quant<GgWeights<G>>; break;
+      NC_SIFT_TYPES(NC_CASE)
+#undef NC_CASE
+      default: break;
+    }
+  }
   auto take = [&](auto*& p, size_t bytes) { p = reinterpret_cast<std::remove_reference_t<decltype(p)>>(mem), mem += up(bytes); };
   take(f.codes, size_t(V) * K / 4), take(f.special, size_t(V) * kSp), take(f.scale, size_t(V) * 8), take(f.err, size_t(V) * 4);
   take(f.col, size_t(K) * 4), take(f.spcol, size_t(kSp) * 4), take(f.spidx, size_t(kSp) * 4);
-  sift_columns_kernel<<<dim3(K / 4 / 256), dim3(256), 0, s>>>(w, f.col);
+  columns(f, s);
   Q27_CUDA(cudaGetLastError());
   std::vector<float> col(K), share(K, 0.f), sc(kSp);
   Q27_CUDA(cudaMemcpyAsync(col.data(), f.col, size_t(K) * 4, cudaMemcpyDeviceToHost, s));
@@ -455,7 +565,7 @@ Sift sift_build(const uint8_t* w, uint8_t* mem, uint8_t* ws, const float* const*
   Q27_CUDA(cudaMemcpyAsync(f.col, col.data(), size_t(K) * 4, cudaMemcpyHostToDevice, s));
   Q27_CUDA(cudaMemcpyAsync(f.spcol, sc.data(), size_t(kSp) * 4, cudaMemcpyHostToDevice, s));
   Q27_CUDA(cudaMemcpyAsync(f.spidx, idx.data(), size_t(kSp) * 4, cudaMemcpyHostToDevice, s));
-  sift_quant_kernel<<<dim3(kPairs), dim3(kBuild), 0, s>>>(f);
+  quant(f, s);
   Q27_CUDA(cudaGetLastError());
   Q27_CUDA(cudaStreamSynchronize(s));
   return f;
@@ -475,7 +585,7 @@ void draft_probs(const float* logits, int T, const int32_t* ids, const float* t,
   Q27_CUDA(cudaGetLastError());
 }
 
-void sift_head(const Sift& f, const float* x, const MxAct& a, int T, const float* margin, const uint64_t* keys, float* logits,
+void sift_head(const Sift& f, const float* x, const SiftAct& a, int T, const float* margin, const uint64_t* keys, float* logits,
                cudaStream_t s) {
   Q27_CHECK(f.on() && T >= 1 && T <= Sift::kRows, "sift_head: rows");
   Work* w = reinterpret_cast<Work*>(f.ws);
@@ -486,11 +596,11 @@ void sift_head(const Sift& f, const float* x, const MxAct& a, int T, const float
   auto scan = G == 1 ? sift_scan_kernel<1> : G == 2 ? sift_scan_kernel<2> : sift_scan_kernel<4>;
   launch_pdl(scan, dim3(V / 128), dim3(256), 0, s, f, T, w, logits);
   launch_pdl(sift_pick_kernel, dim3(kPairs / 256, (T + 7) / 8), dim3(256), 0, s, f, T, w, logits);
-  launch_pdl(sift_exact_kernel, dim3(340), dim3(kSegs * 32), 0, s, f, a.q, a.e, T, w, logits);
+  launch_exact(f, a, T, w, logits, s);
   Q27_CUDA(cudaGetLastError());
 }
 
-void sift_topk(const Sift& f, const float* x, const MxAct& a, int T, int k, float* logits, float* v, int32_t* i,
+void sift_topk(const Sift& f, const float* x, const SiftAct& a, int T, int k, float* logits, float* v, int32_t* i,
                cudaStream_t s) {
   Q27_CHECK(f.on() && T >= 1 && T <= Sift::kRows && k >= 1 && k <= kSiftTopPool, "sift_topk: rows");
   Work* w = reinterpret_cast<Work*>(f.ws);
@@ -502,7 +612,7 @@ void sift_topk(const Sift& f, const float* x, const MxAct& a, int T, int k, floa
   topk_rows(logits, T, V, kSiftTopPool, pool, reinterpret_cast<int32_t*>(pool + Sift::kRows * kSiftTopPool), s);
   launch_pdl(sift_pool_kernel, dim3(1), dim3(Sift::kRows), 0, s, pool, T, w);
   launch_pdl(sift_pick_kernel, dim3(kPairs / 256, (T + 7) / 8), dim3(256), 0, s, f, T, w, logits);
-  launch_pdl(sift_exact_kernel, dim3(340), dim3(kSegs * 32), 0, s, f, a.q, a.e, T, w, logits);
+  launch_exact(f, a, T, w, logits, s);
   Q27_CUDA(cudaGetLastError());
   topk_rows(logits, T, V, k, v, i, s);
 }

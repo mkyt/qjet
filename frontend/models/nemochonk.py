@@ -25,10 +25,6 @@ class NemoChonk(Model):
     own_reasoning = (nemochonk_chat.THINK, nemochonk_chat.THINK_END)
     pad_tokens = ("[IMG]", None, None, None)  # (its lines' ends are part of the image)
 
-    def prefill_chunk(self, model):
-        """The engine takes a shorter one when host memory is short. A GGUF runs in chunks as the other models."""
-        return 2048 if str(model).endswith(".gguf") else self.defaults["engine.prefill_chunk"]
-
     def default_spec(self, downloaded):
         """dflash2; the checkpoint's MTP block while the drafter is not downloaded (weights from before it was the default)."""
         return "dflash2" if downloaded(self.drafter("dflash2")) else "mtp"

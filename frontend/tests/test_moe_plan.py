@@ -28,7 +28,7 @@ def planned(weights=RELEASE, ctx=131072, seqs=8, total=39.2, available=None, fre
 @pytest.mark.parametrize("weights, ctx, seqs, env, vram, ram, tok_s", [
     (RELEASE, 131072, 8, {}, 21.57, 24.64, 314), (RELEASE, 262144, 8, {}, 20.85, 25.37, 310),
     (RELEASE, 1048576, 8, {}, 16.61, 29.61, 269), (RELEASE, 32768, 1, {"PREFILL_CHUNK": "4096"}, 23.20, 23.02, 326),
-    (GGUF, 131072, 8, {}, 24.11, 8.63, 142), (GGUF, 1048576, 8, {}, 19.12, 13.62, 111)])
+    (GGUF, 131072, 8, {}, 23.15, 9.59, 314), (GGUF, 1048576, 8, {}, 18.23, 14.51, 281)])
 def test_the_split_is_the_engines(weights, ctx, seqs, env, vram, ram, tok_s, monkeypatch):
     # These engine measurements use Linux RAM limits, including on Windows test hosts.
     monkeypatch.setattr(moe_plan, "platform", lambda: "linux")
@@ -48,7 +48,7 @@ def test_with_a_dflash2_drafter(ctx, seqs, env, vram, ram, monkeypatch):
     other = planned(ctx=ctx, seqs=seqs, spec="dflash2", QJET_DRAFT_MODEL="org/d", **env)  # (its speed is not known)
     assert other["tok_s"] is None and other["experts"] == p["experts"]
     gguf = planned(GGUF, ctx, seqs, spec="dflash2", **env)
-    assert gguf["tok_s"] is None and gguf["experts"]["all"] / GiB == pytest.approx(32.74 - 1.51, abs=0.01)
+    assert gguf["tok_s"] == pytest.approx(339, abs=5) and gguf["experts"]["all"] / GiB == pytest.approx(32.74 - 1.51, abs=0.01)
 
 
 def test_the_kv_type_sets_the_kvs_size():

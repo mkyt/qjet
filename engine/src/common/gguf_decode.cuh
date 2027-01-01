@@ -468,6 +468,32 @@ __device__ __forceinline__ void load_unit(uint32_t (&w)[gg_unit_bytes(kT) / 4], 
 
 __device__ __forceinline__ int dp4a(uint32_t a, uint32_t b, int c) { return __dp4a(int(a), int(b), c); }
 
+// A row's sub-block times a token's codes x [32] (da: their scale, and its product with their sum), added to acc.
+template <GgType kT>
+__device__ __forceinline__ float vec_sub(const RowFrag& f, const int8_t* x, float2 da, float acc) {
+  const uint4 x0 = reinterpret_cast<const uint4*>(x)[0], x1 = reinterpret_cast<const uint4*>(x)[1];
+  if constexpr (kPer16<kT>) {
+    int lo = 0, hi = 0;
+    lo = dp4a(f.q[0], x0.x, lo), lo = dp4a(f.q[1], x0.y, lo), lo = dp4a(f.q[2], x0.z, lo), lo = dp4a(f.q[3], x0.w, lo);
+    hi = dp4a(f.q[4], x1.x, hi), hi = dp4a(f.q[5], x1.y, hi), hi = dp4a(f.q[6], x1.z, hi), hi = dp4a(f.q[7], x1.w, hi);
+    acc = fmaf(f.s1 * da.x, float(hi), fmaf(f.s0 * da.x, float(lo), acc));
+    if constexpr (kMin16<kT>) {
+      constexpr uint32_t k1 = 0x01010101u;
+      int sl = 0, sh = 0;
+      sl = dp4a(k1, x0.x, sl), sl = dp4a(k1, x0.y, sl), sl = dp4a(k1, x0.z, sl), sl = dp4a(k1, x0.w, sl);
+      sh = dp4a(k1, x1.x, sh), sh = dp4a(k1, x1.y, sh), sh = dp4a(k1, x1.z, sh), sh = dp4a(k1, x1.w, sh);
+      acc = fmaf(-f.m1 * da.x, float(sh), fmaf(-f.m * da.x, float(sl), acc));
+    }
+  } else {
+    int c = 0;
+    c = dp4a(f.q[0], x0.x, c), c = dp4a(f.q[1], x0.y, c), c = dp4a(f.q[2], x0.z, c), c = dp4a(f.q[3], x0.w, c);
+    c = dp4a(f.q[4], x1.x, c), c = dp4a(f.q[5], x1.y, c), c = dp4a(f.q[6], x1.z, c), c = dp4a(f.q[7], x1.w, c);
+    acc = fmaf(f.s0 * da.x, float(c), acc);
+    if constexpr (kHasMin<kT>) acc = fmaf(-f.m, da.y, acc);
+  }
+  return acc;
+}
+
 // A lane's row unit from shared memory (the widest conflict-free load for U: rows U bytes apart).
 template <GgType kT>
 __device__ __forceinline__ void lds_unit(uint32_t (&w)[gg_unit_bytes(kT) / 4], const uint8_t* p) {

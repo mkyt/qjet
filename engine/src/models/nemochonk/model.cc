@@ -64,12 +64,13 @@ NemoChonkModel::NemoChonkModel(const Options& opt)
   std::copy(r.begin(), r.end(), head_read_);
   load_mat({"output.weight"}, lm_head_);
   const char* sf = getenv("NEMOCHONK_SIFT");
-  if ((!sf || !*sf || atoi(sf) != 0) && lm_head_.size() == 1 && lm_head_[0].l.mx && lm_head_[0].l.f == Mx::W8) {
+  if ((!sf || !*sf || atoi(sf) != 0) && lm_head_.size() == 1 &&
+      (lm_head_[0].l.mx ? lm_head_[0].l.f == Mx::W8 : nc::sift_takes(lm_head_[0].l.gt))) {
     const std::vector<float> n0 = w_->f32("output_norm.weight", kD);
     const std::vector<float> n1 = drafter_ ? drafter_->norm_weight() : drafts_ > 0 ? w_->f32(mb + "nextn.shared_head_norm.weight", kD) : n0;
     const float* norms[2] = {n0.data(), n1.data()};
     uint8_t* mem = dalloc_t<uint8_t>(nc::sift_bytes(), "output matrix, 2-bit copy");
-    sift_ = nc::sift_build(lm_head_[0].l.w, mem, dalloc_t<uint8_t>(nc::sift_ws_bytes(), "output matrix, 2-bit copy"), norms, 2, s_);
+    sift_ = nc::sift_build(lm_head_[0].l.w, lm_head_[0].l.mx ? nullptr : &lm_head_[0].l.gt, mem, dalloc_t<uint8_t>(nc::sift_ws_bytes(), "output matrix, 2-bit copy"), norms, 2, s_);
   }
   host_ram_check(size_t(M::kVocab) * kD * 2, "the token embedding");
   Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&embed_h_), size_t(M::kVocab) * kD * 2, cudaHostAllocMapped));
@@ -244,8 +245,10 @@ size_t NemoChonkModel::pass_need(int T) const {
   size_t eb = 0;
   for (const Layer& L : layers_)
     if (L.moe) eb = std::max(eb, size_t(L.ex[0].bytes() + L.ex[1].bytes()));
-  const size_t kept = A * (16 + size_t(M::kLatent) * 4) + t * size_t(M::kLatent) * 2 + (size_t(1) << 20);
-  const size_t before = t * (D * 4 + (size_t(kE) + size_t(M::kLatent)) * 4), after = t * (size_t(M::kLatent) * 4 + D * 4);
+  // (rows in q8_1: fp32 and the codes, 5.25 bytes a value; MXFP8 and the like: 2 at most)
+  const size_t gg = lm_head_.empty() || lm_head_[0].l.mx ? 0 : 4;
+  const size_t kept = A * (16 + size_t(M::kLatent) * 4) + t * size_t(M::kLatent) * (2 + gg) + (size_t(1) << 20);
+  const size_t before = t * (D * (4 + gg) + (size_t(kE) + size_t(M::kLatent)) * 4), after = t * (size_t(M::kLatent) * (4 + gg) + D * 4);
   return kept + std::max({before, after, rows * size_t(M::kExpertInter) * 6 + kStaged * eb * 3 / 2});
 }
 
@@ -318,7 +321,7 @@ void NemoChonkModel::alloc_buffers() {
   };
   passes_ = true;
   for (const Layer& L : layers_)
-    for (const nc::Linear& x : L.ex) passes_ = passes_ && (!L.moe || (x.mx && x.f == Mx::W4));
+    if (L.moe) passes_ = passes_ && (L.ex[0].mx ? L.ex[0].f == Mx::W4 && L.ex[1].mx && L.ex[1].f == Mx::W4 : !L.ex[1].mx);
   if (!passes_) chunk_ = std::min(chunk_, 2048);
   const int asked = chunk_;
   // (passes of 4096 tokens take little more than chunks: 0.2 GiB)
@@ -369,6 +372,13 @@ NemoChonkModel::In NemoChonkModel::in(int T, int K, unsigned need) {
   return x;
 }
 
+NemoChonkModel::In NemoChonkModel::in_step(int T, int K, unsigned need) {
+  In x = in(T, K, need & ~unsigned(kQ8));
+  const size_t n = size_t(T) * size_t(K);
+  if (need & kQ8) x.q8 = x.o.g = static_cast<int8_t*>(scratch(n)), x.ds = x.o.gs = static_cast<float2*>(scratch(n / 32 * 8));
+  return x;
+}
+
 void NemoChonkModel::ready(const In& x, int T) {
   if (x.q8) quant_q8_1(x.o.x, x.K, T, x.K, x.q8, x.ds, s_);
 }
@@ -388,7 +398,7 @@ Part NemoChonkModel::mul(const Linear& l, const In& x, int T, int row0) {
     return p;
   }
   float* d = static_cast<float*>(scratch(size_t(T) * size_t(l.N) * 4));
-  if (T <= 64) {
+  if (T <= 64 && !in_pass_) {
     const size_t ws = size_t(gg_splits(l.N, l.K)) * size_t(T) * size_t(l.N) * 4;
     skinny_gg(l.gt, T, l.N, l.K, x.q8 + r, x.ds + r / 32, l.w, nullptr, 0.f, d, scratch(ws), ws, s_);
   } else {
@@ -434,19 +444,36 @@ void NemoChonkModel::expect(int first, int count, int T) {
 
 NemoChonkModel::Routed NemoChonkModel::routed_begin(const Layer& L, const In& x, int T) {
   const int A = T * kA;
+  const Linear &gate = L.gate[0].l, &lower = L.lat_down[0].l;
+  auto fits = [](const Linear& l) { return l.mx ? l.f == Mx::B16 : nc::step_gg_type(l.gt); };
+  if (T <= kFewT && !L.ex[0].mx && !L.ex[1].mx && fits(L.ex[0]) && fits(L.ex[1]) && L.gate.size() == 1 && L.lat_down.size() == 1 && fits(gate) && fits(lower)) {
+    nc::Flow f;
+    Chosen c = choose(f, L, x, T, -1, true);
+    experts(f, L, c, T, false, true), experts(f, L, c, T, true, true);
+    int32_t* ctl = flow_ctl_ + (kFlows - 1) * nc::Flow::kCtl;
+    Q27_CUDA(cudaMemsetAsync(ctl, 0, size_t(nc::Flow::kCtl) * 4, s_));
+    f.launch(ctl, s_);
+    Routed r;
+    r.y.p = c.y, r.y.rows = A, r.y.N = M::kLatent, r.ids = c.ids, r.w = c.w, r.cpu = tier_ != nullptr;
+    return r;
+  }
   int32_t* eids = static_cast<int32_t*>(scratch(size_t(A) * 4));
   float* ew = static_cast<float*>(scratch(size_t(A) * 4));
   nc::route(mul(L.gate, x, T), L.bias, T, eids, ew, s_);
   const Linear &up = L.ex[0], &dn = L.ex[1];
   const bool cpu = tier_ && T <= kFewT;
-  Q27_CHECK(cpu || !tier_, "routed_begin: more rows than a step's");  // (those are a pass's)
+  Q27_CHECK(cpu || !tier_ || !passes_, "routed_begin: more rows than a step's");  // (those are a pass's)
   if (exchange_ && adapt_)
     nc::exchange_experts(eids, T, L.tab[0], up.bytes(), up.bytes() + dn.bytes(), ex_host_, expert_ram_,
                          prio_ + size_t(L.at) * size_t(kE), exchange_ + L.at, s_);
   In lat = in(T, M::kLatent, needs(up));
   nc::reduce(mul(L.lat_down, x, T), false, lat.o, s_);
   ready(lat, T);
-  if (cpu) nc::publish(eids, lat.o.a, T, expert_link(L), s_);
+  if (cpu) {
+    nc::Out rows = lat.o;
+    rows.g = lat.q8, rows.gs = lat.ds;
+    nc::publish(eids, rows, T, expert_link(L), s_);
+  }
   Part y;
   y.rows = A, y.N = M::kLatent;
   int32_t* slot = nullptr;
@@ -465,10 +492,16 @@ NemoChonkModel::Routed NemoChonkModel::routed_begin(const Layer& L, const In& x,
     slot = static_cast<int32_t*>(scratch(size_t(A) * 4));
     int32_t* map = static_cast<int32_t*>(scratch(size_t(A) * 4));
     const bool mx = up.mx && dn.mx;
-    const int tr = mx ? nc::kMxGroupRows : gg_moe_tile_rows();
-    const int nt = mx ? nc::group_tiles(A, tr) : gg_moe_tiles(A, kE);
+    // (a step's few rows an expert: small tiles, each row's sums the same whatever shares its tile)
+    const bool few = T <= kFewT;
+    const int tr = mx ? nc::kMxGroupRows : few ? gg_moe_vec_tile_rows() : gg_moe_tile_rows();
+    const int nt = mx ? nc::group_tiles(A, tr) : few ? gg_moe_vec_tiles(A, kE) : gg_moe_tiles(A, kE);
+    auto gg = [&](const Linear& l, const int8_t* q, const float2* ds, const int4* tiles_of, const uint8_t* const* tab, float* d) {
+      if (few) gg_moe_grouped_vec_down(l.gt, A, kE, l.N, l.K, q, ds, tiles_of, nullptr, d, s_, tab);
+      else gg_moe_grouped(l.gt, A, kE, l.N, l.K, q, ds, tiles_of, nullptr, d, s_, tab);
+    };
     int4* tiles = static_cast<int4*>(scratch(size_t(nt) * sizeof(int4)));
-    nc::group(eids, A, tr, nt, slot, map, tiles, s_);
+    nc::group(eids, A, tr, nt, slot, map, tiles, s_, cpu ? expert_link(L) : nc::ExpertLink{});
     float* u = static_cast<float*>(scratch(size_t(A) * M::kExpertInter * 4));
     if (up.mx) {
       nc::mx_experts_grouped(up.f, nt, up.N, up.K, lat.o.a, map, tiles, L.tab[0], u, s_);
@@ -476,7 +509,7 @@ NemoChonkModel::Routed NemoChonkModel::routed_begin(const Layer& L, const In& x,
       int8_t* gq = static_cast<int8_t*>(scratch(size_t(A) * M::kLatent));
       float2* gs = static_cast<float2*>(scratch(size_t(A) * (M::kLatent / 32) * 8));
       nc::gather_q8(lat.q8, lat.ds, map, A, M::kLatent, gq, gs, s_);
-      gg_moe_grouped(up.gt, A, kE, up.N, up.K, gq, gs, tiles, nullptr, u, s_, L.tab[0]);
+      gg(up, gq, gs, tiles, L.tab[0], u);
     }
     Part up_out;
     up_out.p = u, up_out.rows = A, up_out.N = M::kExpertInter;
@@ -493,7 +526,7 @@ NemoChonkModel::Routed NemoChonkModel::routed_begin(const Layer& L, const In& x,
     ready(mid, A);
     float* d = static_cast<float*>(scratch(size_t(A) * M::kLatent * 4));
     if (dn.mx) nc::mx_experts_grouped(dn.f, nt, dn.N, dn.K, mid.o.a, nullptr, tiles, L.tab[1], d, s_, dn.f == nc::Mx::W4);
-    else gg_moe_grouped(dn.gt, A, kE, dn.N, dn.K, mid.q8, mid.ds, tiles, nullptr, d, s_, L.tab[1]);
+    else gg(dn, mid.q8, mid.ds, tiles, L.tab[1], d);
     y.p = d;
   }
   return {y, slot, eids, ew, cpu};
@@ -673,7 +706,9 @@ void NemoChonkModel::forward_pass(const View& v, const std::vector<int>& cuts, c
 // The routed experts of T rows -> routed_: the bits of routed_begin and routed_end's grouped products.
 void NemoChonkModel::routed_pass(const Layer& L, int T) {
   const Linear &up = L.ex[0], &dn = L.ex[1];
-  const int A = T * kA, nt = nc::group_tiles(A, nc::kMxGroupRows);
+  const bool mx = up.mx;
+  const int A = T * kA, tr = mx ? nc::kMxGroupRows : gg_moe_tile_rows(), nt = mx ? nc::group_tiles(A, tr) : gg_moe_tiles(A, kE);
+  Q27_CHECK(tr >= kFewestRows && T <= kMaxPass, "routed_pass: tiles");
   phase();
   auto i32 = [&](size_t n) { return static_cast<int32_t*>(scratch(n * 4)); };
   int32_t *eids = i32(size_t(A)), *slot = i32(size_t(A)), *map = i32(size_t(A));
@@ -688,7 +723,8 @@ void NemoChonkModel::routed_pass(const Layer& L, int T) {
   ready(x, T);
   nc::route(mul(L.gate, x, T), L.bias, T, eids, ew, s_);
   nc::reduce(mul(L.lat_down, x, T), false, lat.o, s_);
-  nc::group(eids, A, nc::kMxGroupRows, nt, slot, map, tiles, s_);
+  ready(lat, T);
+  nc::group(eids, A, tr, nt, slot, map, tiles, s_);
   // Which experts run, and where they are
   Q27_CUDA(cudaMemcpyAsync(pass_->tiles, tiles, size_t(nt) * sizeof(int4), cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaMemcpyAsync(pass_->tab, L.tab[0], sizeof(pass_->tab), cudaMemcpyDeviceToHost, s_));
@@ -697,7 +733,15 @@ void NemoChonkModel::routed_pass(const Layer& L, int T) {
   const size_t ub = size_t(up.bytes()), eb = ub + size_t(dn.bytes());
   uint8_t* stage = static_cast<uint8_t*>(scratch(kStaged * eb));
   float* u = static_cast<float*>(scratch(size_t(std::min(A, kExpertRows)) * M::kExpertInter * 4));
-  const In mid = in(std::min(A, kExpertRows), M::kExpertInter, needs(dn));
+  const size_t most = size_t(std::min(A, kExpertRows));
+  In mid, picked;  // (GGUF: the activation function's results in place, then q8_1; the first product's rows, by expert)
+  if (mx) {
+    mid = in(int(most), M::kExpertInter, needs(dn));
+  } else {
+    mid.K = M::kExpertInter, mid.o.x = u;
+    mid.q8 = static_cast<int8_t*>(scratch(most * M::kExpertInter)), mid.ds = static_cast<float2*>(scratch(most * (M::kExpertInter / 32) * 8));
+    picked.q8 = static_cast<int8_t*>(scratch(most * M::kLatent)), picked.ds = static_cast<float2*>(scratch(most * (M::kLatent / 32) * 8));
+  }
   struct Batch {
     int t0, t1;                  // tiles
     std::vector<const uint8_t*> from;  // the experts to copy, stage slot k from[k]
@@ -705,7 +749,7 @@ void NemoChonkModel::routed_pass(const Layer& L, int T) {
   std::vector<Batch> todo;
   memcpy(pass_->staged, pass_->tab, sizeof(pass_->tab));
   const int4* t = pass_->tiles;
-  auto last = [&](int i) { return std::min(t[i].y + nc::kMxGroupRows, t[i].z); };
+  auto last = [&](int i) { return std::min(t[i].y + tr, t[i].z); };
   for (int i = 0; i < nt && t[i].x >= 0;) {
     Batch b;
     b.t0 = i;
@@ -740,13 +784,25 @@ void NemoChonkModel::routed_pass(const Layer& L, int T) {
       int j = i;
       while (j < b.t1 && last(j) - t[i].y <= kExpertRows) j++;
       const int row0 = t[i].y, rows = last(j - 1) - row0;
-      nc::mx_experts_grouped(up.f, j - i, up.N, up.K, lat.o.a, map, tiles + i, tab, u - int64_t(row0) * up.N, s_);
+      float* to = u - int64_t(row0) * up.N;
+      if (mx) {
+        nc::mx_experts_grouped(up.f, j - i, up.N, up.K, lat.o.a, map, tiles + i, tab, to, s_);
+      } else {
+        nc::gather_q8(lat.q8, lat.ds, map + row0, rows, up.K, picked.q8, picked.ds, s_);
+        gg_moe_grouped(up.gt, A, kE, up.N, up.K, picked.q8 - int64_t(row0) * up.K, picked.ds - int64_t(row0) * (up.K / 32), tiles + i, nullptr, to,
+                       s_, tab, j - i);
+      }
       Part p;
       p.p = u, p.rows = rows, p.N = up.N;
       nc::reduce(p, true, mid.o, s_);
+      ready(mid, rows);
       nc::MxAct a;
-      a.i = mid.o.a.i - int64_t(row0) * dn.K, a.ie = mid.o.a.ie - int64_t(row0) * (dn.K / 32);
-      nc::mx_experts_grouped(dn.f, j - i, dn.N, dn.K, a, nullptr, tiles + i, tab + kE, y, s_, true);
+      if (mx) a.i = mid.o.a.i - int64_t(row0) * dn.K, a.ie = mid.o.a.ie - int64_t(row0) * (dn.K / 32);
+      if (mx)
+        nc::mx_experts_grouped(dn.f, j - i, dn.N, dn.K, a, nullptr, tiles + i, tab + kE, y, s_, true);
+      else
+        gg_moe_grouped(dn.gt, A, kE, dn.N, dn.K, mid.q8 - int64_t(row0) * dn.K, mid.ds - int64_t(row0) * (dn.K / 32), tiles + i, nullptr, y, s_,
+                       tab + kE, j - i);
       i = j;
     }
   }
@@ -758,10 +814,11 @@ void NemoChonkModel::routed_pass(const Layer& L, int T) {
 
 // ---------------------------------------------------------------- a decode step
 
-nc::Product NemoChonkModel::product(const Linear& l, const In& x, int T, const nc::Out& out, bool relu2) {
+nc::Product NemoChonkModel::product(const Linear& l, const In& x, int T, const nc::Out& out, bool relu2, int ld) {
   nc::Product p;
   p.f = l.f, p.rows = T, p.N = l.N, p.K = l.K, p.a = x.o.a, p.w = l.w, p.relu2 = relu2, p.out = out;
-  finish_product(p);
+  p.gg = !l.mx, p.gt = l.gt, p.gq = x.q8, p.gs = x.ds, p.ld = ld;
+  if (!p.gg) finish_product(p);
   return p;
 }
 
@@ -772,12 +829,52 @@ void NemoChonkModel::finish_product(nc::Product& p) {
   p.counters = counters_ + counters_at_, counters_at_ += c;
 }
 
+NemoChonkModel::Chosen NemoChonkModel::choose(nc::Flow& f, const Layer& L, const In& x, int T, int after, bool gg) {
+  const int A = T * kA;
+  Chosen c;
+  nc::Out logits;
+  logits.x = static_cast<float*>(scratch(size_t(T) * size_t(kE) * 4));
+  c.lat = flow_in(gg, T, M::kLatent, needs(L.ex[0]));
+  const int gate = f.add(product(L.gate[0].l, x, T, logits), {after});
+  c.lowered = f.add(product(L.lat_down[0].l, x, T, c.lat.o), {after});
+  c.ids = static_cast<int32_t*>(scratch(size_t(A) * 4)), c.w = static_cast<float*>(scratch(size_t(A) * 4));
+  c.work = static_cast<nc::ExpertWork*>(scratch(size_t(A) * sizeof(nc::ExpertWork))), c.nwork = static_cast<int32_t*>(scratch(4));
+  nc::Route r;
+  r.logits = logits.x, r.bias = L.bias, r.tab = L.tab[0], r.T = T, r.ids = c.ids, r.w = c.w, r.work = c.work, r.nwork = c.nwork;
+  if (tier_) r.skip = ex_host_, r.skip_bytes = ex_host_bytes_;
+  if (counters_at_ == kCounters) counters_at_ = 0;
+  r.counter = counters_ + counters_at_++;
+  c.route = f.add(r, {gate});
+  if (tier_) {
+    nc::Publish u;
+    c.link = expert_link(L), u.ids = c.ids, u.lat = c.lat.o, u.T = T, u.link = c.link;
+    c.published = f.add(u, {c.route, c.lowered});
+  }
+  return c;
+}
+
+void NemoChonkModel::experts(nc::Flow& f, const Layer& L, Chosen& c, int T, bool down, bool gg) {
+  const int A = T * kA;
+  nc::Experts e;
+  if (down) e.out.x = c.y = static_cast<float*>(scratch(size_t(A) * M::kLatent * 4));
+  else c.mid = flow_in(gg, A, M::kExpertInter, needs(L.ex[1])), e.out = c.mid.o;
+  const In& x = down ? c.mid : c.lat;
+  e.work = c.work, e.nwork = c.nwork, e.down = down, e.T = T, e.ids = c.ids, e.tab = L.tab[0], e.in = x.o.a;
+  if (tier_) e.skip = ex_host_, e.skip_bytes = ex_host_bytes_;
+  e.gg = !L.ex[down].mx, e.gt = L.ex[down].gt, e.gq = x.q8, e.gs = x.ds;
+  if (down) c.routed = f.add(e, {c.routed});
+  else c.routed = f.add(e, {c.route, c.lowered});
+}
+
 // The layers between two attention layers as one launch (step.h).
 void NemoChonkModel::forward_step(const View& v) {
   const int T = v.T, A = T * kA;
   constexpr int R = M::kUpdates;
   const nc::LaneMap* lm = v.sq.lm;
   const size_t half = scratch_bytes_ / 2 / 256 * 256;
+  // (GGUF weights: a launch writes none of its buffers twice, step_gg.cuh. MXFP4's: a block's go over those before last.)
+  const bool gg = step_gg_;
+  auto in = [&](int rows, int K, unsigned need) { return flow_in(gg, rows, K, need); };
   auto f32 = [&](size_t n) { return static_cast<float*>(scratch(n * 4)); };
   auto rows = [&](const float* p) {
     Part r;
@@ -794,7 +891,7 @@ void NemoChonkModel::forward_step(const View& v) {
     In mix, moe, iq;
   } cur, nxt;
   auto reads = [&](int i, nc::PortWork& w, Ins& o) {
-    used_ = i % 2 ? half : 0;
+    if (!gg) used_ = i % 2 ? half : 0;
     if (i >= M::kLayers) return;
     const Layer& L = layers_[size_t(i)];
     o = {};
@@ -804,17 +901,18 @@ void NemoChonkModel::forward_step(const View& v) {
     if (!L.gdp) o.iq = in(T, kD, needs(L.idx_q)), w.ln_w = L.iqn_w, w.ln_b = L.iqn_b, w.ln = o.iq.o;
     if (L.moe) o.moe = in(T, kD, needs(L.gate) | needs(L.lat_down)), w.read[1] = L.moe_read, w.norm[1] = L.pre_norm, w.out[1] = o.moe.o, w.reads = 2;
   };
-  const uint8_t* skip = tier_ ? ex_host_ : nullptr;
-  const size_t skip_bytes = tier_ ? ex_host_bytes_ : 0;
   used_ = 0;
   nc::embed(embed_, mm_, ids_d_, T, h_, s_);
   Q27_CUDA(cudaMemsetAsync(flow_ctl_, 0, size_t(kFlows) * nc::Flow::kCtl * 4, s_));
   nc::Flow f;
   int flows = 0;
   auto go = [&] {
-    Q27_CHECK(flows < kFlows, "too many flows");
+    Q27_CHECK(flows < kFlows - 1, "too many flows");
     f.moves(tier_ ? tier_->moves() : nc::MovesLink{});
     f.launch(flow_ctl_ + flows++ * nc::Flow::kCtl, s_);
+    if (!gg) return;
+    Q27_CHECK(used_ <= half || flows % 2 == 0, "nemochonk: the scratch is too small");
+    used_ = flows % 2 ? half : 0;
   };
   nc::PortWork first;
   first.h = h_, first.T = T;
@@ -822,45 +920,11 @@ void NemoChonkModel::forward_step(const View& v) {
   int at = f.add(first, {});  // the task that wrote cur
   for (int i = 0; i < M::kLayers; i++) {
     const Layer& L = layers_[size_t(i)];
-    int32_t* ids = nullptr;
-    float *ew = nullptr, *ey = nullptr;
-    int routed = -1, published = -1;
-    nc::ExpertLink link;
-    nc::ExpertWork* work = nullptr;
-    int32_t* nwork = nullptr;
-    auto expert = [&](bool down, const In& x, const nc::Out& out, nc::Flow::Deps after) {
-      nc::Experts e;
-      e.work = work, e.nwork = nwork, e.down = down, e.T = T, e.ids = ids, e.tab = L.tab[0], e.skip = skip, e.skip_bytes = skip_bytes, e.in = x.o.a, e.out = out;
-      return f.add(e, after);
-    };
-    In mid, lat;
-    int route = -1, lowered = -1;
-    if (L.moe) {  // (first: the longest chain of short tasks)
-      float* g = f32(size_t(T) * kE);
-      lat = in(T, M::kLatent, kMi8);
-      const int gate = f.add(product(L.gate[0].l, cur.moe, T, to(g)), {at});
-      lowered = f.add(product(L.lat_down[0].l, cur.moe, T, lat.o), {at});
-      ids = static_cast<int32_t*>(scratch(size_t(A) * 4)), ew = f32(size_t(A));
-      nc::Route r;
-      r.logits = g, r.bias = L.bias, r.tab = L.tab[0], r.T = T, r.ids = ids, r.w = ew;
-      work = static_cast<nc::ExpertWork*>(scratch(size_t(A) * sizeof(nc::ExpertWork)));
-      nwork = static_cast<int32_t*>(scratch(4));
-      if (counters_at_ == kCounters) counters_at_ = 0;
-      r.counter = counters_ + counters_at_++;
-      r.work = work, r.nwork = nwork, r.skip = skip, r.skip_bytes = skip_bytes;
-      route = f.add(r, {gate});
-      if (tier_) {
-        nc::Publish u;
-        link = expert_link(L), u.ids = ids, u.lat = lat.o.a, u.T = T, u.link = link;
-        published = f.add(u, {route, lowered});
-      }
-    }
+    Chosen ch;
+    if (L.moe) ch = choose(f, L, cur.moe, T, at, gg);  // (first: the longest chain of short tasks)
     // (last among what can run: they fill the waits of the chain mixer - shared expert)
     auto experts_up = [&] {
-      if (L.moe) mid = in(A, M::kExpertInter, kMi8), routed = expert(false, lat, mid.o, {route, lowered});
-    };
-    auto second = [&] {
-      if (L.moe) ey = f32(size_t(A) * M::kLatent), routed = expert(true, mid, to(ey), {routed});
+      if (L.moe) experts(f, L, ch, T, false, gg);
     };
     float* y = f32(size_t(T) * kD);
     int mixed;
@@ -870,7 +934,8 @@ void NemoChonkModel::forward_step(const View& v) {
       float* x = rep_x_ + r * M::kGdpIn;
       float *al = f32(size_t(T) * size_t(L.ab[0].l.N)), *be = f32(size_t(T) * size_t(L.ab[1].l.N));
       const int a0 = f.add(product(L.ab[0].l, cur.mix, T, to(al)), {at}), a1 = f.add(product(L.ab[1].l, cur.mix, T, to(be)), {at});
-      const int pin = f.add(product(L.in[0].l, cur.mix, T, to(x)), {at});
+      int pin[4] = {-1, -1, -1, -1};
+      for (size_t j = 0; j < L.in.size(); j++) pin[j] = f.add(product(L.in[j].l, cur.mix, T, to(x + L.in[j].at), false, M::kGdpIn), {at});
       g.x = x, g.alpha = al, g.beta = be, g.ld_a = L.ab[0].l.N, g.ld_b = L.ab[1].l.N;
       g.conv = v.conv + L.state * nc::kConvState, g.conv_w = L.conv_w, g.a = L.a, g.dt = L.dt, g.T = T;
       g.k = rep_k_ + r3 * M::kQ, g.v = rep_v_ + r3 * M::kGv, g.g = rep_g_ + r3 * M::kKHeads;
@@ -883,17 +948,21 @@ void NemoChonkModel::forward_step(const View& v) {
       u.z = x + M::kConvDim, u.ldz = M::kGdpIn, u.w = L.o_norm, u.T = T, u.out = o.o;
       int gated;
       if (T <= nc::Flow::kFewRows) {
-        gated = f.add(nc::Gdp{g, t, u}, {pin, a0, a1});
+        gated = f.add(nc::Gdp{g, t, u}, {pin[0], a0, a1, pin[1], pin[2], pin[3]});
       } else {
         t.q = g.q = f32(size_t(T) * R * M::kQ), u.o = t.o = f32(size_t(T) * R * M::kGv);
-        gated = f.add(u, {f.add(t, {f.add(g, {pin, a0, a1})})});
+        gated = f.add(u, {f.add(t, {f.add(g, {pin[0], a0, a1, pin[1], pin[2], pin[3]})})});
       }
       mixed = f.add(product(L.out[0].l, o, T, to(y)), {gated});
     } else {
-      constexpr int Q = M::kHeads * M::kHeadDim, W = Q + 2 * M::kHeadDim;
-      float *x = f32(size_t(T) * W), *ik = f32(size_t(T) * size_t(L.idx_k[0].l.N)), *iw = f32(size_t(T) * size_t(L.idx_w[0].l.N));
+      // (q, k and v: one matrix, or q and the two others)
+      constexpr int Q = M::kHeads * M::kHeadDim;
+      const bool apart = L.in.size() == 2;
+      const int W = L.in[0].l.N;
+      float *x = f32(size_t(T) * size_t(W)), *kv = apart ? f32(size_t(T) * 2 * M::kHeadDim) : x, *ik = f32(size_t(T) * size_t(L.idx_k[0].l.N)), *iw = f32(size_t(T) * size_t(L.idx_w[0].l.N));
       float* iq = f32(size_t(T) * size_t(L.idx_q[0].l.N));
       const int a0 = f.add(product(L.in[0].l, cur.mix, T, to(x)), {at}), a1 = f.add(product(L.idx_k[0].l, cur.mix, T, to(ik)), {at});
+      const int a2 = apart ? f.add(product(L.in[1].l, cur.mix, T, to(kv)), {at}) : -1;
       f.add(product(L.idx_w[0].l, cur.mix, T, to(iw)), {at}), f.add(product(L.idx_q[0].l, cur.iq, T, to(iq)), {at});
       experts_up();
       auto part = [&](const float* q, const Mat& m) {
@@ -902,15 +971,16 @@ void NemoChonkModel::forward_step(const View& v) {
         return o;
       };
       nc::KvStore k;
-      k.x = x, k.ld = W, k.k_at = Q, k.v_at = Q + M::kHeadDim, k.ik = part(ik, L.idx_k), k.nw = L.ikn_w, k.nb = L.ikn_b, k.T = T;
+      k.x = kv, k.ld = apart ? 2 * M::kHeadDim : W, k.k_at = apart ? 0 : Q, k.v_at = k.k_at + M::kHeadDim, k.ik = part(ik, L.idx_k), k.nw = L.ikn_w, k.nb = L.ikn_b, k.T = T;
       k.sq = v.sq, k.sq.kv = kvl_, k.pool = kv_of(L.state);
-      f.add(k, {a0, a1});
+      f.add(k, {a0, a1, a2});
       go();
       int32_t *sel = static_cast<int32_t*>(scratch(size_t(T) * M::kIdxTopK * 4)), *nsel = static_cast<int32_t*>(scratch(size_t(T) * 4));
       nc::select_cells(part(iq, L.idx_q), part(iw, L.idx_w), T, v.len, k.sq, k.pool, sel, nsel, scratch(nc::select_ws_bytes(T, v.len)), s_);
-      const In o = in(T, Q, needs(L.out));
+      const In o = this->in(T, Q, needs(L.out));
       nc::attention(x, W, T, sel, nsel, k.sq, k.pool, o.o, scratch(nc::attention_ws_bytes(T)), s_);
-      routed = published = -1;  // (of the launch before)
+      ready(o, T);
+      ch.routed = ch.published = -1;  // (of the launch before)
       mixed = f.add(product(L.out[0].l, o, T, to(y)), {});
     }
     nc::PortWork w;
@@ -925,11 +995,11 @@ void NemoChonkModel::forward_step(const View& v) {
       const int down = f.add(product(L.down[0].l, a, T, to(d)), {up});
       if (L.moe) {
         if (L.gdp) experts_up();
-        second();
+        experts(f, L, ch, T, true, gg);
         const In zi = in(T, M::kLatent, needs(L.lat_up));
         nc::Combine c;
-        c.y = ey, c.w = ew, c.nw = L.routed_norm, c.T = T, c.out = zi.o, c.link = link, c.ids = ids;
-        lifted = f.add(product(L.lat_up[0].l, zi, T, to(z)), {f.add(c, {routed, published})});
+        c.y = ch.y, c.w = ch.w, c.nw = L.routed_norm, c.T = T, c.out = zi.o, c.link = ch.link, c.ids = ch.ids;
+        lifted = f.add(product(L.lat_up[0].l, zi, T, to(z)), {f.add(c, {ch.routed, ch.published})});
       }
       w = {};
       w.h = h_, w.T = T, w.mix = L.ff.mix, w.write = L.ff.write, w.y0 = rows(d);
@@ -997,7 +1067,7 @@ void NemoChonkModel::mtp_head(int T, const float* margin) {
   x.o.x = mtp_h_;
   nc::mx_quant(mtp_h_, kD, T, kD, x.o.a, s_);
   ready(x, T);
-  if (margin) return nc::sift_head(sift_, mtp_h_, x.o.a, T, margin, nullptr, logits_, s_);
+  if (margin) return nc::sift_head(sift_, mtp_h_, sift_act(x), T, margin, nullptr, logits_, s_);
   nc::Out o;
   o.x = logits_;
   nc::reduce(mul(lm_head_, x, T), false, o, s_);
@@ -1020,7 +1090,7 @@ void NemoChonkModel::head(int row0, int T, float* logits, const float* margin, c
   In x = in(T, kD, needs(lm_head_) | (margin ? unsigned(kF32) : 0u));
   nc::read_norm(h_ + int64_t(row0) * M::kStreams * kD, T, head_read_, head_norm_, x.o, s_);
   ready(x, T);
-  if (margin) return nc::sift_head(sift_, x.o.x, x.o.a, T, margin, keys, logits, s_);
+  if (margin) return nc::sift_head(sift_, x.o.x, sift_act(x), T, margin, keys, logits, s_);
   nc::Out o;
   o.x = logits;
   nc::reduce(mul(lm_head_, x, T), false, o, s_);
@@ -1093,6 +1163,7 @@ void NemoChonkModel::run_chunk(const int32_t* ids, int n) {
       for (const Mark& x : kept) ends.push_back(x.at);
       ctx_rows_ = context_rows(ends, n);
     }
+    in_pass_ = pass;
     if (pass) forward_pass(v, cuts, kept);
     else forward(v);
     if (mtp_) {
@@ -1117,6 +1188,7 @@ void NemoChonkModel::run_chunk(const int32_t* ids, int n) {
       }
       seq_.pend = 1;
     }
+    in_pass_ = false;
     if (drafter_) append_pass(cuts, kept);
   }
   for (const Mark& x : kept) add_checkpoint(seq_, ids, P + x.at, x.slot);
@@ -1147,14 +1219,30 @@ void NemoChonkModel::configure() {
   if (tier_) tier_->set_moves(adapt);
   const char* j = getenv("NEMOCHONK_JOIN");
   bool join = !j || !*j || atoi(j) != 0;
-  for (int i = 0; i < M::kLayers && join; i++) {
-    const Layer& L = layers_.empty() ? Layer{} : layers_[size_t(i)];
-    for (const Mat* m : {&L.in, &L.out, &L.idx_k, &L.idx_q, &L.idx_w, &L.up, &L.down, &L.gate, &L.lat_down, &L.lat_up})
-      join = join && m->size() <= 1 && (m->empty() || (*m)[0].l.mx);
-    join = join && (!L.gdp || (L.ab.size() == 2 && L.ab[0].l.mx && L.ab[1].l.mx)) && (!L.moe || (L.ex[0].mx && L.ex[0].f == Mx::W4));
+  const bool mx = join && joins(false), gg = join && !mx && joins(true);
+  if ((mx || gg) != step_joined_) sync(), clear_graphs();
+  step_joined_ = mx || gg, step_gg_ = gg;
+}
+
+bool NemoChonkModel::joins(bool gg) const {
+  if (layers_.size() < size_t(M::kLayers)) return false;
+  auto fits = [&](const Linear& l) { return gg ? (l.mx ? l.f == Mx::B16 : nc::step_gg_type(l.gt)) : l.mx; };
+  for (int i = 0; i < M::kLayers; i++) {
+    const Layer& L = layers_[size_t(i)];
+    for (const Mat* m : {&L.out, &L.idx_k, &L.idx_q, &L.idx_w, &L.up, &L.down, &L.gate, &L.lat_down, &L.lat_up})
+      if (m->size() > 1 || (!m->empty() && !fits((*m)[0].l))) return false;
+    for (const Piece& p : L.in)
+      if (!fits(p.l)) return false;
+    // (the pieces of a GDP layer's are written side by side, by products of GGUF weights alone)
+    if (L.gdp && L.in.size() > 1)
+      for (const Piece& p : L.in)
+        if (p.l.mx || p.l.N != p.n) return false;
+    if (!L.gdp && L.in.size() > 1 && (L.in.size() != 2 || L.in[0].n != M::kHeads * M::kHeadDim || L.in[0].l.N != L.in[0].n)) return false;
+    if (L.gdp && (L.ab.size() != 2 || !fits(L.ab[0].l) || !fits(L.ab[1].l))) return false;
+    if (!L.moe) continue;
+    if (gg ? L.ex[0].mx || L.ex[1].mx || !fits(L.ex[0]) || !fits(L.ex[1]) : !L.ex[0].mx || L.ex[0].f != Mx::W4) return false;
   }
-  if (join != step_joined_) sync(), clear_graphs();
-  step_joined_ = join;
+  return true;
 }
 
 void NemoChonkModel::forward_topk(const int32_t* ids, int n, int k, const TopkFn& f, bool last_only) {

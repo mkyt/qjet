@@ -11,6 +11,7 @@
 #include "common.h"
 #include "lora.h"
 #include "model.h"
+#include "cpu_gguf.h"
 #include "step.h"
 
 using namespace q27;
@@ -342,6 +343,94 @@ int nct_expert(const uint8_t* up, const uint8_t* down, int T, int8_t* q, uint8_t
     Q27_CUDA(cudaFree(m));
   });
 }
+// GGUF block weights in a step's joined launch. `n` products d[i] = w[i] (N x K) . rows, one after the other (chain) or
+// side by side; d [n][rows][N] fp32, g / gs (or null) the first one's q8_1 rows of relu2. us: the median of `reps` launches.
+int nct_gg_products(int type, int N, int K, int rows, const int8_t* q, const float2* ds, const uint8_t* w, int n, int chain, float* d, int8_t* g,
+                    float2* gs, int reps, double* us) {
+  return kernel([&] {
+    int32_t* ctl = nullptr;
+    Q27_CUDA(cudaMalloc(&ctl, size_t(nc::Flow::kCtl) * 4));
+    std::vector<double> took;
+    for (int r = 0; r < reps; r++) {
+      nc::Flow f;
+      int last = -1;
+      for (int i = 0; i < n; i++) {
+        nc::Product p;
+        p.gg = true, p.gt = GgType(type), p.rows = rows, p.N = N, p.K = K, p.gq = q, p.gs = ds, p.w = w + i * gg_tiled_bytes(p.gt, N, K);
+        p.out.x = d + int64_t(i) * rows * N;
+        const int t = f.add(p, {chain ? last : -1});
+        if (i == 0 && g) p.out = {}, p.out.g = g, p.out.gs = gs, p.relu2 = true, f.add(p, {});
+        last = t;
+      }
+      Q27_CUDA(cudaMemset(ctl, 0, size_t(nc::Flow::kCtl) * 4));
+      Q27_CUDA(cudaStreamSynchronize(ts()));
+      const auto t0 = std::chrono::steady_clock::now();
+      f.launch(ctl, ts());
+      Q27_CUDA(cudaStreamSynchronize(ts()));
+      took.push_back(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
+    }
+    std::nth_element(took.begin(), took.begin() + reps / 2, took.end());
+    *us = took[size_t(reps / 2)];
+    Q27_CUDA(cudaFree(ctl));
+  });
+}
+// One GGUF expert (its matrices at up and down, device) for T rows as nct_expert: y [10 T][768] of the joined launch, the
+// second matrix's results y2 [T][768] for rows mq, mds [T][4096] by the launch of its own.
+int nct_gg_expert(int ut, int dt, const uint8_t* up, const uint8_t* down, int T, const int8_t* q, const float2* ds, int8_t* mid_q, float2* mid_ds,
+                  float* y, const int8_t* mq, const float2* mds, float* y2) {
+  return kernel([&] {
+    std::vector<uint8_t> h(4096 + 1024 * 8, 0);
+    for (int i = 0; i < 1024; i++) memcpy(h.data() + 4096 + i * 8, i < 512 ? &up : &down, 8);
+    auto* work = reinterpret_cast<nc::ExpertWork*>(h.data());
+    const int32_t n = (T + 7) / 8;
+    for (int i = 0; i < n; i++) work[i].up = up, work[i].down = down, std::fill(work[i].a, work[i].a + 8, int16_t(-1));
+    for (int t = 0; t < T; t++) work[t / 8].a[t % 8] = int16_t(10 * t + t % 10);
+    memcpy(h.data() + 1024, &n, 4);
+    const int nt = gg_moe_vec_tiles(T, 512), tr = gg_moe_vec_tile_rows();
+    std::vector<int4> tiles(size_t(nt), int4{-1, 0, 0, 0});
+    for (int i = 0; i * tr < T; i++) tiles[size_t(i)] = int4{0, i * tr, T, 0};
+    const size_t at = h.size();
+    h.resize(at + tiles.size() * 16);
+    memcpy(h.data() + at, tiles.data(), tiles.size() * 16);
+    uint8_t* m = nullptr;
+    Q27_CUDA(cudaMalloc(&m, h.size() + size_t(nc::Flow::kCtl) * 4));
+    Q27_CUDA(cudaMemcpy(m, h.data(), h.size(), cudaMemcpyHostToDevice));
+    Q27_CUDA(cudaMemset(m + h.size(), 0, size_t(nc::Flow::kCtl) * 4));
+    nc::Experts a, b;
+    a.work = b.work = reinterpret_cast<nc::ExpertWork*>(m), a.nwork = b.nwork = reinterpret_cast<int32_t*>(m + 1024), a.T = b.T = T;
+    a.ids = b.ids = reinterpret_cast<int32_t*>(m + 1056), a.tab = b.tab = reinterpret_cast<const uint8_t* const*>(m + 4096);  // (experts 0)
+    a.gg = b.gg = b.down = true, a.gt = GgType(ut), b.gt = GgType(dt);
+    a.gq = q, a.gs = ds, a.out.g = mid_q, a.out.gs = mid_ds, b.gq = mid_q, b.gs = mid_ds, b.out.x = y;
+    nc::Flow f;
+    f.add(b, {f.add(a, {})});
+    f.launch(reinterpret_cast<int32_t*>(m + h.size()), ts());
+    gg_moe_grouped_vec_down(GgType(dt), T, 512, 768, 4096, mq, mds, reinterpret_cast<const int4*>(m + at), nullptr, y2, ts(),
+                            reinterpret_cast<const uint8_t* const*>(m + 4096) + 512);
+    Q27_CUDA(cudaStreamSynchronize(ts()));
+    Q27_CUDA(cudaFree(m));
+  });
+}
+// .. and on the CPU (host pointers; d: the rows' factors).
+int nct_cpu_gg_expert(int ut, int dt, const uint8_t* up, const uint8_t* down, int rows, const int8_t* q, const float* d, float* y, int threads, int cols) {
+  return kernel([&] {
+    nc::CpuJob j;
+    j.kind.gg = true, j.kind.up = GgType(ut), j.kind.down = GgType(dt);
+    Q27_CHECK(nc::CpuExperts::supported(j.kind), "the CPU does not take these formats");
+    nc::CpuExperts pool(threads);
+    std::vector<const int8_t*> qs;
+    std::vector<const float*> ds;
+    std::vector<float*> ys;
+    for (int r = 0; r < rows; r++) qs.push_back(q + r * 768), ds.push_back(d + r * 24), ys.push_back(y + r * 768);
+    j.up = up, j.down = down, j.n = rows, j.q = qs.data(), j.d = ds.data(), j.out = ys.data();
+    std::unique_ptr<nc::ColumnCopies> copies;
+    if (cols) {
+      copies = std::make_unique<nc::ColumnCopies>(1, 1, nc::ColumnCopies::bytes_of(j.kind.down), std::vector<nc::ColumnCopies::Source>{{0, j.kind.down, down}}, 1);
+      j.cols = copies->at(0);
+    }
+    pool.active(true);
+    pool.run(&j, 1);
+  });
+}
 int nct_mx_quant(const float* x, int rows, int K, uint8_t* q, uint8_t* e, bf16* b) {
   return kernel([&] { nc::mx_quant(x, K, rows, K, {q, e, b}, ts()); });
 }
@@ -397,20 +486,30 @@ int nct_sift(const uint8_t* w, uint8_t* mem, uint8_t* ws, const float* norm, con
              const float* margin, float* logits, const uint64_t* keys, const float* full, int32_t* out) {
   return kernel([&] {
     static nc::Sift f;
-    if (norm) f = nc::sift_build(w, mem, ws, &norm, 1, ts());
-    nc::MxAct a;
-    a.q = q, a.e = e;
+    if (norm) f = nc::sift_build(w, nullptr, mem, ws, &norm, 1, ts());
+    nc::SiftAct a;
+    a.a.q = q, a.a.e = e;
     nc::sift_head(f, x, a, T, margin, keys, logits, ts());
     if (keys) nc::race_rows(f, true, logits, 0, T, -margin[0], keys, out, ts()), nc::race_rows(f, false, full, 0, T, -margin[0], keys, out + T, ts());
+  });
+}
+// .. of an output matrix of GGUF blocks (tiled), with q8_1 rows q8, ds.
+int nct_sift_gg(int type, const uint8_t* w, uint8_t* mem, uint8_t* ws, const float* norm, const float* x, const int8_t* q8, const float2* ds,
+                int T, const float* margin, float* logits) {
+  return kernel([&] {
+    const GgType t = GgType(type);
+    nc::SiftAct a;
+    a.q8 = q8, a.ds = ds;
+    nc::sift_head(nc::sift_build(w, &t, mem, ws, &norm, 1, ts()), x, a, T, margin, nullptr, logits, ts());
   });
 }
 // The k best of every row through the 2-bit copy, built first.
 int nct_sift_topk(const uint8_t* w, uint8_t* mem, uint8_t* ws, const float* norm, const float* x, uint8_t* q, uint8_t* e, int T, int k,
                   float* logits, float* v, int32_t* i) {
   return kernel([&] {
-    const nc::Sift f = nc::sift_build(w, mem, ws, &norm, 1, ts());
-    nc::MxAct a;
-    a.q = q, a.e = e;
+    const nc::Sift f = nc::sift_build(w, nullptr, mem, ws, &norm, 1, ts());
+    nc::SiftAct a;
+    a.a.q = q, a.a.e = e;
     nc::sift_topk(f, x, a, T, k, logits, v, i, ts());
   });
 }

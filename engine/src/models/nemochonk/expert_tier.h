@@ -16,6 +16,7 @@
 #include <thread>
 #include <vector>
 
+#include "column_copies.h"
 #include "cpu_experts.h"
 #include "ops.h"
 
@@ -24,12 +25,17 @@ namespace q27::nc {
 class ExpertTier {
  public:
   struct Places {
-    int layers = 0;                   // layers with experts
-    int64_t up_bytes = 0, bytes = 0;  // an expert's first matrix, both
+    struct Layer {
+      ExpertKind kind;
+      int64_t up_bytes = 0, bytes = 0;  // an expert's first matrix, both
+      int cls = 0;                      // layers of one class have experts of one kind, which trade places
+    };
+    std::vector<Layer> layers;        // those with experts
     std::vector<uint8_t*> vram, host; // [layers][kExperts] its address there (null: in the other one)
-    std::vector<uint8_t*> spare_vram, spare_host;
+    std::vector<std::vector<uint8_t*>> spare_vram, spare_host;  // [class]
     std::vector<float> uses;          // [layers][kExperts] a token, what to expect at the start
     const uint8_t** tab = nullptr;    // (device) [layers][2][kExperts]
+    size_t copies = 0;                // column_copies.h: how many
   };
   ExpertTier(Places p, int threads);
   ~ExpertTier();
@@ -65,9 +71,12 @@ class ExpertTier {
   void apply();
   void copied();
   void start_moves();
+  ColumnCopies::Source copy_source(int expert) const;
+  const Places::Layer& layer_of(int expert) const { return p_.layers[size_t(expert / kE)]; }
 
   Places p_;
   std::unique_ptr<CpuExperts> cpu_;
+  std::unique_ptr<ColumnCopies> copies_;
   ExpertMail *mail_ = nullptr, *mail_d_ = nullptr;    // [layers]
   ExpertReply *reply_ = nullptr, *reply_d_ = nullptr;  // [2]
   uint32_t* fail_ = nullptr;          // (mapped) the GPU's give-up flag

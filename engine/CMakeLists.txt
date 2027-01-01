@@ -155,6 +155,7 @@ qjet_add_model(nemochonk nemochonk nemochonk
   src/models/nemochonk/sift.cu
   src/models/nemochonk/ops.cu
   src/models/nemochonk/step.cu
+  src/models/nemochonk/step_gg.cu
   src/models/nemochonk/gdn.cu
   src/models/nemochonk/vision.cu
   src/models/nemochonk/vision.cc
@@ -163,6 +164,7 @@ qjet_add_model(nemochonk nemochonk nemochonk
   src/models/nemochonk/model.cc
   src/models/nemochonk/experts.cc
   src/models/nemochonk/cpu_experts.cc
+  src/models/nemochonk/cpu_gguf.cc src/models/nemochonk/column_copies.cc
   src/models/nemochonk/expert_tier.cc
   src/models/nemochonk/seqs.cc
   src/models/nemochonk/spec.cc

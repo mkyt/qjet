@@ -193,6 +193,7 @@ class NemoChonkModel {
     float2* ds = nullptr;
     int K = 0;
   };
+  static nc::SiftAct sift_act(const In& x) { return {x.o.a, x.q8, x.ds}; }
 
   void* dalloc(size_t bytes, const char* what);
   template <class T>
@@ -208,11 +209,14 @@ class NemoChonkModel {
   struct Split {                   // the routed experts between VRAM and host memory
     std::vector<size_t> eb;        // an expert's bytes, by layer
     std::vector<int> nv;           // the experts in VRAM, by layer
+    std::vector<int> cls;          // the class of its experts' format, by layer
+    std::vector<std::pair<int, size_t>> spares;  // by class: free slots in both memories, their bytes
     size_t all = 0, widest = 0, vram = 0, ram = 0, spare = 0;
     bool tier = false;             // the CPU computes those in host memory
     size_t host() const { return ram + spare; }
   };
   Split split_experts(size_t fr) const;
+  static nc::ExpertKind expert_kind(const Layer& L);
 
   // Scratch of one phase of a layer (reset at its start).
   void* scratch(size_t bytes);
@@ -221,6 +225,7 @@ class NemoChonkModel {
   static unsigned needs(const nc::Linear& l);
   static unsigned needs(const Mat& m);
   In in(int T, int K, unsigned need);
+  In in_step(int T, int K, unsigned need);  // .. whose q8_1 rows the kernel writes itself (step_gg.cu)
   void ready(const In& x, int T);  // after the kernel that fills x.o: the q8_1 rows
   nc::Part mul(const nc::Linear& l, const In& x, int T, int row0 = 0);
   nc::Part mul(const Mat& m, const In& x, int T);   // (several pieces: joined into one matrix)
@@ -237,16 +242,18 @@ class NemoChonkModel {
     float *conv = nullptr, *ssm = nullptr;  // the first layer's (lanes: slot 0's)
   };
   void forward(const View& v);  // ids_d_[0..T) -> h_ [T][streams][hidden]
-  // forward of a decode step in the joined launches of step.h, when every matrix is in mx.h's formats (step_joined_).
+  // forward of a decode step in the joined launches of step.h, when they take every matrix (step_joined_; step_gg_: GGUF
+  // weights).
   void forward_step(const View& v);
-  nc::Product product(const nc::Linear& l, const In& x, int T, const nc::Out& out, bool relu2 = false);
+  bool joins(bool gg) const;            // the matrices' formats and pieces are those of the joined launches
+  nc::Product product(const nc::Linear& l, const In& x, int T, const nc::Out& out, bool relu2 = false, int ld = 0);
   void finish_product(nc::Product& p);  // its scratch and counters
   static constexpr int kCounters = 1 << 17;
   int32_t* counters_ = nullptr;
   int counters_at_ = 0;
-  static constexpr int kFlows = 12;
+  static constexpr int kFlows = 12;  // (the last one's: routed_begin)
   int32_t* flow_ctl_ = nullptr;  // [kFlows][Flow::kCtl]
-  bool step_joined_ = false;
+  bool step_joined_ = false, step_gg_ = false;
   // The routed experts' branch: from the normed residual before the block's mixer; the end (after the mixer, so that the
   // CPU's experts take the time of it) -> routed_.
   struct Routed {
@@ -256,13 +263,27 @@ class NemoChonkModel {
     bool cpu = false;
   };
   Routed routed_begin(const Layer& L, const In& x, int T);
+  // .. as tasks of a launch: the experts of rows x and what they are given, then their products (GGUF weights' sums are
+  // these tasks' only: the CPU's are the same).
+  struct Chosen {
+    int32_t *ids = nullptr, *nwork = nullptr;
+    nc::ExpertWork* work = nullptr;
+    float *w = nullptr, *y = nullptr;  // the weights, the results
+    In lat, mid;
+    nc::ExpertLink link;
+    int route = -1, lowered = -1, published = -1, routed = -1;  // tasks
+  };
+  In flow_in(bool gg, int T, int K, unsigned need) { return gg ? in_step(T, K, need) : in(T, K, need); }
+  Chosen choose(nc::Flow& f, const Layer& L, const In& x, int T, int after, bool gg);
+  void experts(nc::Flow& f, const Layer& L, Chosen& c, int T, bool down, bool gg);
   void routed_end(const Layer& L, const Routed& r, int T);
   // A prompt's pass: every layer's experts run once for all of its rows, those in host memory copied into VRAM a batch at a
   // time; the rest of a layer runs in chunks of kChunk rows (cuts: their first rows and the end), whose results do not
   // depend on the pass around them.
   static constexpr int kChunk = 1024, kMaxPass = 16384, kMaxMarks = 16, kMaxCuts = kMaxPass / kChunk + 2 + kMaxMarks;
   static constexpr int kExpertRows = 8192, kStaged = 32;  // of a batch, at most
-  bool passes_ = false;            // (MXFP4 experts)
+  bool passes_ = false;            // prompts in passes (MXFP4 experts, or GGUF types alone)
+  bool in_pass_ = false;           // (products of GGUF weights: a row's bits do not depend on where a pass is cut)
   // A checkpoint inside a pass: one of its chunks ends there, and each layer's state after that chunk goes to the slot.
   struct Mark {
     int at, slot;  // tokens of the pass before it
@@ -421,7 +442,7 @@ class NemoChonkModel {
   float* prio_ = nullptr;          // [.][kExperts] how much each was used lately
   nc::Exchange* exchange_ = nullptr;  // [.] (null: all in one place)
   bool adapt_ = true;              // NEMOCHONK_ADAPT
-  std::unique_ptr<nc::ExpertTier> tier_;  // (MXFP4 experts in host memory: the CPU computes a step's)
+  std::unique_ptr<nc::ExpertTier> tier_;  // (experts in host memory: the CPU computes a step's)
   size_t ex_host_bytes_ = 0;
   size_t dev_bytes_ = 0;
 
@@ -471,9 +492,10 @@ class NemoChonkModel {
   float *mtp_x_ = nullptr, *mtp_r_ = nullptr, *mtp_h_ = nullptr;  // [kMaxLanes][hidden]
   // Buffers
   int32_t *ids_d_ = nullptr, *ids_h_ = nullptr;
+  static constexpr int kFewestRows = 64;  // of a full tile: kMxGroupRows or gg_moe_tile_rows()
   struct PassHost {                // a layer's experts in a pass (pinned): tab and tiles as the kernels left them
     const uint8_t *tab[2 * M::kExperts], *staged[2 * M::kExperts];
-    int4 tiles[M::kExperts + kMaxPass * M::kExpertsUsed / nc::kMxGroupRows];
+    int4 tiles[M::kExperts + kMaxPass * M::kExpertsUsed / kFewestRows];
   };
   PassHost* pass_ = nullptr;
   float *h_ = nullptr, *routed_ = nullptr, *logits_ = nullptr;

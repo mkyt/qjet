@@ -12,8 +12,14 @@
 
 namespace q27::nc {
 
-// A product, its splits added up (relu2: then the activation function) into out's formats [rows][N].
+// A product, its splits added up (relu2: then the activation function) into out's formats [rows][N]. gg: GGUF block
+// weights gt (step_gg_type) and q8_1 rows, without part and counters; out.x's rows are ld apart (0: N).
 struct Product {
+  bool gg = false;
+  GgType gt = GgType::kQ8_0;
+  const int8_t* gq = nullptr;
+  const float2* gs = nullptr;
+  int ld = 0;
   Mx f = Mx::W8;
   int rows = 0, N = 0, K = 0;
   MxAct a;
@@ -54,11 +60,15 @@ struct Experts {
   const uint8_t* skip = nullptr;
   size_t skip_bytes = 0;
   MxAct in;   // [T][kLatent], down: [T x kExpertsUsed][kExpertInter]
+  bool gg = false;                       // GGUF block weights gt, q8_1 rows (the second matrices not by columns)
+  GgType gt = GgType::kQ8_0;
+  const int8_t* gq = nullptr;
+  const float2* gs = nullptr;
   Out out;    // [T x kExpertsUsed][kExpertInter], down: fp32 [T x kExpertsUsed][kLatent]
 };
 struct Publish {
   const int32_t* ids = nullptr;
-  MxAct lat;
+  Out lat;    // int8 blocks or q8_1
   int T = 0;
   ExpertLink link;
 };
@@ -112,13 +122,14 @@ struct Gdp {
 
 int product_splits(const Product& p);
 int product_counters(const Product& p);
+bool step_gg_type(GgType t);  // the block types a launch's products take
 
 // The tasks of one launch. A task runs after the tasks `after` (their numbers, from add). Of the tasks that can run, a
 // free block takes an item of the first one added: what others wait for should come before what can fill their waits.
 class Flow {
  public:
   struct Args;
-  static constexpr int kTasks = 104, kDeps = 3, kFewRows = 8;
+  static constexpr int kTasks = 144, kDeps = 6, kFewRows = 8;
   static constexpr int kCtl = 32 + 3 * kTasks;  // int32 of a launch's control block, 0 when it starts
   using Deps = std::initializer_list<int>;       // (-1: none)
   Flow();
@@ -143,6 +154,7 @@ class Flow {
   int put(int kind, const W& w, int items, Deps after);
   Args* a_;
   int group_ = 1;
+  bool gg_ = false;  // the launch's products are of GGUF weights or BF16
 };
 
 }  // namespace q27::nc

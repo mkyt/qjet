@@ -23,10 +23,13 @@ struct Part {
   int N = 0;
 };
 
-// Where a kernel leaves rows for the next product: fp32 (x), MXFP8 or BF16 (a), whichever pointers are set.
+// Where a kernel leaves rows for the next product: fp32 (x), MXFP8 or BF16 (a), whichever pointers are set. g, gs: q8_1
+// rows (common/q8_1.cuh), written by the joined launches of GGUF weights alone (step_gg.cu); others leave x for quant_q8_1.
 struct Out {
   float* x = nullptr;
   MxAct a;
+  int8_t* g = nullptr;
+  float2* gs = nullptr;
 };
 
 // ---- residual streams h [T][kStreams][kHidden]
@@ -183,6 +186,7 @@ struct ExpertMail {
   alignas(64) int32_t ids[kStepRows * M::kExpertsUsed];
   int8_t q[kStepRows][M::kLatent];
   uint8_t e[kStepRows][M::kLatent / 32];
+  float d[kStepRows][M::kLatent / 32];  // (GGUF experts: q8_1 rows, their factors)
 };
 struct ExpertReply {
   alignas(64) uint32_t tick[64];  // [layer]
@@ -198,11 +202,12 @@ struct ExpertMoves {
   // Chunks up to which all are to be copied, counted from the start; those of this list; an expert's bytes.
   alignas(64) uint32_t goal;
   uint32_t chunks;
-  int64_t bytes;
+  int64_t bytes;              // (the widest one's)
   alignas(64) uint32_t done;  // (the GPU's: = goal once all are copied)
   alignas(64) const uint8_t* hot[kMost];
   const uint8_t* cold[kMost];
   uint8_t *vram[kMost], *host[kMost];
+  int64_t size[kMost];        // expert k's bytes
 };
 struct MovesLink {
   ExpertMoves* list = nullptr;  // (device address)
@@ -218,7 +223,7 @@ struct ExpertLink {
   const uint8_t* host = nullptr;
   size_t host_bytes = 0;
 };
-void publish(const int32_t* ids, const MxAct& lat, int T, const ExpertLink& k, cudaStream_t s);
+void publish(const int32_t* ids, const Out& lat, int T, const ExpertLink& k, cudaStream_t s);  // (lat: int8 blocks or q8_1)
 // Entries of the experts' table tab [layer][2][kExperts].
 struct PlacePatch {
   static constexpr int kMax = 2 * ExpertMoves::kMost;
@@ -228,9 +233,10 @@ struct PlacePatch {
   void add(int i, const uint8_t* p, int64_t up_bytes) { at[n] = i, up[n] = p, down[n++] = p + up_bytes; }
 };
 void patch_places(const PlacePatch& p, const uint8_t** tab, cudaStream_t s);
-// The assignments grouped by expert: slot [A] their grouped rows, map [A] the token of each, tiles [max_tiles].
+// The assignments grouped by expert: slot [A] their grouped rows, map [A] the token of each, tiles [max_tiles]. link: the
+// CPU's experts get no tiles.
 void group(const int32_t* eids, int A, int tile_rows, int max_tiles, int32_t* slot, int32_t* map, int4* tiles,
-           cudaStream_t s);
+           cudaStream_t s, const ExpertLink& link = {});
 int group_tiles(int A, int tile_rows);  // tiles at most
 // RMSNorm(sum_j w[t][j] * y[slot[10 t + j]]) * nw over kLatent (slot null: 10 t + j). link: with experts of the CPU's
 // (ids: the assignments' experts).

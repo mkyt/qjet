@@ -1,6 +1,6 @@
 # NemoChonk Nano 95B A7B from ISTA-DASLab's GGUF (GSQ-RCO IQ3_XXS, 37 GB): for a PC without the RAM Mistral's release
-# needs. About 9 GB of its experts stay in host RAM (the release: 25 GB) with 32 GB of VRAM; the GPU reads them over
-# PCIe, so it decodes about half as fast. The vision tower is the repository's.
+# needs. About 9 GB of its experts stay in host RAM (the release: 24 GB) with 32 GB of VRAM, and with fewer of them there
+# it also decodes faster. The vision tower is the repository's.
 description = "NemoChonk Nano 95B A7B GGUF (IQ3_XXS), DFlash 2, FP8 KV, 128K context, for less host RAM"
 
 [model]

@@ -35,10 +35,11 @@ __global__ void route_kernel(const __grid_constant__ Part logits, const float* b
   route_body(logits, bias, T, ids, w, blockIdx.x * (blockDim.x / 32) + threadIdx.x / 32);
 }
 
-__global__ void publish_kernel(const int32_t* ids, const __grid_constant__ MxAct lat, int T, const __grid_constant__ ExpertLink k) {
+template <bool kQ8>
+__global__ void publish_kernel(const int32_t* ids, const __grid_constant__ Out lat, int T, const __grid_constant__ ExpertLink k) {
   pdl_trigger();
   pdl_wait();
-  publish_body(ids, lat, T, k);
+  publish_body<kQ8>(ids, lat, T, k);
 }
 
 __global__ void combine_kernel(const __grid_constant__ Part y, const int32_t* slot, const float* w, const float* nw,
@@ -544,7 +545,7 @@ __global__ void exchange_kernel(const Exchange* x, int64_t words) {
 }
 
 __global__ void __launch_bounds__(kSelThreads) group_kernel(const int32_t* eids, int A, int tile_rows, int max_tiles,
-                                                            int32_t* slot, int32_t* map, int4* tiles) {
+                                                            int32_t* slot, int32_t* map, int4* tiles, const __grid_constant__ ExpertLink k) {
   pdl_trigger();
   pdl_wait();
   constexpr int E = M::kExperts;
@@ -554,7 +555,9 @@ __global__ void __launch_bounds__(kSelThreads) group_kernel(const int32_t* eids,
   __syncthreads();
   for (int a = e; a < A; a += kSelThreads) slot[a] = atomicAdd(&cnt[eids[a]], 1);
   __syncthreads();
-  const int c = e < E ? cnt[e] : 0, tc = (c + tile_rows - 1) / tile_rows;
+  const int c = e < E ? cnt[e] : 0;
+  const bool cpu = c && k.tab && size_t(k.tab[e] - k.host) < k.host_bytes;
+  const int tc = cpu ? 0 : (c + tile_rows - 1) / tile_rows;
   int tot;
   const int o = block_scan(c, &tot), to = block_scan(tc, &tot);
   if (e < E) off[e] = o;
@@ -797,14 +800,14 @@ void exchange_experts(const int32_t* ids, int T, const uint8_t** tab, int64_t up
 int group_tiles(int A, int tile_rows) { return std::min(A, M::kExperts) + A / tile_rows; }
 
 void group(const int32_t* eids, int A, int tile_rows, int max_tiles, int32_t* slot, int32_t* map, int4* tiles,
-           cudaStream_t s) {
-  launch_pdl(group_kernel, dim3(1), dim3(kSelThreads), 0, s, eids, A, tile_rows, max_tiles, slot, map, tiles);
+           cudaStream_t s, const ExpertLink& link) {
+  launch_pdl(group_kernel, dim3(1), dim3(kSelThreads), 0, s, eids, A, tile_rows, max_tiles, slot, map, tiles, link);
   Q27_CUDA(cudaGetLastError());
 }
 
-void publish(const int32_t* ids, const MxAct& lat, int T, const ExpertLink& k, cudaStream_t s) {
-  Q27_CHECK(T <= kStepRows && lat.i, "publish: at most a step's rows of int8 blocks");
-  launch_pdl(publish_kernel, dim3(1), dim3(256), 0, s, ids, lat, T, k);
+void publish(const int32_t* ids, const Out& lat, int T, const ExpertLink& k, cudaStream_t s) {
+  Q27_CHECK(T <= kStepRows && (lat.a.i || lat.g), "publish: at most a step's rows of int8 blocks");
+  launch_pdl(lat.g ? publish_kernel<true> : publish_kernel<false>, dim3(1), dim3(256), 0, s, ids, lat, T, k);
   Q27_CUDA(cudaGetLastError());
 }
 

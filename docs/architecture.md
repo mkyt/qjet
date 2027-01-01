@@ -981,6 +981,12 @@ Which experts start in VRAM comes from a table of how often each is used over a 
 (`expert_uses.inc`, written by `scripts/nemochonk_expert_uses.py`), so the first answers move fewer.
 An expert in RAM costs a step 0.03 to 0.04 ms; the bandwidth of the host's memory is the floor.
 
+**A GGUF's experts** run the same way when their types are IQ2, IQ3 or IQ4_XS: the joined launch (`step_gg.cu`) and the CPU
+(`cpu_gguf.cc`, AVX2 or AVX-VNNI) decode the blocks, add up the same integers and round in the same order. ggml's blocks
+are by rows, so the GPU reads the whole second matrix; the CPU uses a copy by columns in ordinary memory where it has one
+(`column_copies.cc`), which a background thread writes after an expert moves. A prompt's passes group the rows by expert as
+for MXFP4, with the GGUF tensor-core kernels.
+
 **A decode step.** A step takes 4 to 7 ms and has hundreds of short kernels, so launches would dominate. A
 step's work that can run at the same time goes in one launch whose blocks take items from a list (`step.cu`), captured
 as a CUDA graph; an item reads its weights into the L2 cache ahead of the products. A block loads the weights through a

@@ -60,11 +60,11 @@ spare_experts = 48                     # free slots with the CPU computing exper
 pool_more_tokens = 32768               # of the KV pool, with several requests or a prefix cache
 state_gib = 0.0313                     # a request's recurrent states
 other_gib = 0.42                       # decode steps' buffers and tables
+gguf_other_gib = 0.9                   # .. with a GGUF: also the 2-bit copy of its output matrix
 margin_gib = 0.6                       # left free
-pass_tokens = 16384                    # the longest prompt pass (MXFP4 experts); chunk_tokens: with other experts
-chunk_tokens = 2048
-pass_buffers_gib = {1024 = 0.48, 4096 = 0.78, 16384 = 1.61}
-chunk_buffers_gib = {1024 = 0.62, 2048 = 1.2}
+pass_tokens = 16384                    # the longest prompt pass
+pass_buffers_gib = {1024 = 0.48, 4096 = 0.78, 16384 = 1.61}  # its buffers with the release; gguf_: with a GGUF
+gguf_buffers_gib = {1024 = 0.48, 4096 = 0.69, 8192 = 1.01, 16384 = 1.78}
 ram_gib = 2.4                          # host RAM besides the experts: the token embedding (1.5) and the engine
 embedding_gib = 1.5                    # (of ram_gib) pinned
 server_ram_gib = 3                     # the engine shortens its passes to leave the server this
@@ -95,8 +95,11 @@ format = "gguf"
 size_gb = 37.0
 dense_gib = 2.47
 experts_gib = 32.74
-speeds = [[8.6, 142], [13.6, 111]]
+dflash2_speed = 1.08
+cpu_experts = true
+speeds = [[9.6, 314], [14.5, 281]]
 measured = true
+decode = "388 / 381 / 315 tok/s (code / JSON / prose, its reasoning included)"
 tested = "e91443894077fb5c48c426c242fe05e277bf9137"
 profile = "nemochonk-nano-gguf"
 

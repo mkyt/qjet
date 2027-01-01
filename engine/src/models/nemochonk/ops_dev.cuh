@@ -12,6 +12,10 @@
 namespace q27::nc {
 namespace {
 
+#ifndef NC_GG
+#define NC_GG 0  // 1: step_gg.cu, whose tasks write q8_1 rows
+#endif
+
 constexpr int kStepThreads = 256;  // threads a block of publish (and of step.cu)
 constexpr int kD = M::kHidden, kS = M::kStreams;
 
@@ -21,7 +25,11 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 // Shared memory for the larger arrays of a body, one at a time: a launch that holds several bodies would add theirs up,
 // and fewer of its blocks fit a multiprocessor.
+#if NC_GG
+constexpr int kBlockBytes = 41 * 1024;
+#else
 constexpr int kBlockBytes = 37 * 1024;
+#endif
 __device__ __forceinline__ uint8_t* block_bytes() {
   __shared__ alignas(16) uint8_t m[kBlockBytes];
   return m;
@@ -76,6 +84,23 @@ __device__ __forceinline__ float4 load4(const Part& p, int64_t t, int g) {
 __device__ __forceinline__ void emit4(const Out& o, int64_t i, const float4& v) {
   if (o.x) reinterpret_cast<float4*>(o.x)[i] = v;
   if (o.a.b) reinterpret_cast<uint2*>(o.a.b)[i] = make_uint2(pack_bf16(v.x, v.y), pack_bf16(v.z, v.w));
+#if NC_GG
+  if (!o.g) return;
+  float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+  for (int k = 4; k > 0; k >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, k));
+  const float d = m / 127.f;
+  auto code = [&](float x) { return m == 0.f ? 0 : int(roundf(x / d)); };
+  const int c[4] = {code(v.x), code(v.y), code(v.z), code(v.w)};
+  int sum = c[0] + c[1] + c[2] + c[3];
+#pragma unroll
+  for (int k = 4; k > 0; k >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, k);
+  reinterpret_cast<uint32_t*>(o.g)[i] = (uint32_t(c[0]) & 255u) | (uint32_t(c[1]) & 255u) << 8 | (uint32_t(c[2]) & 255u) << 16 | uint32_t(c[3]) << 24;
+  if (threadIdx.x % 8 == 0) {
+    const float d16 = __half2float(__float2half_rn(d));
+    o.gs[i / 8] = make_float2(d16, d16 * float(sum));
+  }
+#else
   if (!o.a.q && !o.a.i) return;
   float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
   for (int k = 4; k > 0; k >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, k));
@@ -93,7 +118,26 @@ __device__ __forceinline__ void emit4(const Out& o, int64_t i, const float4& v) 
     reinterpret_cast<uint32_t*>(o.a.i)[i] = code(v.x) | code(v.y) << 8 | code(v.z) << 16 | code(v.w) << 24;
     if (first) o.a.ie[i / 8] = uint8_t(s);
   }
+#endif
 }
+#if NC_GG
+// 32 values, a lane one: q8_1 block i.
+__device__ __forceinline__ void emit_warp_q8(float v, int8_t* g, float2* gs, int64_t i) {
+  float m = fabsf(v);
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+  const float d = m / 127.f;
+  const int c = m == 0.f ? 0 : int(roundf(v / d)), l = threadIdx.x % 32;
+  int sum = c;
+#pragma unroll
+  for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+  g[i * 32 + l] = int8_t(c);
+  if (l == 0) {
+    const float d16 = __half2float(__float2half_rn(d));
+    gs[i] = make_float2(d16, d16 * float(sum));
+  }
+}
+#endif
 __device__ __forceinline__ float sum4(const float4& v) { return v.x + v.y + v.z + v.w; }
 __device__ __forceinline__ float sq4(const float4& v) { return v.x * v.x + v.y * v.y + v.z * v.z + v.w * v.w; }
 __device__ __forceinline__ float block_sum8(float v) {  // (a block of eight warps)
@@ -350,13 +394,18 @@ __device__ __forceinline__ void route_body(const Part& logits, const float* bias
 }
 
 // One block: a row's activations are 48 words of 16 bytes and 6 of scales.
-__device__ __forceinline__ void publish_body(const int32_t* ids, const MxAct& lat, int T, const ExpertLink& k) {
+// (kQ8: q8_1 rows, their factors.)
+template <bool kQ8 = false>
+__device__ __forceinline__ void publish_body(const int32_t* ids, const Out& lat, int T, const ExpertLink& k) {
   constexpr int A = M::kExpertsUsed, W = M::kLatent / 16;
   for (int i = threadIdx.x; i < T * A; i += kStepThreads) k.mail->ids[i] = __ldcg(ids + i);
   for (int i = threadIdx.x; i < T * W; i += kStepThreads)
-    reinterpret_cast<uint4*>(k.mail->q)[i] = __ldcg(reinterpret_cast<const uint4*>(lat.i) + i);
-  for (int i = threadIdx.x; i < T * (M::kLatent / 128); i += kStepThreads)
-    reinterpret_cast<uint32_t*>(k.mail->e)[i] = __ldcg(reinterpret_cast<const uint32_t*>(lat.ie) + i);
+    reinterpret_cast<uint4*>(k.mail->q)[i] = __ldcg(reinterpret_cast<const uint4*>(kQ8 ? lat.g : lat.a.i) + i);
+  if constexpr (kQ8)
+    for (int i = threadIdx.x; i < T * (M::kLatent / 32); i += kStepThreads) k.mail->d[0][i] = __ldcg(&lat.gs[i].x);
+  else
+    for (int i = threadIdx.x; i < T * (M::kLatent / 128); i += kStepThreads)
+      reinterpret_cast<uint32_t*>(k.mail->e)[i] = __ldcg(reinterpret_cast<const uint32_t*>(lat.a.ie) + i);
   __threadfence_system();
   __syncthreads();
   if (threadIdx.x == 0) *const_cast<volatile uint32_t*>(&k.mail->tick) = *k.tick = __ldcg(k.tick) + 1;

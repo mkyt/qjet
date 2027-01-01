@@ -20,6 +20,10 @@ BLOCKS = {0: (4, 1), 1: (2, 1), 2: (18, 32), 3: (20, 32), 6: (22, 32), 7: (24, 3
           11: (110, 256), 12: (144, 256), 13: (176, 256), 14: (210, 256), 15: (292, 256), 16: (66, 256), 17: (74, 256), 18: (104, 256),
           19: (50, 256), 20: (18, 32), 21: (110, 256), 22: (82, 256), 23: (136, 256), 29: (56, 256), 30: (2, 1), 39: (17, 32), 40: (36, 64), 43: (1, 1)}
 MXFP4 = 39
+# ggml's types by number: those of experts that the CPU computes (cpu_gguf.h; IQ2, IQ3, IQ4_XS), and of the other matrices
+# beside which it does (step_gg.cuh; also F32, F16, Q8_0, Q4_K, BF16)
+CPU_TYPES = {16, 17, 18, 21, 22, 23}
+STEP_TYPES = CPU_TYPES | {0, 1, 8, 12, 30}
 
 
 def host_memory():
@@ -75,11 +79,11 @@ SYSTEM_RAM = {"windows": 5, "wsl": 2, "linux": 2}
 
 
 def gguf_sizes(model, path):
-    """{dense_gib, experts_gib, cpu_experts} of a GGUF from its header(s). The token embedding is in neither (the engine
+    """{dense_gib, experts_gib, cpu_experts, format} of a GGUF from its header(s). The token embedding is in neither (the engine
     keeps it in host RAM); the MTP block's experts are in a file of their own."""
     from qwen27b import ggufmeta
 
-    dense, experts, types = 0, 0, set()
+    dense, experts, types, others = 0, 0, set(), set()
     first = pathlib.Path(path)
     for name in ggufmeta.parts(first.name):
         for tensor, (t, shape) in ggufmeta.header(first.with_name(name))[1].items():
@@ -88,9 +92,9 @@ def gguf_sizes(model, path):
             if "_exps." in tensor:
                 experts, types = experts + n, types | {t}
             elif not tensor.startswith("token_embd."):
-                dense += n
+                dense, others = dense + n, others | ({t} if len(shape) > 1 else set())
     return {"dense_gib": dense / GIB, "experts_gib": experts / GIB + model["split"]["mtp_experts_gib"],
-            "cpu_experts": types == {MXFP4}}
+            "cpu_experts": types == {MXFP4} or (types <= CPU_TYPES and others <= STEP_TYPES), "format": "gguf"}
 
 
 def sizes_of(model, weights, path=None):
@@ -103,7 +107,7 @@ def sizes_of(model, weights, path=None):
     if path:
         return gguf_sizes(model, path)
     default = next(c for c in listed if c.get("default"))
-    return {k: default[k] for k in ("dense_gib", "experts_gib", "mtp_experts_gib", "cpu_experts")}
+    return {k: default[k] for k in ("dense_gib", "experts_gib", "mtp_experts_gib", "cpu_experts", "format")}
 
 
 def with_dflash2(split, c, kv_bytes, own=False):
@@ -117,14 +121,15 @@ def with_dflash2(split, c, kv_bytes, own=False):
     return dict(split, layers=split["layers"] - 1, state_gib=split["dflash2_state_gib"]), c, kv_bytes * (layers - 1) / layers
 
 
-def buffers_gib(split, chunk, cpu):
-    """VRAM of a prompt pass's buffers: linear between the lengths of the model's file."""
-    rows = sorted((int(k), v) for k, v in split["pass_buffers_gib" if cpu else "chunk_buffers_gib"].items())
+def buffers_gib(split, chunk, gguf):
+    """VRAM of a prompt pass's buffers, linear between the lengths of the model's file, and of a step's."""
+    rows = sorted((int(k), v) for k, v in split["gguf_buffers_gib" if gguf else "pass_buffers_gib"].items())
+    other = split["gguf_other_gib" if gguf else "other_gib"]
     if chunk <= rows[0][0]:
-        return rows[0][1]
+        return rows[0][1] + other
     i = min(bisect.bisect_left([r[0] for r in rows], chunk), len(rows) - 1)
     (a, x), (b, y) = rows[i - 1], rows[i]
-    return x + (y - x) * (min(chunk, b) - a) / (b - a)
+    return x + (y - x) * (min(chunk, b) - a) / (b - a) + other
 
 
 def speed(checkpoint, ram_gib):
@@ -151,7 +156,7 @@ def plan(model, settings, free, ram=(None, None), path=None, env=None):
     kv_bytes = model["kv_bytes_per_token"][settings.get("kv_dtype") or model["kv_dtypes"][0]]
     if settings.get("spec") == "dflash2":
         split, c, kv_bytes = with_dflash2(split, c, kv_bytes, bool(env.get("QJET_DRAFT_MODEL")))
-    cpu = c.get("cpu_experts", False)
+    cpu, gguf = c.get("cpu_experts", False), c["format"] == "gguf"
     seqs, ctx = settings["max_seqs"], settings["max_tokens"]
     cache = float(env.get("STATE_HOST_CACHE") or 0)
     pool = max(ctx, int(env.get("KV_POOL_TOKENS") or 0) or ctx + (split["pool_more_tokens"] if seqs > 1 or cache > 0 else 0))
@@ -165,7 +170,7 @@ def plan(model, settings, free, ram=(None, None), path=None, env=None):
 
     def place(chunk):
         """(VRAM left for the experts, those in VRAM, host RAM that must be free), GiB, with prompt passes of chunk."""
-        used = c["dense_gib"] + kv + states + buffers_gib(split, chunk, cpu) + split["other_gib"]
+        used = c["dense_gib"] + kv + states + buffers_gib(split, chunk, gguf)
         room = free / GIB - used - staging - float(env.get("NEMOCHONK_VRAM_MARGIN_GIB") or split["margin_gib"])
         if settings.get("vram_budget_gib"):
             room = min(room, settings["vram_budget_gib"] - used - staging)
@@ -177,11 +182,9 @@ def plan(model, settings, free, ram=(None, None), path=None, env=None):
         return room, vram, fixed_ram + reserve + (rest + spare if rest > 1e-6 else 0)
 
     chunk = int(env.get("PREFILL_CHUNK") or 0) or split["pass_tokens"]
-    if not cpu:
-        chunk = min(chunk, split["chunk_tokens"])
     most = None if total is None else total / GIB - SYSTEM_RAM[platform()]  # (what an idle PC has free)
     # (as the engine: shorter passes leave the experts more VRAM when host RAM is short)
-    while most is not None and chunk >= (8192 if cpu else 2048) and place(chunk)[2] + split["server_ram_gib"] > most:
+    while most is not None and chunk >= 8192 and place(chunk)[2] + split["server_ram_gib"] > most:
         chunk //= 2
     room, vram, need = place(chunk)
     if room < 0:
@@ -194,7 +197,7 @@ def plan(model, settings, free, ram=(None, None), path=None, env=None):
         short = "total"
     elif available is not None and need > available / GIB:
         short, why = "now", f"needs about {math.ceil(need)} GiB of free host RAM; {available / GIB:.0f} GiB are free now"
-    pools = {"weights": c["dense_gib"] + vram, "kv": kv, "state": states, "activations": buffers_gib(split, chunk, cpu) + split["other_gib"]}
+    pools = {"weights": c["dense_gib"] + vram, "kv": kv, "state": states, "activations": buffers_gib(split, chunk, gguf)}
     device = sum(pools.values())
     b = lambda gib: int(gib * GIB)  # noqa: E731
     return {"max_tokens": ctx, "kv_tokens": pool, "budget": b(settings.get("vram_budget_gib") or free / GIB - split["margin_gib"]),

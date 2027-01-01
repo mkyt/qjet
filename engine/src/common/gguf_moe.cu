@@ -29,31 +29,6 @@ struct GgMoeParams {
   int early;                    // gate / up: trigger after the wait; down: eids and the first weights before the wait
 };
 
-template <GgType kT>
-__device__ __forceinline__ float vec_sub(const RowFrag& f, const int8_t* x, float2 da, float acc) {
-  const uint4 x0 = reinterpret_cast<const uint4*>(x)[0], x1 = reinterpret_cast<const uint4*>(x)[1];
-  if constexpr (kPer16<kT>) {
-    int lo = 0, hi = 0;
-    lo = dp4a(f.q[0], x0.x, lo), lo = dp4a(f.q[1], x0.y, lo), lo = dp4a(f.q[2], x0.z, lo), lo = dp4a(f.q[3], x0.w, lo);
-    hi = dp4a(f.q[4], x1.x, hi), hi = dp4a(f.q[5], x1.y, hi), hi = dp4a(f.q[6], x1.z, hi), hi = dp4a(f.q[7], x1.w, hi);
-    acc = fmaf(f.s1 * da.x, float(hi), fmaf(f.s0 * da.x, float(lo), acc));
-    if constexpr (kMin16<kT>) {
-      constexpr uint32_t k1 = 0x01010101u;
-      int sl = 0, sh = 0;
-      sl = dp4a(k1, x0.x, sl), sl = dp4a(k1, x0.y, sl), sl = dp4a(k1, x0.z, sl), sl = dp4a(k1, x0.w, sl);
-      sh = dp4a(k1, x1.x, sh), sh = dp4a(k1, x1.y, sh), sh = dp4a(k1, x1.z, sh), sh = dp4a(k1, x1.w, sh);
-      acc = fmaf(-f.m1 * da.x, float(sh), fmaf(-f.m * da.x, float(sl), acc));
-    }
-  } else {
-    int c = 0;
-    c = dp4a(f.q[0], x0.x, c), c = dp4a(f.q[1], x0.y, c), c = dp4a(f.q[2], x0.z, c), c = dp4a(f.q[3], x0.w, c);
-    c = dp4a(f.q[4], x1.x, c), c = dp4a(f.q[5], x1.y, c), c = dp4a(f.q[6], x1.z, c), c = dp4a(f.q[7], x1.w, c);
-    acc = fmaf(f.s0 * da.x, float(c), acc);
-    if constexpr (kHasMin<kT>) acc = fmaf(-f.m, da.y, acc);
-  }
-  return acc;
-}
-
 // A warp's 32 rows (two tiles of 16) of the kN matrices at base[j] (tile of chunk c at + c * 16 U; the second tile
 // chunks * 16 U after the first) for chunk c: copied (cp.async, contiguous 16-byte pieces) into the warp's slot of
 // shared memory, one commit group.

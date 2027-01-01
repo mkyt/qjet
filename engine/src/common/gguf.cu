@@ -787,7 +787,7 @@ int gg_moe_tiles(int A, int experts) { return (A + kMoeTk - 1) / kMoeTk + std::m
 int gg_moe_tile_rows() { return kMoeTk; }
 
 void gg_moe_grouped(GgType type, int A, int experts, int N, int K, const int8_t* a, const float2* ds, const int4* tiles,
-                    const uint8_t* w, float* d, cudaStream_t s, const uint8_t* const* tw) {
+                    const uint8_t* w, float* d, cudaStream_t s, const uint8_t* const* tw, int ntiles) {
   if (A == 0) return;
   Q27_CHECK(N % 16 == 0 && K % kChunk == 0, "gg_moe_grouped: N a multiple of 16, K of 256");
   GgParams p{};
@@ -796,7 +796,7 @@ void gg_moe_grouped(GgType type, int A, int experts, int N, int K, const int8_t*
   const int64_t wstride = gg_tiled_bytes(type, N, K);
   switch (type) {
 #define Q27_GG_GRP(T) \
-  case T: launch_many_grouped<T>(p, tiles, gg_moe_tiles(A, experts), wstride, tw, s); break;
+  case T: launch_many_grouped<T>(p, tiles, ntiles ? ntiles : gg_moe_tiles(A, experts), wstride, tw, s); break;
     Q27_GG_TYPES(Q27_GG_GRP)
 #undef Q27_GG_GRP
   }

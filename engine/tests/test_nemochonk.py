@@ -38,6 +38,10 @@ def lib():
     lib.nct_sift_bytes.argtypes, lib.nct_sift_bytes.restype = [I], I64
     lib.nct_sift.argtypes = [P, P, P, P, P, P, P, I, P, P, P, P, P]
     lib.nct_sift_topk.argtypes = [P] * 7 + [I, I] + [P] * 3
+    lib.nct_sift_gg.argtypes = [I] + [P] * 7 + [I, P, P]
+    lib.nct_gg_expert.argtypes = [I, I, P, P, I] + [P] * 8
+    lib.nct_cpu_gg_expert.argtypes = [I, I, P, P, I, P, P, P, I, I]
+    lib.q27t_skinny_gg.argtypes = [I, I, I, I, P, P, P, P, ctypes.c_float, P, P, I64]
     lib.nct_read_norm.argtypes = [P, I, P, P, P]
     lib.nct_mqa.argtypes = [P, P, P, P, P, P, I, P, P, I, P, P, P, P, P, I]
     lib.nct_kv_page_bytes.argtypes = [I]
@@ -223,6 +227,95 @@ def test_sift_topk(lib):
         assert torch.equal(v, full[:T].gather(1, i.long()))
         assert (v[:, 1:] <= v[:, :-1]).all()
         assert torch.equal(i[:, :8], at[:, :8].int())
+
+
+# GGUF block types: ggml's number, the bytes of 256 values in the device's layout, where the units' f16 factors are
+GGUF = {"IQ2_XXS": (16, 68, (64,)), "IQ2_XS": (17, 76, (72,)), "IQ2_S": (22, 84, (80,)), "IQ3_XXS": (18, 100, (96,)),
+        "IQ3_S": (21, 112, (108,)), "IQ4_XS": (23, 136, (0,)), "Q4_K": (12, 144, (0, 2)), "Q8_0": (8, 272, tuple(range(0, 16, 2)))}
+
+
+def gguf_weights(name, N, K, g, spread=31):
+    """Random blocks; their factors' exponents differ by up to log2(spread + 1) - 2 bits."""
+    _, size, at = GGUF[name]
+    w = torch.randint(0, 256, (N * K // 256, size), dtype=torch.uint8, device=dev, generator=g)
+    for o in at:
+        w[:, o + 1] = 0x04 + (w[:, o + 1] & spread)
+    return w.flatten()
+
+
+def q8_1(x):
+    """Rows as int8 codes and, per 32, (the factor, the factor times the codes' sum)."""
+    b = x.reshape(x.shape[0], -1, 32)
+    top = b.abs().amax(-1, keepdim=True)
+    d = top / 127
+    q = torch.where(top == 0, torch.zeros_like(b), torch.sign(b) * torch.floor(b.abs() / d + 0.5)).to(torch.int8)
+    d = d[..., 0].half().float()
+    return q.reshape(x.shape), torch.stack([d, d * q.sum(-1)], -1).contiguous()
+
+
+@pytest.mark.parametrize("up,down", list(zip(list(GGUF)[:6], list(GGUF)[1:6] + list(GGUF)[:1])))
+def test_gguf_expert_has_the_same_bits_everywhere(lib, up, down):
+    """An expert of GGUF blocks in a step's joined launch, and on the CPU from the device's layout and by columns."""
+    g = torch.Generator(device=dev).manual_seed(11)
+    T = 7
+    u, d = gguf_weights(up, 4096, 768, g), gguf_weights(down, 768, 4096, g)
+    x = torch.randn(T, 768, device=dev, generator=g) * torch.exp(2 * torch.randn(T, 24, 1, device=dev, generator=g)).expand(-1, -1, 32).reshape(T, 768)
+    x[1, :64] = 0
+    q, ds = q8_1(0.1 * x)
+    mid, mds = torch.empty(10 * T, 4096, dtype=torch.int8, device=dev), torch.empty(10 * T, 128, 2, device=dev)
+    y, own = torch.empty(10 * T, 768, device=dev), torch.empty(T, 768, device=dev)
+    ok(lib, lib.nct_gg_expert(GGUF[up][0], GGUF[down][0], u.data_ptr(), d.data_ptr(), T, q.data_ptr(), ds.data_ptr(), mid.data_ptr(),
+                              mds.data_ptr(), y.data_ptr(), mid.data_ptr(), mds.data_ptr(), own.data_ptr()))
+    y = y[[10 * t + t % 10 for t in range(T)]].cpu()
+    assert y.isfinite().all() and y.abs().max() > 0
+    hu, hd, hq, hs = u.cpu(), d.cpu(), q.cpu(), ds[..., 0].contiguous().cpu()
+    for rows, threads in ((1, 1), (3, 4), (T, 8)):
+        for cols in (0, 1):
+            c = torch.empty(rows, 768)
+            ok(lib, lib.nct_cpu_gg_expert(GGUF[up][0], GGUF[down][0], hu.data_ptr(), hd.data_ptr(), rows, hq.data_ptr(), hs.data_ptr(),
+                                          c.data_ptr(), threads, cols))
+            assert torch.equal(c, y[:rows]), (rows, cols)
+
+
+@pytest.mark.parametrize("name", ["IQ4_XS", "Q4_K", "Q8_0"])
+def test_sift_of_a_gguf_output_matrix(lib, name):
+    """Every logit within the margin of the largest, with the bits of the whole product."""
+    V, K = 262144, 3072
+    g = torch.Generator(device=dev).manual_seed(12)
+    w = gguf_weights(name, V, K, g, spread=3)
+    norm = torch.exp(0.5 * torch.randn(K, generator=g, device=dev))
+    mem = torch.empty(lib.nct_sift_bytes(0), dtype=torch.uint8, device=dev)
+    ws = torch.empty(lib.nct_sift_bytes(1), dtype=torch.uint8, device=dev)
+    host = norm.cpu()
+    tile = 16 * (K // 256) * GGUF[name][1]
+
+    def row(r):  # its values: the products with the unit vectors
+        out = torch.empty(64, 16, device=dev)
+        part, v = torch.empty(12 * 64 * 16, device=dev), []
+        for c in range(0, K, 64):
+            q, ds = torch.zeros(64, K, dtype=torch.int8, device=dev), torch.ones(64, K // 32, 2, device=dev)
+            q[torch.arange(64), torch.arange(c, c + 64)] = 1
+            ds[..., 1] = q.view(64, K // 32, 32).sum(-1)
+            ok(lib, lib.q27t_skinny_gg(GGUF[name][0], 64, 16, K, q.data_ptr(), ds.data_ptr(), w[r // 16 * tile:].data_ptr(), None, 0.0,
+                                       out.data_ptr(), part.data_ptr(), 4 * part.numel()))
+            v.append(out[:, r % 16].clone())
+        return torch.cat(v)
+
+    stand = [row(r) for r in torch.randint(0, V, (8,)).tolist()]
+    for T in (1, 5, 8):
+        x = torch.randn(T, K, generator=g, device=dev) * norm
+        for t in range(T):  # (towards a row, so that its logit stands out)
+            x[t] += stand[t] * (30 * x[t].norm() / stand[t].norm() / K ** 0.5)
+        q, ds = q8_1(x)
+        full, got = torch.empty(T, V, device=dev), torch.empty(T, V, device=dev)
+        ok(lib, lib.q27t_skinny_gg(GGUF[name][0], T, V, K, q.data_ptr(), ds.data_ptr(), w.data_ptr(), None, 0.0, full.data_ptr(), None, 0))
+        margin = 0.5 * full.std(1).cpu() * (torch.arange(T) % 2)
+        ok(lib, lib.nct_sift_gg(GGUF[name][0], w.data_ptr(), mem.data_ptr(), ws.data_ptr(), host.data_ptr(), x.data_ptr(), q.data_ptr(),
+                                ds.data_ptr(), T, margin.data_ptr(), got.data_ptr()))
+        kept = ~torch.isneginf(got)
+        assert (kept | (full < full.amax(1, keepdim=True) - margin.to(dev)[:, None])).all()
+        assert torch.equal(got[kept], full[kept])
+        assert kept.sum(1).float().median() < V / 4
 
 
 def test_expert_has_the_same_bits_everywhere(lib):

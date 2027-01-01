@@ -58,7 +58,7 @@ void NemoChonkModel::load_drafter() {
       nc::mx_quant(x.o.x, kD, n, kD, x.o.a, s);
       ready(x, n);
       if (sift_.on()) {
-        nc::sift_topk(sift_, x.o.x, x.o.a, n, ddims::kSelK, logits_, v + t * ddims::kSelK, i + t * ddims::kSelK, s);
+        nc::sift_topk(sift_, x.o.x, sift_act(x), n, ddims::kSelK, logits_, v + t * ddims::kSelK, i + t * ddims::kSelK, s);
       } else {
         nc::Out o;
         o.x = logits_;

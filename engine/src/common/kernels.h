@@ -500,11 +500,11 @@ void gemm_gg_split(GgType type, int M, int N, int K, const int8_t* a, const floa
 // Routed experts, many tokens: one launch over every expert's group of rows. a / ds: the assignments' rows grouped by
 // expert [A][K]; tiles: gg_moe_tiles(A, experts) entries {expert, first row, end row, 0} of at most
 // gg_moe_tile_rows() rows each (expert -1: unused), built on the device; w: the experts [experts * N][K]; d [A][N].
-// A (row, output)'s value is gemm_gg's (independent of the grouping).
+// A (row, output)'s value is gemm_gg's (independent of the grouping). ntiles: the entries there are, when not all of them.
 int gg_moe_tiles(int A, int experts);
 int gg_moe_tile_rows();
 void gg_moe_grouped(GgType type, int A, int experts, int N, int K, const int8_t* a, const float2* ds, const int4* tiles,
-                    const uint8_t* w, float* d, cudaStream_t s, const uint8_t* const* tw = nullptr);
+                    const uint8_t* w, float* d, cudaStream_t s, const uint8_t* const* tw = nullptr, int ntiles = 0);
 // The same with kNVFP4 experts on NVFP4 activations (gguf_fp4.cu: FP4 tensor cores), for many tokens. quant_moe_fp4:
 // x [rows][K] (ld apart; K 512 or 2048) as codes q [rows][terms][K / 2] (in that file's nibble order), scales sf
 // [rows][terms][K / 16] and a scale per row g; terms: 1, or 2 (the second the quantization of what the first leaves:
