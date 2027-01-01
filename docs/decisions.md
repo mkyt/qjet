@@ -780,7 +780,8 @@ gate without an explicit decision, recorded below with its numbers.
 - **PU-26: `KV_DTYPE=fp8k_nvfp4v` for the global layers.** 1.28 times the tokens of FP8. An NVFP4 value has up to five
   significant bits, one more than E4M3, so FP8 MMAs in the prefill round the values: KL to SGLang 0.0434 against 0.0420
   with exact BF16 MMAs (FP8 KV 0.0425, NVFP4 0.0458), for 8,331 against 5,942 tokens/s at 120K. The rounding is the
-  default, as the sliding layers' already is. FP8 stays the default KV type: it holds 1M tokens with 8 requests.
+  default, as the sliding layers' already is. FP8 stayed the default KV type (INT8 since PU-31): it holds 1M tokens with 8
+  requests.
 - **PU-31: `KV_DTYPE=int8` for the global layers.** Keys and values after a normalization have few outliers, so 8 bits
   spent evenly keep more of them than E4M3's 4 significant bits. Measured where nothing else is quantized to 4-bit
   activations (the GGUF `UD-Q4_K_XL`, KL to the same weights with a BF16 KV, 23,040 positions decoded in rows of 16): INT8
@@ -788,7 +789,8 @@ gate without an explicit decision, recorded below with its numbers.
   rounding, FP8 0.00169) and takes 3% more memory than FP8, not 6%. With the NVFP4 weights the rounding of the activations
   hides the difference. Two things make the kernels faster than FP8's: 64 keys a chunk instead of 32, which halves the
   conversions of the accumulators, and no running maximum in the softmax (the queries and keys are normalized, so the
-  scores are bounded and FP32 holds the sum).
+  scores are bounded and FP32 holds the sum). INT8 is the default KV type: it holds 1M tokens with 8 requests, 3% fewer than
+  FP8, with a lower KL and faster long contexts.
 - **PU-28: GGUF files.** The blocks run as they are, on the kernels Qwen3.8-27B's GGUFs use, instead of being requantized to NVFP4:
   the answers are then those of the file (KL to llama.cpp 0.0043), for 0.4 times the prefill speed. The vision tower's
   BF16 matrices are the exception, rounded to MXFP8: it takes 1.9 GB of host memory instead of 3.9, and the 70 image

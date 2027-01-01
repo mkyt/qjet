@@ -13,7 +13,7 @@ class MuseGlimmer(Model):
     name_pattern = "glimmer"
     # KV: FP8 for its global layers (KL to SGLang as BF16's, NVFP4 +10%), with which 1M tokens fit with 8 requests.
     defaults = {"model.spec": None, "model.vision": "host",
-                "engine.kv_dtype": "fp8", "engine.max_tokens": 1048576, "engine.max_seqs": 8, "request_defaults.top_k": 64}
+                "engine.kv_dtype": "int8", "engine.max_tokens": 1048576, "engine.max_seqs": 8, "request_defaults.top_k": 64}
     marks = glimmer_chat.GLIMMER_MARKS
     efforts = glimmer_chat.GLIMMER_EFFORT
     pad_tokens = ("<|patch|>", "<|video|>", "<|image_start|>", "<|image_end|>", "<|vid_start|>", "<|vid_frame_separator|>",

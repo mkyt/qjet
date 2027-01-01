@@ -15,7 +15,7 @@ Contents: [Specification](#specification) · [Weights](#weights) · [How it runs
 | Dimensions | hidden size 6656, MLP 19,968 |
 | Weight formats | safetensors (NVFP4): **yes** · GGUF: **yes** |
 | Context | 1,048,576 tokens (the model's limit), the KV cache in VRAM |
-| KV cache | FP8 by default, 6.5 KiB per token (the 13 global layers): 1,491,520 tokens |
+| KV cache | INT8 by default, 6.7 KiB per token (the 13 global layers): 1,448,640 tokens |
 | Requests at once | 8 by default, up to 16 |
 | Speculative decoding | DFlash 2, 15 tokens a step |
 | Images and videos | yes |
@@ -96,10 +96,10 @@ checkpoint. The tokenizer, the chat template and the end-of-turn tokens come fro
 ### Context and KV cache
 
 Of its 52 layers, 13 attend to the whole context (their KV is the paged pool the prefix cache shares, `KV_DTYPE`) and
-39 to the last 2,048 tokens (BF16, only that window per request), so the KV is about 6.5 KiB per token with FP8 (the
-default; 13 with BF16, 6.7 with INT8, 3.7 with NVFP4): the native 1,048,576-token context with 8 requests at once and the drafter on a
-32 GB card (a pool of 1.59M tokens the requests share). FP8 is the default for its accuracy (KL to the reference
-0.0367; BF16 0.0364, NVFP4 0.0400) at the same decode speed; BF16 does not hold 1M (262K it does). A needle test
+39 to the last 2,048 tokens (BF16, only that window per request), so the KV is about 6.7 KiB per token with INT8 (the
+default; 13 with BF16, 6.5 with FP8, 3.7 with NVFP4): the native 1,048,576-token context with 8 requests at once and the drafter on a
+32 GB card (a pool of 1.45M tokens the requests share, with the vision tower's buffers). INT8 is the default: more accurate
+than FP8 and faster at long contexts ([KV types](#kv-types-of-the-global-layers)); BF16 does not hold 1M (262K it does). A needle test
 finds 24 of 24 needles at 119K, 477K and 931K tokens (the 931K prompt: 427 s with the FP8 attention below, 765 s
 without). A prefix-cache checkpoint keeps its global KV pages in the
 pool and copies the sliding window (80 MiB) and the drafter's context (40 MiB) to pinned host memory
@@ -189,8 +189,8 @@ weights on the tensor cores.
 
 ### Detailed runs
 
-`WEIGHTS=glimmer` (meta-models' NVFP4 checkpoint, `QJET_PROFILE=muse-glimmer-30b-nvfp4`) with its defaults: the global
-layers' KV cache in FP8, its DFlash 2 drafter with the lookup extension, `MAX_SEQS=8`, `MAX_TOKENS=1048576`,
+`WEIGHTS=glimmer` (meta-models' NVFP4 checkpoint, `QJET_PROFILE=muse-glimmer-30b-nvfp4`) with the defaults of then: the global
+layers' KV cache in FP8 (INT8 since), its DFlash 2 drafter with the lookup extension, `MAX_SEQS=8`, `MAX_TOKENS=1048576`,
 `VISION=host`. Measured on 2026-12-20 on v0.13.0 (the serve image built from the tag), the same GPU, power limit, host and
 scripts as above. The Qwen3.8-27B column repeats the 2026-12-28 runs of `gdnfp4` with DSpine. Glimmer's tokenizer
 makes the long documents shorter: the documents of 19.5K / 73K / 152K Qwen tokens are 18.2K / 67.9K / 141K.
@@ -217,10 +217,10 @@ the lookup extension when the answer copies the context).
 
 ### KV cache capacity
 
-Only the 13 global layers keep the whole context (FP8 K and V, 2 heads of 128: 6.5 KiB per token); the 39
+Only the 13 global layers keep the whole context (INT8 K and V, 8 heads of 128 and their scales: 6.7 KiB per token); the 39
 sliding-window layers keep their last 2,048 tokens. With `MAX_SEQS=8`, the vision tower in host memory and the
-drafter, the pool holds 1,491,520 tokens (9.25 GiB): the full 1,048,576-token context of one request, or eight
-requests sharing about 1.49M tokens. `KV_DTYPE=bf16` does not fit 1M; `nvfp4` costs KL (0.0400 against 0.0367, measured before the NVFP4 prefill projections).
+drafter, the pool holds 1,448,640 tokens (9.26 GiB; 1,491,520 with FP8): the full 1,048,576-token context of one request, or eight
+requests sharing about 1.45M tokens. `KV_DTYPE=bf16` does not fit 1M; `nvfp4` costs KL (0.0400 against 0.0367, measured before the NVFP4 prefill projections).
 
 ### A 1M-token context
 
@@ -235,7 +235,7 @@ in 415 s.
 top-1 are against SGLang over the golden prompts: 23,040 prefill positions, and the last 128 tokens of six prompts
 decoded one at a time.
 
-| | `fp8` (default) | `int8` | `fp8k_nvfp4v` | `nvfp4` |
+| | `fp8` | `int8` (default) | `fp8k_nvfp4v` | `nvfp4` |
 | --- | ---: | ---: | ---: | ---: |
 | KV per token | 6.5 KiB | 6.7 KiB | 5.1 KiB | 3.7 KiB |
 | KV pool, tokens | 1,761,088 | 1.71M | 2,254,208 | 3,130,816 |

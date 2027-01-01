@@ -2408,7 +2408,7 @@ def main():
     ap.add_argument("--max-tokens", type=int, help="context limit of one request (MAX_TOKENS)")
     ap.add_argument("--prefill-chunk", type=int, help="PREFILL_CHUNK")
     ap.add_argument("--kv-dtype", choices=["bf16", "fp16", "fp8", "int8", "nvfp4", "fp8k_nvfp4v"],
-                    help="default: nvfp4, fp8 for the other models (fp16: Qwen4-35B-A3B only, which has no bf16)")
+                    help="default: nvfp4, int8 for Muse Glimmer, fp8 for the other models (fp16: Qwen4-35B-A3B only, which has no bf16)")
     ap.add_argument("--spec", choices=["dspine", "dflash2", "mtp", "none"],
                     help="the draft model (default: DSpine; Qwen4-35B-A3B: on, its drafter is QWEN4_SPEC's)")
     ap.add_argument("--weights",

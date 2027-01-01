@@ -860,7 +860,7 @@ tokens.
 | MLP | NVFP4 weights and activations (W4A4: activations quantized with the checkpoint's static scales), FP4 tensor cores | 15.7 GB of VRAM with the rest of the language model |
 | Attention projections | NVFP4 weights (W4A16 in the checkpoint): a GEMV on BF16 activations for decode and verify rows; prefill chunks as W4A4, the activations NVFP4 with a scale per row (the o projection's in two terms) | |
 | Embedding, LM head | NVFP4 weights, BF16 activations (W4A16): a GEMV for decode and verify rows, widened to BF16 for prefill GEMMs | |
-| KV cache, the 13 global layers | `KV_DTYPE` (FP8 by default): 6.5 KiB per token (`int8` 6.7, `fp8k_nvfp4v` 5.1, `nvfp4` 3.7) | the paged pool the prefix cache shares: 1.59M tokens with 8 requests and the drafter |
+| KV cache, the 13 global layers | `KV_DTYPE` (INT8 by default): 6.7 KiB per token (`fp8` 6.5, `fp8k_nvfp4v` 5.1, `nvfp4` 3.7) | the paged pool the prefix cache shares: 1.57M tokens with 8 requests and the drafter |
 | KV cache, the 39 sliding layers | BF16, a request's last 2,048 tokens only | a separate pool of pages; pages that leave the window go back |
 | Drafter | DFlash 2 (meta-models' `-assistant`), 5 layers, NVFP4 W4A16 | 1.8 GB of VRAM |
 | Vision tower | MXFP8 and NVFP4 matrices (1.6 GB), widened to BF16 a layer at a time | pinned host memory (`VISION=host`), copied a layer ahead |

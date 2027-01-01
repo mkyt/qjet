@@ -40,7 +40,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--suites", default=",".join(SUITES))
     ap.add_argument("--n", type=int, default=128, help="tokens per sequence (extend: 600)")
-    ap.add_argument("--kv-dtype", default="fp8")
+    ap.add_argument("--kv-dtype", default="int8")
     ap.add_argument("--weights", default="glimmer", help="the checkpoint, or a GGUF (ORG/NAME:QUANT)")
     args = ap.parse_args()
     suites = args.suites.split(",")

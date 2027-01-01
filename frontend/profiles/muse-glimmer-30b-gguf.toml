@@ -1,6 +1,6 @@
 # Muse Glimmer 1.5 30B from unsloth's GGUF, with the settings of muse-glimmer-30b. The vision tower is the repository's
 # mmproj-*-BF16.gguf; the drafts are those of the DFlash 2 drafter, as with NVFP4.
-description = "Muse Glimmer 1.5 30B GGUF (unsloth UD-Q4_K_XL), DFlash 2, FP8 KV, 1M context, 8 requests at once"
+description = "Muse Glimmer 1.5 30B GGUF (unsloth UD-Q4_K_XL), DFlash 2, INT8 KV, 1M context, 8 requests at once"
 
 [model]
 weights = "unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL"
@@ -8,7 +8,7 @@ spec = "dflash2"
 vision = "host"
 
 [engine]
-kv_dtype = "fp8"
+kv_dtype = "int8"
 max_tokens = 1048576
 max_seqs = 8
 

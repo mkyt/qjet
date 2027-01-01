@@ -140,7 +140,7 @@ DETAILS = {
         "context (P4-11, P7-8, P7-9). NemoChonk Nano: `fp8` (the format the release is trained with, the default), "
         "`fp8k_nvfp4v` or `nvfp4`, no `bf16`: 5.7 / 4.7 / 3.7 KiB per token, and what the KV cache leaves free holds "
         "more experts (`nvfp4` frees 2 GiB at 1M tokens). Muse Glimmer 1.5 30B: the type of its 13 global layers "
-        "(the sliding ones are BF16): `fp8` (the default), `int8`, `fp8k_nvfp4v`, `nvfp4` or `bf16`, 6.5 / 6.7 / 5.1 / 3.7 / 13 "
+        "(the sliding ones are BF16): `int8` (the default), `fp8`, `fp8k_nvfp4v`, `nvfp4` or `bf16`, 6.7 / 6.5 / 5.1 / 3.7 / 13 "
         "KiB per token; `int8` (a scale per 128 values) is more accurate than FP8 and faster, for 3% fewer tokens; `fp8k_nvfp4v` holds 1.28 times the tokens of FP8 and prefills nearly as fast, `nvfp4` holds 1.78 "
         "times and prefills long contexts about 30% slower (KL to SGLang 0.0434 / 0.0458 against 0.0425)"),
     "engine.max_tokens": (
