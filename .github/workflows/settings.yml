@@ -1,5 +1,6 @@
 # Checks that every setting and every variable of the server is in the configurator (docs/development.md, "Adding a
-# setting"), for pull requests too. Seconds; needs Python and Node.js (which the runner has), no engine and no weights.
+# setting"), and that the image and the Windows package have every module the server imports, for pull requests too.
+# Seconds; needs Python and Node.js (which the runner has), no engine and no weights.
 name: settings
 
 on:
@@ -9,6 +10,10 @@ on:
       - frontend/**
       - compose.yaml
       - docs/**
+      - reference/qwen27b/**
+      - scripts/download_weights.py
+      - scripts/windows/**
+      - Dockerfile
       - .github/workflows/settings.yml
   pull_request:
     paths: *paths
@@ -26,4 +31,4 @@ jobs:
           python-version: "3.12"
       - run: pip install pytest
       - run: node --version  # (the page's tests are skipped without it)
-      - run: python -m pytest -q frontend/tests/test_catalog.py frontend/tests/test_configurator.py frontend/tests/test_configurator_settings.py
+      - run: python -m pytest -q frontend/tests/test_catalog.py frontend/tests/test_configurator.py frontend/tests/test_configurator_settings.py frontend/tests/test_shipped_files.py
