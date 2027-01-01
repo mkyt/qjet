@@ -28,7 +28,13 @@ class Qwen4(Model):
         source = str(gguf) if gguf else engine_source(weights)
         if value := os.environ.get("QWEN4_PLE_TABLE") or (None if gguf else QWEN4_TESTED):
             env["QWEN4_PLE_TABLE"] = str(table_path(value))
+        if spec != "none" and self.own_draft():
+            return source, str(self.draft_dir("dflash2"))
         return source, qwen4_spec_drafts(source) or None if spec != "none" else None
+
+    def own_draft(self):
+        """Whether the drafter is model.draft_model's (model.drafter unset or dflash:D)."""
+        return bool(os.environ.get("QJET_DRAFT_MODEL")) and (os.environ.get("QWEN4_SPEC") or "dflash").startswith("dflash")
 
     def drafter(self, spec):
         from qwen27b.paths import QWEN4_DFLASH2
@@ -38,4 +44,6 @@ class Qwen4(Model):
     def has_draft(self, spec, weights):
         from qwen27b import paths
 
+        if self.own_draft():
+            return super().has_draft("dflash2", weights)
         return paths.qwen4_drafts(paths.gguf_path(weights) or paths.engine_source(weights)) is not None

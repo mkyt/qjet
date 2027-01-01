@@ -23,10 +23,10 @@ The page asks (all JSON; GET without a body, POST with one):
   POST /api/files            {profile, values, folder}: the files these settings need and what is missing
   POST /api/check            {weights, folder, all_quants}: whether a checkpoint runs, from its headers only (nothing
                              downloaded): download_weights.py --check
-  POST /api/check_extra      {key, name, family, folder}: the same for a LoRA adapter (key model.lora) or an n-gram
-                             table (model.ple_table), and the others in its repository
-  GET  /api/search?base=&q=&kind=  derivatives of a model on Hugging Face (only when the page asks); kind lora or
-                             table: its adapters, or n-gram tables
+  POST /api/check_extra      {key, name, family, folder}: the same for a LoRA adapter (key model.lora) , an n-gram
+                             table (model.ple_table) or a DFlash 2 drafter (model.draft_model), and the others in its repository
+  GET  /api/search?base=&q=&kind=  derivatives of a model on Hugging Face (only when the page asks); kind lora, table or
+                             draft: its adapters, n-gram tables or DFlash 2 drafters
   POST /api/download         {profile, values, folder, version}: start downloading what these settings need (version
                              {key, name, commit}: the version a name of theirs stands for from then on)
   POST /api/versions         {items: [{key, name}], folder}: the versions (commits) of these names in the folder
@@ -228,7 +228,7 @@ def candidate_folders(cfg):
     return out
 
 
-KINDS = {"model.weights": "weights", "model.lora": "lora", "model.ple_table": "table"}  # paths.name_parts' kinds
+KINDS = {"model.weights": "weights", "model.lora": "lora", "model.ple_table": "table", "model.draft_model": "draft"}  # paths.name_parts' kinds
 
 
 def same_version(a, b):
@@ -407,9 +407,9 @@ CHECKS = {}
 
 
 def check_extra(cfg_path, key, name, family, folder):
-    """download_weights.py --check-lora / --check-table: whether the engine takes an adapter of model.lora or a table of
-    model.ple_table, and what the repository holds (extra_compat() there), or {error}."""
-    option = {"model.lora": "--check-lora", "model.ple_table": "--check-table"}[key]
+    """download_weights.py --check-lora / --check-table / --check-draft: whether the engine takes an adapter of model.lora, a table of
+    model.ple_table or a drafter of model.draft_model, and what the repository holds (extra_compat() there), or {error}."""
+    option = {"model.lora": "--check-lora", "model.ple_table": "--check-table", "model.draft_model": "--check-draft"}[key]
     known = (str(folder), key, name, family)
     if known in CHECKS:
         return CHECKS[known]
@@ -420,7 +420,7 @@ def check_extra(cfg_path, key, name, family, folder):
         errors = [x["text"] for x in lines if x.get("event") == "error"]
         return {"name": name, "error": errors[-1] if errors else (err or f"exit code {code}")}
     out = {k: v for k, v in found[-1].items() if k not in ("event", "text")}
-    if out.get("repo") and out.get("choices") and not out.get("offline"):  # (a path's files may change)
+    if out.get("repo") and (out.get("choices") or out.get("commit")) and not out.get("offline"):  # (a path's files may change)
         CHECKS[known] = out
     return out
 
@@ -794,7 +794,7 @@ class App:
                 weights = weights.removeprefix(prefix)
             return check(self.path, weights.strip("/"), b.get("folder"), bool(b.get("all_quants")))
         if route == "/api/check_extra":
-            if b.get("key") not in ("model.lora", "model.ple_table"):
+            if KINDS.get(b.get("key"), "weights") == "weights":
                 raise config.ConfigError(f"no check for {b.get('key')}")
             return check_extra(self.path, b["key"], (b.get("name") or "").strip(), b.get("family"), b.get("folder"))
         if route == "/api/download":
@@ -847,15 +847,24 @@ def hub_models(**query):
 # A repository of n-gram tables, by the names in use (...-PLE-Q8_0-GGUF, ...-ple8, ...-engram).
 TABLE_REPO = re.compile(r"(^|[-_.])(ple\d*|engram|n-?gram)([-_.]|$)", re.I)
 
+# A DFlash 2 drafter by its name, and the formats the engines do not read.
+DRAFT_REPO, OTHER_FORMAT = re.compile(r"dflash", re.I), re.compile(r"gguf|mlx|exl[23]|npu|awq|gptq|w4a|iq\d|radiance|ninfer|infernix|strata|basalt", re.I)
+
 
 def search_extras(kind, base, text):
-    """LoRA adapters for `base` (kind "lora": its model tree, those that say so in their tags or name) or n-gram tables
-    ("table": GGUF repositories named so) on Hugging Face."""
+    """LoRA adapters for `base` (kind "lora": its model tree, those that say so in their tags or name), n-gram tables
+    ("table": GGUF repositories named so) or DFlash 2 drafters ("draft": safetensors repositories named so) on Hugging Face."""
     more = {"search": text} if text else {}
     if kind == "lora":
         data = [m for b in (base, f"unsloth/{base.split('/')[-1]}")  # (unsloth's trainer names its own copy of the model)
                 for m in hub_models(filter=f"base_model:adapter:{b}", **more)
                 if {"lora", "peft"} & set(m.get("tags", [])) or "lora" in m.get("id", "").lower()]
+    elif kind == "draft":
+        name = base.split("/")[-1].removesuffix("-Preview")
+        found = [hub_models(filter=f"base_model:{base}", search="dflash", limit="100"), hub_models(search=f"{name} dflash", limit="100")]
+        words = text.lower().split() if text else []
+        data = [m for ms in found for m in ms if DRAFT_REPO.search(m["id"]) and all(w in m["id"].lower() for w in words)
+                and not {"gguf", "mlx"} & set(m.get("tags", [])) and not OTHER_FORMAT.search(m["id"])]
     else:
         data = hub_models(filter=f"base_model:{base}", search=text or "ple")
         if not text:  # (many tables name no base model)

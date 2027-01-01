@@ -6,6 +6,7 @@ server's packages."""
 
 import functools
 import hashlib
+import os
 import pathlib
 import re
 import tomllib
@@ -77,6 +78,11 @@ class Model:
         """SPEC when unset. downloaded(pin): whether a checkpoint of qwen27b.paths is there."""
         return self.defaults["model.spec"]
 
+    def start_spec(self, downloaded):
+        """SPEC when unset, for these variables: naming a DFlash 2 drafter (model.draft_model) asks for it."""
+        named = os.environ.get("QJET_DRAFT_MODEL") and "dflash2" in self.specs
+        return "dflash2" if named else self.default_spec(downloaded)
+
     def spec_note(self, spec):
         """What to tell about a spec the default chose (default_spec), or None."""
         return None
@@ -99,13 +105,24 @@ class Model:
         """The checkpoint (of qwen27b.paths) that is the drafter of spec, or None: the model's own weights have it."""
         return None
 
+    def draft_dir(self, spec):
+        """The folder of the drafter of spec: the one model.draft_model names instead of the model's own DFlash 2 drafter,
+        when the engine runs it (ValueError: why not), else drafter()'s. FileNotFoundError when it is not downloaded."""
+        from qwen27b import drafters, paths
+
+        name = os.environ.get("QJET_DRAFT_MODEL")
+        if not name or spec != "dflash2":
+            return paths.snapshot(*self.drafter(spec))
+        path = paths.draft_path(name)
+        if why := drafters.problem(path, self.facts["drafter"], name):
+            raise ValueError(why)
+        return path
+
     def has_draft(self, spec, weights):
         """Whether the drafter of spec is downloaded."""
-        from qwen27b import paths
-
         try:
-            return (paths.snapshot(*self.drafter(spec)) / "config.json").is_file()
-        except FileNotFoundError:
+            return (self.draft_dir(spec) / "config.json").is_file()
+        except (FileNotFoundError, ValueError):
             return False
 
     def template(self, path, gguf):

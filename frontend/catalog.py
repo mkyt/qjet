@@ -46,6 +46,7 @@ UI = {
     "model.weights": ("Weights", "model", "basic", None, None),
     "model.spec": ("Speculative decoding", "speculative", "advanced", None, None),
     "model.drafter": ("Drafter", "speculative", "advanced", None, None),
+    "model.draft_model": ("DFlash 2 drafter from", "speculative", "advanced", None, None),
     "model.vision": ("Images and video", "multimodal", "basic", None, None),
     "model.lora": ("LoRA adapters", "model", "advanced", None, None),
     "model.ple_table": ("N-gram table (PLE) from", "model", "advanced", None, None),

@@ -54,6 +54,9 @@ GLIMMER_DFLASH2 = ("meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant", "29586efd
 # ISTA's, are named like any.
 NEMOCHONK = ("mistralai/NemoChonk-Nano-95B-A7B-Preview", "001e8a39c5a0559a4da5683056bcc5547f0a2a18")
 RELEASES = {"glimmer": GLIMMER, "nemochonk": NEMOCHONK, "qwen4-nvfp4": QWEN4_NVFP4}  # the other models' tested checkpoints, by their WEIGHTS value
+# Its DFlash 2 drafter (SPEC=dflash2 instead of the MTP block): blocks of 16, BF16.
+NEMOCHONK_DFLASH2 = ("tlwu/NemoChonk-Nano-95B-A7B-DFlash2", "9ab9d4aa5aa89e631f4f2e8b640e96e03943abd6")
+DFLASH2S = dict((DFLASH2, QWEN4_DFLASH2, GLIMMER_DFLASH2, NEMOCHONK_DFLASH2))  # the tested DFlash 2 drafters (repository: commit)
 NEMOCHONK_TEMPLATE = pathlib.Path(__file__).with_name("templates") / "nemochonk.jinja"  # (neither ships one we use)
 # Words in the repository names of the models served (the Windows fix of the links, unreadable_repos)
 MODEL_WORDS = ("qwen3.8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b", "nemochonk-nano")
@@ -509,6 +512,27 @@ def table_path(value: str) -> pathlib.Path:
     raise FileNotFoundError(missing)
 
 
+def draft_path(value: str) -> pathlib.Path:
+    """The folder of the DFlash 2 drafter a QJET_DRAFT_MODEL value (model.draft_model) names: a folder, or ORG/NAME[@REVISION]
+    of a downloaded repository. FileNotFoundError when it is not there, ValueError for another kind of name."""
+    from qwen27b import drafters
+
+    if parts := name_parts(value, "draft"):
+        try:
+            path = snapshot(parts[0], commit_of(*parts[:2]))
+            drafters.files([f.name for f in path.iterdir()])
+            return path
+        except (FileNotFoundError, ValueError):
+            raise FileNotFoundError(f"model.draft_model: {value} is not downloaded (scripts/download_weights.py with the "
+                                    "model's weights)") from None
+    path = pathlib.Path(value)
+    if path.is_dir():
+        return path
+    if path.is_absolute():
+        raise FileNotFoundError(f"model.draft_model: {value}: no such folder")
+    raise ValueError(f"model.draft_model: {drafters.FORM}, not {value!r}")
+
+
 def qwen4_table(path) -> pathlib.Path:
     """The file the n-gram table of a Qwen4-35B-A3B GGUF comes from: QWEN4_PLE_TABLE's, else the second of its two
     files, else the model's file."""
@@ -554,7 +578,7 @@ _vocab_checked = {}
 def downloaded_repos():
     """{weights value: snapshot} of the models' checkpoints in the cache besides the weight variants, the releases and the
     drafters (is_model, or a GGUF's header; the engine checks the rest when it plans them). model_type(weights): whose."""
-    pinned = {r for r, _ in (TARGET, QUASAR, GDNFP4, BF16, DFLASH2, DSPINE, GLIMMER, GLIMMER_DFLASH2, NEMOCHONK, QWEN4_NVFP4)}
+    pinned = {r for r, _ in (TARGET, QUASAR, GDNFP4, BF16, DSPINE, GLIMMER, NEMOCHONK, QWEN4_NVFP4)} | set(DFLASH2S)
     out = {}
     for base in sorted(HF_HUB.glob("models--*--*")):
         repo = base.name.removeprefix("models--").replace("--", "/", 1)
@@ -727,11 +751,14 @@ def _delete_tree(folder):
 
 def name_parts(name: str, kind: str = "weights"):
     """(repository, revision or None, tag or None) of a name of a checkpoint (model.weights), an n-gram table (kind "table",
-    model.ple_table) or a LoRA adapter ("lora", one of model.lora); None for a path, a weight variant or a release."""
+    model.ple_table), a LoRA adapter ("lora", one of model.lora) or a DFlash 2 drafter ("draft", model.draft_model); None for a path, a weight variant or a release."""
     if kind == "lora":
         from qwen27b import adapters
         a = adapters.Adapter(name)
         return (a.repo, a.revision, a.which) if a.repo else None
+    if kind == "draft":  # (a tested drafter without a revision: the tested commit)
+        r = hf_repo(name)
+        return (r[0], r[1] or DFLASH2S.get(r[0]), None) if r else None
     spec = ggufmeta.parse(name)
     if spec:
         return spec[1:] if spec[0] == "repo" else None
@@ -747,6 +774,9 @@ def version_files(names, tag, kind="weights"):
         return adapters.pick(names, tag)
     if kind == "table":
         return [ggufmeta.pick_table(names, tag)]
+    if kind == "draft":
+        from qwen27b import drafters
+        return drafters.files(names)
     if tag or ggufmeta.model_files(names) and not any(n.endswith(".safetensors") for n in names):
         return ggufmeta.parts(ggufmeta.pick(names, tag))
     found = [n for n in names if not re.search(r"\.(md|txt|pdf|png|jpe?g|gif|svg|webp|gitattributes)$|(^|/)LICENSE", n, re.I)]

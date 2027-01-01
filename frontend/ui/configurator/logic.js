@@ -117,7 +117,7 @@ export function sizeRange(models) {
 export const unpinned = name => String(name ?? "").replace(/^([\w.-]+\/[\w.-]+)@[\w.-]+(?=:|$)/, "$1");
 export const pinned = (name, commit) => unpinned(name).replace(/^[\w.-]+\/[\w.-]+/, `$&@${commit}`);
 
-// ---- names of other files: LoRA adapters (model.lora) and an n-gram table (model.ple_table). The settings keep them as
+// ---- names of other files: LoRA adapters (model.lora), an n-gram table (model.ple_table), a drafter (model.draft_model). The settings keep them as
 // text, ORG/NAME[@REVISION][:WHICH][*SCALE] or a path; the page shows the parts apart: {name, which, scale}.
 
 const REPO = /^([\w.-]+\/[\w.-]+(?:@[\w.-]+)?)(?::([^:*,]+))?$/;
@@ -169,5 +169,8 @@ export const formatLora = rows => rows.filter(r => r.name && !nameProblem(r))
   .map(r => fullName(r) + (r.scale !== "" && Number(r.scale) !== 1 ? `*${r.scale}` : "")).join(",");
 
 export const parseTable = text => (String(text ?? "").trim() ? [nameParts(text, true)] : []);
+
+// A DFlash 2 drafter (model.draft_model) is a repository or a folder: what follows in an address does not matter.
+export const parseDraft = text => parseTable(text).map(r => ({...r, which: ""}));
 
 export const formatTable = rows => (rows[0]?.name && !nameProblem(rows[0]) ? fullName(rows[0]) : "");

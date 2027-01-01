@@ -33,6 +33,9 @@ tower are part of it; a GGUF of it is named like any): the release alone, or the
 Muse Glimmer 1.5 30B (--weights glimmer or its repository): the checkpoint, or a GGUF (muse-glimmer, one file) with the
 repository's mmproj GGUF (not with VISION=off), and the model's DFlash 2 drafter (paths.GLIMMER_DFLASH2; not with
 --no-draft).
+With SPEC=dflash2 NemoChonk Nano gets its DFlash 2 drafter (paths.NEMOCHONK_DFLASH2) and no MTP GGUF. QJET_DRAFT_MODEL
+(model.draft_model) names another DFlash 2 drafter than a model's tested one: its config.json and the headers of its
+tensors are checked first (qwen27b/drafters.py), and only its config and weights are downloaded.
 The LoRA adapters QJET_LORA (model.lora) names come with the main checkpoint: of their repositories only the
 adapter's files.
 The tokenizer, the chat template and the end-of-turn tokens of a GGUF come from the file.
@@ -85,7 +88,7 @@ if __name__ == "__main__":  # (the weights and the draft of the chosen profile, 
     except config.ConfigError as e:
         sys.exit(f"settings: {e}")
 
-from qwen27b import adapters, ggufmeta, paths  # noqa: E402
+from qwen27b import adapters, drafters, ggufmeta, paths  # noqa: E402
 
 HF = "https://huggingface.co"
 CHUNK = 8 << 20
@@ -524,6 +527,58 @@ def check_table(value):
     return f"{repo}/{name}: {why}" if why else None
 
 
+def draft_files(repo, commit, snap, names):
+    """The files of the DFlash 2 drafter in a repository (drafters.files)."""
+    return drafters.files(names, lambda: small_file(repo, commit, drafters.INDEX, snap))
+
+
+def check_drafter(repo, commit, snap, files, family):
+    """(None or why the engine does not run the DFlash 2 drafter of these files for the model, notes)."""
+    dims, tensors = models.of(family).facts["drafter"], {}
+    config_json = json.loads(small_file(repo, commit, drafters.CONFIG, snap))
+    if why := drafters.config_problem(config_json, dims):
+        return why, []
+    for name in files:
+        if name.endswith(".safetensors"):
+            if (snap / name).is_file():
+                with open(snap / name, "rb") as f:
+                    tensors.update(drafters.header(lambda at, n: (f.seek(at), f.read(n))[1]))
+            else:
+                url = f"{HF}/{repo}/resolve/{commit}/{urllib.parse.quote(name)}"
+                tensors.update(drafters.header(lambda at, n: get(url, {"Range": f"bytes={at}-{at + n - 1}"})))
+    return drafters.check(config_json, tensors, dims)
+
+
+def draft_compat(name, family):
+    """extra_compat() of a DFlash 2 drafter (model.draft_model) for the model `family`."""
+    out = {"name": name, "ok": False, "why": None}
+    parts = paths.name_parts(name, "draft")
+    try:
+        if not parts:
+            path = pathlib.Path(name)
+            if not path.is_absolute() and not path.exists():
+                return {**out, "why": drafters.FORM}
+            if not path.is_dir():
+                return {**out, "path": str(path), "missing": True, "why": "no such folder on this system"}
+            why, notes = drafters.check(*drafters.local(path), models.of(family).facts["drafter"])
+            return {**out, "path": str(path), "ok": why is None, "why": why, "notes": notes}
+        commit, listing, offline = listing_of(parts[0], parts[1] or "main", None, "draft")
+    except FileNotFoundError as e:
+        return {**out, "why": f"cannot reach {HF} and not downloaded ({e})"}
+    except (OSError, ValueError, KeyError, struct.error) as e:
+        return {**out, "why": str(e)}
+    repo, sizes = parts[0], {p: s for p, s, _ in listing}
+    snap = paths.HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots" / commit
+    out.update(repo=repo, commit=commit, offline=offline, tested=paths.DFLASH2S.get(repo) == commit)
+    try:
+        files = draft_files(repo, commit, snap, list(sizes))
+        why, notes = check_drafter(repo, commit, snap, files, family)
+    except (OSError, ValueError, KeyError, struct.error) as e:
+        return {**out, "why": str(e)}
+    return {**out, "ok": why is None, "why": why, "notes": notes, "bytes": sum(sizes[f] for f in files),
+            "download": missing_bytes(snap, files, sizes)}
+
+
 EXTRA_FILES = 12  # files of a repository whose headers one check reads (the smallest)
 ADAPTER_BYTES = 8e9  # a larger GGUF is a merged model (rank 128 on every projection of a 30B is 2 GB)
 
@@ -775,7 +830,7 @@ def say_compat(c):
         print(f"  {q['tag']:<14} {q['bytes'] / 1e9:6.1f} GB{state}")
 
 
-KINDS = ("weights", "lora", "table")  # what a name is of: model.weights, one of model.lora, model.ple_table
+KINDS = ("weights", "lora", "table", "draft")  # what a name is of: model.weights, one of model.lora, model.ple_table, model.draft_model
 
 
 def tree_of(repo, rev):
@@ -854,8 +909,8 @@ def main():
     ap.add_argument("--remove", metavar="WEIGHTS", help="delete a checkpoint from the models folder (with --dry-run: "
                     "list what it deletes); its draft model and other repositories stay")
     ap.add_argument("--versions", nargs=2, metavar=("KIND", "NAME"), help="only say which versions (commits) of a checkpoint are "
-                    "here and whether its repository has a newer one with other files; KIND weights, lora or table (names of "
-                    "model.weights, model.lora, model.ple_table)")
+                    "here and whether its repository has a newer one with other files; KIND weights, lora, table or draft (names of "
+                    "model.weights, model.lora, model.ple_table, model.draft_model)")
     ap.add_argument("--version", nargs=3, metavar=("KIND", "NAME", "COMMIT"), action="append", default=[],
                     help="the version a name without @REVISION stands for from now on, downloaded if it is not here")
     ap.add_argument("--check", action="store_true", help="only check whether the server runs --weights, from its "
@@ -864,7 +919,9 @@ def main():
     ap.add_argument("--check-lora", metavar="NAME", help="only check whether the engine takes a LoRA adapter (one of "
                     "model.lora, without its scale) for the model --family, and list the repository's")
     ap.add_argument("--check-table", metavar="NAME", help="the same for an n-gram table of Qwen4-35B-A3B (model.ple_table)")
-    ap.add_argument("--family", default="qwen3_5", choices=config.FAMILIES, help="with --check-lora: the model")
+    ap.add_argument("--check-draft", metavar="NAME", help="the same for a DFlash 2 drafter (model.draft_model) of the model --family: "
+                    "a repository or a folder")
+    ap.add_argument("--family", default="qwen3_5", choices=config.FAMILIES, help="with --check-lora and --check-draft: the model")
     ap.add_argument("--all-quants", action="store_true", help="with --check: read every quantization's header (a few MB "
                     "each), not only the named one's")
     ap.add_argument("--json", action="store_true", help="one JSON object per line: events repo, plan, start, progress, "
@@ -878,6 +935,11 @@ def main():
         return
     if args.check:
         say_compat(compat(args.weights, args.all_quants))
+        return
+    if args.check_draft:
+        c = draft_compat(args.check_draft, args.family)
+        say("\n  ".join([f"{c['name']}: " + (f"the engine runs it ({c['bytes'] / 1e9:.2f} GB)" if c["ok"] and c.get("bytes") else
+                                            "the engine runs it" if c["ok"] else c["why"]), *c.get("notes", ())]), "extra", **c)
         return
     if args.check_lora or args.check_table:
         c = extra_compat("lora", args.check_lora, args.family) if args.check_lora else \
@@ -917,6 +979,7 @@ def main():
 
     pins = []
     vision = os.environ.get("VISION") != "off"
+    draft_model = os.environ.get("QJET_DRAFT_MODEL")
     mtp = (os.environ.get("QWEN4_SPEC") or "").startswith("mtp")
 
     try:
@@ -937,9 +1000,22 @@ def main():
                 add((a.repo, a.revision or "main", "lora", (a.which, family)))
             elif not a.path.exists():  # (a path inside the container, perhaps)
                 say(f"model.lora: {a.path} is not on this system; the server looks for it when it starts", "note")
-        pin = models.of(family).drafter(os.environ.get("SPEC"))
-        if main and not args.no_draft and pin:
+        if not main or args.no_draft:
+            return
+        spec = spec_of(family)
+        if draft_model and spec == "dflash2" and not (mtp and family == "qwen4_moe"):
+            if part := paths.name_parts(draft_model, "draft"):
+                add((part[0], part[1] or "main", "draft", family))
+            elif not pathlib.Path(draft_model).is_dir():  # (a path inside the container, perhaps)
+                say(f"model.draft_model: {draft_model} is not on this system; the server looks for it when it starts", "note")
+            elif not args.no_check and (why := drafters.problem(draft_model, models.of(family).facts["drafter"])):
+                fail(why)
+        elif pin := models.of(family).drafter(spec):
             add((*pin, None, None))
+
+    def spec_of(family):
+        """SPEC; unset, dflash2 for a model that model.draft_model names a drafter for (models' start_spec)."""
+        return os.environ.get("SPEC") or ("dflash2" if draft_model and "dflash2" in models.of(family).specs else None)
 
     def add_table(value):
         """Qwen4-35B-A3B's n-gram table that a QWEN4_PLE_TABLE value names: checked (a file) or added to pins."""
@@ -998,14 +1074,14 @@ def main():
         main = bool(check) and check.endswith("-main")
         check = check and check.removesuffix("-main")
         base = paths.HF_HUB / f"models--{repo.replace('/', '--')}"
-        kind = check if check in ("lora", "table") else "weights"
+        kind = check if check in ("lora", "table", "draft") else "weights"
         tag = only[0] if check == "lora" else only if check in ("gguf", "table") else None
         ref = paths.version_ref(repo, tag, kind) if rev == "main" else base / "refs" / rev
         here = version_here(repo, rev, tag, kind)
         pick = chosen.get((kind, repo, tag)) if rev == "main" else None
         try:
             commit = pick or (here if here and not (args.update and here != rev) else commit_of(repo, rev))
-            listing = [f for f in files_of(repo, commit) if only is None or check in ("gguf", "table", "lora") or f[0] == only]
+            listing = [f for f in files_of(repo, commit) if only is None or check in ("gguf", "table", "lora", "draft") or f[0] == only]
         except OSError as e:  # (offline: a snapshot already here is used as it is)
             try:
                 snap = paths.snapshot(repo, pick or paths.commit_of(repo, None if rev == "main" else rev, tag, kind))
@@ -1042,6 +1118,17 @@ def main():
             if why:
                 fail(f"{repo}@{commit[:7]}: {why}")
             listing = [f for f in listing if f[0] == only]
+        if check == "draft":
+            try:
+                wanted = draft_files(repo, commit, snap, names)
+                why, notes = (None, []) if args.no_check else check_drafter(repo, commit, snap, wanted, only)
+            except (OSError, ValueError, KeyError, struct.error) as e:
+                why, notes = str(e), []
+            if why:
+                fail(f"model.draft_model: {repo}@{commit[:7]}: {why}")
+            for n in notes:
+                say(f"model.draft_model: {repo}@{commit[:7]}: {n}", "note")
+            listing = [f for f in listing if f[0] in wanted]
         if check == "lora":
             which, family = only
             try:
@@ -1067,7 +1154,7 @@ def main():
                 add_table(other_table)
             pinned_mtp = mtp and model == "qwen4_moe" and repo == paths.QWEN4_MTP[0]
             wanted += ggufmeta.companions(names, only, mmproj=vision,
-                                           mtp=not args.no_draft if model == "nemochonk" else mtp and model == "qwen4_moe" and not pinned_mtp)
+                                           mtp=not args.no_draft and spec_of(model) != "dflash2" if model == "nemochonk" else mtp and model == "qwen4_moe" and not pinned_mtp)
             if pinned_mtp:  # (unsloth's updated MTP GGUF, whichever commit the model files are at: paths.QWEN4_MTP)
                 add((paths.QWEN4_MTP[0], paths.QWEN4_MTP[1], None, paths.QWEN4_MTP[2]))
             add_drafter(model, main)

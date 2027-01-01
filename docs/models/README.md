@@ -144,6 +144,16 @@ profile of `config/qjet.toml` (or `QJET_PROFILE`), with `WEIGHTS` and `SPEC` of 
   [Qwen4-35B-A3B](qwen4-35b-a3b.md)).
 - **Another n-gram table for Qwen4-35B-A3B**: `QWEN4_PLE_TABLE=ORG/NAME:QUANT` ([details](qwen4-35b-a3b.md#another-n-gram-table)).
 - **Other NVFP4 checkpoints** of Qwen3.8-27B, such as fine-tunes: [Other checkpoints](qwen3.8-27b.md#nvfp4-checkpoints-safetensors).
+- <a id="another-dflash-2-drafter"></a>**Another DFlash 2 drafter.** Several people publish drafters for these models, such as
+  ones trained on a language, on agents' transcripts or for a fine-tune. `model.draft_model` (`QJET_DRAFT_MODEL=ORG/NAME[@REVISION]`, or
+  a folder) with `SPEC=dflash2` uses one instead of the drafter tested here; the configurator finds them (**Settings**,
+  **DFlash 2 drafter from**). The engine is built for one shape of drafter per model, so the download, the configurator and the
+  start first compare `config.json` and the tensors' headers, and say what differs: dimensions, block size, mask token, the
+  layers whose features it reads and how, rotary positions, number formats. To ask without downloading:
+  `scripts/download_weights.py --check-draft ORG/NAME --family nemochonk` (or `qwen3_5`, `qwen4_moe`, `muse_glimmer`).
+  What runs is BF16, and ModelOpt's NVFP4 except for Qwen4-35B-A3B; GGUF, MLX, compressed-tensors and speculators files do not.
+  A drafter changes the speed and never the text: one trained on other features than it says only has few drafts accepted,
+  which the chat page shows under each answer.
 - **No draft.** `SPEC=none` downloads and loads no draft model (slower decode, a little more KV cache).
 - **Removing weights.** **Remove** in the configurator's Models view, or `scripts/download_weights.py --remove WEIGHTS`
   (`--dry-run` first lists what it deletes): the repository's folder, or for one quantization of a GGUF repository

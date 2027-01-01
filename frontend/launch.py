@@ -110,7 +110,7 @@ def model_of(weights):
 
 def default_spec_of(weights):
     """SPEC when unset for weights."""
-    return model_of(weights).default_spec(downloaded)
+    return model_of(weights).start_spec(downloaded)
 
 
 def choices_of(fam):
@@ -126,7 +126,7 @@ def env_settings():
     weights, budget = env("WEIGHTS", "gdnfp4"), env("VRAM_BUDGET_GIB")
     m = model_of(weights)
     return {"weights": weights, "kv_dtype": env("KV_DTYPE") or m.defaults["engine.kv_dtype"],
-            "spec": env("SPEC") or m.default_spec(downloaded),
+            "spec": env("SPEC") or m.start_spec(downloaded),
             "vision": env("VISION") or m.defaults["model.vision"],
             "max_seqs": max(1, min(int(env("MAX_SEQS") or m.defaults["engine.max_seqs"]), m.max_seqs)),
             "max_tokens": int(env("MAX_TOKENS") or m.defaults["engine.max_tokens"]),

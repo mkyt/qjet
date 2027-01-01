@@ -27,6 +27,23 @@ bf16 = 13312
 [templates]                            # chat templates by digest
 ea996e9c9830d740 = "the original"
 
+[drafter]                              # the DFlash 2 drafters the engine is built for (qwen27b/drafters.py)
+hidden = 6656
+inter = 19968
+heads = 32
+kv_heads = 8
+head_dim = 128
+layers = 5
+vocab = 202048
+block = 16
+window = 2048
+causal = false
+mask = 201818
+taps = [1, 13, 25, 37, 49]
+theta = 5e5
+eps = 1e-5
+nvfp4 = true
+
 [files]
 dflash2 = 1.9
 mmproj = 3.9                           # GGUF weights only (an NVFP4 checkpoint has its vision tower)

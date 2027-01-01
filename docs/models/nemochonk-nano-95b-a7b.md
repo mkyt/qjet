@@ -18,7 +18,7 @@ Contents: [Specification](#specification) · [Weights](#weights) · [How it runs
 | Context | 131,072 tokens by default, up to 1,048,576 with fewer experts in VRAM |
 | KV cache | FP8 by default, 5,805 bytes per token |
 | Requests at once | 8 |
-| Speculative decoding | MTP, up to 3 tokens a step, and lookup |
+| Speculative decoding | MTP, up to 3 tokens a step (default), or DFlash 2, up to 15 (`SPEC=dflash2`), and lookup |
 | Images and videos | images only |
 | Host RAM | about 28 GB free for the release, about 13 GB for the GGUF `IQ3_XXS` ([What fits](#what-fits)) |
 | Profiles | `nemochonk-nano-mxfp4`, `nemochonk-nano-gguf` |
@@ -52,6 +52,8 @@ QJET_PROFILE=nemochonk-nano-mxfp4 docker compose up -d serve
 - **Speculative decoding** with the checkpoint's MTP block (up to 3 tokens a step, as many as their probabilities are
   worth) and guesses that continue tables, counters and copied text (up to 31 tokens). Every token is the one plain
   decoding of the request alone gives, also in batches of up to 8 (`scripts/nemochonk_test.py`).
+- **Or a DFlash 2 drafter** (`SPEC=dflash2`, a 1.1 GB download), 9% faster than MTP over nine kinds of text
+  ([measured](#mtp-or-dflash-2)).
 - **It always reasons.** `reasoning_effort` is low, high or max; with thinking off it reasons briefly and the server
   leaves the reasoning out, also before structured output and a forced tool call.
 - **Host RAM decides the speed.** With about 28 GB free the engine reads prompts 4,096 tokens at a time, with a few GB more
@@ -79,6 +81,22 @@ request no more than their probabilities promise; a single request's steps also 
 by up to 31 tokens (`NEMOCHONK_LOOKUP`). Up to 8 requests decode in one batched step, each with its own drafts. Every row's token is drawn with its position's key, so
 drafts and other requests do not change what is sampled. Requests with penalties, logit bias or logprobs decode one
 token per step.
+
+<a id="mtp-or-dflash-2"></a>**MTP or DFlash 2.** `SPEC=dflash2` drafts with [tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2)
+instead: blocks of 16, of which a step verifies the tokens likely enough (`NEMOCHONK_DRAFT_SURE`), and the same lookup. The engine then
+leaves the MTP block out, so it needs 1.2 GiB less memory in all. Measured in-process with the release (RTX 5090 at 400 W,
+FP8 KV, temperatures 0 to 1 with fixed seeds), the text being the same in every case:
+
+| tok/s | MTP | DFlash 2 |
+| --- | --- | --- |
+| One request, nine kinds of text | 351 | 383 (+9%) |
+| - CSV to JSON / edits / structured / code / math | | +54% / +16% / +9% / +7% / +5% |
+| - conversation, tools / English prose / Japanese | | +4% / −1% / −4% |
+| 2 / 4 / 8 requests, sum | 366 / 439 / 436 | 433 / 551 / 574 |
+
+Another drafter of the same shape can be named with `QJET_DRAFT_MODEL` ([Another DFlash 2
+drafter](README.md#another-dflash-2-drafter)). NemoChonk has two families of them: those with 16 heads that read the features
+as tlwu's does run; those with 24 heads (TensorFold's and its derivatives) are another shape, and are refused with the reason.
 
 The server renders prompts with its own template of the release's format (`reference/qwen27b/templates/nemochonk.jinja`).
 `reasoning_effort` is `low`, `high` (the default) or `max` ([all values](../api.md#reasoning-effort)); thinking off (`enable_thinking: false`) is `low`, whose

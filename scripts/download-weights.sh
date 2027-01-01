@@ -35,7 +35,7 @@ while [ $# -gt 0 ]; do
 done
 
 # What the serve container gets from .env (compose.yaml), when the environment does not have it.
-for var in QJET_PROFILE WEIGHTS SPEC VISION QWEN4_SPEC QWEN4_PLE_TABLE QJET_LORA QJET_MMPROJ; do
+for var in QJET_PROFILE WEIGHTS SPEC QJET_DRAFT_MODEL VISION QWEN4_SPEC QWEN4_PLE_TABLE QJET_LORA QJET_MMPROJ; do
   if [ -z "${!var:-}" ]; then
     value=$( { sed -n "s/^$var=//p" .env 2>/dev/null || true; } | tail -n 1 | tr -d "\"'\r")
     [ -z "$value" ] || export "$var=$value"

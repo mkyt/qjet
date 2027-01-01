@@ -58,14 +58,15 @@ void Qwen4Model::load_dflash(const std::string& dir) {
   Q27_CHECK(c.has("architectures") && c["architectures"][0].as_str() == "DFlash2DraftModel" && c.has("dflash_config"),
             dir + ": not a DFlash2DraftModel");
   const Json& d = c["dflash_config"];
+  const Json& rope = c.has("rope_theta") ? c : c["rope_parameters"];  // (a longer block: causal, so its first rows are the same)
   bool ok = num(c, "hidden_size") == DF::kHidden && num(c, "num_hidden_layers") == DF::kLayers &&
             num(c, "num_attention_heads") == DF::kHeads && num(c, "num_key_value_heads") == DF::kKvHeads &&
             num(c, "head_dim") == DF::kHeadDim && num(c, "intermediate_size") == DF::kInter &&
-            num(c, "sliding_window") == DF::kWindow && num(d, "block_size") == DF::kBlock &&
+            num(c, "sliding_window") == DF::kWindow && num(d, "block_size") >= DF::kBlock &&
             num(d, "mask_token_id") == DF::kMaskId && num(d, "conv_kernel_size") == 2 &&
             num(d, "conv_group_size") == DF::kConvGroup && num(d, "selector_rank") == DF::kSelRank &&
-            num(d, "selector_top_k") == DF::kSelK && c.has("is_causal") && c["is_causal"].b &&
-            c.has("rope_theta") && c["rope_theta"].as_num() == double(DF::kRopeTheta);
+            num(d, "selector_top_k") >= DF::kSelK && c.has("is_causal") && c["is_causal"].b &&
+            rope.has("rope_theta") && rope["rope_theta"].as_num() == double(DF::kRopeTheta);
   const Json& tl = d["target_layer_ids"];
   ok = ok && tl.arr.size() == size_t(DF::kTargets);
   for (int i = 0; ok && i < DF::kTargets; i++) ok = tl[i].as_int() == DF::kTargetLayers[i];

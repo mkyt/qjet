@@ -24,9 +24,7 @@ class MuseGlimmer(Model):
 
     def engine_files(self, weights, path, gguf, spec, env):
         """The model directory for a GGUF too: its config.json names the file (paths.engine_target)."""
-        from qwen27b.paths import snapshot
-
-        return str(path), str(snapshot(*self.drafter(spec))) if spec != "none" else None
+        return str(path), str(self.draft_dir(spec)) if spec != "none" else None
 
     def drafter(self, spec):
         from qwen27b.paths import GLIMMER_DFLASH2

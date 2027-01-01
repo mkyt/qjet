@@ -19,8 +19,8 @@ MODEL = catalog.models()["nemochonk"]
 RELEASE, GGUF = "nemochonk", "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS"
 
 
-def planned(weights=RELEASE, ctx=131072, seqs=8, total=39.2, available=None, free=30.2, **env):
-    s = {"weights": weights, "max_tokens": ctx, "max_seqs": seqs, "vision": "disk", "vram_budget_gib": None}
+def planned(weights=RELEASE, ctx=131072, seqs=8, total=39.2, available=None, free=30.2, spec="mtp", **env):
+    s = {"spec": spec, "weights": weights, "max_tokens": ctx, "max_seqs": seqs, "vision": "disk", "vram_budget_gib": None}
     return moe_plan.plan(MODEL, s, free * GiB, (total and total * GiB, available and available * GiB),
                          env={"STATE_HOST_CACHE": "2", **env})
 
@@ -36,6 +36,19 @@ def test_the_split_is_the_engines(weights, ctx, seqs, env, vram, ram, tok_s, mon
     assert p["experts"]["vram"] / GiB == pytest.approx(vram, abs=0.2) and p["experts"]["ram"] / GiB == pytest.approx(ram, abs=0.2)
     assert p["tok_s"] == pytest.approx(tok_s, abs=3) and p["fits"] and p["ram"]["short"] is None
     assert p["device"] <= 30.2 * GiB
+
+
+@pytest.mark.parametrize("ctx, seqs, env, vram, ram", [(131072, 8, {}, 21.09, 23.53), (40960, 8, {}, 21.53, 23.10)])
+def test_with_a_dflash2_drafter(ctx, seqs, env, vram, ram, monkeypatch):
+    # The engine leaves the MTP block's experts and KV out, and the drafter takes some of the VRAM back.
+    monkeypatch.setattr(moe_plan, "platform", lambda: "linux")
+    p, mtp = planned(ctx=ctx, seqs=seqs, spec="dflash2", **env), planned(ctx=ctx, seqs=seqs, **env)
+    assert p["experts"]["vram"] / GiB == pytest.approx(vram, abs=0.2) and p["experts"]["ram"] / GiB == pytest.approx(ram, abs=0.2)
+    assert p["pools"]["kv"] < mtp["pools"]["kv"] and p["tok_s"] == pytest.approx(mtp["tok_s"] * 1.09, rel=0.02)
+    other = planned(ctx=ctx, seqs=seqs, spec="dflash2", QJET_DRAFT_MODEL="org/d", **env)  # (its speed is not known)
+    assert other["tok_s"] is None and other["experts"] == p["experts"]
+    gguf = planned(GGUF, ctx, seqs, spec="dflash2", **env)
+    assert gguf["tok_s"] is None and gguf["experts"]["all"] / GiB == pytest.approx(32.74 - 1.51, abs=0.01)
 
 
 def test_the_kv_type_sets_the_kvs_size():

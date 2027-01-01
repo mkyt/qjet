@@ -997,8 +997,8 @@ their probabilities are worth, since each row costs experts in RAM. Without a dr
 that repeats with a period in which numbers advance by a constant (tables, JSON arrays, counters) and copied text, by up
 to 31 tokens. Every row samples with its position's key, so drafts change the speed only.
 
-**DFlash2 drafter.** The engine can load `tlwu/NemoChonk-Nano-95B-A7B-DFlash2` instead of the MTP block (the server does not
-offer it yet). It is the code of the other models' drafter (`engine/src/drafter/`) built for this model's dimensions
+**DFlash2 drafter.** The engine can load `tlwu/NemoChonk-Nano-95B-A7B-DFlash2` instead of the MTP block
+(`SPEC=dflash2`), or another drafter of its shape (`QJET_DRAFT_MODEL`). It is the code of the other models' drafter (`engine/src/drafter/`) built for this model's dimensions
 (`models/nemochonk/draft_dims.h`): 5 layers, 16 query and 2 key/value heads, causal blocks of 16. It reads what the mixers
 of blocks 3, 12, 22 and 32 and the output matrix read (`dflash.cc`). Its context, the K / V of the last 2,047 tokens, is a ring in
 the sequence's state slot, so parked, batched and checkpointed sequences carry it. A prompt's pass adds the five features

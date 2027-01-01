@@ -138,6 +138,10 @@ test("the n-gram table", () => {
   assert.equal(L.formatTable(L.parseTable("a/b@rev:Q8_0")), "a/b@rev:Q8_0");
   assert.equal(L.formatTable(L.parseTable("/hf/tables/ple.gguf")), "/hf/tables/ple.gguf");
   assert.equal(L.formatTable([]), "");
+  // a DFlash 2 drafter: the repository or a folder, whatever page of it was pasted
+  for (const t of ["a/b", "https://huggingface.co/a/b/blob/main/model.safetensors", "https://huggingface.co/a/b"]) assert.equal(L.formatTable(L.parseDraft(t)), "a/b");
+  assert.equal(L.formatTable(L.parseDraft("a/b@rev")), "a/b@rev");
+  assert.equal(L.formatTable(L.parseDraft("/hf/my-drafter")), "/hf/my-drafter");
   const which = file => L.nameParts(`https://huggingface.co/a/b/blob/main/${file}`, true).which;
   assert.equal(which("UD-Q6_K/Qwen4-35B-A3B-UD-Q6_K-00002-of-00002.gguf"), "UD-Q6_K");
   assert.equal(which("Qwen4-35B-A3B-PLE-Q8_0.gguf"), "Q8_0");

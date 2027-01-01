@@ -1,5 +1,5 @@
 """NemoChonk Nano 95B A7B (Mistral 5 Nano; libnemochonk: the release or a GGUF): Mistral's chat format
-(nemochonk_chat.py), images without videos, the checkpoint's MTP block as drafter, experts split between VRAM and host
+(nemochonk_chat.py), images without videos, the checkpoint's MTP block or a DFlash 2 drafter, experts split between VRAM and host
 RAM (moe_plan.py)."""
 
 import os
@@ -33,10 +33,17 @@ class NemoChonk(Model):
         from qwen27b.paths import engine_source
 
         env["NEMOCHONK_DRAFTS"] = os.environ.get("NEMOCHONK_DRAFTS") if spec != "none" else "0"
+        if spec == "dflash2":  # (the engine leaves the MTP block out)
+            return engine_source(weights), str(self.draft_dir(spec))
         return engine_source(weights), "mtp" if spec != "none" else None
 
+    def drafter(self, spec):
+        from qwen27b.paths import NEMOCHONK_DFLASH2
+
+        return NEMOCHONK_DFLASH2 if spec == "dflash2" else None  # (the MTP block: the checkpoint's own)
+
     def has_draft(self, spec, weights):
-        return True  # (the checkpoint's own)
+        return super().has_draft(spec, weights) if spec == "dflash2" else True
 
     def template(self, path, gguf):
         """Always the server's own template, in the model directory (paths.NEMOCHONK_TEMPLATE)."""

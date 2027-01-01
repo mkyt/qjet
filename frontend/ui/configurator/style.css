@@ -140,6 +140,7 @@ td .bad { color: var(--red); }
 .extras { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--subtle); }
 .extra { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr) 76px auto; gap: 4px 8px; align-items: center; }
 .extra.two { grid-template-columns: minmax(0, 3fr) minmax(0, 2fr) auto; }
+.extra.one { grid-template-columns: minmax(0, 1fr) auto; }
 .extra.heads { font-size: 11.5px; font-weight: 600; color: var(--dimmed); }
 .extra .meta { grid-column: 1 / -1; color: var(--dimmed); font-size: 11.5px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 4px; }
 .extra .strength { width: 76px; }

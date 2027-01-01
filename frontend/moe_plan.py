@@ -103,7 +103,18 @@ def sizes_of(model, weights, path=None):
     if path:
         return gguf_sizes(model, path)
     default = next(c for c in listed if c.get("default"))
-    return {k: default[k] for k in ("dense_gib", "experts_gib", "cpu_experts")}
+    return {k: default[k] for k in ("dense_gib", "experts_gib", "mtp_experts_gib", "cpu_experts")}
+
+
+def with_dflash2(split, c, kv_bytes, own=False):
+    """(split, checkpoint, KV bytes a token) with a DFlash 2 drafter: the engine leaves the MTP block out (a layer of
+    experts and one of KV). own: another drafter than the tested one (model.draft_model), whose speed is not known."""
+    factor, mtp = None if own else c.get("dflash2_speed"), c.get("mtp_experts_gib", split["mtp_experts_gib"])
+    less = mtp - split["dflash2_dense_gib"]  # (host RAM it saves with the same settings)
+    c = dict(c, dense_gib=c["dense_gib"] + split["dflash2_dense_gib"], experts_gib=c["experts_gib"] - mtp,
+             speeds=[[ram - less, tok_s * factor] for ram, tok_s in c.get("speeds", ())] if factor else [])
+    layers = split["kv_layers"]
+    return dict(split, layers=split["layers"] - 1, state_gib=split["dflash2_state_gib"]), c, kv_bytes * (layers - 1) / layers
 
 
 def buffers_gib(split, chunk, cpu):
@@ -137,11 +148,14 @@ def plan(model, settings, free, ram=(None, None), path=None, env=None):
     or {"error"} when the VRAM is too little."""
     env = os.environ if env is None else env
     split, c = model["split"], sizes_of(model, settings["weights"], path)
+    kv_bytes = model["kv_bytes_per_token"][settings.get("kv_dtype") or model["kv_dtypes"][0]]
+    if settings.get("spec") == "dflash2":
+        split, c, kv_bytes = with_dflash2(split, c, kv_bytes, bool(env.get("QJET_DRAFT_MODEL")))
     cpu = c.get("cpu_experts", False)
     seqs, ctx = settings["max_seqs"], settings["max_tokens"]
     cache = float(env.get("STATE_HOST_CACHE") or 0)
     pool = max(ctx, int(env.get("KV_POOL_TOKENS") or 0) or ctx + (split["pool_more_tokens"] if seqs > 1 or cache > 0 else 0))
-    kv, states = pool * model["kv_bytes_per_token"][settings.get("kv_dtype") or model["kv_dtypes"][0]] / GIB, seqs * split["state_gib"]
+    kv, states = pool * kv_bytes / GIB, seqs * split["state_gib"]
     widest = c["experts_gib"] / split["layers"] / split["experts"]  # (about: a layer's experts differ in a GGUF)
     spare = split["spare_experts"] * widest if cpu else 0
     staging = 32 * widest + 1 / 16

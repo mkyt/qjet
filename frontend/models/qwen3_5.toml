@@ -28,6 +28,23 @@ bf16 = 65536
 c3cf9e34abf4f9e3 = "Qwen's original"
 12827f24b742ea4e = "unsloth's GGUF (measured)"
 
+[drafter]                              # the DFlash 2 drafters the engine is built for (qwen27b/drafters.py)
+hidden = 5120
+inter = 17408
+heads = 32
+kv_heads = 8
+head_dim = 128
+layers = 5
+vocab = 248320
+block = 8
+window = 2048
+causal = false
+mask = 248070
+taps = [5, 19, 33, 47, 61]
+theta = 1e7
+eps = 1e-6
+nvfp4 = true
+
 [files]                                # what else a choice downloads (GB)
 dspine = 4.1
 mmproj = 0.9                           # GGUF weights only (an NVFP4 checkpoint has its vision tower)

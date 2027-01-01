@@ -75,7 +75,7 @@ DETAILS = {
         "`dspine` (speculative decoding with the DSpine draft, `tencent/Qwen3.8-27B-DSpine-b16`: blocks of up to 16, "
         "adaptive width; Qwen3.8-27B only), `dflash2` (the DFlash2 draft, blocks of 8; Qwen4-35B-A3B: the drafter "
         "`drafter` names, Muse Glimmer: its DFlash 2 drafter), `mtp` (NemoChonk: the MTP block of the checkpoint, up to 3 "
-        "drafts per step) or `none`. A `dspine` of a Qwen4-35B-A3B or Muse Glimmer "
+        "drafts per step; `dflash2` is its DFlash 2 drafter instead, blocks of 16) or `none`. A `dspine` of a Qwen4-35B-A3B or Muse Glimmer "
         "profile counts as `dflash2`. Unset with only DFlash2 downloaded "
         "(a checkout from before DSpine became the default), the server uses DFlash2 and logs a warning; "
         "`scripts/download-weights.sh` gets DSpine"),
@@ -87,6 +87,13 @@ DETAILS = {
         "or grammar-masked MTP steps at most 3. Measured over 14 texts (one request, 320 tokens, the updated MTP layer of "
         "2026-12-07), `mtp:5` is 8% faster than `dflash:7` at temperature 0.6 and 6% greedy (harmonic means): prose "
         "+4–21%, DFlash 2 ahead on mathematical reasoning (902 against 750 tok/s) and greedy JSON (689 / 650)"),
+    "model.draft_model": (
+        "the DFlash 2 drafter of `spec = dflash2`, instead of the one tested with the model, e.g. one trained for a language "
+        "or a fine-tune ([Another DFlash 2 drafter](models/README.md#another-dflash-2-drafter)): `ORG/NAME[@REVISION]` of a "
+        "Hugging Face repository, or a folder with `config.json` and `model.safetensors`. It needs the dimensions the "
+        "engine is built for; `scripts/download_weights.py --check-draft NAME --family FAMILY` says whether it has them, "
+        "and the download and the start check it too. A drafter does not change what the model writes, only the speed. "
+        "With `spec` unset, naming one means `dflash2`; not used with `spec = dspine` or `mtp`, or `drafter = mtp:D`"),
     "model.vision": (
         "Image input. `host`: the vision tower's BF16 weights (0.86 GiB) stay in pinned host memory and are streamed "
         "to the GPU one layer ahead of the computation; the KV pool loses 192 tokens, small images take +13 ms (the "

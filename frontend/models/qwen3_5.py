@@ -23,9 +23,7 @@ class Qwen38(Model):
         return None
 
     def engine_files(self, weights, path, gguf, spec, env):
-        from qwen27b.paths import DRAFTS, snapshot
-
-        return str(path), str(snapshot(*DRAFTS[spec])) if spec in DRAFTS else None
+        return str(path), str(self.draft_dir(spec)) if spec != "none" else None
 
     def drafter(self, spec):
         from qwen27b.paths import DRAFTS, DSPINE

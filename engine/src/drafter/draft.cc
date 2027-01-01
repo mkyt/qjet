@@ -75,11 +75,16 @@ Draft::Draft(const std::string& dir, Pool& weights, Pool& act, Pool& host, int m
                 dc["mask_token_id"].as_int() == kMaskId,
             "draft config.json does not match the draft dimensions this runtime is built for");
   if (!dspine()) {
-    Q27_CHECK(cfg["sliding_window"].as_int() == kWindow && dc["block_size"].as_int() == kBlock &&
+    const int block = int(dc["block_size"].as_int());  // (a causal block's first rows do not see the rest: a longer one's are used)
+    Q27_CHECK(cfg["sliding_window"].as_int() == kWindow && (block == kBlock || (kCausal && block > kBlock)) &&
                   dc["selector_top_k"].as_int() >= kSelK && dc["selector_rank"].as_int() == kSelRank &&
                   dc["conv_kernel_size"].as_int() == kTaps && dc["conv_group_size"].as_int() == kHidden / kGroups,
               "draft config.json does not match the DFlash2 dimensions this runtime is built for");
     Q27_CHECK(!cfg.has("is_causal") || cfg["is_causal"].b == kCausal, "draft config.json: unexpected is_causal");
+    const Json& rope = cfg.has("rope_theta") ? cfg : cfg["rope_parameters"];
+    Q27_CHECK(!rope.has("rope_theta") || float(rope["rope_theta"].as_num()) == kRopeTheta, "draft config.json: another rope_theta");
+    Q27_CHECK(!cfg.has("rms_norm_eps") || float(cfg["rms_norm_eps"].as_num()) == kEps, "draft config.json: another rms_norm_eps");
+    Q27_CHECK(!cfg.has("no_rope_layers") || cfg["no_rope_layers"].arr.empty(), "draft config.json: layers without rotary positions");
     std::copy(kCtxLayers, kCtxLayers + kCtxFeatures, ctx_layers_);
   } else {
     const Json& br = dc["selected_prefix_code_bridge"];

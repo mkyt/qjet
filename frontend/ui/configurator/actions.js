@@ -2,7 +2,7 @@
 
 import * as api from "./api.js";
 import {S, update} from "./store.js";
-import {defaultCheckpoint, startCheckpoint, changed, needsName, nameFor, presetFor, presetNameProblem, parseLora, parseTable, fullName} from "./logic.js";
+import {defaultCheckpoint, startCheckpoint, changed, needsName, nameFor, presetFor, presetNameProblem, parseLora, parseTable, parseDraft, fullName} from "./logic.js";
 
 export const model = (family = S.family) => (S.models?.models || []).find(m => m.family === family);
 export const weights = () => S.values["model.weights"] ?? S.settings?.values?.["model.weights"] ?? defaultCheckpoint(model()).weights;
@@ -66,6 +66,9 @@ export function setValue(key, value) {
   changed_();
 }
 
+// The value of a setting as the page shows it: changed here, else the preset's.
+export const shown = key => S.values[key] !== undefined ? S.values[key] : S.settings?.values?.[key];
+
 // A choice of "what you want": the settings it changes come from the configurator (plan.py's want_change).
 export async function setWant(name, value) {
   const n = ++wantAsked;
@@ -102,9 +105,10 @@ function changed_(want = true) {
 export const version = (key, name) => S.versions.find(v => v.key === key && v.name === name);
 
 export async function loadVersions() {
-  const value = key => S.values[key] !== undefined ? S.values[key] : S.settings?.values?.[key];
+  const value = shown;
   const items = [["model.weights", weights()], ...parseLora(value("model.lora")).map(r => ["model.lora", fullName(r)]),
-                 ...parseTable(value("model.ple_table")).map(r => ["model.ple_table", fullName(r)])].map(([key, name]) => ({key, name}));
+                 ...parseTable(value("model.ple_table")).map(r => ["model.ple_table", fullName(r)]),
+                 ...parseDraft(value("model.draft_model")).map(r => ["model.draft_model", fullName(r)])].map(([key, name]) => ({key, name}));
   const versions = await api.versions(items, S.folder).catch(() => null);
   if (versions) update({versions});
 }

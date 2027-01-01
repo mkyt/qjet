@@ -9,7 +9,7 @@ max_tokens = 1048576
 max_seqs = [1, 8]
 kv_dtypes = ["fp8", "fp8k_nvfp4v", "nvfp4"]
 kv_note = "FP8 is the type the release is trained with; the smaller ones leave more VRAM to the experts."
-specs = ["mtp", "none"]
+specs = ["mtp", "dflash2", "none"]
 host_ram = false
 quality_mode = false
 video = false                          # images only
@@ -27,12 +27,35 @@ nvfp4 = 3789
 efbd88e232fd71fa = "unsloth's GGUF"
 6088f7246d94a720 = "ISTA-DASLab's GGUF"
 
+[drafter]                              # the DFlash 2 drafters the engine is built for (qwen27b/drafters.py)
+hidden = 3072
+inter = 6144
+heads = 16
+kv_heads = 2
+head_dim = 128
+layers = 5
+vocab = 262144
+block = 16
+window = 2048
+causal = true
+mask = 999
+taps = [5, 21, 39, 57, 72]
+tap_modes = ["readout"]
+tap_named = true                       # one that does not say so gets a note
+theta = 1e4
+eps = 1e-6
+nvfp4 = true
+
 [files]
+dflash2 = 1.2
 
 [split]                                # what the engine takes besides the experts (moe_plan.py), measured with its logs
 layers = 29                            # layers with experts, the MTP block's included
 experts = 512                          # of a layer
 mtp_experts_gib = 1.51                 # the MTP block's (a GGUF repository has them in a file of their own)
+dflash2_dense_gib = 0.41               # with spec = dflash2: its weights and buffers less the MTP block's other tensors
+dflash2_state_gib = 0.039              # state_gib with the drafter's context and without the MTP block's
+kv_layers = 9                          # of kv_bytes_per_token; the MTP block's is one of them
 spare_experts = 48                     # free slots with the CPU computing experts
 pool_more_tokens = 32768               # of the KV pool, with several requests or a prefix cache
 state_gib = 0.0313                     # a request's recurrent states
@@ -55,6 +78,8 @@ format = "mxfp4"
 size_gb = 63.3
 dense_gib = 4.5
 experts_gib = 46.22
+mtp_experts_gib = 1.6
+dflash2_speed = 1.09                   # decode with the tested DFlash 2 drafter, to `speeds` (nine kinds of text: -4% in Japanese to +54%)
 cpu_experts = true
 speeds = [[23.0, 326], [24.6, 314], [25.4, 310], [29.6, 269]]  # [GiB of experts in host RAM, decode tok/s of one conversation]
 measured = true

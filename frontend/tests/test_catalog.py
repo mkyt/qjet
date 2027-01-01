@@ -66,7 +66,7 @@ def test_schema_json_for_a_model():
     rows = {r["key"]: r for r in catalog.schema_json("qwen3_5")}
     assert "engine.kv_ram_gib" not in rows and rows["engine.act_a4x2"]["group"] == "quality"
     assert rows["model.spec"]["choices"] == ["dspine", "dflash2", "none"]
-    assert {r["key"]: r for r in catalog.schema_json("nemochonk")}["model.spec"]["choices"] == ["mtp", "none"]
+    assert {r["key"]: r for r in catalog.schema_json("nemochonk")}["model.spec"]["choices"] == ["dflash2", "mtp", "none"]
     rows = {r["key"]: r for r in catalog.schema_json("nemochonk")}  # (no BF16 KV; images, no videos)
     assert rows["engine.kv_dtype"]["choices"] == ["nvfp4", "fp8k_nvfp4v", "fp8"] and rows["model.vision"]["choices"] == ["disk", "host", "off"]
     assert rows["engine.kv_dtype"]["labels"]["fp8"] == "FP8, 5.67 KiB per token"

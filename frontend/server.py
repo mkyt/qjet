@@ -2285,7 +2285,7 @@ def model_setup(cli=None):
         for k in derived:
             os.environ.pop(k, None)
         raise SetupError(str(e)) from None
-    note = None if spec_set else model.spec_note(spec)
+    note = None if spec_set or os.environ.get("QJET_DRAFT_MODEL") else model.spec_note(spec)
     return types.SimpleNamespace(weights=weights, tok=tok, launch=launch, cfg=cfg, max_tokens=max_tokens,
                                  note=note, derived=derived)
 

@@ -202,11 +202,14 @@ SCHEMA = [
     S("model.spec", "SPEC", "choice", models.defaults("model.spec"), "engine", "Speculative "
       "decoding: dspine, dflash2 or none (DSpine is Qwen3.8-27B's only; Qwen4-35B-A3B: dflash2, on with the drafter of "
       "model.drafter, or none; Muse Glimmer: dflash2, on with its DFlash 2 drafter, or none; dspine there means dflash2; "
-      "NemoChonk: mtp, the checkpoint's own block, or none)",
+      "NemoChonk: mtp, the checkpoint's own block, dflash2 or none)",
       choices=("dspine", "dflash2", "mtp", "none"), auto="dspine (dflash2 when only DFlash2 is downloaded); Muse Glimmer: "
       "dflash2 when its drafter is downloaded, else none"),
     S("model.drafter", "QWEN4_SPEC", "str", None, "engine", "Qwen4-35B-A3B: the drafter, loaded alone: dflash:D (D 1..7) "
       "or mtp:D", family=QWEN4, auto="dflash:7"),
+    S("model.draft_model", "QJET_DRAFT_MODEL", "str", None, "engine", "Another DFlash 2 drafter than the model's own, with spec "
+      "= dflash2: ORG/NAME[@REVISION] or a folder; checked from its config and headers before it is downloaded or loaded",
+      auto="the model's tested one"),
     S("model.vision", "VISION", "choice", models.defaults("model.vision"), "engine", "Image and video input: the vision tower in pinned host "
       "memory (host), in VRAM (fp8, bf16; Muse Glimmer: either keeps the checkpoint's MXFP8 / NVFP4 matrices), or none "
       "(off). NemoChonk (images only): disk, read from the checkpoint for each image, host or off",
@@ -653,10 +656,22 @@ class Config:
             elif s.families and fam not in s.families and sources[s.key] not in ("default",) and values[s.key] is not None:
                 notes.append(f"{s.key}: only for {' and '.join(FAMILY_NAMES.get(f, f) for f in s.families)} (ignored "
                              f"with {weights})")
+        if values.get("model.draft_model") and sources["model.spec"] == "default" and "dflash2" in models.of(fam).specs:
+            values["model.spec"] = "dflash2"  # (models' start_spec)
+        if values.get("model.draft_model") and (why := unused_drafter(values, sources)):
+            notes.append(f"model.draft_model: not used, {why}")
         values["profile"], sources["profile"] = name, chosen_by
         served = values["model.served_model_name"] if sources["model.served_model_name"] != "environment" or name == home_profile \
             else (data.get("model") or {}).get("served_model_name")  # (as ids())
         return Resolved(name, fam, values, sources, raw, envset, notes, served or name)
+
+
+def unused_drafter(values, sources):
+    """Why the DFlash 2 drafter model.draft_model names is not loaded with these settings, or None."""
+    spec, drafter = values.get("model.spec"), values.get("model.drafter") or ""
+    if sources.get("model.spec", "default") != "default" and spec not in ("dflash2", None):
+        return f"the speculative decoding is {spec} (set spec = dflash2)"
+    return f"the drafter is {drafter} (model.drafter)" if drafter.startswith(("mtp", "none")) else None
 
 
 SECRET_KEYS = ("server.api_key",)
@@ -1069,7 +1084,7 @@ def summary(data):
     """What to look at in a profile from someone else: the weights it downloads, the memory it takes, its [env]."""
     model, engine = data.get("model") or {}, data.get("engine") or {}
     out = [f"weights: {model.get('weights', BY_KEY['model.weights'].default)} (downloaded at the start if missing)"]
-    for k in ("spec", "mmproj"):
+    for k in ("spec", "draft_model", "mmproj"):
         if k in model:
             out.append(f"{k}: {model[k]}")
     for k in ("max_tokens", "max_seqs", "kv_dtype", "kv_ram_gib", "experts_ram_gib", "experts_lend_gib"):
