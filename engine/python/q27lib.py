@@ -184,6 +184,7 @@ SIGNATURES = {
     "q27_last_code": ([], I),
     "q27t_last_us": ([], F),
     "q27t_gemv_fp4_tc": ([I, I, I, P, P, F, P, P, I, I, P], I),
+    "q27t_glimmer_attention": ([I, I, P, I, I, I, P, P, P, P, P, SZ, P, I, P], I),
     "q27t_draft_rescore": ([P, I, I, P, P, P, F, P, P], I),
     "q27t_rmsnorm": ([P, P, I, I, F, I, P], I),
     "q27t_embed_gather": ([P, P, I, I, P], I),
@@ -318,10 +319,10 @@ class KvFull(RuntimeError):
 class Engine:
     """The engine: one running sequence, others parked (MAX_SEQS, Phase 6). Token ids are plain Python ints."""
 
-    KV_TYPES = {"bf16": 0, "fp16": 0, "fp8": 1, "nvfp4": 2, "fp8k_nvfp4v": 3}
+    KV_TYPES = {"bf16": 0, "fp16": 0, "fp8": 1, "nvfp4": 2, "fp8k_nvfp4v": 3, "int8": 4}
 
     def __init__(self, model_dir, max_tokens=32768, prefill_chunk=2048, kv_fp8=False, draft=None, kv_dtype=None):
-        """kv_dtype: "bf16" | "fp8" | "nvfp4" | "fp8k_nvfp4v" (K FP8, V NVFP4) (default: kv_fp8 picks fp8 or bf16). Code 0 is
+        """kv_dtype: "bf16" | "fp8" | "nvfp4" | "fp8k_nvfp4v" (K FP8, V NVFP4) | "int8" (libglimmer only) (default: kv_fp8 picks fp8 or bf16). Code 0 is
         the model's 16-bit type: BF16, for Qwen4-35B-A3B FP16 ("fp16")."""
         self._create("q27_create", model_dir, max_tokens, prefill_chunk, kv_fp8, draft, kv_dtype)
 

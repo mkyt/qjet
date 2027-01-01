@@ -13,7 +13,8 @@ namespace q27 {
 using bf16 = __nv_bfloat16;
 
 // FP8_NVFP4 (PK-7): K in FP8 (E4M3) and V in NVFP4.
-enum class KvType : int { BF16 = 0, FP8 = 1, NVFP4 = 2, FP8_NVFP4 = 3 };
+// INT8: 8-bit integers with a scale per row (Muse Glimmer only: glimmer/ops.h).
+enum class KvType : int { BF16 = 0, FP8 = 1, NVFP4 = 2, FP8_NVFP4 = 3, INT8 = 4 };
 // The KV cache's layout follows the model type M (head_dim M::kHeadDim, M::kKvHeads heads per token; the attention
 // kernels' kKvRowBytes / kKvPageStride): pages of kPageTokens tokens.
 // Bytes of the cache per (token, KV head) of K (k = true) or V: BF16 / FP8 values, or NVFP4 (head_dim / 2 bytes of

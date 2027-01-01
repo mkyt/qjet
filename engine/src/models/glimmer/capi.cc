@@ -28,7 +28,7 @@ double env_double(const char* name, double dflt) {
 
 GlimmerModel::Options options(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type,
                              const char* draft_dir) {
-  Q27_CHECK(kv_type >= 0 && kv_type <= 3, "glimmer: KV type code 0..3");
+  Q27_CHECK(kv_type >= 0 && kv_type <= 4, "glimmer: KV type code 0..4");
   GlimmerModel::Options o;
   o.model_dir = model_dir;
   if (draft_dir) o.draft_dir = draft_dir;
@@ -51,7 +51,7 @@ GlimmerModel::Options options(const char* model_dir, int max_tokens, int prefill
 extern "C" {
 
 // model_dir: the checkpoint directory, a GGUF or the server's directory of one (mmproj.h gguf_of); kv_type: the global
-// layers' KvType code (0 BF16, 1 FP8, 2 NVFP4, 3 FP8 K and NVFP4 V); draft_dir: the DFlash2 drafter's checkpoint (null /
+// layers' KvType code (0 BF16, 1 FP8, 2 NVFP4, 3 FP8 K and NVFP4 V, 4 INT8); draft_dir: the DFlash2 drafter's checkpoint (null /
 // empty: no speculative decoding). From the environment: MAX_SEQS (1), STATE_HOST_CACHE (GiB, 0: no prefix cache), CHECKPOINT_INTERVAL (8192), KV_POOL_TOKENS (0: what the
 // VRAM budget leaves), MAX_TOKENS_FIT.
 void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type, const char* draft_dir) {
@@ -331,6 +331,34 @@ int q27t_gemv_fp4_tc(int rows, int K, int T, const uint8_t* w, const uint8_t* sf
     };
     if (!us) return run(0);
     *us = graph_us(iters, run);
+  });
+}
+// The attention of T rows at pos0 (one sequence) from their projection p [T][kQkvg]: qk_prep into a cache of KvType kv
+// (planes k and v, the page table pages) and q [T][kHeads][kHeadDim], then, with out, the attention of the prefill (dec 0) or of decode and verify
+// steps (1) as a global layer's (window 0) or a sliding one's. us: the mean time of `iters` attentions in a graph.
+int q27t_glimmer_attention(int kv, int dec, const float* p, int T, int pos0, int window, void* k, void* v,
+                           const int32_t* pages, float* q, float* ws, size_t ws_bytes, bf16* out, int iters, float* us) {
+  return kernel([&] {
+    using GM = GlimmerModel::M;
+    DevInt pos(pos0);
+    glimmer::GKv c;
+    c.k = k, c.v = v, c.pages = pages;
+    c.ktype = kv == int(KvType::FP8_NVFP4) ? KvType::FP8 : KvType(kv);
+    c.vtype = kv == int(KvType::FP8_NVFP4) ? KvType::NVFP4 : KvType(kv);
+    glimmer::qk_prep(p, GM::kQkvg, T, pos.p, window > 0, c, q, ts());
+    Q27_CUDA(cudaStreamSynchronize(ts()));
+    if (!out) return;
+    Q27_CHECK(ws_bytes >= (dec ? glimmer::attention_dec_ws_bytes() : glimmer::prefill_attention_ws_bytes(T)), "ws too small");
+    const float* gate = p + (GM::kHeads + 2 * GM::kKvHeads) * GM::kHeadDim;
+    auto run = [&](int) {
+      if (dec)
+        glimmer::attention_dec(q, gate, GM::kQkvg, T, pos.p, window, c, nullptr, out, ws, ts());
+      else
+        glimmer::prefill_attention(q, gate, GM::kQkvg, T, pos0, window, c, out, ws, ts());
+    };
+    run(0);
+    Q27_CUDA(cudaStreamSynchronize(ts()));
+    if (us) *us = graph_us(iters, run);
   });
 }
 // A drafter's candidates from approximate scores (draft_head_rescore): vals / ids [T][kSelK].

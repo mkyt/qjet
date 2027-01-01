@@ -152,7 +152,7 @@ def test_plan_errors():
 def test_glimmer_plans():
     # Muse Glimmer (libglimmer, its own planner process): the profile's settings (FP8 KV, 1M, 8 requests, DFlash 2)
     # fit; BF16 KV does not hold 1M (the engine's error, or a lower context with MAX_TOKENS_FIT=1), NVFP4 holds a larger
-    # pool, FP8 K with NVFP4 V one between them.
+    # pool, FP8 K with NVFP4 V one between them, INT8 (a scale per row) one 3% smaller than FP8's.
     lib = pathlib.Path(os.environ.get("QJET_LIB", "/build/engine/libq27.so")).with_name("libglimmer.so")
     if not lib.exists():
         pytest.skip("no libglimmer.so")
@@ -162,11 +162,11 @@ def test_glimmer_plans():
     try:
         if lc.weights_choices().get("glimmer") is not None:
             pytest.skip("the glimmer weights are not downloaded")
-        types = ("fp8", "bf16", "fp8k_nvfp4v", "nvfp4")
-        fp8, bf16, mixed, nvfp4 = lc.plan_many([dict(g, kv_dtype=t) for t in types], DEVICE)
+        types = ("fp8", "int8", "bf16", "fp8k_nvfp4v", "nvfp4")
+        fp8, int8, bf16, mixed, nvfp4 = lc.plan_many([dict(g, kv_dtype=t) for t in types], DEVICE)
         assert fp8["fits"] and fp8["max_tokens"] == 1 << 20 and fp8["kv_tokens"] > 1 << 20, fp8
         assert "not enough VRAM" in bf16.get("error", "") or bf16["max_tokens"] < 1 << 20  # (MAX_TOKENS_FIT=1: lowered)
-        assert nvfp4["kv_tokens"] > mixed["kv_tokens"] > fp8["kv_tokens"]
+        assert nvfp4["kv_tokens"] > mixed["kv_tokens"] > fp8["kv_tokens"] > int8["kv_tokens"] > 1 << 20
     finally:
         lc.close()
 

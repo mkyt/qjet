@@ -860,7 +860,7 @@ tokens.
 | MLP | NVFP4 weights and activations (W4A4: activations quantized with the checkpoint's static scales), FP4 tensor cores | 15.7 GB of VRAM with the rest of the language model |
 | Attention projections | NVFP4 weights (W4A16 in the checkpoint): a GEMV on BF16 activations for decode and verify rows; prefill chunks as W4A4, the activations NVFP4 with a scale per row (the o projection's in two terms) | |
 | Embedding, LM head | NVFP4 weights, BF16 activations (W4A16): a GEMV for decode and verify rows, widened to BF16 for prefill GEMMs | |
-| KV cache, the 13 global layers | `KV_DTYPE` (FP8 by default): 6.5 KiB per token (`fp8k_nvfp4v` 5.1, `nvfp4` 3.7) | the paged pool the prefix cache shares: 1.59M tokens with 8 requests and the drafter |
+| KV cache, the 13 global layers | `KV_DTYPE` (FP8 by default): 6.5 KiB per token (`int8` 6.7, `fp8k_nvfp4v` 5.1, `nvfp4` 3.7) | the paged pool the prefix cache shares: 1.59M tokens with 8 requests and the drafter |
 | KV cache, the 39 sliding layers | BF16, a request's last 2,048 tokens only | a separate pool of pages; pages that leave the window go back |
 | Drafter | DFlash 2 (meta-models' `-assistant`), 5 layers, NVFP4 W4A16 | 1.8 GB of VRAM |
 | Vision tower | MXFP8 and NVFP4 matrices (1.6 GB), widened to BF16 a layer at a time | pinned host memory (`VISION=host`), copied a layer ahead |
@@ -894,7 +894,11 @@ recently used shape when it reaches `GLIMMER_GRAPH_CAP`.
 Prefill attention runs on tensor cores; with the FP8 KV cache it reads the keys and values in FP8 and multiplies in
 FP8 (`GLIMMER_ATTN_FP8`; with `fp8k_nvfp4v` the NVFP4 values are rounded to FP8 in shared memory for them, with
 `nvfp4` both are widened to BF16), and the sliding layers round their BF16 keys and values to FP8 in shared memory
-for the same MMAs (`GLIMMER_PREFILL_SWA_FP8`).
+for the same MMAs (`GLIMMER_PREFILL_SWA_FP8`). An INT8 KV cache (`KV_DTYPE=int8`) has a scale per row of 128 values (a
+key or a value of one KV head), and its attention multiplies integers in prefill and in decode: the queries are quantized
+to INT8 with a scale per row, Q K^T is a signed MMA over chunks of 64 keys, and P V takes the probabilities as unsigned 8-bit
+numbers, the scales of the value rows folded into them. The accumulators are exact 32-bit integers, and the sums over the
+chunks are FP32.
 
 **The drafter's candidates.** The drafter shares the target's LM head: 202,048 rows of 6,656, 756 MB in NVFP4, read once a
 step only to name 16 candidates a position. But the drafter's normed output rows vary in few directions: 512 of them hold

@@ -164,7 +164,7 @@ class Setting:
 
 
 S = Setting
-KV_DTYPES = ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16", "fp16")  # (by family: launch.choices_of, catalog kv_dtypes)
+KV_DTYPES = ("nvfp4", "fp8k_nvfp4v", "fp8", "int8", "bf16", "fp16")  # (by family: launch.choices_of, catalog kv_dtypes)
 SCHEMA = [
     # ---- global: the server and the machine
     S("profile", "QJET_PROFILE", "str", None, "engine", "The profile the engine starts with",
@@ -225,7 +225,7 @@ SCHEMA = [
     # ---- profile: the engine and its memory
     S("engine.kv_dtype", "KV_DTYPE", "choice", models.defaults("engine.kv_dtype"), "engine", "KV cache "
       "type (the 16-bit one is fp16 for Qwen4-35B-A3B, bf16 for Qwen3.8-27B and Muse Glimmer (its global layers' type, the "
-      "sliding ones are bf16); NemoChonk has none)", choices=KV_DTYPES),
+      "sliding ones are bf16); NemoChonk has none; int8: Muse Glimmer only)", choices=KV_DTYPES),
     S("engine.max_tokens", "MAX_TOKENS", "int", models.defaults("engine.max_tokens"), "engine",
       "Context limit of one request (Qwen3.8-27B at most 262,144; Qwen4-35B-A3B 1,048,576, past the VRAM with "
       "engine.kv_ram_gib; Muse Glimmer and NemoChonk 1,048,576)", lo=2048, hi=1048576),

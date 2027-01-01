@@ -186,16 +186,43 @@ __global__ void post_norm_add_kernel(float* x, const float* y, const bf16* w) {
 
 // ---------------------------------------------------------------- KV rows
 
-__host__ __device__ constexpr int kv_row_bytes(KvType t) {
-  return t == KvType::BF16 ? 2 * M::kHeadDim : t == KvType::FP8 ? M::kHeadDim : M::kHeadDim / 2 + M::kHeadDim / 16;
-}
 
 __device__ __forceinline__ int64_t kv_slot(const int32_t* pages, int pos, int head) {
   return (int64_t(pages[pos / kPageTokens]) * kPageTokens + pos % kPageTokens) * M::kKvHeads + head;
 }
 
+// An INT8 page: the codes of its kPageRows rows (kHeadDim bytes each), then the rows' scales (ops.h).
+constexpr int kPageRows = kPageTokens * M::kKvHeads;
+__device__ __forceinline__ int64_t i8_row(int64_t slot) {
+  return slot * M::kHeadDim + slot / kPageRows * (kPageRows * kI8Scale);
+}
+__device__ __forceinline__ int64_t i8_scale(int64_t slot) {
+  const int64_t page = slot / kPageRows;
+  return page * (kPageRows * (M::kHeadDim + kI8Scale)) + kPageRows * M::kHeadDim + slot % kPageRows * kI8Scale;
+}
+__device__ __forceinline__ float i8_scale_of(const void* plane, int64_t slot) {
+  return *reinterpret_cast<const float*>(static_cast<const char*>(plane) + i8_scale(slot));
+}
+// The largest v of the block's kHeadDim threads.
+__device__ float block_max(float v) {
+  __shared__ float red[4];
+  for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+  const int warp = threadIdx.x / 32;
+  __syncthreads();
+  if (threadIdx.x % 32 == 0) red[warp] = v;
+  __syncthreads();
+  return fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+}
+
 // Thread d of kHeadDim writes dim d of a row.
 __device__ __forceinline__ void kv_store(void* plane, KvType type, int64_t slot, float x, int d) {
+  if (type == KvType::INT8) {  // (symmetric: the largest magnitude is 127)
+    char* p = static_cast<char*>(plane);
+    const float s = block_max(fabsf(x)) * (1.f / 127.f);
+    p[i8_row(slot) + d] = char(s > 0.f ? max(-127, min(127, __float2int_rn(x / s))) : 0);
+    if (d == 0) *reinterpret_cast<float*>(p + i8_scale(slot)) = s;
+    return;
+  }
   char* row = static_cast<char*>(plane) + slot * kv_row_bytes(type);
   if (type == KvType::BF16)
     reinterpret_cast<bf16*>(row)[d] = __float2bfloat16(x);
@@ -207,6 +234,14 @@ __device__ __forceinline__ void kv_store(void* plane, KvType type, int64_t slot,
 
 // 16 dims d0 .. d0 + 15 of a row as floats.
 __device__ __forceinline__ void kv_load16(const void* plane, KvType type, int64_t slot, int d0, float* x) {
+  if (type == KvType::INT8) {
+    const char* p = static_cast<const char*>(plane);
+    const uint4 raw = *reinterpret_cast<const uint4*>(p + i8_row(slot) + d0);
+    const float s = i8_scale_of(p, slot);
+#pragma unroll
+    for (int i = 0; i < 16; i++) x[i] = float(reinterpret_cast<const int8_t*>(&raw)[i]) * s;
+    return;
+  }
   const char* row = static_cast<const char*>(plane) + slot * kv_row_bytes(type);
   if (type == KvType::BF16) {
     load16(reinterpret_cast<const bf16*>(row) + d0, x);
@@ -222,11 +257,17 @@ __device__ __forceinline__ void kv_load16(const void* plane, KvType type, int64_
 }
 
 // A row's 16 dims d0 .. d0 + 15 as stored (kv_raw_load), then as floats (kv_raw_cvt; kv_load16's values): a load issued
-// ahead of its use. BF16: a, b; FP8: a; NVFP4: the 8 code bytes in a.x, a.y and the scale byte in a.z.
+// ahead of its use. BF16: a, b; FP8: a; INT8: a, the scale in b.x; NVFP4: the 8 code bytes in a.x, a.y and the scale byte in a.z.
 struct KvRaw {
   uint4 a, b;
 };
 __device__ __forceinline__ void kv_raw_load(const void* plane, KvType type, int64_t slot, int d0, KvRaw& r) {
+  if (type == KvType::INT8) {
+    const char* p = static_cast<const char*>(plane);
+    r.a = *reinterpret_cast<const uint4*>(p + i8_row(slot) + d0);
+    r.b.x = __float_as_uint(i8_scale_of(p, slot));
+    return;
+  }
   const char* row = static_cast<const char*>(plane) + slot * kv_row_bytes(type);
   if (type == KvType::BF16) {
     const uint4* p = reinterpret_cast<const uint4*>(row + 2 * d0);
@@ -246,6 +287,10 @@ __device__ __forceinline__ void kv_raw_cvt(KvType type, const KvRaw& r, float* x
       const float2 f = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&w[k]));
       x[2 * k] = f.x, x[2 * k + 1] = f.y;
     }
+  } else if (type == KvType::INT8) {
+    const float s = __uint_as_float(r.b.x);
+#pragma unroll
+    for (int i = 0; i < 16; i++) x[i] = float(reinterpret_cast<const int8_t*>(&r.a)[i]) * s;
   } else if (type == KvType::FP8) {
     const uint8_t* b = reinterpret_cast<const uint8_t*>(&r.a);
 #pragma unroll
@@ -646,19 +691,24 @@ __global__ void __launch_bounds__(kQ * M::kGqa * 4) attention_dec_kernel(const f
 constexpr int kFQ = 64, kFH = 2, kFWarps = kFH * kFQ / 16, kFK = 32, kFSplitMin = 1024;
 constexpr int kFRow = 2 * kD;                // a BF16 row (bytes)
 constexpr int kFChunk = 2 * kFK * kFRow;     // a chunk's K then V in BF16
+template <int kT>
+constexpr int kFKeys = kT == 7 ? 64 : kFK;   // keys of a chunk
 // kT: 0 BF16 KV, 1 FP8 KV (converted to BF16), 2 NVFP4 KV (to BF16), 3 FP8 KV on FP8 MMAs (below), 4 BF16 KV on FP8
 // MMAs (each chunk's K and V rounded to E4M3 in shared memory as the FP8 cache stores them: the sliding layers), 5 FP8 K
 // and NVFP4 V on FP8 MMAs (V rounded to E4M3 as its transpose is made: a product of a code and its scale has at most 5
-// significant bits, E4M3 holds 4), 6 the same KV converted to BF16.
+// significant bits, E4M3 holds 4), 6 the same KV converted to BF16, 7 INT8 KV on integer MMAs: as 3, with Q in INT8 with a
+// scale per row, S = the exact integer sums times the two rows' scales, and P times the values' scales in U8 with a
+// scale per row and chunk (i8_probs); chunks of 64 keys (half the barriers and sums to convert); the chunk's scales
+// follow its rows in the stage.
 template <int kT>
 constexpr int kFRaw = kT == 0 || kT == 4 ? kFRow : kT == 2 ? kD / 2 + kD / 16 : kD;  // a cache row of K: BF16, NVFP4, E4M3
 template <int kT>
-constexpr int kFRawV = kT >= 5 ? kD / 2 + kD / 16 : kFRaw<kT>;  // (of V)
+constexpr int kFRawV = kT == 5 || kT == 6 ? kD / 2 + kD / 16 : kFRaw<kT>;  // (of V)
 template <int kT>
-constexpr int kFStage = kFK * (kFRaw<kT> + kFRawV<kT>);
+constexpr int kFStage = kFKeys<kT> * (kFRaw<kT> + kFRawV<kT> + (kT == 7 ? 2 * kI8Scale : 0));
 constexpr int kFVt = kD * kFK;  // V^T of a chunk in E4M3 (kT 3 - 5)
 template <int kT>
-constexpr int kFSmem = 2 * kFStage<kT> + (kT == 3 || kT == 5 ? kFVt : kT == 4 ? 2 * kFK * kD + kFVt : kT ? kFChunk : 0);
+constexpr int kFSmem = 2 * kFStage<kT> + (kT == 3 || kT == 5 ? kFVt : kT == 7 ? 2 * kFVt : kT == 4 ? 2 * kFK * kD + kFVt : kT ? kFChunk : 0);
 
 // The split of a tile ending at bend: a global layer's at half the tile end past kFSplitMin; a sliding layer's at the
 // middle of its keys, past 1,568 (unsplit, the 2 x 32 x 16 CTAs of a 2,048-row chunk filled 3.01 waves of 170 SMs).
@@ -679,8 +729,64 @@ __device__ __forceinline__ uint32_t f8vt(int d, int hh) { return uint32_t((2 * d
 __device__ __forceinline__ void cp_async8z(uint32_t smem, const void* g, bool ok) {
   asm volatile("cp.async.ca.shared.global [%0], [%1], 8, %2;" ::"r"(smem), "l"(g), "r"(ok ? 8 : 0));
 }
+__device__ __forceinline__ void cp_async4z(uint32_t smem, const void* g, bool ok) {
+  asm volatile("cp.async.ca.shared.global [%0], [%1], 4, %2;" ::"r"(smem), "l"(g), "r"(ok ? 4 : 0));
+}
 __device__ __forceinline__ void st_shared4(uint32_t a, const uint32_t* w) {
   asm volatile("st.shared.v4.u32 [%0], {%1, %2, %3, %4};" ::"r"(a), "r"(w[0]), "r"(w[1]), "r"(w[2]), "r"(w[3]));
+}
+
+// Integer MMAs (INT8 KV): 32-bit sums that start at the bits of 1.5 x 2^23, so that a sum read as a float is that plus
+// the sum (exact below 2^22: 128 products of 127 x 127, 32 of 255 x 127).
+constexpr int kI8Zero = 0x4b400000;
+constexpr float kI8Bias = 12582912.f;
+__device__ __forceinline__ float i8_sum(int acc) { return __uint_as_float(uint32_t(acc)) - kI8Bias; }
+// The low bytes of four values rounded to integers (-127 .. 127, or 0 .. 255).
+__device__ __forceinline__ uint32_t pack_i8x4(float a, float b, float c, float d) {
+  const uint32_t ab = __byte_perm(__float_as_uint(a + kI8Bias), __float_as_uint(b + kI8Bias), 0x0040);
+  const uint32_t cd = __byte_perm(__float_as_uint(c + kI8Bias), __float_as_uint(d + kI8Bias), 0x0040);
+  return __byte_perm(ab, cd, 0x5410);
+}
+__device__ __forceinline__ void mma_u8s8_16832(int* acc, const uint32_t* a, const uint32_t* b) {
+  asm volatile(
+      "mma.sync.aligned.m16n8k32.row.col.s32.u8.s8.s32 "
+      "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
+      : "+r"(acc[0]), "+r"(acc[1]), "+r"(acc[2]), "+r"(acc[3])
+      : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+__device__ __forceinline__ float2 ld_shared_f2(uint32_t a) {
+  float2 f;
+  asm volatile("ld.shared.v2.f32 {%0, %1}, [%2];" : "=f"(f.x), "=f"(f.y) : "r"(a));
+  return f;
+}
+// The softmax needs no running maximum with INT8 KV: q and k are RMS-normed, so |q k / sqrt(128)| <= 3.87 sqrt(128) = 43.8
+// (63.2 in log2 units), and the weights 2^s, their sums over 2^20 keys and those times the values stay within FP32.
+// A tile's P for the integer P V, over its H x 32 keys: w[i][nt][e] (the softmax weights of two rows over 8 of the 32 keys,
+// keys nt * 8 + c2 + (e & 1), row e / 2) times the keys' value scales sv[i][nt][e & 1], as U8 with a scale per row: pf[i]
+// the A fragment whose k 4j .. 4j + 3 are keys 2j, 2j + 1, 2j + 8, 2j + 9 (and + 16), sp the scales; l += the sums of w.
+template <int H>
+__device__ __forceinline__ void i8_probs(const float (&w)[H][4][4], const float (&sv)[H][4][2], uint32_t (&pf)[H][4], float* l,
+                                         float* sp) {
+#pragma unroll
+  for (int r = 0; r < 2; r++) {
+    float pv[H][4][2], mx = 0.f, sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < H * 8; i++) {
+      const float x = w[i / 8][i / 2 % 4][2 * r + i % 2];
+      pv[i / 8][i / 2 % 4][i % 2] = x * sv[i / 8][i / 2 % 4][i % 2];
+      mx = fmaxf(mx, pv[i / 8][i / 2 % 4][i % 2]), sum += x;
+    }
+#pragma unroll
+    for (int o = 1; o < 4; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o)), sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const float inv = mx > 1e-30f ? 255.f * rcp_ftz(mx) : 0.f;
+#pragma unroll
+    for (int i = 0; i < H * 2; i++) {
+      const float(&x)[4][2] = pv[i / 2];
+      const int nt = i % 2 * 2;
+      pf[i / 2][nt + r] = pack_i8x4(x[nt][0] * inv, x[nt][1] * inv, x[nt + 1][0] * inv, x[nt + 1][1] * inv);
+    }
+    l[r] += sum, sp[r] = mx * (1.f / 255.f);
+  }
 }
 
 // The two NVFP4 codes of a byte (the low 8 bits), the even dim in the low nibble.
@@ -694,7 +800,7 @@ template <int kT>
 __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const float* q, const float* gate, int ldg, int T,
                                                                        int pos0, int window, GKv kv, bf16* out,
                                                                        float* part) {
-  constexpr int kRaw = kFRaw<kT>, kRawV = kFRawV<kT>, kStage = kFStage<kT>;
+  constexpr int kFK = kFKeys<kT>, kRaw = kFRaw<kT>, kRawV = kFRawV<kT>, kStage = kFStage<kT>;
   extern __shared__ __align__(128) uint8_t fsm[];
   const uint32_t sbase = uint32_t(__cvta_generic_to_shared(fsm)), cbase = sbase + 2 * kStage;
   const int lead = pos0 % kFQ, ntiles = (lead + T + kFQ - 1) / kFQ;
@@ -728,11 +834,20 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
         const int u = threadIdx.x + j * kFWarps * 32, r = u / (kRaw / 16), col = u % (kRaw / 16), key = c * kFK + r;
         const bool ok = key >= kbeg && key < kend;
         const int64_t slot = ok ? kv_slot(kv.pages, key, g) : 0;
-        const uint32_t off = kT == 0 ? fswz(r, col) : kT == 3 || kT == 5 ? f8swz(r, col) : r * kRaw + col * 16;
-        cp_async16z(st + off, kp + slot * kRaw + col * 16, ok);
-        if constexpr (kT < 5) cp_async16z(st + kFK * kRaw + off, vp + slot * kRaw + col * 16, ok);
+        const uint32_t off = kT == 0 ? fswz(r, col) : kT == 3 || kT == 5 || kT == 7 ? f8swz(r, col) : r * kRaw + col * 16;
+        const int64_t row = kT == 7 ? i8_row(slot) : slot * kRaw;
+        cp_async16z(st + off, kp + row + col * 16, ok);
+        if constexpr (kT < 5 || kT == 7) cp_async16z(st + kFK * kRaw + off, vp + row + col * 16, ok);
       }
-      if constexpr (kT >= 5) {  // (V: 72-byte rows)
+      if constexpr (kT == 7) {  // (the scales: K's, then V's)
+        if (threadIdx.x < 2 * kFK) {
+          const int key = c * kFK + threadIdx.x % kFK;
+          const bool ok = key >= kbeg && key < kend;
+          const int64_t slot = ok ? kv_slot(kv.pages, key, g) : 0;
+          cp_async4z(st + 2 * kFK * kD + threadIdx.x * kI8Scale, (threadIdx.x < kFK ? kp : vp) + i8_scale(slot), ok);
+        }
+      }
+      if constexpr (kT == 5 || kT == 6) {  // (V: 72-byte rows)
         for (int u = threadIdx.x; u < kFK * (kRawV / 8); u += kFWarps * 32) {
           const int r = u / (kRawV / 8), col = u % (kRawV / 8), key = c * kFK + r;
           const bool ok = key >= kbeg && key < kend;
@@ -750,7 +865,7 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
   // Q of this warp's 16 tokens as A fragments (rows = tokens, k = dims); rows outside the call are zeros.
   const int r0 = lane / 4, c2 = 2 * (lane % 4), lm = lane / 8, lr = lane % 8;
   const int ta = warp * 16 + r0, tb = ta + 8;
-  constexpr bool kF8 = kT >= 3 && kT <= 5;
+  constexpr bool kI8 = kT == 7, kF8 = (kT >= 3 && kT <= 5) || kI8;  // (kF8: 8-bit MMAs)
   uint32_t qa[kF8 ? kD / 32 : kD / 16][4];
   float sq[2] = {1.f, 1.f};  // kF8: the rows' Q scales (times the softmax scale and log2 e)
   if constexpr (kF8) {
@@ -769,8 +884,9 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
       }
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
       mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
-      inv[r] = mx > 0.f ? 448.f / mx : 0.f;
-      sq[r] = mx * (1.f / 448.f) * rsqrtf(float(kD)) * 1.4426950408889634f;
+      constexpr float kTop = kI8 ? 127.f : 448.f;
+      inv[r] = mx > 0.f ? kTop / mx : 0.f;
+      sq[r] = mx * (1.f / kTop) * rsqrtf(float(kD)) * 1.4426950408889634f;
     }
 #pragma unroll
     for (int kk = 0; kk < kD / 32; kk++)
@@ -778,7 +894,8 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
       for (int i = 0; i < 4; i++) {
         const int r = i % 2;
         const float4 v = ld4(r ? tb : ta, kk * 32 + 16 * (i / 2) + 2 * c2);
-        qa[kk][i] = pack_e4m3x4(v.x * inv[r], v.y * inv[r], v.z * inv[r], v.w * inv[r]);
+        qa[kk][i] = kI8 ? pack_i8x4(v.x * inv[r], v.y * inv[r], v.z * inv[r], v.w * inv[r])
+                        : pack_e4m3x4(v.x * inv[r], v.y * inv[r], v.z * inv[r], v.w * inv[r]);
       }
   } else {
     auto ld = [&](int t, int d) {
@@ -869,10 +986,12 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
       const uint32_t vraw = ks + kFK * kD;
       const int u = threadIdx.x, j = u & 3, dg = (u >> 2) & 31, hh = u >> 7;
       static_assert(kFWarps * 32 == 256 && kD == 128, "V^T: one 4-dim group, key group and half per thread");
+#pragma unroll
+      for (int h32 = 0; h32 < kFK / 32; h32++) {
       uint32_t w[4];
 #pragma unroll
       for (int i = 0; i < 4; i++) {
-        const int key = 16 * hh + 2 * j + (i & 1) + 8 * (i >> 1);
+        const int key = 32 * h32 + 16 * hh + 2 * j + (i & 1) + 8 * (i >> 1);
         if constexpr (kT == 5) {  // (NVFP4 -> E4M3)
           uint32_t cb, sc;
           asm volatile("ld.shared.u16 %0, [%1];" : "=r"(cb) : "r"(vraw + key * kRawV + 2 * dg));
@@ -890,7 +1009,8 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
                              __byte_perm(t2, t3, 0x7632)};
 #pragma unroll
       for (int i = 0; i < 4; i++)
-        asm volatile("st.shared.u32 [%0], %1;" ::"r"(vtbase + f8vt(4 * dg + i, hh) + 4 * j), "r"(y[i]));
+        asm volatile("st.shared.u32 [%0], %1;" ::"r"(vtbase + h32 * kFVt + f8vt(4 * dg + i, hh) + 4 * j), "r"(y[i]));
+      }
       __syncthreads();
     } else if constexpr (kT != 0) {
       __syncthreads();
@@ -898,6 +1018,59 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
     }
     const uint32_t vs = ks + kFK * kFRow;
     if (wlive && c * kFK < whi && c * kFK + kFK - 1 >= wlo) {
+      if constexpr (kI8) {  // (no running maximum: i8_probs)
+        constexpr int kH = kFK / 32;
+        const int k0 = c * kFK;
+        const bool all = k0 + kFK - 1 <= wfirst && k0 >= kbeg && (window == 0 || k0 > wfirst + 15 - window);
+        float w[kH][4][4], svi[kH][4][2], sp[2];
+#pragma unroll
+        for (int i = 0; i < kH; i++) {
+          int si[4][4];
+#pragma unroll
+          for (int nt = 0; nt < 4; nt++) si[nt][0] = si[nt][1] = si[nt][2] = si[nt][3] = kI8Zero;
+#pragma unroll
+          for (int kk = 0; kk < kD / 32; kk++)
+#pragma unroll
+            for (int p = 0; p < 2; p++) {
+              uint32_t b[4];
+              ldsm_x4(b, ks + f8swz(32 * i + 16 * p + lr + 8 * (lm / 2), 2 * kk + lm % 2));
+              mma_s8_16832(si[2 * p], qa[kk], b);
+              mma_s8_16832(si[2 * p + 1], qa[kk], b + 2);
+            }
+#pragma unroll
+          for (int nt = 0; nt < 4; nt++) {
+            const uint32_t a = ks + 2 * kFK * kD + (32 * i + nt * 8 + c2) * kI8Scale;
+            const float2 k2 = ld_shared_f2(a), v2 = ld_shared_f2(a + kFK * kI8Scale);
+            svi[i][nt][0] = v2.x, svi[i][nt][1] = v2.y;
+#pragma unroll
+            for (int e = 0; e < 4; e++) w[i][nt][e] = ex2_approx(i8_sum(si[nt][e]) * ((e & 1) ? k2.y : k2.x) * sq[e / 2]);
+          }
+        }
+        if (!all) {  // (some of the keys are masked for some of the warp's rows)
+#pragma unroll
+          for (int i = 0; i < kH * 16; i++) {
+            const int key = k0 + i / 16 * 32 + i / 4 % 4 * 8 + c2 + (i & 1), p = i % 4 < 2 ? pa : pb;
+            if (!(key <= p && key >= kbeg && (window == 0 || key > p - window))) w[i / 16][i / 4 % 4][i % 4] = 0.f;
+          }
+        }
+        uint32_t pf[kH][4];
+        i8_probs(w, svi, pf, l, sp);
+#pragma unroll
+        for (int dp = 0; dp < kD / 16; dp++) {
+          int t[2][4] = {{kI8Zero, kI8Zero, kI8Zero, kI8Zero}, {kI8Zero, kI8Zero, kI8Zero, kI8Zero}};
+#pragma unroll
+          for (int i = 0; i < kH; i++) {
+            uint32_t b[4];
+            ldsm_x4(b, vtbase + i * kFVt + f8vt(16 * dp + 8 * (lm / 2) + lr, lm % 2));
+            mma_u8s8_16832(t[0], pf[i], b);
+            mma_u8s8_16832(t[1], pf[i], b + 2);
+          }
+#pragma unroll
+          for (int x = 0; x < 2; x++)
+#pragma unroll
+            for (int e = 0; e < 4; e++) o[2 * dp + x][e] = fmaf(i8_sum(t[x][e]), sp[e / 2], o[2 * dp + x][e]);
+        }
+      } else {
       float sc[4][4] = {};
       if constexpr (kF8) {
 #pragma unroll
@@ -1002,6 +1175,7 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
           mma_bf16_16816(o[2 * dp + 1], pf[j], b + 2);
         }
       }
+      }
     }
     __syncthreads();  // every warp is done with the stage (and the converted chunk)
     if (c + 2 < cend) issue(c + 2);
@@ -1020,7 +1194,7 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
         *reinterpret_cast<float2*>(po + dt * 8 + c2) = make_float2(o[dt][2 * r], o[dt][2 * r + 1]);
       if (c2 == 0)
         *reinterpret_cast<float2*>(part + int64_t(T) * M::kHeads * 2 * kD + (row * 2 + split) * 2) =
-            make_float2(kF8 ? m[r] * 0.6931471805599453f : m[r], l[r]);  // (kF8: m in log2 units)
+            make_float2(kI8 ? (l[r] > 0.f ? 0.f : -INFINITY) : kF8 ? m[r] * 0.6931471805599453f : m[r], l[r]);  // (kF8: m in log2 units)
       continue;
     }
     const float inv = l[r] > 0.f ? 1.f / l[r] : 0.f;
@@ -1048,14 +1222,20 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
 // verify made the attention compute bound (64K context: 12 ms a step against 0.25 ms of KV reads).
 constexpr int kTcCells = kTreeMax;  // tree cells staged (a verify's rows)
 constexpr size_t kDecTcSmem = size_t(2 * kAK + 2 * kTcCells) * kFRow;
+// kI8 (INT8 K and V): the codes staged as they are, Q in INT8 with a scale per row, S = exact integer sums times the
+// rows' scales, P times the values' scales in U8 (i8_probs), P V in integers. ldmatrix.trans gives a thread two keys'
+// pairs of dims, so a byte_perm of two registers makes the B fragments of the even and of the odd dims.
+constexpr size_t kDecI8Smem = size_t(2 * kAK + 2 * kTcCells) * (kD + kI8Scale);
 
-template <int kQ>
+template <int kQ, bool kI8>
 __global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* q, int T, const int32_t* pos_dev,
                                                                    int window, GKv kv, int g0, int prow0, float* parts) {
   constexpr int kThr = kQ * 32, kSeg = kAK * 8, kC = (kSeg + kThr - 1) / kThr;  // (16-dim segments of a tile's keys)
   extern __shared__ __align__(128) uint8_t tsm[];
-  const uint32_t sK = uint32_t(__cvta_generic_to_shared(tsm)), sV = sK + kAK * kFRow;
-  const uint32_t tK = sV + kAK * kFRow, tV = tK + kTcCells * kFRow;
+  constexpr int kRow = kI8 ? kD : kFRow;
+  const uint32_t sK = uint32_t(__cvta_generic_to_shared(tsm)), sV = sK + kAK * kRow;
+  const uint32_t tK = sV + kAK * kRow, tV = tK + kTcCells * kRow;
+  const uint32_t sS = tV + kTcCells * kRow, tS = sS + 2 * kAK * kI8Scale;  // (kI8: a key's K and V scales)
   const int g = blockIdx.x, split = blockIdx.z, tid = threadIdx.x, warp = tid / 32, lane = tid % 32;
   int t0 = (g0 + blockIdx.y) * kQ, nq = min(kQ, T - t0), pos0 = *pos_dev;
   const int32_t* pages = kv.pages;
@@ -1104,24 +1284,70 @@ __global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* 
     for (int i = 0; i < 8; i++) b[i] = pack_bf16(x[2 * i], x[2 * i + 1]);
     st_shared4(base + fswz(row, 2 * seg), b), st_shared4(base + fswz(row, 2 * seg + 1), b + 4);
   };
+  // kI8: 16 codes of K and of V, and in segment 0 the scales.
+  auto i8_load = [&](int64_t slot, int seg, uint4& k, uint4& v, float2& sc) {
+    const char *kp = static_cast<const char*>(kv.k), *vp = static_cast<const char*>(kv.v);
+    const int64_t row = i8_row(slot) + seg * 16;
+    k = *reinterpret_cast<const uint4*>(kp + row), v = *reinterpret_cast<const uint4*>(vp + row);
+    if (seg == 0) {
+      sc = make_float2(i8_scale_of(kp, slot), i8_scale_of(vp, slot));
+    }
+  };
+  auto i8_stage = [&](uint32_t bk, uint32_t bv, uint32_t bs, int row, int seg, const uint4& k, const uint4& v, float2 sc) {
+    const uint32_t off = f8swz(row, seg), kw[4] = {k.x, k.y, k.z, k.w}, vw[4] = {v.x, v.y, v.z, v.w};
+    st_shared4(bk + off, kw), st_shared4(bv + off, vw);
+    if (seg == 0) asm volatile("st.shared.v2.f32 [%0], {%1, %2};" ::"r"(bs + row * 2 * kI8Scale), "f"(sc.x), "f"(sc.y));
+  };
   if (tree && hi >= tree0) {  // the tree's cells (node j at tree0 + j)
     for (int idx = tid; idx < cells * 8; idx += kThr) {
       const int cell = idx / 8, seg = idx % 8;
       const int64_t slot = kv_slot(pages, tree0 + cell, g);
-      KvRaw rk, rv;
-      kv_raw_load(kv.k, kv.ktype, slot, seg * 16, rk);
-      kv_raw_load(kv.v, kv.vtype, slot, seg * 16, rv);
-      float x[16];
-      kv_raw_cvt(kv.ktype, rk, x);
-      stage(tK, cell, seg, x);
-      kv_raw_cvt(kv.vtype, rv, x);
-      stage(tV, cell, seg, x);
+      if constexpr (kI8) {
+        uint4 k, v;
+        float2 sc;
+        i8_load(slot, seg, k, v, sc);
+        i8_stage(tK, tV, tS, cell, seg, k, v, sc);
+      } else {
+        KvRaw rk, rv;
+        kv_raw_load(kv.k, kv.ktype, slot, seg * 16, rk);
+        kv_raw_load(kv.v, kv.vtype, slot, seg * 16, rv);
+        float x[16];
+        kv_raw_cvt(kv.ktype, rk, x);
+        stage(tK, cell, seg, x);
+        kv_raw_cvt(kv.vtype, rv, x);
+        stage(tV, cell, seg, x);
+      }
     }
   }
   // Q of the row's 16 heads as A fragments (rows = heads, k = dims).
-  uint32_t qa[kD / 16][4];
-  {
-    const float* qr = q + (int64_t(t) * M::kHeads + g * M::kGqa) * kD;
+  uint32_t qa[kI8 ? kD / 32 : kD / 16][4];
+  const float* qr = q + (int64_t(t) * M::kHeads + g * M::kGqa) * kD;
+  float sq[2];  // (kI8: the rows' Q scales, times the softmax scale and log2 e)
+  if constexpr (kI8) {
+    auto ld4 = [&](int r, int d) { return *reinterpret_cast<const float4*>(qr + (r0 + 8 * r) * kD + d); };
+    float inv[2];
+#pragma unroll
+    for (int r = 0; r < 2; r++) {
+      float mx = 0.f;
+#pragma unroll
+      for (int kk = 0; kk < kD / 16; kk++) {
+        const float4 v = ld4(r, kk * 16 + 2 * c2);
+        mx = fmaxf(mx, fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w))));
+      }
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 1));
+      mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 2));
+      inv[r] = mx > 0.f ? 127.f / mx : 0.f;
+      sq[r] = mx * (1.f / 127.f) * rsqrtf(float(kD)) * 1.4426950408889634f;
+    }
+#pragma unroll
+    for (int kk = 0; kk < kD / 32; kk++)
+#pragma unroll
+      for (int i = 0; i < 4; i++) {
+        const int r = i % 2;
+        const float4 v = ld4(r, kk * 32 + 16 * (i / 2) + 2 * c2);
+        qa[kk][i] = pack_i8x4(v.x * inv[r], v.y * inv[r], v.z * inv[r], v.w * inv[r]);
+      }
+  } else {
 #pragma unroll
     for (int kk = 0; kk < kD / 16; kk++) {
       const float2 a = *reinterpret_cast<const float2*>(qr + r0 * kD + kk * 16 + c2);
@@ -1134,6 +1360,7 @@ __global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* 
   }
   // The tile's keys at their positions (keys past tree0: from the tree cells), loaded a tile ahead.
   KvRaw rk[kC], rv[kC];
+  float2 rs[kC];
   bool rin[kC];
   auto fetch = [&](int c) {
 #pragma unroll
@@ -1142,8 +1369,12 @@ __global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* 
       rin[cc] = idx < kSeg && key >= lo && key <= hi && !(tree && key >= tree0);
       if (rin[cc]) {
         const int64_t slot = kv_slot(pages, key, g);
-        kv_raw_load(kv.k, kv.ktype, slot, (idx % 8) * 16, rk[cc]);
-        kv_raw_load(kv.v, kv.vtype, slot, (idx % 8) * 16, rv[cc]);
+        if constexpr (kI8) {
+          i8_load(slot, idx % 8, rk[cc].a, rv[cc].a, rs[cc]);
+        } else {
+          kv_raw_load(kv.k, kv.ktype, slot, (idx % 8) * 16, rk[cc]);
+          kv_raw_load(kv.v, kv.vtype, slot, (idx % 8) * 16, rv[cc]);
+        }
       }
     }
   };
@@ -1160,32 +1391,70 @@ __global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* 
     for (int cc = 0; cc < kC; cc++) {
       const int idx = tid + kThr * cc;
       if (idx >= kSeg) continue;
-      float x[16];
-      if (rin[cc]) {
-        kv_raw_cvt(kv.ktype, rk[cc], x);
+      if constexpr (kI8) {
+        if (!rin[cc]) rk[cc].a = rv[cc].a = make_uint4(0, 0, 0, 0), rs[cc] = make_float2(0.f, 0.f);
+        i8_stage(sK, sV, sS, idx / 8, idx % 8, rk[cc].a, rv[cc].a, rs[cc]);
       } else {
+        float x[16];
+        if (rin[cc]) {
+          kv_raw_cvt(kv.ktype, rk[cc], x);
+        } else {
 #pragma unroll
-        for (int i = 0; i < 16; i++) x[i] = 0.f;
+          for (int i = 0; i < 16; i++) x[i] = 0.f;
+        }
+        stage(sK, idx / 8, idx % 8, x);
+        if (rin[cc]) kv_raw_cvt(kv.vtype, rv[cc], x);
+        stage(sV, idx / 8, idx % 8, x);
       }
-      stage(sK, idx / 8, idx % 8, x);
-      if (rin[cc]) kv_raw_cvt(kv.vtype, rv[cc], x);
-      stage(sV, idx / 8, idx % 8, x);
     }
     __syncthreads();
     if (c < c1) fetch(c + 1);
     if (!live || c * kAK + kAK <= ks || c * kAK >= ke) continue;
     // A key's row: kl of the tile at its position, or the tree cell of its path (past the row's depth: masked).
-    auto kaddr = [&](uint32_t base, uint32_t tbase, int kl, int unit) {
+    auto krow = [&](uint32_t base, uint32_t tbase, int kl, int& row) {
       const int pos = c * kAK + kl;
-      int row = kl;
+      row = kl;
       uint32_t b = base;
       if (tree && pos >= tree0) {
         const int d = pos - tree0;
         row = d <= dep ? tree->path[t - n0][d] : 0, b = tbase;
       }
-      return b + fswz(row, unit);
+      return b;
+    };
+    auto kaddr = [&](uint32_t base, uint32_t tbase, int kl, int unit) {
+      int row;
+      const uint32_t b = krow(base, tbase, kl, row);
+      return b + (kI8 ? f8swz(row, unit) : fswz(row, unit));
     };
     float sc[4][4] = {};
+    float svi[1][4][2];  // (kI8: the value scales of the keys this thread holds)
+    if constexpr (kI8) {
+      int si[4][4];
+#pragma unroll
+      for (int nt = 0; nt < 4; nt++) si[nt][0] = si[nt][1] = si[nt][2] = si[nt][3] = kI8Zero;
+#pragma unroll
+      for (int p2 = 0; p2 < 2; p2++) {
+        int row;
+        const uint32_t b0 = krow(sK, tK, 16 * p2 + lr + 8 * (lm / 2), row);
+#pragma unroll
+        for (int kk = 0; kk < kD / 32; kk++) {
+          uint32_t b[4];
+          ldsm_x4(b, b0 + f8swz(row, 2 * kk + lm % 2));
+          mma_s8_16832(si[2 * p2], qa[kk], b);
+          mma_s8_16832(si[2 * p2 + 1], qa[kk], b + 2);
+        }
+      }
+#pragma unroll
+      for (int nt = 0; nt < 4; nt++)
+#pragma unroll
+        for (int e = 0; e < 2; e++) {
+          int row;
+          const uint32_t b = krow(sS, tS, nt * 8 + c2 + e, row);
+          const float2 s2 = ld_shared_f2(b + row * 2 * kI8Scale);
+          svi[0][nt][e] = s2.y;
+          sc[nt][e] = i8_sum(si[nt][e]) * s2.x, sc[nt][2 + e] = i8_sum(si[nt][2 + e]) * s2.x;
+        }
+    } else
 #pragma unroll
     for (int p2 = 0; p2 < 2; p2++) {
       const int kl = 16 * p2 + lr + 8 * (lm / 2);
@@ -1196,6 +1465,36 @@ __global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* 
         mma_bf16_16816(sc[2 * p2], qa[kk], b);
         mma_bf16_16816(sc[2 * p2 + 1], qa[kk], b + 2);
       }
+    }
+    if constexpr (kI8) {  // (no running maximum: i8_probs)
+      uint32_t pf8[1][4];
+      float w[1][4][4], sp[2];
+#pragma unroll
+      for (int nt = 0; nt < 4; nt++)
+#pragma unroll
+        for (int e = 0; e < 4; e++) {
+          const int key = c * kAK + nt * 8 + c2 + (e & 1);
+          w[0][nt][e] = key >= ks && key < ke ? ex2_approx(sc[nt][e] * sq[e / 2]) : 0.f;
+        }
+      i8_probs(w, svi, pf8, l, sp);
+      int row;
+      const uint32_t b0 = krow(sV, tV, 8 * lm + lr, row);
+#pragma unroll
+      for (int dp = 0; dp < kD / 16; dp++) {  // (o[2 dp + x]: dims 16 dp + 2 col + x)
+        uint32_t b[4];
+        ldsm_x4_trans(b, b0 + f8swz(row, dp));
+#pragma unroll
+        for (int x = 0; x < 2; x++) {
+          int t[4] = {kI8Zero, kI8Zero, kI8Zero, kI8Zero};
+          const uint32_t sel = x ? 0x7531 : 0x6420;
+          const uint32_t bb[2] = {__byte_perm(b[0], b[1], sel), __byte_perm(b[2], b[3], sel)};
+          mma_u8s8_16832(t, pf8[0], bb);
+#pragma unroll
+          for (int e = 0; e < 4; e++)
+            o[2 * dp + x][e] = fmaf(i8_sum(t[e]), sp[e / 2], o[2 * dp + x][e]);
+        }
+      }
+      continue;
     }
     float mx[2] = {-INFINITY, -INFINITY};
 #pragma unroll
@@ -1254,8 +1553,12 @@ __global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* 
     float* pp = parts + ((int64_t(t - prow0) * M::kHeads + g * M::kGqa + r0 + 8 * r) * kDecSplits + split) * kDPart;
 #pragma unroll
     for (int dt = 0; dt < kD / 8; dt++)
-      *reinterpret_cast<float2*>(pp + dt * 8 + c2) = make_float2(o[dt][2 * r], o[dt][2 * r + 1]);
-    if (lane % 4 == 0) pp[kD] = m[r], pp[kD + 1] = l[r];
+      if constexpr (!kI8)
+        *reinterpret_cast<float2*>(pp + dt * 8 + c2) = make_float2(o[dt][2 * r], o[dt][2 * r + 1]);
+      else if (dt % 2 == 0)
+        *reinterpret_cast<float4*>(pp + dt * 8 + 2 * c2) =
+            make_float4(o[dt][2 * r], o[dt + 1][2 * r], o[dt][2 * r + 1], o[dt + 1][2 * r + 1]);
+    if (lane % 4 == 0) pp[kD] = kI8 ? (l[r] > 0.f ? 0.f : -INFINITY) : m[r], pp[kD + 1] = l[r];
   }
 }
 
@@ -1737,7 +2040,9 @@ void prefill_attention(const float* q, const float* gate, int ldg, int T, int po
                        float* ws, cudaStream_t s, bool fp8_mma) {
   if (T == 0) return;
   auto launch = [&](auto t) { prefill_launch<decltype(t)::value>(q, gate, ldg, T, pos0, window, kv, out, ws, s); };
-  if (kv.ktype == KvType::BF16)
+  if (kv.ktype == KvType::INT8)
+    launch(std::integral_constant<int, 7>());
+  else if (kv.ktype == KvType::BF16)
     fp8_mma && bf16_fp8_ ? launch(std::integral_constant<int, 4>()) : launch(std::integral_constant<int, 0>());
   else if (kv.ktype == KvType::NVFP4)
     launch(std::integral_constant<int, 2>());
@@ -1769,6 +2074,14 @@ void attention_dec(const float* q, const float* gate, int ldg, int T, const int3
                                   int(dec_smem<1>())));
     attr = true;
   }
+  const bool i8 = kv.ktype == KvType::INT8;
+  auto tc = [&](int ngroups, int splits, int g0, int prow0) {
+    const dim3 grid(M::kKvHeads, ngroups, splits);
+    if (i8)
+      attention_dec_tc_kernel<kAQ, true><<<grid, kAQ * 32, kDecI8Smem, s>>>(q, T, pos_dev, window, kv, g0, prow0, ws);
+    else
+      attention_dec_tc_kernel<kAQ, false><<<grid, kAQ * 32, kDecTcSmem, s>>>(q, T, pos_dev, window, kv, g0, prow0, ws);
+  };
   // Tensor cores: groups of kAQ rows (a single row: a CTA of kAQ warps, the others only staging keys; 1 or 16 rows a
   // CTA were slower). CUDA cores: one row a CTA for several rows of one sequence (no padding rows, a tree's rows
   // without their passes of each other's tree keys: the same partials), one row with 256 threads staging its keys.
@@ -1783,8 +2096,7 @@ void attention_dec(const float* q, const float* gate, int ldg, int T, const int3
   if (kv.pass_groups) {  // (the groups of each pass from the device, the lanes' rows being split there)
     Q27_CHECK(dec_tc_ && kv.rlane, "attention_dec: groups split on the device run on tensor cores");
     for (int r0 = 0, p = 0; r0 < T; r0 += kDecPassRows, p++) {
-      attention_dec_tc_kernel<kAQ><<<dim3(M::kKvHeads, kv.pass_groups, splits), kAQ * 32, kDecTcSmem, s>>>(
-          q, T, pos_dev, window, kv, p * kv.pass_groups, r0, ws);
+      tc(kv.pass_groups, splits, p * kv.pass_groups, r0);
       Q27_CUDA(cudaGetLastError());
       attention_combine_kernel<<<std::min(kDecPassRows, T - r0) * M::kHeads, kD, 0, s>>>(ws, gate, ldg, r0, splits, out);
       Q27_CUDA(cudaGetLastError());
@@ -1796,8 +2108,7 @@ void attention_dec(const float* q, const float* gate, int ldg, int T, const int3
     while (g1 < groups && first(g1 + 1) - first(g0) <= kDecPassRows) g1++;
     const int prow0 = first(g0), rows = first(g1) - prow0;
     if (dec_tc_)
-      attention_dec_tc_kernel<kAQ><<<dim3(M::kKvHeads, g1 - g0, splits), kAQ * 32, kDecTcSmem, s>>>(
-          q, T, pos_dev, window, kv, g0, prow0, ws);
+      tc(g1 - g0, splits, g0, prow0);
     else if (gq == 1)
       attention_dec_kernel<1><<<dim3(M::kKvHeads, g1 - g0, splits), M::kGqa * 4, dec_smem<1>(), s>>>(q, T, pos_dev,
                                                                                                 window, kv, g0, prow0, ws);
@@ -1817,9 +2128,15 @@ __global__ void tree_compact_kernel(KvPlanes kv, int lane_stride, const TreeKept
   const KvType type = KvType(blockIdx.y ? kv.vtype[l] : kv.ktype[l]);
   char* base = static_cast<char*>(blockIdx.y ? kv.v[l] : kv.k[l]);
   const int32_t* pages = kv.pages[l] + int64_t(z) * lane_stride;
-  const int cell = kv_row_bytes(type) * M::kKvHeads, words = cell / 4;
-  auto at = [&](int pos) {
-    return reinterpret_cast<uint32_t*>(base + (int64_t(pages[pos / kPageTokens]) * kPageTokens + pos % kPageTokens) * cell);
+  const bool i8 = type == KvType::INT8;  // (a cell: its codes, then its scales further on in the page)
+  const int cell = (i8 ? M::kHeadDim : kv_row_bytes(type)) * M::kKvHeads;
+  const int words = (cell + (i8 ? kI8Scale * M::kKvHeads : 0)) / 4;
+  auto at = [&](int pos, int w) {
+    if (!i8)
+      return reinterpret_cast<uint32_t*>(
+                 base + (int64_t(pages[pos / kPageTokens]) * kPageTokens + pos % kPageTokens) * cell) + w;
+    const int64_t slot = kv_slot(pages, pos, 0);
+    return reinterpret_cast<uint32_t*>(base + (w < cell / 4 ? i8_row(slot) + 4 * w : i8_scale(slot) + 4 * w - cell));
   };
   pdl_trigger();
   pdl_wait();
@@ -1828,8 +2145,7 @@ __global__ void tree_compact_kernel(KvPlanes kv, int lane_stride, const TreeKept
   for (int k = 1; k < m; k++) {
     const int from = kept->path[k];
     if (from == k) continue;
-    uint32_t *d = at(pos0 + k), *r = at(pos0 + from);
-    for (int w = threadIdx.x; w < words; w += blockDim.x) d[w] = r[w];
+    for (int w = threadIdx.x; w < words; w += blockDim.x) *at(pos0 + k, w) = *at(pos0 + from, w);
   }
 }
 

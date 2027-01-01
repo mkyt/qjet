@@ -124,7 +124,7 @@ DETAILS = {
         "Other names a request may give this model with `server.model_switch`, for clients that send a fixed name, such as "
         "`[\"claude-opus-4-8\"]`; the response has the id. Each is one profile's"),
     "engine.kv_dtype": (
-        "`nvfp4`, `fp8k_nvfp4v`, `fp8` or a 16-bit type: `bf16`, for Qwen4-35B-A3B `fp16`. Qwen4-35B-A3B (its "
+        "`nvfp4`, `fp8k_nvfp4v`, `fp8`, for Muse Glimmer also `int8`, or a 16-bit type: `bf16`, for Qwen4-35B-A3B `fp16`. Qwen4-35B-A3B (its "
         "sparse-attention KV; no BF16: `bf16`, the name of `fp16` up to v0.15.0, is read as `fp16` with a note in the log): its quality gate against llama.cpp (KL of prefill / decode tail) is 0.050 / 0.029 "
         "with FP16, 0.053 / 0.033 with FP8, 0.061 / 0.036 with `fp8k_nvfp4v` and 0.068 / 0.044 with NVFP4, so FP8 is "
         "its default; contexts on a 32 GB card with `MAX_SEQS=4`, the vision tower and the server's drafter (DFlash "
@@ -140,8 +140,8 @@ DETAILS = {
         "context (P4-11, P7-8, P7-9). NemoChonk Nano: `fp8` (the format the release is trained with, the default), "
         "`fp8k_nvfp4v` or `nvfp4`, no `bf16`: 5.7 / 4.7 / 3.7 KiB per token, and what the KV cache leaves free holds "
         "more experts (`nvfp4` frees 2 GiB at 1M tokens). Muse Glimmer 1.5 30B: the type of its 13 global layers "
-        "(the sliding ones are BF16): `fp8` (the default), `fp8k_nvfp4v`, `nvfp4` or `bf16`, 6.5 / 5.1 / 3.7 / 13 KiB "
-        "per token; `fp8k_nvfp4v` holds 1.28 times the tokens of FP8 and prefills nearly as fast, `nvfp4` holds 1.78 "
+        "(the sliding ones are BF16): `fp8` (the default), `int8`, `fp8k_nvfp4v`, `nvfp4` or `bf16`, 6.5 / 6.7 / 5.1 / 3.7 / 13 "
+        "KiB per token; `int8` (a scale per 128 values) is more accurate than FP8 and faster, for 3% fewer tokens; `fp8k_nvfp4v` holds 1.28 times the tokens of FP8 and prefills nearly as fast, `nvfp4` holds 1.78 "
         "times and prefills long contexts about 30% slower (KL to SGLang 0.0434 / 0.0458 against 0.0425)"),
     "engine.max_tokens": (
         "Context limit of one request (at most 262,144; Muse Glimmer and NemoChonk 1,048,576; Qwen4-35B-A3B 1,048,576, past what the VRAM holds with "

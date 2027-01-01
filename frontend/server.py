@@ -17,7 +17,7 @@ is decided while it runs: a target number, room in the KV pool, MIN_SEQ_TPS). If
 dies (a CUDA error), requests in flight fail with 503, /health answers 503 and a new engine is started.
 Requests are cancelled when the client disconnects or a stop string matches.
 
-    python frontend/server.py [--port 8000] [--max-tokens 262144] [--kv-dtype nvfp4|fp8k_nvfp4v|fp8|bf16|fp16] [--spec dspine|dflash2|mtp|none]
+    python frontend/server.py [--port 8000] [--max-tokens 262144] [--kv-dtype nvfp4|fp8k_nvfp4v|fp8|int8|bf16|fp16] [--spec dspine|dflash2|mtp|none]
 """
 
 import argparse
@@ -2407,7 +2407,7 @@ def main():
     # (these default to the settings: the files and the variables, config.py; a profile switch drops them)
     ap.add_argument("--max-tokens", type=int, help="context limit of one request (MAX_TOKENS)")
     ap.add_argument("--prefill-chunk", type=int, help="PREFILL_CHUNK")
-    ap.add_argument("--kv-dtype", choices=["bf16", "fp16", "fp8", "nvfp4", "fp8k_nvfp4v"],
+    ap.add_argument("--kv-dtype", choices=["bf16", "fp16", "fp8", "int8", "nvfp4", "fp8k_nvfp4v"],
                     help="default: nvfp4, fp8 for the other models (fp16: Qwen4-35B-A3B only, which has no bf16)")
     ap.add_argument("--spec", choices=["dspine", "dflash2", "mtp", "none"],
                     help="the draft model (default: DSpine; Qwen4-35B-A3B: on, its drafter is QWEN4_SPEC's)")

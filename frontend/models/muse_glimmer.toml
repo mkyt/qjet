@@ -7,7 +7,7 @@ default_profile = "muse-glimmer-30b-nvfp4"
 profiles = { safetensors = "muse-glimmer-30b-nvfp4", gguf = "muse-glimmer-30b-gguf" }
 max_tokens = 1048576
 max_seqs = [1, 16]
-kv_dtypes = ["fp8", "fp8k_nvfp4v", "nvfp4", "bf16"]
+kv_dtypes = ["fp8", "int8", "fp8k_nvfp4v", "nvfp4", "bf16"]
 specs = ["dflash2", "none"]
 host_ram = false
 quality_mode = false

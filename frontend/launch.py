@@ -19,7 +19,7 @@ from qwen27b import adapters
 from qwen27b.paths import (WEIGHT_VARIANTS, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem, model_type,
                            snapshot)
 
-CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "bf16", "fp16"), "spec": ("dspine", "dflash2", "mtp", "none"), "vision": ("host", "fp8", "bf16", "disk", "off"),
+CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "int8", "bf16", "fp16"), "spec": ("dspine", "dflash2", "mtp", "none"), "vision": ("host", "fp8", "bf16", "disk", "off"),
            "act_a4x2": ("off", "decode", "all")}
 # Q27_ACT_A4X2, the quality mode (two-term NVFP4 activations): off = one term (the default, fastest), decode = in the
 # decode / verify GEMMs only (prefill unchanged), all = every NVFP4 GEMM (prefill about -40%). The engine takes these

@@ -67,9 +67,18 @@ void embed_gg(GgType type, const uint8_t* table, int64_t row_bytes, const int32_
               float* x, cudaStream_t s, bool normed = true);
 
 // A layer's KV cache: pages of kPageTokens tokens x kKvHeads rows (bf16 / e4m3 values of kHeadDim, or NVFP4 rows
-// of kHeadDim / 2 code bytes + kHeadDim / 16 scales), K and V in separate planes, each of its own format (BF16, FP8 or
-// NVFP4; KV_DTYPE fp8k_nvfp4v: K FP8, V NVFP4); the page table maps a position's
-// page (pos / kPageTokens) to its physical page.
+// of kHeadDim / 2 code bytes + kHeadDim / 16 scales), K and V in separate planes, each of its own format (BF16, FP8,
+// INT8 or NVFP4; KV_DTYPE fp8k_nvfp4v: K FP8, V NVFP4); the page table maps a position's
+// page (pos / kPageTokens) to its physical page. INT8: value = code * scale, codes -127 .. 127 and an FP32 scale per row
+// (the row's largest magnitude / 127). A page holds the codes of its rows, then their scales, so the codes stay aligned
+// for 16-byte reads.
+constexpr int kI8Scale = 4;  // bytes of an INT8 row's scale
+constexpr int kv_row_bytes(KvType t) {
+  return t == KvType::BF16   ? 2 * M::kHeadDim
+         : t == KvType::FP8  ? M::kHeadDim
+         : t == KvType::INT8 ? M::kHeadDim + kI8Scale
+                             : M::kHeadDim / 2 + M::kHeadDim / 16;
+}
 // Batched steps (lanes): rows of several sequences packed, lane z in rows lfirst[z] .. lfirst[z + 1] - 1 (device
 // [n + 1]), row t's lane rlane[t]; row t is at position pos_dev[z] + t - lfirst[z] and reads lane z's page table
 // pages + z * lane_stride. Attention runs groups of up to 4 rows of one lane: group g starts at row lgroup[g] (device

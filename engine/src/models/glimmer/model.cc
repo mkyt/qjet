@@ -18,12 +18,7 @@ using namespace glimmer;
 
 namespace {
 
-size_t kv_row_bytes(KvType t) {
-  using GM = Glimmer30B;
-  return t == KvType::BF16 ? 2 * GM::kHeadDim : t == KvType::FP8 ? GM::kHeadDim : GM::kHeadDim / 2 + GM::kHeadDim / 16;
-}
-
-const char* const kKvNames[] = {"bf16", "fp8", "nvfp4", "fp8k_nvfp4v"};  // (by KvType)
+const char* const kKvNames[] = {"bf16", "fp8", "nvfp4", "fp8k_nvfp4v", "int8"};  // (by KvType)
 
 constexpr double kGiB = 1073741824.0;
 // Device memory outside the pools (cuBLAS workspaces, the kernels' lazy areas, later the CUDA graphs).
@@ -33,7 +28,7 @@ constexpr size_t kReserve = size_t(512) << 20;
 
 GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
   const KvType kv = opt_.kv;
-  Q27_CHECK(int(kv) >= 0 && int(kv) <= int(KvType::FP8_NVFP4), "glimmer: KV type bf16, fp8, nvfp4 or fp8k_nvfp4v");
+  Q27_CHECK(int(kv) >= 0 && int(kv) <= int(KvType::INT8), "glimmer: KV type bf16, fp8, int8, nvfp4 or fp8k_nvfp4v");
   gk_type_ = kv == KvType::FP8_NVFP4 ? KvType::FP8 : kv, gv_type_ = kv == KvType::FP8_NVFP4 ? KvType::NVFP4 : kv;
   Q27_CHECK(opt_.prefill_chunk >= 1 && opt_.max_tokens >= 1, "glimmer: bad sizes");
   Q27_CHECK(opt_.max_seqs >= 1 && opt_.max_seqs <= kMaxLanes, "glimmer: MAX_SEQS 1..16");

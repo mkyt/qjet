@@ -34,7 +34,7 @@ script reads a checkpoint's headers first and refuses weights the engine cannot 
 | Requests at once (default / most) | 8 / 16 | 4 / 32 | 8 / 16 | 8 / 8 |
 | Images / videos | yes / yes | yes / yes | yes / yes | yes / no |
 | Speculative decoding (`SPEC`) | DSpine, or DFlash2 | DFlash 2, or MTP | DFlash 2 | MTP |
-| KV cache types (default first) | `nvfp4`, `fp8k_nvfp4v`, `fp8`, `bf16` | `fp8`, `nvfp4`, `fp8k_nvfp4v`, `fp16` | `fp8`, `fp8k_nvfp4v`, `nvfp4`, `bf16` | `fp8`, `fp8k_nvfp4v`, `nvfp4` |
+| KV cache types (default first) | `nvfp4`, `fp8k_nvfp4v`, `fp8`, `bf16` | `fp8`, `nvfp4`, `fp8k_nvfp4v`, `fp16` | `fp8`, `int8`, `fp8k_nvfp4v`, `nvfp4`, `bf16` | `fp8`, `fp8k_nvfp4v`, `nvfp4` |
 | [Reasoning effort](../api.md#reasoning-effort) (default first) | `xhigh`, `medium`, `low`, none | `high`, `xhigh`, `low`, none | `xhigh`, `high`, `medium`, `low`, none | `high`, `max`, `low` |
 | [LoRA adapters](#lora-adapters) | yes | yes, but not on the routed experts | yes | no |
 | Host RAM of the PC, at least | 16 GB | 16 GB (32 GB for 1M tokens) | 16 GB | about 28 GB free for the release, 13 GB for the GGUF `IQ3_XXS` |

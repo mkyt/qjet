@@ -97,7 +97,7 @@ checkpoint. The tokenizer, the chat template and the end-of-turn tokens come fro
 
 Of its 52 layers, 13 attend to the whole context (their KV is the paged pool the prefix cache shares, `KV_DTYPE`) and
 39 to the last 2,048 tokens (BF16, only that window per request), so the KV is about 6.5 KiB per token with FP8 (the
-default; 13 with BF16, 3.7 with NVFP4): the native 1,048,576-token context with 8 requests at once and the drafter on a
+default; 13 with BF16, 6.7 with INT8, 3.7 with NVFP4): the native 1,048,576-token context with 8 requests at once and the drafter on a
 32 GB card (a pool of 1.59M tokens the requests share). FP8 is the default for its accuracy (KL to the reference
 0.0367; BF16 0.0364, NVFP4 0.0400) at the same decode speed; BF16 does not hold 1M (262K it does). A needle test
 finds 24 of 24 needles at 119K, 477K and 931K tokens (the 931K prompt: 427 s with the FP8 attention below, 765 s
@@ -235,13 +235,26 @@ in 415 s.
 top-1 are against SGLang over the golden prompts: 23,040 prefill positions, and the last 128 tokens of six prompts
 decoded one at a time.
 
-| | `fp8` (default) | `fp8k_nvfp4v` | `nvfp4` |
-| --- | ---: | ---: | ---: |
-| KV pool, tokens | 1,761,088 | 2,254,208 | 3,130,816 |
-| Prefill at 60K / 120K, tok/s | 10,618 / 8,763 | 10,459 / 8,331 | 8,604 / 6,247 |
-| Plain decode at 120K, tok/s | 74.8 | 74.9 | 74.9 |
-| KL, prefill / decode | 0.0425 / 0.0340 | 0.0434 / 0.0349 | 0.0458 / 0.0368 |
-| Top-1, prefill / decode | 90.4 / 93.6% | 90.4 / 94.0% | 90.3 / 92.3% |
+| | `fp8` (default) | `int8` | `fp8k_nvfp4v` | `nvfp4` |
+| --- | ---: | ---: | ---: | ---: |
+| KV per token | 6.5 KiB | 6.7 KiB | 5.1 KiB | 3.7 KiB |
+| KV pool, tokens | 1,761,088 | 1.71M | 2,254,208 | 3,130,816 |
+| Prefill at 60K / 120K, tok/s | 10,618 / 8,763 | 11,128 / 9,285 | 10,459 / 8,331 | 8,604 / 6,247 |
+| Plain decode at 120K, tok/s | 74.8 | 76.8 | 74.9 | 74.9 |
+| KL, prefill / decode | 0.0425 / 0.0340 | 0.0416 / 0.0337 | 0.0434 / 0.0349 | 0.0458 / 0.0368 |
+| Top-1, prefill / decode | 90.4 / 93.6% | 90.7 / 93.9% | 90.4 / 94.0% | 90.3 / 92.3% |
+
+The `int8` column is from 2027-01-01; `fp8` measured again that day gave the same KL, 10,615 / 8,761 tok/s and 72.4 tok/s. A
+drafted step takes as long with either at a 1K context, and with `int8` 15.1 ms against 16.0 at 64K and 16.1 against 17.9 at
+120K.
+
+Most of the KL in the table is the 4-bit rounding of the activations, not the KV cache. The GGUF weights (`UD-Q4_K_XL`) have
+none of it, so they show what the KV type alone costs: KL to the same weights with a BF16 KV, 23,040 positions.
+
+| | `fp8` | `int8` |
+| --- | ---: | ---: |
+| Read in rows of 16, as decode does | 0.00172 | 0.00119 |
+| Read in prefill chunks | 0.00386 | 0.00341 |
 
 ## Quality
 
