@@ -14,6 +14,7 @@ on:
       - scripts/download_weights.py
       - scripts/windows/**
       - Dockerfile
+      - .dockerignore
       - .github/workflows/settings.yml
   pull_request:
     paths: *paths

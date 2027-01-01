@@ -1,5 +1,6 @@
-"""The Docker image (Dockerfile) and the Windows package (package.ps1) name the files of reference/qwen27b they copy:
-every module that the server imports must be among them, or it stops at the start there and nowhere else."""
+"""The Docker image (Dockerfile, .dockerignore) and the Windows package (package.ps1) name the files of
+reference/qwen27b they copy: every module that the server imports must be among them, or it stops at the start there and
+nowhere else."""
 
 import ast
 import pathlib
@@ -38,9 +39,11 @@ def needed():
 def test_the_image_and_the_package_have_every_module():
     mods = needed()
     assert {"paths", "drafters", "ggufmeta"} <= mods
-    image = set(re.findall(r"reference/qwen27b/(\w+)\.py", (ROOT / "Dockerfile").read_text(encoding="utf-8")))
+    image, context = (set(re.findall(r"reference/qwen27b/(\w+)\.py", (ROOT / f).read_text(encoding="utf-8")))
+                      for f in ("Dockerfile", ".dockerignore"))
     line = next(l for l in (ROOT / "scripts/windows/package.ps1").read_text(encoding="utf-8").splitlines()
                 if "reference\\qwen27b\\$f" in l)
     package = set(re.findall(r'"(\w+)\.py"', line))
     assert not mods - image, "missing in the Dockerfile"
+    assert not image - context, "missing in .dockerignore"
     assert not mods - package, "missing in package.ps1"
