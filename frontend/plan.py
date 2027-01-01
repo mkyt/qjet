@@ -38,7 +38,7 @@ if __name__ == "__main__":  # (the chosen profile's settings under the window's:
 # ------------------------------------------------------------ what you want → settings
 
 GIB = 1 << 30
-CONTEXTS = (32768, 131072, 262144, 1048576)
+CONTEXTS = (32768, 131072, 262144, 524288, 1048576)
 SEQS = (1, 2, 4, 8, 16, 32)
 EXPERTS_RAM_GIB = 3     # experts moved to host RAM past the VRAM's context: the VRAM they free holds more of the KV
 RAM_LEFT_GIB = 12       # host RAM the system and the server need besides what is pinned (a 32 GB PC takes 1M)

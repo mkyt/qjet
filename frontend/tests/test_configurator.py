@@ -281,3 +281,22 @@ def test_a_closed_page_is_no_error():
     h.wfile, h.request_version, h.requestline, h.close_connection = Gone(), "HTTP/1.1", "", False
     h.reply(200, {})
     assert h.close_connection
+
+
+def test_choosing_a_folder_in_the_system_dialog(tmp_path, monkeypatch):
+    import pick_folder
+
+    have = {"zenity": "/usr/bin/zenity"}.get
+    assert pick_folder.linux_command("/a", have, {}) is None and pick_folder.linux_command("/a", lambda n: None, {"DISPLAY": ":0"}) is None
+    assert "--filename=/a/" in pick_folder.linux_command("/a", have, {"DISPLAY": ":0"})
+    assert pick_folder.nearest(str(tmp_path / "not/here")) == str(tmp_path) and pick_folder.nearest(None) is None
+
+    app = configurator.App(tmp_path / "qjet.toml")
+    asked = []
+    monkeypatch.setattr(configurator, "run_json", lambda args, env, timeout: (asked.append(args[1:]) or [{"path": "/models"}], 0, ""))
+    assert app.post("/api/pick_folder", {"folder": "/a"}) == {"path": "/models"} and asked == [["/a"]]
+    with configurator.PICKING:
+        assert "open already" in app.post("/api/pick_folder", {})["error"]
+
+    (tmp_path / "hf/hub/models--a--b").mkdir(parents=True)  # (hub/ itself chosen: the folder that holds it)
+    assert app.get("/api/folders", {"path": str(tmp_path / "hf/hub")})["folders"][0]["path"] == str(tmp_path / "hf")

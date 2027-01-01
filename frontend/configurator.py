@@ -12,6 +12,8 @@ app opens it in an app window instead). With --port 0 (the default) the port is 
 The page asks (all JSON; GET without a body, POST with one):
   GET  /api/state            the settings file, first run or not, the hardware, the server's state
   GET  /api/folders          folders that may hold weights, with the models in each (?path=... adds one)
+  POST /api/pick_folder      {folder}: the system's dialog to choose a folder, opened at this one (pick_folder.py;
+                             /api/state's pick_folder: whether there is one): {path}, null when cancelled
   GET  /api/models?folder=   the models (catalog), the presets, and the checkpoints in that folder
   GET  /api/settings?profile=   a preset's settings with where each comes from (env: those an environment variable
                              fixes, this program's or the running server's), and the rows to show them
@@ -66,6 +68,7 @@ import catalog  # noqa: E402
 import config  # noqa: E402
 import models  # noqa: E402
 import moe_plan  # noqa: E402
+import pick_folder as picker  # noqa: E402
 import plan as planner  # noqa: E402  (what you want → settings: plain functions, nothing of the engine imported)
 from qwen27b import paths  # noqa: E402
 
@@ -178,6 +181,26 @@ def scan(folder):
         except OSError:
             pass
     return out
+
+
+PICKING = threading.Lock()  # (one dialog at a time)
+
+
+def pick_folder(start):
+    """{path} of the folder chosen in the system's dialog (None: cancelled), or {error}."""
+    if not PICKING.acquire(blocking=False):
+        return {"error": "the dialog to choose a folder is open already"}
+    try:
+        lines, code, err = run_json([str(ROOT / "frontend/pick_folder.py"), *([start] if start else [])], dict(os.environ), timeout=None)
+    finally:
+        PICKING.release()
+    return lines[-1] if lines else {"error": err or f"pick_folder.py exited with code {code}"}
+
+
+def home_of(folder):
+    """The folder that holds hub/, when its hub/ itself was named."""
+    p = pathlib.Path(folder)
+    return str(p.parent) if p.name == "hub" and any(p.glob("models--*")) else folder
 
 
 def candidate_folders(cfg):
@@ -698,7 +721,7 @@ class App:
         if route == "/api/state":
             first = not self.path.exists()
             state = {"config": str(self.path), "first_run": first, "package": config.PACKAGE_FILE.is_file(),
-                     "hardware": self.hw, "error": None, "server": None}
+                     "hardware": self.hw, "error": None, "server": None, "pick_folder": picker.available()}
             try:
                 cfg = self.config()
                 r = cfg.resolve()
@@ -718,7 +741,7 @@ class App:
                 cfg = config.Config(environ={}, path=self.path.with_name("missing.toml"))
             folders = candidate_folders(cfg)
             if q.get("path"):
-                folders.insert(0, q["path"])
+                folders.insert(0, home_of(q["path"]))
             return {"folders": [scan(f) for f in folders]}
         if route == "/api/models":
             folder = q.get("folder")
@@ -801,6 +824,8 @@ class App:
         if route == "/api/try":
             r = self.config().resolve()
             return try_server(r.values["server.port"], r.values.get("server.api_key"))
+        if route == "/api/pick_folder":
+            return pick_folder(b.get("folder"))
         if route == "/api/port":
             port = int(b.get("port") or 0)
             if not 1 <= port <= 65535:

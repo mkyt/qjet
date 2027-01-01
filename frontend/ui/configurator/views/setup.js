@@ -38,11 +38,23 @@ function folderOption(f) {
       <code>python\\python.exe app\\scripts\\download_weights.py --fix-links</code> with HF_HOME set to this folder.</div>` : nothing}`);
 }
 
-async function addFolder() {
-  const path = (S.ui.otherFolder || "").trim();
+// The folder typed, or chosen in the system's dialog.
+async function addFolder(path = S.ui.otherFolder) {
+  path = (path || "").trim();
   if (!path) return;
   const f = (await api.folders(path)).folders[0];
+  S.ui.otherFolder = "";
   update({folders: [f, ...S.folders.filter(x => x.path !== f.path)], folder: f.path});
+}
+
+async function browse() {
+  ui({picking: true, error: null});
+  try {
+    await addFolder(await api.pickFolder(S.ui.otherFolder?.trim() || S.folder));
+    ui({picking: false});
+  } catch (e) {
+    ui({picking: false, error: e.message});
+  }
 }
 
 const sizes = () => sizeRange(S.models?.models)?.join("–");
@@ -55,7 +67,8 @@ function stepFolder() {
     ${S.folders.map(folderOption)}
     <div class="row"><input type="text" class="grow" placeholder="Another folder (it is made if missing)"
       .value=${live(S.ui.otherFolder || "")} @input=${e => { S.ui.otherFolder = e.target.value; }}>
-      <button class="btn" @click=${addFolder}>Use this folder</button></div>`;
+      <button class="btn" @click=${() => addFolder()}>Use this folder</button>
+      ${S.st?.pick_folder ? html`<button class="btn" ?disabled=${S.ui.picking} @click=${browse}>Browse…</button>` : nothing}</div>`;
 }
 
 // ------------------------------------------------------------ 2. the model

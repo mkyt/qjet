@@ -39,6 +39,10 @@ export const stopDownload = id => call("/api/download/stop", {id});
 export const remove = (weights, folder, dry, key) => call("/api/remove", {weights, folder, dry, key});
 export const rename = (profile, name) => call("/api/rename", {profile, name});
 export const save = request => call("/api/save", request);
+export const pickFolder = folder => call("/api/pick_folder", {folder}).then(r => {
+  if (r.error) throw new Error(r.error);
+  return r.path;
+});
 export const port = (host, number) => call("/api/port", {host, port: number}).then(r => r.state);
 export const tryServer = () => call("/api/try", {});
 export const newKey = () => call("/api/key", {}).then(r => r.key);

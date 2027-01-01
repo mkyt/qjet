@@ -44,6 +44,12 @@ export function parse(row, text) {
   return text;
 }
 
+// A number of tokens as typed: "393216", "393,216", "384K", "1M" (K is 1,024); undefined: not one.
+export function parseTokens(text) {
+  const [, n, unit] = String(text ?? "").trim().replace(/[, _]/g, "").match(/^(\d+(?:\.\d+)?)([km]?)$/i) || [];
+  return n === undefined ? undefined : Math.round(Number(n) * {"": 1, k: 1024, m: 1048576}[unit.toLowerCase()]);
+}
+
 // A table is typed as JSON; the settings file (TOML) has no null.
 function parseTableValue(text) {
   const plain = v => v !== null && (typeof v !== "object" || Object.values(v).every(plain));

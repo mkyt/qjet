@@ -41,6 +41,12 @@ test("changes, their effect, parsing", () => {
   assert.deepEqual(L.changed({a: ["x"], b: {c: 1}, d: ["y"]}, {a: ["x"], b: {c: 1}, d: ["x"]}), {d: ["y"]});
 });
 
+test("a number of tokens as typed", () => {
+  for (const [text, n] of [["393216", 393216], ["393,216", 393216], [" 384K ", 393216], ["384 k", 393216], ["0.5M", 524288], ["1m", 1048576]])
+    assert.equal(L.parseTokens(text), n, text);
+  for (const bad of ["", null, "abc", "12x", "-5", "1.2.3", "K"]) assert.equal(L.parseTokens(bad), undefined, String(bad));
+});
+
 test("repositories", () => {
   assert.equal(L.repoOf("https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main"), "unsloth/Qwen3.8-27B-GGUF");
   assert.equal(L.repoOf(" hf.co/a/b/ ".replace("hf.co", "https://hf.co")), "a/b");

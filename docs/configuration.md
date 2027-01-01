@@ -827,7 +827,9 @@ a token that every request must send, so other pages in the browser cannot use i
 ([How settings work](#how-settings-work)).
 
 - **Get started** (the first run): the folder for the models (folders that already have some come first; WSL links that
-  Windows cannot read are named, with the `--fix-links` command), the model (none is chosen beforehand; the ones in the folder are marked, each with its speed; the
+  Windows cannot read are named, with the `--fix-links` command; for another folder, type its path or choose it with
+  **Browse...**, the system's folder dialog: on Windows, and on a Linux desktop with `zenity` or `kdialog`, but not in
+  the container of `scripts/configurator.sh`, which sees only `hf/`), the model (none is chosen beforehand; the ones in the folder are marked, each with its speed; the
   download size and an estimate of the context it leaves), its settings (context, requests at once, images, quality,
   and the model's own settings), other checkpoints (in the folder, a list known to work, and a search of Hugging Face
   that checks a checkpoint's headers only: whether it runs, its size, whether its tokenizer and chat template are the
@@ -842,7 +844,8 @@ a token that every request must send, so other pages in the browser cannot use i
   FP8, and a PC with too little RAM cannot take it; NemoChonk Nano's contexts say how many of its experts they move to
   host RAM). While the server has a model loaded, the estimate is for the VRAM it frees. **Apply** says first what it takes (at once, an engine restart, a server restart). A change
   that needs files (another checkpoint, a draft model, the vision tower) downloads them first, and the server keeps
-  its settings meanwhile. A value set in the file that none of the choices has shows as **Custom** and stays when
+  its settings meanwhile. The context can also be typed (`200000`, `384K`; K is 1,024), from 2,048 tokens to
+  the model's limit. A value that none of the choices has shows as **Custom** and stays when
   another choice changes. Changes to the files while the page is open (an editor, `config.py set`) show at once; with
   changes of its own not applied yet, the page says so, and **Apply** does not overwrite the files. **Try it** sends
   three short requests to the running server and shows whether the answer comes out apart from the reasoning with no

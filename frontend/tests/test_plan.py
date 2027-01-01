@@ -82,7 +82,8 @@ def test_choices_that_cannot_be_taken_say_why(monkeypatch):
     monkeypatch.setattr(plan.moe_plan, "platform", lambda: "linux")
     o = plan.want_options(Q27, {"engine.max_tokens": 262144, "engine.max_seqs": 8, "model.weights": "gdnfp4"})
     reason = {c["value"]: c["reason"] for c in o["ctx"]}
-    assert reason[262144] is None and "at most 262,144" in reason[1048576]
+    assert reason[262144] is None and "at most 262,144" in reason[524288] and "at most 262,144" in reason[1048576]
+    assert {c["value"]: c["reason"] for c in plan.want_options(GLIMMER, {})["ctx"]}[524288] is None
     seqs = {s["value"]: s["reason"] for s in o["seqs"]}
     assert seqs[8] is None and seqs[16] is None and "1 to 16" in seqs[32]
     assert o["quality"] is None
