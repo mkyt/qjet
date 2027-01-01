@@ -997,6 +997,16 @@ their probabilities are worth, since each row costs experts in RAM. Without a dr
 that repeats with a period in which numbers advance by a constant (tables, JSON arrays, counters) and copied text, by up
 to 31 tokens. Every row samples with its position's key, so drafts change the speed only.
 
+**DFlash2 drafter.** The engine can load `tlwu/NemoChonk-Nano-95B-A7B-DFlash2` instead of the MTP block (the server does not
+offer it yet). It is the code of the other models' drafter (`engine/src/drafter/`) built for this model's dimensions
+(`models/nemochonk/draft_dims.h`): 5 layers, 16 query and 2 key/value heads, causal blocks of 16. It reads what the mixers
+of blocks 3, 12, 22 and 32 and the output matrix read (`dflash.cc`). Its context, the K / V of the last 2,047 tokens, is a ring in
+the sequence's state slot, so parked, batched and checkpointed sequences carry it. A prompt's pass adds the five features
+up as their blocks run, and only for the rows within a window of the pass's end or of a checkpoint inside it. The 16
+candidates of a position come from the output matrix's 2-bit copy, ranked by their exact logits. A step verifies the
+tokens whose probability of being reached is at least `NEMOCHONK_DRAFT_SURE`, the likeliest first when a batch has more
+than its 32 rows. With the drafter the MTP block is not loaded: the weights take 1.2 GiB less.
+
 **Host memory.** The start checks what will be pinned against the memory available: it leaves 3 GiB for the server when
 it can by shortening a prompt's passes (their buffers take VRAM from the experts), pins fewer prefix-cache slots,
 and reads the vision tower from the disk without leaving it in the file cache.

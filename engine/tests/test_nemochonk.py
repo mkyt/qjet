@@ -37,6 +37,7 @@ def lib():
     lib.nct_mx_gemm.argtypes = [I, I, I, I, P, P, P, P, P, P]
     lib.nct_sift_bytes.argtypes, lib.nct_sift_bytes.restype = [I], I64
     lib.nct_sift.argtypes = [P, P, P, P, P, P, P, I, P, P, P, P, P]
+    lib.nct_sift_topk.argtypes = [P] * 7 + [I, I] + [P] * 3
     lib.nct_read_norm.argtypes = [P, I, P, P, P]
     lib.nct_mqa.argtypes = [P, P, P, P, P, P, I, P, P, I, P, P, P, P, P, I]
     lib.nct_kv_page_bytes.argtypes = [I]
@@ -191,6 +192,37 @@ def test_sift_keeps_what_a_sampler_can_pick(lib):
     for part in (p >= p.topk(64).values[-1], (p < p.topk(64).values[-1]) & (p >= p.topk(4096).values[-1])):
         want = float(p[part].sum())
         assert abs(float(part[seen].double().mean()) - want) < 4.5 * (want * (1 - want) / (32 * n)) ** 0.5 + 1e-3
+
+
+def test_sift_topk(lib):
+    """A drafter's candidates: the 16 best of a row through the 2-bit copy, in order and with the product's bits. None
+    of those that stand out is missing; among the rest, which tie to within the copy's error here, some may be."""
+    V, K, k = 262144, 3072, 16
+    g = torch.Generator(device=dev).manual_seed(6)
+    norm = torch.exp(0.5 * torch.randn(K, generator=g, device=dev))
+    raw = (torch.randn(V, K, generator=g, device=dev) * 0.02).to(torch.bfloat16)
+    w = torch.empty(lib.nct_mx_bytes(W8, V, K), dtype=torch.uint8, device=dev)
+    ok(lib, lib.nct_mx_tile(W8, 0, raw.data_ptr(), None, V, K, w.data_ptr()))
+    x = torch.randn(32, K, generator=g, device=dev) * norm
+    pick = torch.randint(0, V, (32, 8), generator=g, device=dev)
+    for t in range(32):  # towards some rows: a head of candidates that stands out, as a drafter's does (7 to 14 sigma)
+        r = (raw[pick[t]].float() * torch.linspace(1, 0.5, 8, device=dev)[:, None]).sum(0)
+        x[t] += r * (30 * x[t].norm() / r.norm() / K ** 0.5)
+    del raw
+    mem = torch.empty(lib.nct_sift_bytes(0), dtype=torch.uint8, device=dev)
+    ws = torch.empty(lib.nct_sift_bytes(1), dtype=torch.uint8, device=dev)
+    host = norm.cpu()
+    q, e, b = quant(lib, W8, x)
+    full = gemm(lib, W8, (q, e, b), w, V)
+    for T in (1, 13, 15, 32):
+        big, v = torch.empty(T, V, device=dev), torch.empty(T, k, device=dev)
+        i = torch.empty(T, k, dtype=torch.int32, device=dev)
+        ok(lib, lib.nct_sift_topk(w.data_ptr(), mem.data_ptr(), ws.data_ptr(), host.data_ptr(), x.data_ptr(), q.data_ptr(), e.data_ptr(),
+                                  T, k, big.data_ptr(), v.data_ptr(), i.data_ptr()))
+        want, at = full[:T].topk(k, 1)
+        assert torch.equal(v, full[:T].gather(1, i.long()))
+        assert (v[:, 1:] <= v[:, :-1]).all()
+        assert torch.equal(i[:, :8], at[:, :8].int())
 
 
 def test_expert_has_the_same_bits_everywhere(lib):

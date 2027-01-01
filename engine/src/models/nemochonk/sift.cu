@@ -258,6 +258,14 @@ __global__ void __launch_bounds__(256) sift_scan_kernel(Sift f, int T, Work* w, 
   if (threadIdx.x < min(T, 8 * G)) atomicMax(w->best + threadIdx.x, top[threadIdx.x]);
 }
 
+// Thread per row: the bound becomes the last of its kSiftTopPool best approximate logits, without a margin of error.
+__global__ void sift_pool_kernel(const float* top, int T, Work* w) {
+  pdl_trigger();
+  pdl_wait();
+  const int t = threadIdx.x;
+  if (t < T) w->best[t] = ordered(top[t * kSiftTopPool + kSiftTopPool - 1]), w->norm[t] = 0.f;
+}
+
 // Thread per pair of rows (r0, r0 + 8 of a tile) and group: the list of those to compute; logits = -inf.
 __global__ void sift_pick_kernel(Sift f, int T, Work* w, float* logits) {
   pdl_trigger();
@@ -415,7 +423,7 @@ __global__ void draft_probs_kernel(const float* logits, const int32_t* ids, cons
 constexpr size_t up(size_t n) { return (n + 255) / 256 * 256; }
 }  // namespace
 
-size_t sift_ws_bytes() { return sizeof(Work); }
+size_t sift_ws_bytes() { return sizeof(Work) + size_t(Sift::kRows) * kSiftTopPool * 8; }
 size_t sift_bytes() {
   return up(size_t(V) * K / 4) + up(size_t(V) * kSp) + up(size_t(V) * 8) + up(size_t(V) * 4) + up(size_t(K) * 4) +
          2 * up(size_t(kSp) * 4);
@@ -480,6 +488,23 @@ void sift_head(const Sift& f, const float* x, const MxAct& a, int T, const float
   launch_pdl(sift_pick_kernel, dim3(kPairs / 256, (T + 7) / 8), dim3(256), 0, s, f, T, w, logits);
   launch_pdl(sift_exact_kernel, dim3(340), dim3(kSegs * 32), 0, s, f, a.q, a.e, T, w, logits);
   Q27_CUDA(cudaGetLastError());
+}
+
+void sift_topk(const Sift& f, const float* x, const MxAct& a, int T, int k, float* logits, float* v, int32_t* i,
+               cudaStream_t s) {
+  Q27_CHECK(f.on() && T >= 1 && T <= Sift::kRows && k >= 1 && k <= kSiftTopPool, "sift_topk: rows");
+  Work* w = reinterpret_cast<Work*>(f.ws);
+  const int G = T <= 8 ? 1 : T <= 16 ? 2 : 4;
+  float* pool = reinterpret_cast<float*>(w + 1);
+  launch_pdl(sift_act_kernel, dim3(8 * G), dim3(256), 0, s, f, x, T, w, Margins{}, static_cast<const uint64_t*>(nullptr));
+  auto scan = G == 1 ? sift_scan_kernel<1> : G == 2 ? sift_scan_kernel<2> : sift_scan_kernel<4>;
+  launch_pdl(scan, dim3(V / 128), dim3(256), 0, s, f, T, w, logits);
+  topk_rows(logits, T, V, kSiftTopPool, pool, reinterpret_cast<int32_t*>(pool + Sift::kRows * kSiftTopPool), s);
+  launch_pdl(sift_pool_kernel, dim3(1), dim3(Sift::kRows), 0, s, pool, T, w);
+  launch_pdl(sift_pick_kernel, dim3(kPairs / 256, (T + 7) / 8), dim3(256), 0, s, f, T, w, logits);
+  launch_pdl(sift_exact_kernel, dim3(340), dim3(kSegs * 32), 0, s, f, a.q, a.e, T, w, logits);
+  Q27_CUDA(cudaGetLastError());
+  topk_rows(logits, T, V, k, v, i, s);
 }
 
 void race_rows(const Sift& f, bool sifted, const float* logits, int r0, int T, float temperature, const uint64_t* keys, int32_t* out,

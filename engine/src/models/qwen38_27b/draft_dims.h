@@ -35,4 +35,6 @@ constexpr const char* kVocabEnv = "Q27_DRAFT_VOCAB";  // the file of token ids i
 constexpr float kBestFirstScale = 1.f;  // the best-first tree's scores: softmax(scale * score)
 constexpr bool kSchedule = true;  // a tree's GDN schedule
 constexpr int kBfRows = kBestFirstMax;  // its rows at most
+constexpr bool kCausal = false;     // a block row sees the whole block
+constexpr float kWalkMinP = 0.f;     // a sampled walk leaves out candidates below this share of the likeliest's
 }  // namespace q27::ddims

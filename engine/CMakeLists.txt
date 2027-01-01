@@ -163,5 +163,9 @@ qjet_add_model(nemochonk nemochonk nemochonk
   src/models/nemochonk/expert_tier.cc
   src/models/nemochonk/seqs.cc
   src/models/nemochonk/spec.cc
+  src/models/nemochonk/dflash.cc
+  src/drafter/draft.cu  # (with the dimensions of the model's draft_dims.h)
+  src/drafter/draft_head.cu
+  src/drafter/draft.cc
   src/models/nemochonk/capi.cc
 )

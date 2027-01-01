@@ -47,7 +47,7 @@ void copy_cols(const Part& in, int n, float* dst, int ld, int at, cudaStream_t s
 void add_norm(const Part& a, const Part& b, const Part& c, const float* w, float* sum, const Out& out, cudaStream_t s);
 
 // ---- decode steps: up to kMaxLanes sequences ("lanes") of up to 1 + kDrafts rows each, rows of a lane next to each
-// other. A lane's state lives in a slot; the kernels find it through the step's map, on the device, so a captured step
+// other (a DFlash2 draft's up to 16). A lane's state lives in a slot; the kernels find it through the step's map, on the device, so a captured step
 // does not depend on which sequences it runs. Row r's results are those of the lane decoded alone, a token at a time.
 // (A single lane's step may be longer: tokens guessed from the sequence itself, lookup.h.)
 constexpr int kMaxLanes = 8;
@@ -61,8 +61,8 @@ struct LaneMap {
   int32_t pair[kStepRows], pair_n[kStepRows];  // the rows in pairs of one lane: the first row, 1 or 2 rows
   int32_t end[kMaxLanes];          // the sequence's length after the lane's first row
 };
-// A slot: kSlotFloats values: each GDP layer's convolution inputs [kConvDim][3], then each one's state, then the hidden
-// rows the MTP block has not seen yet [kStepRows][kHidden].
+// A slot: each GDP layer's convolution inputs [kConvDim][3], then each one's state, then the drafter's part: the hidden
+// rows the MTP block has not seen yet [kStepRows][kHidden], or the DFlash2 drafter's context ring.
 constexpr int64_t kConvState = int64_t(M::kConvDim) * (M::kConvK - 1);
 constexpr int64_t kSsmState = int64_t(M::kVHeads) * M::kKDim * M::kVDim;
 
@@ -251,5 +251,8 @@ void lane_hidden(float* rows, const LaneMap* lm, int T, float* at0, int64_t stri
 // lane, the guesses more[0 ..] from row `drafted` on (0: none).
 void verify_ids(const LaneMap* lm, int lanes, const int32_t* last, const int32_t* drafts, const int32_t* more, int drafted,
                 int32_t* ids, cudaStream_t s);
+// The DFlash2 drafter's features of a step's kept rows: cap[r] [5 x kHidden] = the rows from[r] of taps [5][kStepRows][kHidden].
+constexpr int kDraftTaps = 5;
+void join_taps(const bf16* taps, const int32_t* from, int rows, bf16* cap, cudaStream_t s);
 
 }  // namespace q27::nc

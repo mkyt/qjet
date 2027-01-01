@@ -1,4 +1,5 @@
-// NemoChonk runner (see model.h): decode steps of 1 to kMaxLanes sequences, with the MTP block's drafts.
+// NemoChonk runner (see model.h): decode steps of 1 to kMaxLanes sequences, with the MTP block's drafts (or the DFlash2
+// drafter's: dflash.cc).
 //
 // A step: the MTP block reads the hidden states of the positions the last step kept (their KV rows; the last one runs in
 // full and drafts), up to 2 more passes draft on from its own output; the model runs each sequence's last token and
@@ -62,6 +63,10 @@ void NemoChonkModel::step_graph(int kind, const View& v, const std::function<voi
 
 void NemoChonkModel::keep_hidden(const View& v) {
   nc::Out o;
+  if (drafter_) {  // (its last feature)
+    o.a.b = tap_at(ddims::kCtxFeatures - 1);
+    return nc::read_norm(h_, v.T, head_read_, head_norm_, o, s_);
+  }
   o.x = hid_;
   nc::read_norm(h_, v.T, head_read_, head_norm_, o, s_);
   nc::lane_hidden(hid_, v.sq.lm, v.T, pend_at(0), stride_, true, s_);
@@ -150,7 +155,8 @@ void NemoChonkModel::plan_step(const int32_t* lanes, int n, bool masked_drafts, 
     const bool one = !has_draft() || s.biased || s.logprobs >= 0 || s.presence != 0.f || s.frequency != 0.f || (s.masked && !masked_drafts);
     D[i] = one ? 0 : std::max(0, std::min({drafts_, q.left - 1, max_tokens_ - q.pos - 1}));
     if (more && lookup_on_ && D[i] == drafts_) {
-      const nc::Lookup::Guess g = lookup_.guess(q.ids, q.last, q.uid, D[i], std::min({nc::Lookup::kMost, q.left - 1, max_tokens_ - q.pos - 1}), guess_);
+      const nc::Lookup::Guess g = lookup_.guess(q.ids, q.last, q.uid, std::min(D[i], M::kDrafts), std::min({nc::Lookup::kMost, q.left - 1, max_tokens_ - q.pos - 1}), guess_);
+      if (drafter_ && !g.sure) continue;  // (it drafts further than a guess after its tokens would)
       if (g.sure) D[i] = 0;
       // (few lengths of steps: few graphs)
       for (int T : {5, 6, 8, 12, 16, 24, 32})
@@ -163,6 +169,14 @@ void NemoChonkModel::plan_step(const int32_t* lanes, int n, bool masked_drafts, 
   for (int z = 0; z < n; z++) ensure_pages(lane_seq(p.lanes[z]), lane_seq(p.lanes[z]).pos + 1 + p.D[z] + p.more);
   sync();
   std::copy(guess_, guess_ + p.more, io_->more);
+  p.ready = true;
+  plan_ = p;
+  if (!drafter_ || !p.drafted) fill_step();  // (else propose says how many rows)
+}
+
+void NemoChonkModel::fill_step() {
+  Plan& p = plan_;
+  const int n = p.n;
   std::vector<LaneRow> ver;
   int r = 0;
   for (int z = 0; z < n; z++) {
@@ -170,16 +184,19 @@ void NemoChonkModel::plan_step(const int32_t* lanes, int n, bool masked_drafts, 
     ver.push_back({q.slot, q.pos, 1 + p.D[z] + p.more, 0});
     io_->last[z] = q.last;
     for (int d = 0; d <= p.D[z] + p.more; d++) io_->keys[r++] = sample_key(q.smp.seed, q.pos + 1 + d);
-    for (int d = 0; d < p.maxd; d++) io_->dkeys[d][z] = sample_key(q.smp.seed, q.pos + 1 + d);
+    for (int d = 0; mtp_ && d < p.maxd; d++) io_->dkeys[d][z] = sample_key(q.smp.seed, q.pos + 1 + d);
   }
   p.ver = lane_view(ver, &io_->ver, &io_d_->ver);
-  p.ready = true;
-  plan_ = p;
 }
 
 // The MTP block's part of the planned step: the pending rows' KV, then the drafts.
 void NemoChonkModel::draft_step(bool whole) {
   Plan& p = plan_;
+  if (drafter_) {
+    if (p.drafted) propose(), fill_step();
+    Q27_CUDA(cudaMemcpyAsync(io_d_, io_, sizeof(Io), cudaMemcpyHostToDevice, s_));
+    return;
+  }
   const bool confident = !whole;
   float reach = 1.f;
   std::vector<LaneRow> ctx;
@@ -254,12 +271,13 @@ void NemoChonkModel::spec_draft_lanes(const int32_t* lanes, int n, int32_t* chai
   std::fill(chain, chain + size_t(n) * kSpecBlock, -1);
   plan_step(lanes, n, true, false);
   draft_step(true);
-  Q27_CUDA(cudaMemcpyAsync(draft_, draft_d_, size_t(M::kDrafts) * kMaxLanes * 4, cudaMemcpyDeviceToHost, s_));
+  if (mtp_) Q27_CUDA(cudaMemcpyAsync(draft_, draft_d_, size_t(M::kDrafts) * kMaxLanes * 4, cudaMemcpyDeviceToHost, s_));
   sync();
+  const int32_t* drafts = drafter_ ? io_->chain : draft_;
   for (int z = 0; z < n; z++) {
     int32_t* c = chain + size_t(plan_.at[z]) * kSpecBlock;
     c[0] = lane_seq(plan_.lanes[z]).last;
-    for (int d = 0; d < plan_.D[z]; d++) c[1 + d] = draft_[d * kMaxLanes + z];
+    for (int d = 0; d < plan_.D[z]; d++) c[1 + d] = drafts[d * kMaxLanes + z];
   }
 }
 
@@ -284,9 +302,9 @@ void NemoChonkModel::step_lanes(const int32_t* lanes, int n, int32_t* out, int32
   const View& v = p.ver;
   expect_model(v.T);
   step_graph(!p.more ? kGraphStep : p.D[0] ? kGraphMore : kGraphGuess, v, [&] {
-    nc::verify_ids(&io_d_->ver, v.lanes, io_d_->last, draft_d_, io_d_->more, p.more ? 1 + p.D[0] : 0, ids_d_, s_);
+    nc::verify_ids(&io_d_->ver, v.lanes, io_d_->last, drafter_ ? io_d_->chain : draft_d_, io_d_->more, p.more ? 1 + p.D[0] : 0, ids_d_, s_);
     forward(v);
-    if (mtp_) keep_hidden(v);
+    if (has_draft()) keep_hidden(v);
   });
   float margin[nc::kStepRows];
   bool sift = true;
@@ -299,17 +317,20 @@ void NemoChonkModel::step_lanes(const int32_t* lanes, int n, int32_t* out, int32
   for (int z = 0; z < n; z++)
     sample_rows(logits_, io_->ver.first[z], 1 + p.D[z] + p.more, lane_seq(p.lanes[z]), p.at[z], io_d_->keys, tok_d_, sift);
   Q27_CUDA(cudaMemcpyAsync(tok_, tok_d_, nc::kStepRows * 4, cudaMemcpyDeviceToHost, s_));
-  Q27_CUDA(cudaMemcpyAsync(draft_, draft_d_, size_t(M::kDrafts) * kMaxLanes * 4, cudaMemcpyDeviceToHost, s_));
+  if (mtp_) Q27_CUDA(cudaMemcpyAsync(draft_, draft_d_, size_t(M::kDrafts) * kMaxLanes * 4, cudaMemcpyDeviceToHost, s_));
   Q27_CUDA(cudaMemcpyAsync(lp_, lp_dev_, kMaxLanes * sizeof(Logprobs), cudaMemcpyDeviceToHost, s_));
   sync();
+  const int32_t* drafts = drafter_ ? io_->chain : draft_;
+  int32_t slot[kMaxLanes], from[kMaxLanes];
   for (int z = 0; z < n; z++) {
     Seq& q = lane_seq(p.lanes[z]);
+    slot[z] = q.slot, from[z] = q.pos;
     const int32_t* t = tok_ + io_->ver.first[z];
     int m = 0;
     for (bool go = true; go;) {
       const int32_t x = t[m++];
       out[p.at[z] * kSpecBlock + m - 1] = x;
-      const int guess = m <= p.D[z] ? draft_[(m - 1) * kMaxLanes + z] : m <= p.D[z] + p.more ? io_->more[m - 1 - p.D[z]] : -1;
+      const int guess = m <= p.D[z] ? drafts[(m - 1) * kMaxLanes + z] : m <= p.D[z] + p.more ? io_->more[m - 1 - p.D[z]] : -1;
       go = guess == x && x != q.until && (q.ignore_eos || x != M::kEos);
     }
     counts[p.at[z]] = keep_[z] = m;
@@ -324,6 +345,7 @@ void NemoChonkModel::step_lanes(const int32_t* lanes, int n, int32_t* out, int32
     if (!q.ignore_eos && q.last == M::kEos) q.left = 0;
   }
   commit(v);
+  if (drafter_) append_step(n, io_->ver.first, slot, from, keep_);
 }
 
 }  // namespace q27

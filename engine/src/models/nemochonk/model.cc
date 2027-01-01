@@ -43,11 +43,12 @@ NemoChonkModel::NemoChonkModel(const Options& opt)
   w_ = std::make_unique<nc::Weights>(opt_.path);
   const std::string mb = "blk." + std::to_string(M::kLayers) + ".";
   const char* nd = getenv("NEMOCHONK_DRAFTS");
-  drafts_ = std::clamp(nd && *nd ? atoi(nd) : M::kDrafts, 0, M::kDrafts);
+  const bool dflash = !opt_.draft_dir.empty();
+  drafts_ = dflash ? 0 : std::clamp(nd && *nd ? atoi(nd) : M::kDrafts, 0, M::kDrafts);
   if (drafts_ > 0) w_->add_mtp(opt_.path);
   if (!w_->has(mb + "nextn.eh_proj.weight")) drafts_ = 0;
   const char* lk = getenv("NEMOCHONK_LOOKUP");
-  lookup_on_ = drafts_ > 0 && (!lk || !*lk || atoi(lk) != 0);
+  lookup_on_ = (drafts_ > 0 || dflash) && (!lk || !*lk || atoi(lk) != 0);
   const int blocks = M::kLayers + (drafts_ > 0);
   layers_.resize(size_t(blocks));
   for (int i = 0; i < blocks; i++) load_layer(i);
@@ -57,6 +58,7 @@ NemoChonkModel::NemoChonkModel(const Options& opt)
     enorm_ = load_f32(mb + "nextn.enorm.weight", kD), hnorm_ = load_f32(mb + "nextn.hnorm.weight", kD);
     mtp_norm_ = load_f32(mb + "nextn.shared_head_norm.weight", kD);
   }
+  if (dflash) load_drafter(), drafts_ = ddims::kDraft;
   head_norm_ = load_f32("output_norm.weight", kD);
   const std::vector<float> r = w_->f32("hc_head_read.weight", M::kStreams);
   std::copy(r.begin(), r.end(), head_read_);
@@ -64,7 +66,7 @@ NemoChonkModel::NemoChonkModel(const Options& opt)
   const char* sf = getenv("NEMOCHONK_SIFT");
   if ((!sf || !*sf || atoi(sf) != 0) && lm_head_.size() == 1 && lm_head_[0].l.mx && lm_head_[0].l.f == Mx::W8) {
     const std::vector<float> n0 = w_->f32("output_norm.weight", kD);
-    const std::vector<float> n1 = drafts_ > 0 ? w_->f32(mb + "nextn.shared_head_norm.weight", kD) : n0;
+    const std::vector<float> n1 = drafter_ ? drafter_->norm_weight() : drafts_ > 0 ? w_->f32(mb + "nextn.shared_head_norm.weight", kD) : n0;
     const float* norms[2] = {n0.data(), n1.data()};
     uint8_t* mem = dalloc_t<uint8_t>(nc::sift_bytes(), "output matrix, 2-bit copy");
     sift_ = nc::sift_build(lm_head_[0].l.w, mem, dalloc_t<uint8_t>(nc::sift_ws_bytes(), "output matrix, 2-bit copy"), norms, 2, s_);
@@ -98,6 +100,8 @@ NemoChonkModel::~NemoChonkModel() {
   if (mask_host_) cudaFreeHost(mask_host_);
   if (lp_) cudaFreeHost(lp_);
   if (prob_) cudaFreeHost(prob_);
+  if (lattice_) cudaFreeHost(lattice_);
+  if (trees_) cudaFreeHost(trees_);
   for (void* p : {static_cast<void*>(io_), static_cast<void*>(keep_), static_cast<void*>(tok_), static_cast<void*>(draft_)})
     if (p) cudaFreeHost(p);
   for (void* p : owned_) cudaFree(p);
@@ -249,11 +253,11 @@ size_t NemoChonkModel::pass_need(int T) const {
 size_t NemoChonkModel::chunk_bytes(int chunk) const {
   const size_t T = size_t(chunk);
   const size_t rows = passes_ ? std::min<size_t>(T, kChunk) : T;
-  return scratch_need(chunk) + ((rows + 1) * kD + T * M::kStreams * kD + T * kD + T) * 4;
+  return drafter_chunk_bytes(chunk) + scratch_need(chunk) + ((rows + 1) * kD + T * M::kStreams * kD + T * kD + T) * 4;
 }
 
 void NemoChonkModel::alloc_buffers() {
-  stride_ = int64_t(gdps_) * (nc::kConvState + nc::kSsmState) + int64_t(nc::kStepRows) * kD;
+  stride_ = int64_t(gdps_) * (nc::kConvState + nc::kSsmState) + (drafter_ ? int64_t(drafter_->ring_layers_bytes() / 2) : int64_t(nc::kStepRows) * kD);
   slots_ = static_cast<float*>(dalloc(state_bytes() * size_t(opt_.max_seqs), "GDP states"));
   areas_.resize(size_t(opt_.max_seqs - 1));
   // (the experts took what host memory there was: past a few slots, some is left for the server)
@@ -287,7 +291,7 @@ void NemoChonkModel::alloc_buffers() {
   Q27_CUDA(cudaMemset(counters_, 0, size_t(kCounters) * 4));
   flow_ctl_ = dalloc_t<int32_t>(size_t(kFlows) * nc::Flow::kCtl, "decode steps");
   draft_d_ = dalloc_t<int32_t>(size_t(M::kDrafts) * kMaxLanes, "decode steps");
-  rep_rows_ = lookup_on_ ? nc::kStepRows : max_lanes() * (1 + drafts_);
+  rep_rows_ = lookup_on_ || drafter_ ? nc::kStepRows : max_lanes() * (1 + drafts_);
   const size_t rr = size_t(gdps_) * size_t(rep_rows_), rs = rr * M::kUpdates;
   rep_x_ = dalloc_t<float>(rr * M::kGdpIn, "decode steps");
   rep_k_ = dalloc_t<float>(rs * M::kQ, "decode steps"), rep_v_ = dalloc_t<float>(rs * M::kGv, "decode steps");
@@ -324,6 +328,7 @@ void NemoChonkModel::alloc_buffers() {
   if (chunk_ != asked) log("nemochonk: prompts in passes of %d tokens instead of %d: host memory is short", chunk_, asked);
   const size_t T = size_t(chunk_);
   scratch_bytes_ = scratch_need(chunk_);
+  if (drafter_) alloc_drafter(chunk_);
   hid_ = dalloc_t<float>((passes_ ? std::min<size_t>(T, kChunk) + 1 : T + 1) * kD, "MTP");
   if (passes_) Q27_CUDA(cudaHostAlloc(reinterpret_cast<void**>(&pass_), sizeof(PassHost), cudaHostAllocDefault));
   ids_d_ = dalloc_t<int32_t>(T, "token ids");
@@ -505,9 +510,11 @@ void NemoChonkModel::routed_end(const Layer& L, const Routed& r, int T) {
 
 Part NemoChonkModel::gdp(const Layer& L, const View& w) {
   const int T = w.T;
-  In x = in(T, kD, needs(L.in) | needs(L.ab));
+  In x = in(T, kD, needs(L.in) | needs(L.ab) | tapped(L));
+  tap_before(L, x, w);
   nc::read_norm(h_ + int64_t(w.at) * M::kStreams * kD, T, L.mixer.read, L.norm, x.o, s_);
   ready(x, T);
+  tap_after(L, x, w);
   constexpr int R = M::kUpdates;
   const int S = T * R;
   const Part in_p = mul(L.in, x, T), ab = mul(L.ab, x, T);
@@ -588,6 +595,14 @@ void NemoChonkModel::forward(const View& v) {
   }
 }
 
+// The DFlash2 drafter's features: the BF16 rows a mixer reads. A step's go to taps_, a pass's into acc_.
+void NemoChonkModel::tap_before(const Layer& L, In& x, const View& v) {
+  if (L.tap >= 0 && v.sq.lm) x.o.a.b = tap_at(L.tap);
+}
+void NemoChonkModel::tap_after(const Layer& L, const In& x, const View& v) {
+  if (L.tap >= 0 && !v.sq.lm) tap_rows(L.tap, x.o.a.b, v.at, v.T);
+}
+
 // ro: the routed experts' branch still to end (null: routed_ has it, and the scratch is free between the parts).
 void NemoChonkModel::mix(const Layer& L, const View& v, const Routed* ro) {
   const int T = v.T;
@@ -596,9 +611,11 @@ void NemoChonkModel::mix(const Layer& L, const View& v, const Routed* ro) {
   if (L.gdp) {
     y = gdp(L, v);
   } else {
-    In x = in(T, kD, needs(L.in) | needs(L.idx_k) | needs(L.idx_w) | kF32);
+    In x = in(T, kD, needs(L.in) | needs(L.idx_k) | needs(L.idx_w) | kF32 | tapped(L));
+    tap_before(L, x, v);
     nc::read_norm(h, T, L.mixer.read, L.norm, x.o, s_);
     ready(x, T);
+    tap_after(L, x, v);
     y = mqa(L, x, v);
   }
   nc::write_back(h, T, L.mixer.mix, L.mixer.write, y, Part(), s_);
@@ -782,6 +799,7 @@ void NemoChonkModel::forward_step(const View& v) {
     const Layer& L = layers_[size_t(i)];
     o = {};
     o.mix = L.gdp ? in(T, kD, needs(L.in) | needs(L.ab)) : in(T, kD, needs(L.in) | needs(L.idx_k) | needs(L.idx_w));
+    tap_before(L, o.mix, v);
     w.read[0] = L.mixer.read, w.norm[0] = L.norm, w.out[0] = o.mix.o, w.reads = 1;
     if (!L.gdp) o.iq = in(T, kD, needs(L.idx_q)), w.ln_w = L.iqn_w, w.ln_b = L.iqn_b, w.ln = o.iq.o;
     if (L.moe) o.moe = in(T, kD, needs(L.gate) | needs(L.lat_down)), w.read[1] = L.moe_read, w.norm[1] = L.pre_norm, w.out[1] = o.moe.o, w.reads = 2;
@@ -1013,8 +1031,11 @@ int NemoChonkModel::chunk_cut(int n) const {
   // (a pass keeps the states of the checkpoints inside it; shorter ones end there)
   int inside = passes_ && T > kFewT ? kMaxMarks : 0;
   for (int p : seq_.plan)
-    if (p > seq_.pos && inside-- == 0) return std::min(T, p - seq_.pos);
-  return T;
+    if (p > seq_.pos && inside-- == 0) {
+      T = std::min(T, p - seq_.pos);
+      break;
+    }
+  return drafter_ && T > kFewT ? context_cut(T) : T;
 }
 
 void NemoChonkModel::run_chunk(const int32_t* ids, int n) {
@@ -1043,10 +1064,12 @@ void NemoChonkModel::run_chunk(const int32_t* ids, int n) {
     step_graph(kGraphStep, v, [&] {
       nc::verify_ids(&io_d_->ver, 1, io_d_->last, draft_d_, nullptr, 0, ids_d_, s_);
       forward(v);
-      if (mtp_) keep_hidden(v);
+      if (has_draft()) keep_hidden(v);
     });
     commit(v);
     if (mtp_) seq_.pend = 1;
+    const int32_t first = 0, one = 1;
+    if (drafter_) append_step(1, &first, &seq_.slot, &P, &one);
   } else {
     if (mtp_) flush_pending(seq_);
     sync();
@@ -1065,6 +1088,11 @@ void NemoChonkModel::run_chunk(const int32_t* ids, int n) {
     v.sq.pos0 = &io_d_->pos, v.sq.pt = pt_ + size_t(seq_.slot) * size_t(pages_);
     v.conv = slot_at(seq_.slot), v.ssm = v.conv + int64_t(gdps_) * nc::kConvState;
     expect_model(n);
+    if (drafter_) {
+      std::vector<int> ends;
+      for (const Mark& x : kept) ends.push_back(x.at);
+      ctx_rows_ = context_rows(ends, n);
+    }
     if (pass) forward_pass(v, cuts, kept);
     else forward(v);
     if (mtp_) {
@@ -1089,6 +1117,7 @@ void NemoChonkModel::run_chunk(const int32_t* ids, int n) {
       }
       seq_.pend = 1;
     }
+    if (drafter_) append_pass(cuts, kept);
   }
   for (const Mark& x : kept) add_checkpoint(seq_, ids, P + x.at, x.slot);
   seq_.pos += n;
@@ -1109,6 +1138,8 @@ void NemoChonkModel::clear_graphs() {
 void NemoChonkModel::configure() {
   const char* g = getenv("NEMOCHONK_GRAPH");
   graphs_on_ = !g || !*g || atoi(g) != 0;
+  const char* sure = getenv("NEMOCHONK_DRAFT_SURE");
+  sure_ = sure && *sure ? float(atof(sure)) : 0.35f;
   const char* a = getenv("NEMOCHONK_ADAPT");
   const bool adapt = !a || !*a || atoi(a) != 0;
   if (adapt != adapt_) sync(), clear_graphs();

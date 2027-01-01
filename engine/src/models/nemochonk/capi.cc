@@ -38,16 +38,17 @@ double env_double(const char* name, double dflt) {
 extern "C" {
 
 // model_dir: the release's directory or a GGUF file. kv_type: KvType (kernels.h); BF16,
-// which there is none of, is FP8 (the callers' default). draft_dir is not used.
+// which there is none of, is FP8 (the callers' default). draft_dir: a DFlash2 drafter's checkpoint, or null (the
+// release's own MTP block drafts).
 // From the environment: MAX_SEQS (1), STATE_HOST_CACHE (GiB, 0: no prefix cache), CHECKPOINT_INTERVAL (8192),
 // KV_POOL_TOKENS (0: a full sequence, 32K more with several sequences or the prefix cache).
 void* q27_create(const char* model_dir, int max_tokens, int prefill_chunk, int kv_type, const char* draft_dir) {
-  (void)draft_dir;
   NemoChonkModel* m = nullptr;
   guard([&] {
     Q27_CHECK(lora_env().empty(), "NemoChonk Nano: LoRA adapters are not supported");
     NemoChonkModel::Options o;
     o.path = model_dir;
+    if (draft_dir) o.draft_dir = draft_dir;
     if (max_tokens > 0) o.max_tokens = max_tokens;
     Q27_CHECK(kv_type >= 0 && kv_type <= int(KvType::FP8_NVFP4), "unknown KV type");
     if (KvType(kv_type) != KvType::BF16) o.kv = KvType(kv_type);
@@ -146,6 +147,12 @@ int q27_spec_step(void* m, int32_t* out) {
 int q27_spec_step2(void* m, int32_t* out, int ahead) {
   (void)ahead;  // (no step is launched ahead)
   return q27_spec_step(m, out);
+}
+// The DFlash2 drafter's ring, last tokens and scores (tests); ring null: the ring's bytes.
+int64_t nct_draft_state(void* m, bf16* ring, int32_t* chain, float* lattice) {
+  int64_t n = 0;
+  guard([&] { n = int64_t(G(m)->draft_state(ring, chain, lattice)); });
+  return n;
 }
 int q27_has_vision(void* m) { return G(m)->has_vision() ? 1 : 0; }
 int q27_mm_set(void* m, const int32_t* spans, int n) {
@@ -395,6 +402,16 @@ int nct_sift(const uint8_t* w, uint8_t* mem, uint8_t* ws, const float* norm, con
     a.q = q, a.e = e;
     nc::sift_head(f, x, a, T, margin, keys, logits, ts());
     if (keys) nc::race_rows(f, true, logits, 0, T, -margin[0], keys, out, ts()), nc::race_rows(f, false, full, 0, T, -margin[0], keys, out + T, ts());
+  });
+}
+// The k best of every row through the 2-bit copy, built first.
+int nct_sift_topk(const uint8_t* w, uint8_t* mem, uint8_t* ws, const float* norm, const float* x, uint8_t* q, uint8_t* e, int T, int k,
+                  float* logits, float* v, int32_t* i) {
+  return kernel([&] {
+    const nc::Sift f = nc::sift_build(w, mem, ws, &norm, 1, ts());
+    nc::MxAct a;
+    a.q = q, a.e = e;
+    nc::sift_topk(f, x, a, T, k, logits, v, i, ts());
   });
 }
 int nct_read_norm(const float* h, int T, const float* read, const float* w, float* x) {

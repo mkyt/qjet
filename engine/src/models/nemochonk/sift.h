@@ -46,6 +46,11 @@ void draft_probs(const float* logits, int T, const int32_t* ids, const float* t,
 // a: in MXFP8. margin[t] < 0: a raced row, at temperature -margin[t] with key keys[t] (device).
 void sift_head(const Sift& f, const float* x, const MxAct& a, int T, const float* margin, const uint64_t* keys, float* logits,
                cudaStream_t s);
+// The k <= 16 best of every row, best first -> v, i [T][k]: the rows' kSiftTopPool best by the copy, ranked by their
+// logits (the product's bits). logits: as sift_head leaves them.
+constexpr int kSiftTopPool = 32;
+void sift_topk(const Sift& f, const float* x, const MxAct& a, int T, int k, float* logits, float* v, int32_t* i,
+               cudaStream_t s);
 // The draws of T raced rows from row r0 of logits on -> out[r0 ..], keys[r0 ..]. sifted: logits are the last sift_head's.
 void race_rows(const Sift& f, bool sifted, const float* logits, int r0, int T, float temperature, const uint64_t* keys, int32_t* out,
                cudaStream_t s);

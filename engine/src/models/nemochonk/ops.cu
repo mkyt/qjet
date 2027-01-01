@@ -652,9 +652,22 @@ __global__ void lane_hidden_kernel(float* rows, const LaneMap* lm, float* at0, i
 __global__ void verify_ids_kernel(const LaneMap* lm, int lanes, const int32_t* last, const int32_t* drafts, const int32_t* more, int drafted, int32_t* ids) {
   pdl_trigger();
   pdl_wait();
-  const int z = drafted ? 0 : threadIdx.x / kLaneRows, d = drafted ? threadIdx.x : threadIdx.x % kLaneRows;
-  if (z >= lanes || lm->first[z] + d >= lm->first[z + 1]) return;
-  ids[lm->first[z] + d] = d == 0 ? last[z] : drafted && d >= drafted ? more[d - drafted] : drafts[(d - 1) * kMaxLanes + z];
+  const int r = threadIdx.x;
+  if (r >= lm->first[lanes]) return;
+  int z = 0;
+  while (z + 1 < lanes && lm->first[z + 1] <= r) z++;
+  const int d = r - lm->first[z];
+  ids[r] = d == 0 ? last[z] : drafted && d >= drafted ? more[d - drafted] : drafts[(d - 1) * kMaxLanes + z];
+}
+
+// Blocks (row, feature).
+__global__ void join_taps_kernel(const bf16* taps, const int32_t* from, bf16* cap) {
+  pdl_trigger();
+  pdl_wait();
+  const int r = blockIdx.x, f = blockIdx.y;
+  const uint4* a = reinterpret_cast<const uint4*>(taps + (int64_t(f) * kStepRows + from[r]) * kD);
+  uint4* b = reinterpret_cast<uint4*>(cap + (int64_t(r) * kDraftTaps + f) * kD);
+  for (int i = threadIdx.x; i < kD / 8; i += blockDim.x) b[i] = a[i];
 }
 
 inline dim3 per_item(int64_t n, int threads) { return dim3(unsigned((n + threads - 1) / threads)); }
@@ -831,6 +844,11 @@ void lane_hidden(float* rows, const LaneMap* lm, int T, float* at0, int64_t stri
 void verify_ids(const LaneMap* lm, int lanes, const int32_t* last, const int32_t* drafts, const int32_t* more, int drafted,
                 int32_t* ids, cudaStream_t s) {
   launch_pdl(verify_ids_kernel, dim3(1), dim3(kStepRows), 0, s, lm, lanes, last, drafts, more, drafted, ids);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void join_taps(const bf16* taps, const int32_t* from, int rows, bf16* cap, cudaStream_t s) {
+  launch_pdl(join_taps_kernel, dim3(rows, kDraftTaps), dim3(128), 0, s, taps, from, cap);
   Q27_CUDA(cudaGetLastError());
 }
 

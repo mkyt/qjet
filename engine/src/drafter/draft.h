@@ -10,9 +10,11 @@
 //   (its codebook row as the code), giving a 16 x 16 table of logits per position that the selector walks.
 //
 // Each model with such a drafter builds these sources into its library with the dimensions of its own: draft_dims.h of
-// its directory (dims::kVocab, the target's vocabulary, and the constants of ddims).
+// its directory (dims::kVocab, the target's vocabulary, and the constants of ddims). NemoChonk Nano's DFlash2 is
+// block-causal (kCausal), with 8 query heads a key / value head.
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -95,7 +97,11 @@ class Draft {
   // Plans the weights and buffers in the given pools (committed by the caller); bind() and load() after.
   // lanes: blocks of a batched step (P6-10) the buffers are sized for.
   // host: pinned host memory (DSpine's codebook, read through UVA).
-  Draft(const std::string& dir, Pool& weights, Pool& act, Pool& host, int max_ctx_rows, int lanes = 1);
+  // own_ring false: no context ring in the pools; the caller keeps the sequences' (ring_layers_bytes() each of K and V)
+  // and names one by set_ring before a call that works on a single sequence.
+  Draft(const std::string& dir, Pool& weights, Pool& act, Pool& host, int max_ctx_rows, int lanes = 1,
+        bool own_ring = true);
+  void set_ring(bf16* k, bf16* v) { ring_k_ = k, ring_v_ = v; }
   void bind();
   void load(cudaStream_t s);
   // With a draft vocabulary (Q27_DRAFT_VOCAB): the compact candidate head from the target's lm_head
@@ -113,6 +119,12 @@ class Draft {
   bool has_basis() const { return basis_rank_ > 0; }
   void basis_rows(const bf16* w, int r0, int n, float* scratch, cudaStream_t s);
   void basis_head(const uint8_t* w, const uint8_t* sf, float global);
+  // Candidates of the caller's own making: fn(h, T, v, i, s) writes the top kSelK of each of the output rows h (fp32
+  // [T][hidden], normed) as values [T][kSelK] and token ids, best first. propose's lm_* and scratch are then unused.
+  using CandidatesFn = std::function<void(const float*, int, float*, int32_t*, cudaStream_t)>;
+  void use_candidates(CandidatesFn fn) { candidates_fn_ = std::move(fn); }
+  // The weights of its last norm [hidden].
+  std::vector<float> norm_weight() const;
   // (tools/draft_basis.py) the last block's normed output rows, BF16 [block][hidden].
   const bf16* hidden_rows() const { return hb_; }
   bool has_vocab() const { return !vocab_.empty(); }  // (then the target's lm_head is read only by build_vocab_head)
@@ -142,8 +154,23 @@ class Draft {
                      const uint8_t* lm_sf, float lm_in_scale, float lm_alpha, const SelectLanes& smp,
                      const uint64_t* rng, int32_t* ids_out, SpecTree* trees, uint8_t* aq, uint8_t* asf, float* logits,
                      void* ws, size_t ws_bytes, cudaStream_t s);
+  // DFlash2: propose_lanes in its two parts, the backbone with the candidates and the walks (which alone read the
+  // requests' sampling: a graph captured of the first serves any).
+  void lanes_forward(const DraftLanes& lanes, const int32_t* block_ids, const bf16* embed, const uint8_t* lm_w,
+                     const uint8_t* lm_sf, float lm_in_scale, float lm_alpha, uint8_t* aq, uint8_t* asf, float* logits,
+                     void* ws, size_t ws_bytes, cudaStream_t s);
+  void lanes_select(const int32_t* block_ids, const SelectLanes& smp, const uint64_t* rng, int32_t* ids_out,
+                    SpecTree* trees, cudaStream_t s);
+  // append_ctx of many rows in two parts, for a target that has the features one layer at a time: context_part adds
+  // feature f's share (x: BF16 [rows][hidden]) to the rows acc (fp32 [rows][hidden]; first: writes them), and
+  // append_rows makes the K/V of `rows` <= max_ctx_rows complete rows at positions *pos + pos_add + r. scratch: for
+  // the weights in BF16, context_scratch_bytes() at least.
+  void context_part(int f, const bf16* x, int rows, float* acc, bool first, void* scratch, cudaStream_t s);
+  void append_rows(const float* acc, int rows, const int32_t* pos, int pos_add, void* scratch, size_t scratch_bytes,
+                   cudaStream_t s, const int32_t* n_dev = nullptr);
+  static constexpr size_t context_scratch_bytes() { return size_t(ddims::kHidden) * ddims::kHidden * 2; }
   // Context K/V of the lanes' accepted rows: cap rows of the step (row lr.first(z) + rowmap[kLaneSlot z + i] of lane
-  // z), only rows i < n_dev[z], at positions pos[z] + i.
+  // z; rowmap null: the rows of cap in order), only rows i < n_dev[z], at positions pos[z] + i.
   void append_ctx_lanes(const DraftLanes& lanes, const bf16* cap, const int32_t* n_dev, const int32_t* rowmap,
                         void* ws, size_t ws_bytes, cudaStream_t s);
   // The candidate ids of a batched step ([rows][16]: lane z's draft positions are the rows after its first).
@@ -225,7 +252,13 @@ class Draft {
   // Forward helpers.
   void gemm(int M, const DLinear& l, float* d, void* ws, size_t ws_bytes, cudaStream_t s) const;
   ActOut act() const;
+  // Rows r0 .. r0 + n - 1 of layer l times the rows a (BF16 [rows][l.K]) by the BF16 GEMM, the weights dequantized slice
+  // by slice into scratch.
+  void big_gemm(const DLinear& l, int r0, int n, const bf16* a, int rows, float* d, void* scratch, size_t scratch_bytes,
+                cudaStream_t s) const;
   LinearGg gg_head_;  // (use_gg_head)
+  CandidatesFn candidates_fn_;
+  bool own_ring_ = true;
   std::vector<int8_t> basis_file_;  // [rank][hidden], then a float a row (until basis_rows has read it)
   int basis_rank_ = 0;
   size_t basis_off_ = 0, basis_w_off_ = 0, basis_sf_off_ = 0, basis_h_off_ = 0;
@@ -373,5 +406,7 @@ void draft_gather_head(const uint8_t* w, const uint8_t* sf, const int32_t* ids, 
                        cudaStream_t s);
 // Rows row0 .. row0 + n of a quantized layer back to BF16 [n][K] (prompt context through the BF16 GEMM).
 void draft_dequant_weight(const DLinear& l, DraftQuant fmt, int row0, int n, bf16* out, cudaStream_t s);
+// Columns col0 .. col0 + n - 1 (multiples of 16) of all its rows -> [l.N][n].
+void draft_dequant_cols(const DLinear& l, DraftQuant fmt, int col0, int n, bf16* out, cudaStream_t s);
 
 }  // namespace q27

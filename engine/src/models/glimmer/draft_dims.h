@@ -41,4 +41,6 @@ constexpr const char* kVocabEnv = "GLIMMER_DRAFT_VOCAB";  // the file of token i
 constexpr float kBestFirstScale = 0.6f;
 constexpr bool kSchedule = false;  // (the target keeps no recurrent states: no schedule of a tree's branches)
 constexpr int kBfRows = kTreeMax;  // (no GDN states to keep: any tree of the verify rows)
+constexpr bool kCausal = false;     // a block row sees the whole block
+constexpr float kWalkMinP = 0.f;     // a sampled walk leaves out candidates below this share of the likeliest's
 }  // namespace q27::ddims

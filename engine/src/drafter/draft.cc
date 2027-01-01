@@ -62,8 +62,8 @@ void Draft::linear(DLinear& l, const std::vector<std::string>& parts, int K, boo
   if (keep_bf16) lin_.back().scale_off = size_t(-1);
 }
 
-Draft::Draft(const std::string& dir, Pool& weights, Pool& act, Pool& host, int max_ctx_rows, int lanes)
-    : wpool_(weights), apool_(act), hpool_(host), lanes_(lanes) {
+Draft::Draft(const std::string& dir, Pool& weights, Pool& act, Pool& host, int max_ctx_rows, int lanes, bool own_ring)
+    : wpool_(weights), apool_(act), hpool_(host), own_ring_(own_ring), lanes_(lanes) {
   Q27_CHECK(lanes >= 1 && lanes <= kMaxLanes, "draft: 1..16 lanes");
   ckpt_ = std::make_unique<SafeTensors>(dir);
   const Json& cfg = ckpt_->config();
@@ -76,9 +76,10 @@ Draft::Draft(const std::string& dir, Pool& weights, Pool& act, Pool& host, int m
             "draft config.json does not match the draft dimensions this runtime is built for");
   if (!dspine()) {
     Q27_CHECK(cfg["sliding_window"].as_int() == kWindow && dc["block_size"].as_int() == kBlock &&
-                  dc["selector_top_k"].as_int() == kSelK && dc["selector_rank"].as_int() == kSelRank &&
+                  dc["selector_top_k"].as_int() >= kSelK && dc["selector_rank"].as_int() == kSelRank &&
                   dc["conv_kernel_size"].as_int() == kTaps && dc["conv_group_size"].as_int() == kHidden / kGroups,
               "draft config.json does not match the DFlash2 dimensions this runtime is built for");
+    Q27_CHECK(!cfg.has("is_causal") || cfg["is_causal"].b == kCausal, "draft config.json: unexpected is_causal");
     std::copy(kCtxLayers, kCtxLayers + kCtxFeatures, ctx_layers_);
   } else {
     const Json& br = dc["selected_prefix_code_bridge"];
@@ -193,8 +194,10 @@ Draft::Draft(const std::string& dir, Pool& weights, Pool& act, Pool& host, int m
   off_.y = f32("y", B * kHidden);
   off_.gu = f32("gate_up", B * 2 * kInter);
   ring_bytes_ = size_t(window_ + kRingPad) * kKvHeads * kHeadDim * 2;  // (kRingPad: a dropped step's rows)
-  off_.ring_k = act.add("draft ring K", ring_bytes_ * kLayers);
-  off_.ring_v = act.add("draft ring V", ring_bytes_ * kLayers);
+  if (own_ring_) {
+    off_.ring_k = act.add("draft ring K", ring_bytes_ * kLayers);
+    off_.ring_v = act.add("draft ring V", ring_bytes_ * kLayers);
+  }
   off_.ctx = f32("ctx", int64_t(R) * kHidden);
   off_.ctxb = b16("ctx bf16", int64_t(R) * kHidden);
   off_.kv = f32("ctx kv", int64_t(R) * 2 * kKvHeads * kHeadDim);
@@ -247,7 +250,7 @@ void Draft::bind() {
   qkv_ = apool_.at<float>(off_.qkv), q_ = apool_.at<float>(off_.q), kb_ = apool_.at<float>(off_.kb);
   vb_ = apool_.at<float>(off_.vb), part_ = apool_.at<float>(off_.part), o32_ = apool_.at<float>(off_.o32);
   y_ = apool_.at<float>(off_.y), gu_ = apool_.at<float>(off_.gu);
-  ring_k_ = apool_.at<bf16>(off_.ring_k), ring_v_ = apool_.at<bf16>(off_.ring_v);
+  if (own_ring_) ring_k_ = apool_.at<bf16>(off_.ring_k), ring_v_ = apool_.at<bf16>(off_.ring_v);
   ctx_ = apool_.at<float>(off_.ctx), ctxb_ = apool_.at<bf16>(off_.ctxb), kv_ = apool_.at<float>(off_.kv);
   cand_v_ = apool_.at<float>(off_.cand_v), cand_i_ = apool_.at<int32_t>(off_.cand_i);
   if (!dspine()) {
@@ -378,6 +381,14 @@ void Draft::build_vocab_head(const uint8_t* lm_w, const uint8_t* lm_sf, cudaStre
   (void)gv16;
 }
 
+std::vector<float> Draft::norm_weight() const {
+  std::vector<bf16> w(static_cast<size_t>(kHidden));
+  ckpt_->read("norm.weight", w.data());
+  std::vector<float> f;
+  for (const bf16& x : w) f.push_back(__bfloat162float(x));
+  return f;
+}
+
 void Draft::reset(cudaStream_t s) {
   // The ring only ever serves positions that were written; nothing to clear but the selector counters.
   Q27_CUDA(cudaMemsetAsync(sel_cnt_, 0, size_t(lanes_) * 4, s));
@@ -506,6 +517,7 @@ void Draft::basis_head(const uint8_t* w, const uint8_t* sf, float global) {
 void Draft::candidates(const float* h, const bf16* hb, int T, const uint8_t* lm_w, const uint8_t* lm_sf, float lm_in_scale,
                        float lm_alpha, uint8_t* aq, uint8_t* asf, float* logits, void* ws, size_t ws_bytes,
                        cudaStream_t s) const {
+  if (candidates_fn_) return candidates_fn_(h, T, cand_v_, cand_i_, s);
   if (has_basis()) {
     const int R = basis_rank_;
     float* p = apool_.at<float>(basis_h_off_);
@@ -544,7 +556,7 @@ void Draft::propose(const int32_t* block_ids, const int32_t* pos, const bf16* em
     draft_conv_in(h_, coef_, L.attn_base, T, ao, s);
     gemm(T, L.qkv, qkv_, ws, ws_bytes, s);
     draft_qk_prep(qkv_, L.q_norm, L.k_norm, pos, q_, kb_, vb_, s);
-    draft_attention(q_, kb_, vb_, rk, rv, pos, part_, o32_, s);
+    draft_attention(q_, kb_, vb_, rk, rv, pos, part_, o32_, s, T, kWindow, kCausal);
     draft_quant_rows(o32_, T, kHeads * kHeadDim, ao, s);
     gemm(T, L.o, y_, ws, ws_bytes, s);
     draft_conv_out_norm(y_, coef_, L.attn_base, T, x_, L.post_norm, h_, ao, nullptr, s);
@@ -596,6 +608,14 @@ void Draft::propose_lanes(const DraftLanes& lanes, const int32_t* block_ids, con
                    trees, aq, asf, logits, ws, ws_bytes, s);
     return;
   }
+  lanes_forward(lanes, block_ids, embed, lm_w, lm_sf, lm_in_scale, lm_alpha, aq, asf, logits, ws, ws_bytes, s);
+  lanes_select(block_ids, smp, rng, ids_out, trees, s);
+}
+
+void Draft::lanes_forward(const DraftLanes& lanes, const int32_t* block_ids, const bf16* embed, const uint8_t* lm_w,
+                          const uint8_t* lm_sf, float lm_in_scale, float lm_alpha, uint8_t* aq, uint8_t* asf,
+                          float* logits, void* ws, size_t ws_bytes, cudaStream_t s) {
+  Q27_CHECK(!dspine() && lanes.lr.total() <= std::max(block_, batch_row_budget(lanes_)), "draft lanes_forward: rows");
   for (int z = 0; z < lanes.n; z++) Q27_CHECK(lanes.lr.rows(z) == kBlock, "draft propose_lanes: DFlash2 blocks of 8");
   const int T = kBlock * lanes.n;
   const ActOut ao = act();
@@ -607,7 +627,7 @@ void Draft::propose_lanes(const DraftLanes& lanes, const int32_t* block_ids, con
     draft_conv_in(h_, coef_, L.attn_base, T, ao, s);
     gemm(T, L.qkv, qkv_, ws, ws_bytes, s);
     draft_qk_prep_lanes(lanes, qkv_, L.q_norm, L.k_norm, q_, kb_, vb_, s);
-    draft_attention_lanes(ring_layer(lanes, ring_bytes_ / 2, l), q_, kb_, vb_, part_, o32_, s);
+    draft_attention_lanes(ring_layer(lanes, ring_bytes_ / 2, l), q_, kb_, vb_, part_, o32_, s, kWindow, kCausal);
     draft_quant_rows(o32_, T, kHeads * kHeadDim, ao, s);
     gemm(T, L.o, y_, ws, ws_bytes, s);
     draft_conv_out_norm(y_, coef_, L.attn_base, T, x_, L.post_norm, h_, ao, nullptr, s);
@@ -623,6 +643,10 @@ void Draft::propose_lanes(const DraftLanes& lanes, const int32_t* block_ids, con
   // Candidates of every block row (the anchor rows' are not used; the rows do not depend on each other).
   candidates(h_, hb_, T, lm_w, lm_sf, lm_in_scale, lm_alpha, aq, asf, logits, ws, ws_bytes, s);
   skinny_bf16(T, kSelRank, kHidden, hb_, static_cast<const bf16*>(hproj_.w), 1.f, nullptr, 0.f, hp_, ws, ws_bytes, s);
+}
+
+void Draft::lanes_select(const int32_t* block_ids, const SelectLanes& smp, const uint64_t* rng, int32_t* ids_out,
+                         SpecTree* trees, cudaStream_t s) {
   DraftChoice ch = choice;
   ch.tree = trees, ch.src = src_lanes_;
   draft_select_lanes(smp, cand_v_, cand_i_, hp_, pred_cb_, succ_cb_, block_ids, rng, ids_out, ch, lattice_,
@@ -662,24 +686,9 @@ void Draft::append_ctx(const bf16* cap, int rows, const int32_t* pos, int pos_ad
   }
   Q27_CHECK(!rowmap, "draft append_ctx: rowmap needs a block's rows at most");
   // Prompt: BF16 GEMMs (gemm_bf16), quantized weights dequantized slice by slice into scratch.
-  auto big = [&](const DLinear& l, int r0, int n, const bf16* a, float* d, int ldd) {
-    if (!l.scale) {
-      Q27_CHECK(ldd == n, "draft: strided output");
-      gemm_bf16(rows, n, l.K, a, static_cast<const bf16*>(l.w) + size_t(r0) * l.K, 1.f, nullptr, 0.f, d, s);
-      return;
-    }
-    const int slice = std::max(128, int(scratch_bytes / (size_t(l.K) * 2)) / 128 * 128);
-    Q27_CHECK(slice >= 128, "draft: dequantization scratch too small");
-    Q27_CHECK(ldd == n || slice >= n, "draft: strided output");
-    for (int c = 0; c < n; c += slice) {
-      const int m = std::min(slice, n - c);
-      draft_dequant_weight(l, quant_, r0 + c, m, static_cast<bf16*>(scratch), s);
-      gemm_bf16(rows, m, l.K, a, static_cast<const bf16*>(scratch), 1.f, nullptr, 0.f, d + c, s);
-    }
-  };
   // fc: column slices of the output need a strided store; use whole-output slices when possible.
   if (!fc_.scale || size_t(fc_.N) * fc_.K * 2 <= scratch_bytes) {
-    big(fc_, 0, fc_.N, cap, ctx_, fc_.N);
+    big_gemm(fc_, 0, fc_.N, cap, rows, ctx_, scratch, scratch_bytes, s);
   } else {
     // Slice by output rows of fc: D[:, c..c+m] written with a row stride -> compute into kv_ then copy.
     const int slice = std::min(2 * kKvHeads * kHeadDim, int(scratch_bytes / (size_t(fc_.K) * 2)) / 128 * 128);
@@ -691,10 +700,34 @@ void Draft::append_ctx(const bf16* cap, int rows, const int32_t* pos, int pos_ad
                                  cudaMemcpyDeviceToDevice, s));
     }
   }
-  draft_norm(ctx_, hidden_norm_, rows, nullptr, ActOut{int(DraftQuant::kBf16), ctxb_, nullptr, nullptr}, nullptr, s);
+  append_rows(ctx_, rows, pos, pos_add, scratch, scratch_bytes, s, n_dev);
+}
+
+void Draft::big_gemm(const DLinear& l, int r0, int n, const bf16* a, int rows, float* d, void* scratch,
+                     size_t scratch_bytes, cudaStream_t s) const {
+  if (!l.scale) {
+    gemm_bf16(rows, n, l.K, a, static_cast<const bf16*>(l.w) + size_t(r0) * l.K, 1.f, nullptr, 0.f, d, s);
+    return;
+  }
+  Q27_CHECK(size_t(n) * size_t(l.K) * 2 <= scratch_bytes, "draft: dequantization scratch too small");
+  draft_dequant_weight(l, quant_, r0, n, static_cast<bf16*>(scratch), s);
+  gemm_bf16(rows, n, l.K, a, static_cast<const bf16*>(scratch), 1.f, nullptr, 0.f, d, s);
+}
+
+void Draft::context_part(int f, const bf16* x, int rows, float* acc, bool first, void* scratch, cudaStream_t s) {
+  Q27_CHECK(f >= 0 && f < kCtxFeatures && !dspine(), "draft context_part: the feature");
+  draft_dequant_cols(fc_, quant_, f * kHidden, kHidden, static_cast<bf16*>(scratch), s);
+  gemm_bf16(rows, kHidden, kHidden, x, static_cast<const bf16*>(scratch), 1.f, first ? nullptr : acc, first ? 0.f : 1.f,
+            acc, s);
+}
+
+void Draft::append_rows(const float* acc, int rows, const int32_t* pos, int pos_add, void* scratch, size_t scratch_bytes,
+                        cudaStream_t s, const int32_t* n_dev) {
+  Q27_CHECK(rows <= max_ctx_rows_, "draft append_rows: too many rows");
+  draft_norm(acc, hidden_norm_, rows, nullptr, ActOut{int(DraftQuant::kBf16), ctxb_, nullptr, nullptr}, nullptr, s);
   for (int l = 0; l < kLayers; l++) {
     const auto& L = layers_[l];
-    big(L.qkv, kHeads * kHeadDim, 2 * kKvHeads * kHeadDim, ctxb_, kv_, 2 * kKvHeads * kHeadDim);
+    big_gemm(L.qkv, kHeads * kHeadDim, 2 * kKvHeads * kHeadDim, ctxb_, rows, kv_, scratch, scratch_bytes, s);
     draft_ctx_write(kv_, rows, L.k_norm, pos, pos_add, n_dev, ring_k_ + ring_bytes_ / 2 * l,
                     ring_v_ + ring_bytes_ / 2 * l, s, window_);
   }

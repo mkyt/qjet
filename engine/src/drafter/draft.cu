@@ -369,8 +369,8 @@ __global__ void __launch_bounds__(kBlock * 32) attn_kernel(const float* q, const
 }
 
 // Tensor-core draft attention (P7-4): the same splits and partials as attn_kernel, on bf16 MMAs.
-// CTA = (KV head g, split[, lane]), 2 warps; warp w has query rows R = 16 w .. 16 w + 15 (R = 4 t + h:
-// token t, query head 4 g + h). Keys in chunks of 16 (K / V rows staged in shared memory, two slots,
+// CTA = (KV head g, split[, lane]), a warp per 16 query rows; warp w has R = 16 w .. 16 w + 15 (R = kGqa t + h:
+// token t, query head kGqa g + h). Keys in chunks of 16 (K / V rows staged in shared memory, two slots,
 // rows padded to 272 bytes): S = Q K^T (Q scaled, both rounded to bf16), the masks of attn_kernel
 // (context positions >= pos + t - 2047, keys of the split), an online softmax in natural-log units,
 // and O += P V with P rounded to bf16 (the row sums l of the rounded P). attn_kernel walked the keys one
@@ -384,14 +384,16 @@ __device__ __forceinline__ uint32_t pack_bf16x2(float a, float b) {
   return *reinterpret_cast<uint32_t*>(&v);
 }
 
-// kT: rows of a block (8: DFlash2; 16: DSpine), 2 warps per 8 rows. A block of other rows runs on the kernel of the
+// kT: rows of a block (8: DFlash2; 16: DSpine); kTcThreads: a warp per 16 of its query rows. A block of other rows runs on the kernel of the
 // next size (its keys are those of that size: the splits depend on it). window: positions >= pos + t - (window - 1)
 // are seen (the ring has window + kRingPad slots); causal: block row t sees block keys 0..t only (DSpine) instead of
 // all of them.
 // kBatch (P6-10): lane blockIdx.z, its block's rows (lanes.lr.rows(z), at most kT) from lanes.lr.first(z), with the
 // keys of its own size (8 or 16, whatever the launch's), and its context ring; only its rows' partials are written.
+template <int kT>
+constexpr int kTcThreads = kT * kGqa * 2;
 template <bool kBatch = false, int kT = kBlock>
-__global__ void __launch_bounds__(kT * 8) attn_tc_kernel(const float* q, const float* kb, const float* vb,
+__global__ void __launch_bounds__(kTcThreads<kT>) attn_tc_kernel(const float* q, const float* kb, const float* vb,
                                                          const bf16* ring_k, const bf16* ring_v, const int32_t* pos_dev,
                                                          float* part, DraftLanes lanes, int window, bool causal) {
   pdl_trigger();
@@ -416,7 +418,7 @@ __global__ void __launch_bounds__(kT * 8) attn_tc_kernel(const float* q, const f
   const int k0 = split * kps, k1 = min(nk, k0 + kps);
   const int nch = k1 > k0 ? (k1 - k0 + kTcKeys - 1) / kTcKeys : 0;
   // The lane's rows: R0 = 16 w + r0 and R1 = R0 + 8 (tokens t0, t1).
-  const int R0 = 16 * warp + r0, R1 = R0 + 8, t0 = R0 / 4, t1 = R1 / 4;
+  const int R0 = 16 * warp + r0, R1 = R0 + 8, t0 = R0 / kGqa, t1 = R1 / kGqa;
   const int lo0 = pos + t0 - (window - 1), lo1 = pos + t1 - (window - 1);
   pdl_wait();
   const float scale = rsqrtf(float(kHeadDim));
@@ -426,13 +428,13 @@ __global__ void __launch_bounds__(kT * 8) attn_tc_kernel(const float* q, const f
 #pragma unroll
     for (int i = 0; i < 4; i++) {
       const int R = (i & 1) ? R1 : R0, col = kk * 16 + c2 + (i >> 1) * 8;
-      const float* qp = q + (int64_t(R / 4) * kHeads + g * kGqa + R % 4) * kHeadDim + col;
+      const float* qp = q + (int64_t(R / kGqa) * kHeads + g * kGqa + R % kGqa) * kHeadDim + col;
       qa[kk][i] = pack_bf16x2(qp[0] * scale, qp[1] * scale);
     }
   auto stage = [&](int c) {
     if (c < nch) {
       const int b = c & 1;
-      for (int u = tid; u < kTcKeys * (kHeadDim / 8); u += kT * 8) {
+      for (int u = tid; u < kTcKeys * (kHeadDim / 8); u += kTcThreads<kT>) {
         const int kr = u / (kHeadDim / 8), col = (u % (kHeadDim / 8)) * 8, j = k0 + c * kTcKeys + kr;
         const uint32_t dk = uint32_t(__cvta_generic_to_shared(&sk[b][kr][col]));
         const uint32_t dv = uint32_t(__cvta_generic_to_shared(&sv[b][kr][col]));
@@ -533,8 +535,8 @@ __global__ void __launch_bounds__(kT * 8) attn_tc_kernel(const float* q, const f
     __syncthreads();  // the slot is staged again two chunks on
   }
   cp_wait<0>();
-  float* p0 = part + ((int64_t(t0) * kHeads + g * kGqa + R0 % 4) * kAttnSplits + split) * kPart;
-  float* p1 = part + ((int64_t(t1) * kHeads + g * kGqa + R1 % 4) * kAttnSplits + split) * kPart;
+  float* p0 = part + ((int64_t(t0) * kHeads + g * kGqa + R0 % kGqa) * kAttnSplits + split) * kPart;
+  float* p1 = part + ((int64_t(t1) * kHeads + g * kGqa + R1 % kGqa) * kAttnSplits + split) * kPart;
   const bool w0 = t0 < tn, w1 = t1 < tn;  // (a batched lane's rows only: the next lane's follow)
 #pragma unroll
   for (int n = 0; n < kHeadDim / 8; n++) {
@@ -660,14 +662,9 @@ __device__ __forceinline__ float e2m1_value(uint32_t code) {
   return code & 8 ? -v : v;
 }
 
-// Dequantization of weight rows to BF16 (prompt context through the BF16 GEMM): thread per 16 values.
-__global__ void dequant_weight_kernel(DLinear l, int fmt, int row0, int n, bf16* out) {
-  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  const int groups = l.K / 16;
-  if (i >= int64_t(n) * groups) return;
-  const int r = int(i / groups), g = int(i % groups), row = row0 + r;
+// The 16 values of group g of a quantized row.
+__device__ __forceinline__ void dequant16(const DLinear& l, int fmt, int row, int g, int groups, float* v) {
   const float rs = l.scale[row];
-  float v[16];
   if (fmt == int(DraftQuant::kFp8)) {
     const uint8_t* q = static_cast<const uint8_t*>(l.w) + int64_t(row) * l.K + g * 16;
 #pragma unroll
@@ -681,7 +678,28 @@ __global__ void dequant_weight_kernel(DLinear l, int fmt, int row0, int n, bf16*
       v[2 * j + 1] = e2m1_value(q[j] >> 4) * sff * rs;
     }
   }
+}
+
+// Dequantization of weight rows to BF16 (prompt context through the BF16 GEMM): thread per 16 values.
+__global__ void dequant_weight_kernel(DLinear l, int fmt, int row0, int n, bf16* out) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  const int groups = l.K / 16;
+  if (i >= int64_t(n) * groups) return;
+  const int r = int(i / groups), g = int(i % groups), row = row0 + r;
+  float v[16];
+  dequant16(l, fmt, row, g, groups, v);
   store16(out + int64_t(r) * l.K + g * 16, v);
+}
+
+// The same for n columns from col0 on of every row (l.scale null: BF16 weights, copied).
+__global__ void dequant_cols_kernel(DLinear l, int fmt, int col0, int n, bf16* out) {
+  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+  if (i >= int64_t(l.N) * (n / 16)) return;
+  const int row = int(i / (n / 16)), g = int(i % (n / 16));
+  float v[16];
+  if (l.scale) dequant16(l, fmt, row, col0 / 16 + g, l.K / 16, v);
+  else load16(static_cast<const bf16*>(l.w) + int64_t(row) * l.K + col0 + g * 16, v);
+  store16(out + int64_t(row) * n + g * 16, v);
 }
 
 // Block per (row, KV head), thread per dim.
@@ -975,7 +993,9 @@ __global__ void __launch_bounds__(256) select_kernel(const float* cand_v, const 
           const float x = sc / smp.temperature;
           float mx = x;
           for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-          const float ex = lane < kSelK ? expf(x - mx) : 0.f;
+          float ex = lane < kSelK ? expf(x - mx) : 0.f;
+          if constexpr (kWalkMinP > 0.f)  // (the target's min_p, if larger)
+            if (ex < fmaxf(kWalkMinP, smp.min_p)) ex = 0.f;
           float sum = ex;
           for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
           prob = ex / sum;
@@ -1485,10 +1505,10 @@ void draft_attention(const float* q, const float* kb, const float* vb, const bf1
   // reads, and their keys are masked for the real rows (finite: the buffers are zeroed at bind).
   Q27_CHECK(T >= 2 && T <= kMaxBlock && (causal || T == kBlock), "draft_attention: 2..16 rows (causal), or 8");
   if (T > kBlock)
-    launch_pdl(attn_tc_kernel<false, kMaxBlock>, dim3(kKvHeads, kAttnSplits), dim3(kMaxBlock * 8), 0, s, q, kb, vb,
+    launch_pdl(attn_tc_kernel<false, kMaxBlock>, dim3(kKvHeads, kAttnSplits), dim3(kTcThreads<kMaxBlock>), 0, s, q, kb, vb,
                ring_k, ring_v, pos, part, DraftLanes{}, window, causal);
   else if (draft_attn_tc() || window != kWindow || causal)
-    launch_pdl(attn_tc_kernel<false>, dim3(kKvHeads, kAttnSplits), dim3(kBlock * 8), 0, s, q, kb, vb, ring_k, ring_v, pos, part,
+    launch_pdl(attn_tc_kernel<false>, dim3(kKvHeads, kAttnSplits), dim3(kTcThreads<kBlock>), 0, s, q, kb, vb, ring_k, ring_v, pos, part,
                DraftLanes{}, window, causal);
   else
     launch_pdl(attn_kernel<false>, dim3(kKvHeads, kAttnSplits), dim3(kBlock * 32), 0, s, q, kb, vb, ring_k, ring_v, pos,
@@ -1538,6 +1558,13 @@ void draft_dequant_weight(const DLinear& l, DraftQuant fmt, int row0, int n, bf1
   Q27_CUDA(cudaGetLastError());
 }
 
+void draft_dequant_cols(const DLinear& l, DraftQuant fmt, int col0, int n, bf16* out, cudaStream_t s) {
+  Q27_CHECK(col0 % 16 == 0 && n % 16 == 0 && col0 + n <= l.K, "draft_dequant_cols: columns");
+  const int64_t threads = int64_t(l.N) * (n / 16);
+  dequant_cols_kernel<<<unsigned((threads + 255) / 256), 256, 0, s>>>(l, int(fmt), col0, n, out);
+  Q27_CUDA(cudaGetLastError());
+}
+
 void draft_ctx_write(const float* kv, int rows, const bf16* k_norm, const int32_t* pos, int pos_add,
                      const int32_t* n_dev, bf16* ring_k, bf16* ring_v, cudaStream_t s, int window) {
   if (rows == 0) return;
@@ -1576,10 +1603,10 @@ void draft_attention_lanes(const DraftLanes& lanes, const float* q, const float*
             "draft_attention_lanes: 2..16 rows per lane (causal), or 8");
   for (int z = 0; z < lanes.n; z++) Q27_CHECK(causal || lanes.lr.rows(z) == kBlock, "draft_attention_lanes: 8 rows");
   if (T > kBlock)
-    launch_pdl(attn_tc_kernel<true, kMaxBlock>, dim3(kKvHeads, kAttnSplits, lanes.n), dim3(kMaxBlock * 8), 0, s, q, kb,
+    launch_pdl(attn_tc_kernel<true, kMaxBlock>, dim3(kKvHeads, kAttnSplits, lanes.n), dim3(kTcThreads<kMaxBlock>), 0, s, q, kb,
                vb, lanes.ring_k[0], lanes.ring_v[0], lanes.pos, part, lanes, window, causal);
   else if (draft_attn_tc() || window != kWindow || causal)
-    launch_pdl(attn_tc_kernel<true>, dim3(kKvHeads, kAttnSplits, lanes.n), dim3(kBlock * 8), 0, s, q, kb, vb, lanes.ring_k[0],
+    launch_pdl(attn_tc_kernel<true>, dim3(kKvHeads, kAttnSplits, lanes.n), dim3(kTcThreads<kBlock>), 0, s, q, kb, vb, lanes.ring_k[0],
                lanes.ring_v[0], lanes.pos, part, lanes, window, causal);
   else
     launch_pdl(attn_kernel<true>, dim3(kKvHeads, kAttnSplits, lanes.n), dim3(kBlock * 32), 0, s, q, kb, vb,

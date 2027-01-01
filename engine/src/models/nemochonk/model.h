@@ -1,7 +1,7 @@
 // NemoChonk Nano 95B A7B runner: the weights on the device, the routed experts split between VRAM and pinned host
 // memory (each expert in one of them; the products read either in place, so where an expert lies changes no output),
 // several sequences (one running, the others parked), the prefix cache, sampling, speculative decoding with the
-// checkpoint's MTP block, batched steps. A sequence's state is the GDP layers' recurrent state and convolution inputs
+// checkpoint's MTP block or a DFlash2 drafter, batched steps. A sequence's state is the GDP layers' recurrent state and convolution inputs
 // (31.6 MB, whatever its length) in a slot of its own and the attention layers' KV pages (FP8: about 5.8 KB a token). The computation is reference/nemochonk/model.py's.
 #pragma once
 
@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "nemochonk.h"
+#include "draft.h"
 #include "expert_tier.h"
 #include "lookup.h"
 #include "memory.h"
@@ -34,6 +35,7 @@ class NemoChonkModel {
   using M = NemoChonk95B;
   struct Options {
     std::string path;           // the release's directory or a GGUF file
+    std::string draft_dir;      // a DFlash2 drafter's checkpoint: it drafts, and the MTP block is not loaded
     int max_tokens = 32768;     // a sequence's capacity
     KvType kv = KvType::FP8;    // KV_DTYPE: FP8, NVFP4 or FP8_NVFP4 (ops.h kv_layout)
     int prefill_chunk = 1024;   // tokens a pass over a prompt runs at most (run_chunk)
@@ -91,11 +93,11 @@ class NemoChonkModel {
   int prefix_begin(const int32_t* ids, int n, const int32_t* at, int nat);
   void checkpoint() { save_checkpoint(seq_); }
 
-  // Speculative decoding (spec.cc): the MTP block drafts up to 3 tokens after the last one, one pass each, the model runs
-  // them in one forward and every row's token is drawn with its position's key: the tokens are forward_sample's, whatever
+  // Speculative decoding (spec.cc): the MTP block drafts up to 3 tokens after the last one, one pass each, or the DFlash2
+  // drafter up to 15 in one (dflash.cc); the model runs them in one forward and every row's token is drawn with its position's key: the tokens are forward_sample's, whatever
   // was drafted. Batched steps: up to max_lanes() sequences at once (-1: the running one, else a parking area), the
   // tokens of each those of its steps alone. As the other models' (GlimmerModel::spec_*): out rows of kSpecBlock.
-  bool has_draft() const { return mtp_ != nullptr && drafts_ > 0; }
+  bool has_draft() const { return drafts_ > 0; }
   int spec_block() const { return has_draft() ? 1 + drafts_ : 1; }
   int max_lanes() const { return std::min(opt_.max_seqs, kMaxLanes); }
   int32_t spec_begin(const int32_t* ids, int n, const Sampling& smp, int max_new, int until, bool ignore_eos);
@@ -125,6 +127,9 @@ class NemoChonkModel {
   void mm_encode(int i, const uint8_t* rgb, int h, int w, const float* norm);
   void mm_embeds(int i, bf16* out);
   void mm_put(int i, const bf16* in);
+  // Tests: the running sequence's context ring (BF16: K of the drafter's layers, then V) and, of the last drafts' first
+  // lane, the tokens and their candidates' scores [15][16][16].
+  size_t draft_state(bf16* ring, int32_t* chain, float* lattice);
   void configure();  // re-reads the experiment switches (NEMOCHONK_GRAPH)
 
  private:
@@ -162,6 +167,7 @@ class NemoChonkModel {
   };
   struct Layer {
     bool gdp = true, moe = false, mlp = false;
+    int tap = -1;   // the DFlash2 drafter's feature its mixer's input is
     int state = 0;  // index among the layers of its mixer
     Port mixer, ff;
     float moe_read[M::kStreams];
@@ -294,9 +300,10 @@ class NemoChonkModel {
   };
   // Fills m; returns the view of its rows.
   View lane_view(const std::vector<LaneRow>& lanes, nc::LaneMap* host, const nc::LaneMap* dev);
-  enum { kGraphStep, kGraphGuess, kGraphMore, kGraphCtx, kGraphDraft };  // (steps with guesses alone, after drafts)
+  enum { kGraphStep, kGraphGuess, kGraphMore, kGraphContext, kGraphPropose, kGraphCtx, kGraphDraft };  // (steps with guesses alone, after drafts)
   void keep_hidden(const View& v);   // the rows' normed hidden states into their slots
   void step_graph(int kind, const View& v, const std::function<void()>& ops);
+  void fill_step();                  // the planned step's rows and keys into io_
   void commit(const View& v);        // the first io_->keep[z] rows of each lane into its slot
   void flush_pending(Seq& s);        // the pending hidden rows but the last into the MTP block's cache
   void step_lanes(const int32_t* lanes, int n, int32_t* out, int32_t* counts, bool more);
@@ -305,6 +312,21 @@ class NemoChonkModel {
   int plan_lane(int row) const;      // the planned step's lane of a row
   void sample_rows(const float* logits, int r0, int T, const Seq& q, int lane, uint64_t* keys, int32_t* out,
                    bool sifted);  // sifted: logits are the last sift_head's
+  // dflash.cc
+  void load_drafter();
+  void alloc_drafter(int pass);
+  size_t drafter_chunk_bytes(int pass) const;
+  static std::vector<std::pair<int, int>> context_rows(const std::vector<int>& ends, int n);
+  int context_cut(int n) const;
+  void tap_rows(int f, const bf16* x, int at, int T);
+  void append_pass(const std::vector<int>& cuts, const std::vector<Mark>& kept);
+  void append_step(int n, const int32_t* first, const int32_t* slot, const int32_t* pos, const int32_t* keep);
+  void propose();
+  static unsigned tapped(const Layer& L) { return L.tap >= 0 ? unsigned(kBf16) : 0u; }
+  void tap_before(const Layer& L, In& x, const View& v);
+  void tap_after(const Layer& L, const In& x, const View& v);
+  bf16* tap_at(int f) const { return taps_ + int64_t(f) * nc::kStepRows * M::kHidden; }
+  bf16* ring_at(int slot) const { return reinterpret_cast<bf16*>(pend_at(slot)); }  // K of its layers, then V
   Seq& lane_seq(int a) { return a < 0 ? seq_ : areas_[size_t(a)].seq; }
   struct Plan {
     bool ready = false;
@@ -371,7 +393,20 @@ class NemoChonkModel {
   std::vector<void*> owned_;
   std::vector<Layer> layers_;      // (the MTP block after the model's, when there is one)
   const Layer* mtp_ = nullptr;
-  int drafts_ = 0;                 // NEMOCHONK_DRAFTS
+  int drafts_ = 0;                 // tokens a draft has at most (MTP: NEMOCHONK_DRAFTS)
+  // The DFlash2 drafter (or null)
+  Pool draft_w_{"drafter weights"}, draft_a_{"drafter buffers"}, draft_h_{"drafter host", true};
+  std::unique_ptr<Draft> drafter_;
+  int lanes_a_pass_ = 1;           // sequences it drafts for at once
+  float sure_ = 0.35f;             // NEMOCHONK_DRAFT_SURE
+  bf16 *taps_ = nullptr, *cap_ = nullptr;  // a step's features [5][kStepRows][hidden]; the kept rows' [kStepRows][5][hidden]
+  float* acc_ = nullptr;           // a pass's: the sums of their shares, for the rows of ctx_rows_
+  std::vector<std::pair<int, int>> ctx_rows_;
+  float* lattice_ = nullptr;       // (pinned) [lanes][15][16][16] the candidates' scores after each of the one before
+  SpecTree *trees_ = nullptr, *trees_d_ = nullptr;
+  int32_t* draft_ids_ = nullptr;
+  void* draft_ws_ = nullptr;
+  size_t draft_ws_bytes_ = 0;
   Mat eh_;
   const float *enorm_ = nullptr, *hnorm_ = nullptr, *mtp_norm_ = nullptr;
   const float* head_norm_ = nullptr;
@@ -401,7 +436,22 @@ class NemoChonkModel {
   int *pt_ = nullptr;              // [slots][pages_]
   size_t state_bytes() const { return size_t(stride_) * 4; }
   // What the host hands to the device a call (pinned, and its copy), and the tokens back.
+  struct DraftCtx {                         // a step's kept rows for the DFlash2 drafter: by lanes, in parts of 16 rows
+    LaneRows lr;
+    int32_t pos[kMaxLanes], n[kMaxLanes], from[nc::kStepRows];
+    const bf16 *rk[kMaxLanes], *rv[kMaxLanes];
+    int32_t ppos[q27::kMaxLanes], pn[q27::kMaxLanes];
+    const bf16 *prk[q27::kMaxLanes], *prv[q27::kMaxLanes];
+  };
+  struct DraftAsk {                         // what it drafts after
+    int32_t pos[kMaxLanes], ids[kMaxLanes * ddims::kBlock];
+    const bf16 *rk[kMaxLanes], *rv[kMaxLanes];
+    uint64_t rng[kMaxLanes][2];
+  };
   struct Io {
+    DraftCtx dctx;
+    DraftAsk ask;
+    int32_t chain[ddims::kDraft * kMaxLanes];  // its drafts, as draft_d_
     nc::LaneMap ver, ctx, dr[M::kDrafts];
     int32_t pos, mpos, end;                 // a chunk's position, the MTP block's, the length after it
     int32_t pad;
