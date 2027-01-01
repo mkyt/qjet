@@ -245,6 +245,47 @@ void spec_logprobs(const LaneRows& lr, const float* logits, int V, const float* 
                    const int32_t* ids, Logprobs* out, const int32_t* par, cudaStream_t s);
 // counts[so->tok[i]] += delta for i < so->n (a dropped step's tokens: delta -1).
 void count_out(uint32_t* counts, const SpecOut* so, int delta, cudaStream_t s);
+
+// ---- chain blocks with a position-keyed sampler (no draft tree, no rejection sampling)
+// Accept step of a chain block of D + 1 verify rows (the anchor's, then the D drafts'): row r's target distribution is
+// the sampler's over the first K entries of its sorted top logits tv / ti (rows ld apart, ld >= K; temperature > 0,
+// min_p, top-p); row r's token is the draw of the token at sequence index pos0 + r keyed by (seed, pos0 + r) (race_pick:
+// the same token whatever the drafts, the step's depth or batch), and draft r is accepted when it is that token, else
+// the step ends with it. temperature <= 0: greedy (row r's first entry).
+// out[0] = tokens n, out[1..n] the tokens: the head of a SpecOut (count_out takes it).
+void spec_chain_accept(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts, int D,
+                       float temperature, float top_p, float min_p, uint64_t seed, int64_t pos0, int32_t* out,
+                       cudaStream_t s);
+constexpr int kChainLanes = 32;
+struct ChainLanes {
+  int n;
+  int r0[kChainLanes], D[kChainLanes];  // (the lane's first row, its drafts: ids[r0 + 1 ..])
+  float temp[kChainLanes], topp[kChainLanes], minp[kChainLanes];
+  uint64_t seed[kChainLanes];
+  int64_t pos[kChainLanes];  // (the sequence index of the lane's first sampled token)
+};
+// spec_chain_accept of L.n lanes -> out [n][out_stride].
+void spec_chain_accept_lanes(const float* tv, const int32_t* ti, int K, int ld, const int32_t* ids, const ChainLanes& L,
+                             int32_t* out, int out_stride, cudaStream_t s);
+// The penalties of a chain block's k rows of sorted top-64 lists tv / ti (64 apart), before the accept step: row r
+// counts pen.counts and the drafts it follows, chain[1..r] (chain[0]: the anchor, counted already); sorted again.
+void penalize_chain(float* tv, int32_t* ti, int k, const Penalty& pen, const int32_t* chain, cudaStream_t s);
+
+// The host's half of a step whose tokens it compares itself: tok[r] is the target's token after row r. Returns the
+// step's tokens tok[0..m): the accepted drafts (of D) and the target's token after them.
+inline int accepted_tokens(const int32_t* tok, const int32_t* drafts, int D) {
+  int m = 0;
+  while (m < D && tok[m] == drafts[m]) m++;
+  return m + 1;
+}
+// How many of a step's m tokens the request takes: at most `left`, up to and with the first one that ends it (is_end).
+template <class End>
+inline int taken_tokens(const int32_t* tok, int m, int left, End&& is_end) {
+  m = m < left ? m : left;
+  for (int i = 0; i < m; i++)
+    if (is_end(tok[i])) return i + 1;
+  return m;
+}
 // Batched steps (P6-10): the sampling of each lane and the length of its top-k lists (1 when greedy).
 struct AcceptLanes {
   SpecSampling smp[kMaxLanes] = {};

@@ -3,6 +3,8 @@
 // stream through the skinny BF16 GEMMs (skinny.cu).
 #include <cuda_fp8.h>
 
+#include <algorithm>
+
 #include "common.h"
 #include "draft.h"
 #include "launch.cuh"
@@ -183,10 +185,10 @@ __device__ __forceinline__ ConvCoef conv_coef(const float* coef, const bf16* bas
 }
 
 __global__ void __launch_bounds__(kNormThreads) conv_in_kernel(const float* h, const float* coef, const bf16* base,
-                                                               ActOut ao) {
+                                                               ActOut ao, int block) {
   pdl_trigger();
   pdl_wait();
-  const int n = blockIdx.x, g = threadIdx.x, pos = n % kBlock;
+  const int n = blockIdx.x, g = threadIdx.x, pos = n % block;
   const ConvCoef cc = conv_coef(coef, base, n, 0, g);
   float v[16], p[16];
   load16(h + int64_t(n) * kHidden + g * 16, v);
@@ -203,9 +205,10 @@ __global__ void __launch_bounds__(kNormThreads) conv_in_kernel(const float* h, c
 
 __global__ void __launch_bounds__(kNormThreads) conv_out_norm_kernel(const float* y, const float* coef,
                                                                      const bf16* base, float* x, const bf16* w,
-                                                                     float* h, ActOut ao, bf16* hb) {
+                                                                     float* h, ActOut ao, bf16* hb, int block,
+                                                                     bool drafts) {
   pdl_trigger();
-  const int n = blockIdx.x, g = threadIdx.x, pos = n % kBlock;
+  const int n = blockIdx.x, g = threadIdx.x, pos = n % block;
   float wv[16];
   load16(w + g * 16, wv);
   pdl_wait();
@@ -228,6 +231,10 @@ __global__ void __launch_bounds__(kNormThreads) conv_out_norm_kernel(const float
   const float r = rsqrtf(block_sum(ss) / kHidden + kEps);
 #pragma unroll
   for (int j = 0; j < 16; j++) xr[j] = xr[j] * r * wv[j];
+  if (drafts) {  // (the drafted rows alone, packed)
+    if (pos > 0) store16(h + int64_t(n / block * (block - 1) + pos - 1) * kHidden + g * 16, xr);
+    return;
+  }
   if (h) store16(h + int64_t(n) * kHidden + g * 16, xr);
   if (hb) store16(hb + int64_t(n) * kHidden + g * 16, xr);
   act_row(ao, n, kHidden, xr);
@@ -286,7 +293,11 @@ __global__ void __launch_bounds__(kHeadDim) qk_prep_kernel(const float* qkv, con
 // Draft attention, split over the keys: CTA = (KV head g, split); warp w = block row (token) w, its
 // 4 query heads 4g..4g+3; a lane owns 4 of the 128 dims. Keys: the context ring (positions
 // pos - nctx .. pos - 1), then the 8 block keys. Row t sees context positions >= pos + t - 2047.
-constexpr int kAttnSplits = 16;
+// 16 splits, or 32 while those leave most of the GPU idle (few KV heads, few lanes): attn_splits. The splits round the
+// drafter's output differently (lossless: the target's tokens do not depend on the drafts).
+constexpr int kMaxAttnSplits = 32;
+constexpr int kFewLanes = 128 / (16 * kKvHeads);  // lanes that run on kMaxAttnSplits
+constexpr int attn_splits(int lanes) { return lanes <= kFewLanes ? kMaxAttnSplits : 16; }
 constexpr int kGqa = kHeads / kKvHeads;  // 4
 constexpr int kPart = kHeadDim + 4;      // acc, m, l (padded for float4 stores)
 
@@ -295,14 +306,14 @@ constexpr int kPart = kHeadDim + 4;      // acc, m, l (padded for float4 stores)
 template <bool kBatch = false>
 __global__ void __launch_bounds__(kBlock * 32) attn_kernel(const float* q, const float* kb, const float* vb,
                                                            const bf16* ring_k, const bf16* ring_v,
-                                                           const int32_t* pos_dev, float* part, DraftLanes lanes) {
+                                                           const int32_t* pos_dev, float* part, int splits, DraftLanes lanes) {
   pdl_trigger();
   if constexpr (kBatch) {
     const int z = blockIdx.z;
     const LaneRows lr = lanes.lr.live();
     const int64_t r0 = lr.first(z);
     q += r0 * kHeads * kHeadDim, kb += r0 * kKvHeads * kHeadDim, vb += r0 * kKvHeads * kHeadDim;
-    part += r0 * kHeads * kAttnSplits * kPart;
+    part += r0 * kHeads * splits * kPart;
     ring_k = lanes.ring_k_dev ? lanes.ring_k_dev[z] + lanes.ring_off : lane_sel(lanes.ring_k, z);
     ring_v = lanes.ring_v_dev ? lanes.ring_v_dev[z] + lanes.ring_off : lane_sel(lanes.ring_v, z);
     pos_dev = lanes.pos + z;
@@ -310,7 +321,7 @@ __global__ void __launch_bounds__(kBlock * 32) attn_kernel(const float* q, const
   const int g = blockIdx.x, split = blockIdx.y, warp = threadIdx.x / 32, lane = threadIdx.x % 32, d0 = lane * 4;
   const int pos = *pos_dev;
   const int nctx = min(pos, kWindow - 1), nk = nctx + kBlock;
-  const int kps = (nk + kAttnSplits - 1) / kAttnSplits;
+  const int kps = (nk + splits - 1) / splits;
   const int k0 = split * kps, k1 = min(nk, k0 + kps);
   const int t = warp, lo = pos + t - (kWindow - 1);  // lowest visible context position of this row
   pdl_wait();
@@ -362,7 +373,7 @@ __global__ void __launch_bounds__(kBlock * 32) attn_kernel(const float* q, const
   }
 #pragma unroll
   for (int r = 0; r < kGqa; r++) {
-    float* pp = part + ((int64_t(t) * kHeads + g * kGqa + r) * kAttnSplits + split) * kPart;
+    float* pp = part + ((int64_t(t) * kHeads + g * kGqa + r) * splits + split) * kPart;
     *reinterpret_cast<float4*>(pp + d0) = make_float4(acc[r][0], acc[r][1], acc[r][2], acc[r][3]);
     if (lane == 0) pp[kHeadDim] = m[r], pp[kHeadDim + 1] = l[r];
   }
@@ -395,7 +406,7 @@ constexpr int kTcThreads = kT * kGqa * 2;
 template <bool kBatch = false, int kT = kBlock>
 __global__ void __launch_bounds__(kTcThreads<kT>) attn_tc_kernel(const float* q, const float* kb, const float* vb,
                                                          const bf16* ring_k, const bf16* ring_v, const int32_t* pos_dev,
-                                                         float* part, DraftLanes lanes, int window, bool causal) {
+                                                         float* part, int splits, DraftLanes lanes, int window, bool causal) {
   pdl_trigger();
   int tn = kT, tk = kT;  // rows written, block keys
   if constexpr (kBatch) {
@@ -403,7 +414,7 @@ __global__ void __launch_bounds__(kTcThreads<kT>) attn_tc_kernel(const float* q,
     const LaneRows lr = lanes.lr.live();
     const int64_t r0 = lr.first(z);
     q += r0 * kHeads * kHeadDim, kb += r0 * kKvHeads * kHeadDim, vb += r0 * kKvHeads * kHeadDim;
-    part += r0 * kHeads * kAttnSplits * kPart;
+    part += r0 * kHeads * splits * kPart;
     ring_k = lanes.ring_k_dev ? lanes.ring_k_dev[z] + lanes.ring_off : lane_sel(lanes.ring_k, z);
     ring_v = lanes.ring_v_dev ? lanes.ring_v_dev[z] + lanes.ring_off : lane_sel(lanes.ring_v, z);
     pos_dev = lanes.pos + z;
@@ -414,7 +425,7 @@ __global__ void __launch_bounds__(kTcThreads<kT>) attn_tc_kernel(const float* q,
   const int r0 = lane / 4, c2 = 2 * (lane % 4);
   const int pos = *pos_dev;
   const int nctx = min(pos, window - 1), nk = nctx + tk;
-  const int kps = (nk + kAttnSplits - 1) / kAttnSplits;
+  const int kps = (nk + splits - 1) / splits;
   const int k0 = split * kps, k1 = min(nk, k0 + kps);
   const int nch = k1 > k0 ? (k1 - k0 + kTcKeys - 1) / kTcKeys : 0;
   // The lane's rows: R0 = 16 w + r0 and R1 = R0 + 8 (tokens t0, t1).
@@ -535,8 +546,8 @@ __global__ void __launch_bounds__(kTcThreads<kT>) attn_tc_kernel(const float* q,
     __syncthreads();  // the slot is staged again two chunks on
   }
   cp_wait<0>();
-  float* p0 = part + ((int64_t(t0) * kHeads + g * kGqa + R0 % kGqa) * kAttnSplits + split) * kPart;
-  float* p1 = part + ((int64_t(t1) * kHeads + g * kGqa + R1 % kGqa) * kAttnSplits + split) * kPart;
+  float* p0 = part + ((int64_t(t0) * kHeads + g * kGqa + R0 % kGqa) * splits + split) * kPart;
+  float* p1 = part + ((int64_t(t1) * kHeads + g * kGqa + R1 % kGqa) * splits + split) * kPart;
   const bool w0 = t0 < tn, w1 = t1 < tn;  // (a batched lane's rows only: the next lane's follow)
 #pragma unroll
   for (int n = 0; n < kHeadDim / 8; n++) {
@@ -555,22 +566,32 @@ bool draft_attn_tc() {
 }
 
 // Block per (row, head): merge the splits; BF16 output for o_proj.
+template <int kSplits>
 __global__ void __launch_bounds__(kHeadDim) attn_combine_kernel(const float* part, float* out) {
   pdl_trigger();
   pdl_wait();
   const int64_t row = blockIdx.x;  // t * 32 + h
   const int d = threadIdx.x;
-  const float* pp = part + row * kAttnSplits * kPart;
+  const float* pp = part + row * kSplits * kPart;
+  float ms[kSplits], ls[kSplits], v[kSplits];  // (all the loads on their way at once)
+#pragma unroll
+  for (int s = 0; s < kSplits; s++) v[s] = pp[s * kPart + d], ms[s] = pp[s * kPart + kHeadDim], ls[s] = pp[s * kPart + kHeadDim + 1];
   float M = -INFINITY;
-  for (int s = 0; s < kAttnSplits; s++) M = fmaxf(M, pp[s * kPart + kHeadDim]);
+#pragma unroll
+  for (int s = 0; s < kSplits; s++) M = fmaxf(M, ms[s]);
   float a = 0.f, L = 0.f;
-  for (int s = 0; s < kAttnSplits; s++) {
-    const float ms = pp[s * kPart + kHeadDim];
-    const float c = ms == -INFINITY ? 0.f : __expf(ms - M);
-    a += c * pp[s * kPart + d];
-    L += c * pp[s * kPart + kHeadDim + 1];
+#pragma unroll
+  for (int s = 0; s < kSplits; s++) {
+    const float c = ms[s] == -INFINITY ? 0.f : __expf(ms[s] - M);
+    a += c * v[s], L += c * ls[s];
   }
   out[row * kHeadDim + d] = a / L;
+}
+
+void attn_combine(const float* part, int rows, int splits, float* out, cudaStream_t s) {
+  launch_pdl(splits == 32 ? attn_combine_kernel<32> : attn_combine_kernel<16>, dim3(rows * kHeads), dim3(kHeadDim), 0, s, part,
+             out);
+  Q27_CUDA(cudaGetLastError());
 }
 
 // Rows of a [T][K] GEMM input from fp32 / BF16 values, or from silu(gate) * up (gu rows ld apart,
@@ -618,6 +639,39 @@ __global__ void __launch_bounds__(256) quant_rows_kernel(const In* x, int64_t ld
     float v[16];
     load(g, v);
     act_group(ao, row, g, K, v, rs);
+  }
+}
+
+// silu(gate) * up of a row (see draft_silu_mul) into the next GEMM's input: quant_rows_kernel with the values kept between
+// the maximum and the output, as they cost more than the rest of it.
+__global__ void __launch_bounds__(256) silu_mul_kernel(const float* gu, int64_t ld, ActOut ao) {
+  constexpr int groups = kInter / 16, kN = (groups + 255) / 256;
+  pdl_trigger();
+  pdl_wait();
+  const int row = blockIdx.x;
+  float v[kN][16], am = 0.f;
+#pragma unroll
+  for (int n = 0; n < kN; n++) {
+    const int g = threadIdx.x + n * 256;
+    if (g >= groups) break;
+    float u[16];
+    load16(gu + row * ld + g * 16, v[n]);
+    load16(gu + row * ld + kInter + g * 16, u);
+#pragma unroll
+    for (int j = 0; j < 16; j++) {
+      v[n][j] = __fdividef(v[n][j], 1.f + __expf(-v[n][j])) * u[j];
+      am = fmaxf(am, fabsf(v[n][j]));
+    }
+  }
+  float rs = 1.f;
+  if (ao.fmt != int(DraftQuant::kBf16)) {
+    rs = row_scale(ao.fmt, block_max(am));
+    if (threadIdx.x == 0) ao.scale[row] = rs;
+  }
+#pragma unroll
+  for (int n = 0; n < kN; n++) {
+    const int g = threadIdx.x + n * 256;
+    if (g < groups) act_group(ao, row, g, kInter, v[n], rs);
   }
 }
 
@@ -1479,14 +1533,14 @@ void draft_norm(const float* x, const bf16* w, int T, float* out, ActOut ao, bf1
   Q27_CUDA(cudaGetLastError());
 }
 
-void draft_conv_in(const float* h, const float* coef, const bf16* base, int T, ActOut ao, cudaStream_t s) {
-  launch_pdl(conv_in_kernel, dim3(T), dim3(kNormThreads), 0, s, h, coef, base, ao);
+void draft_conv_in(const float* h, const float* coef, const bf16* base, int T, ActOut ao, cudaStream_t s, int block) {
+  launch_pdl(conv_in_kernel, dim3(T), dim3(kNormThreads), 0, s, h, coef, base, ao, block);
   Q27_CUDA(cudaGetLastError());
 }
 
 void draft_conv_out_norm(const float* y, const float* coef, const bf16* base, int T, float* x, const bf16* w,
-                         float* h, ActOut ao, bf16* hb, cudaStream_t s) {
-  launch_pdl(conv_out_norm_kernel, dim3(T), dim3(kNormThreads), 0, s, y, coef, base, x, w, h, ao, hb);
+                         float* h, ActOut ao, bf16* hb, cudaStream_t s, int block, bool drafts) {
+  launch_pdl(conv_out_norm_kernel, dim3(T), dim3(kNormThreads), 0, s, y, coef, base, x, w, h, ao, hb, block, drafts);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -1497,25 +1551,28 @@ void draft_qk_prep(const float* qkv, const bf16* q_norm, const bf16* k_norm, con
   Q27_CUDA(cudaGetLastError());
 }
 
-size_t draft_attention_part_floats(int rows) { return size_t(rows) * kHeads * kAttnSplits * kPart; }
+// (only a few lanes' rows, each at most kMaxBlock, have kMaxAttnSplits partials)
+size_t draft_attention_part_floats(int rows) {
+  return size_t(std::max(rows * 16, std::min(rows, kFewLanes * kMaxBlock) * kMaxAttnSplits)) * kHeads * kPart;
+}
 
 void draft_attention(const float* q, const float* kb, const float* vb, const bf16* ring_k, const bf16* ring_v,
                      const int32_t* pos, float* part, float* out, cudaStream_t s, int T, int window, bool causal) {
   // Blocks of other sizes (DSpine, causal) run on the kernel of the next size: the rows past T compute values nobody
   // reads, and their keys are masked for the real rows (finite: the buffers are zeroed at bind).
   Q27_CHECK(T >= 2 && T <= kMaxBlock && (causal || T == kBlock), "draft_attention: 2..16 rows (causal), or 8");
+  const int splits = attn_splits(1);
   if (T > kBlock)
-    launch_pdl(attn_tc_kernel<false, kMaxBlock>, dim3(kKvHeads, kAttnSplits), dim3(kTcThreads<kMaxBlock>), 0, s, q, kb, vb,
-               ring_k, ring_v, pos, part, DraftLanes{}, window, causal);
+    launch_pdl(attn_tc_kernel<false, kMaxBlock>, dim3(kKvHeads, splits), dim3(kTcThreads<kMaxBlock>), 0, s, q, kb, vb,
+               ring_k, ring_v, pos, part, splits, DraftLanes{}, window, causal);
   else if (draft_attn_tc() || window != kWindow || causal)
-    launch_pdl(attn_tc_kernel<false>, dim3(kKvHeads, kAttnSplits), dim3(kTcThreads<kBlock>), 0, s, q, kb, vb, ring_k, ring_v, pos, part,
-               DraftLanes{}, window, causal);
+    launch_pdl(attn_tc_kernel<false>, dim3(kKvHeads, splits), dim3(kTcThreads<kBlock>), 0, s, q, kb, vb, ring_k, ring_v, pos, part,
+               splits, DraftLanes{}, window, causal);
   else
-    launch_pdl(attn_kernel<false>, dim3(kKvHeads, kAttnSplits), dim3(kBlock * 32), 0, s, q, kb, vb, ring_k, ring_v, pos,
-               part, DraftLanes{});
+    launch_pdl(attn_kernel<false>, dim3(kKvHeads, splits), dim3(kBlock * 32), 0, s, q, kb, vb, ring_k, ring_v, pos,
+               part, splits, DraftLanes{});
   Q27_CUDA(cudaGetLastError());
-  launch_pdl(attn_combine_kernel, dim3(T * kHeads), dim3(kHeadDim), 0, s, static_cast<const float*>(part), out);
-  Q27_CUDA(cudaGetLastError());
+  attn_combine(part, T, splits, out, s);
 }
 
 void draft_quant_rows(const float* x, int T, int K, ActOut ao, cudaStream_t s) {
@@ -1535,8 +1592,8 @@ void draft_quant_rows_lanes(const bf16* x, const LaneRows& lr, int K, ActOut ao,
 }
 
 void draft_silu_mul(const float* gu, int64_t ld, int T, int I, ActOut ao, cudaStream_t s) {
-  launch_pdl(quant_rows_kernel<float, true>, dim3(T), dim3(256), 0, s, gu, ld, I, ao,
-             static_cast<const int32_t*>(nullptr), LaneRows{});
+  Q27_CHECK(I == kInter, "draft_silu_mul: the draft's own width");
+  launch_pdl(silu_mul_kernel, dim3(T), dim3(256), 0, s, gu, ld, ao);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -1602,19 +1659,18 @@ void draft_attention_lanes(const DraftLanes& lanes, const float* q, const float*
   Q27_CHECK(lanes.lr.n == lanes.n && T >= 2 && T <= kMaxBlock && (causal || T == kBlock),
             "draft_attention_lanes: 2..16 rows per lane (causal), or 8");
   for (int z = 0; z < lanes.n; z++) Q27_CHECK(causal || lanes.lr.rows(z) == kBlock, "draft_attention_lanes: 8 rows");
+  const int splits = attn_splits(lanes.n);
   if (T > kBlock)
-    launch_pdl(attn_tc_kernel<true, kMaxBlock>, dim3(kKvHeads, kAttnSplits, lanes.n), dim3(kTcThreads<kMaxBlock>), 0, s, q, kb,
-               vb, lanes.ring_k[0], lanes.ring_v[0], lanes.pos, part, lanes, window, causal);
+    launch_pdl(attn_tc_kernel<true, kMaxBlock>, dim3(kKvHeads, splits, lanes.n), dim3(kTcThreads<kMaxBlock>), 0, s, q, kb,
+               vb, lanes.ring_k[0], lanes.ring_v[0], lanes.pos, part, splits, lanes, window, causal);
   else if (draft_attn_tc() || window != kWindow || causal)
-    launch_pdl(attn_tc_kernel<true>, dim3(kKvHeads, kAttnSplits, lanes.n), dim3(kTcThreads<kBlock>), 0, s, q, kb, vb, lanes.ring_k[0],
-               lanes.ring_v[0], lanes.pos, part, lanes, window, causal);
+    launch_pdl(attn_tc_kernel<true>, dim3(kKvHeads, splits, lanes.n), dim3(kTcThreads<kBlock>), 0, s, q, kb, vb, lanes.ring_k[0],
+               lanes.ring_v[0], lanes.pos, part, splits, lanes, window, causal);
   else
-    launch_pdl(attn_kernel<true>, dim3(kKvHeads, kAttnSplits, lanes.n), dim3(kBlock * 32), 0, s, q, kb, vb,
-               lanes.ring_k[0], lanes.ring_v[0], lanes.pos, part, lanes);
+    launch_pdl(attn_kernel<true>, dim3(kKvHeads, splits, lanes.n), dim3(kBlock * 32), 0, s, q, kb, vb,
+               lanes.ring_k[0], lanes.ring_v[0], lanes.pos, part, splits, lanes);
   Q27_CUDA(cudaGetLastError());
-  launch_pdl(attn_combine_kernel, dim3(lanes.lr.total() * kHeads), dim3(kHeadDim), 0, s,
-             static_cast<const float*>(part), out);
-  Q27_CUDA(cudaGetLastError());
+  attn_combine(part, lanes.lr.total(), splits, out, s);
 }
 
 void draft_ctx_write_lanes(const DraftLanes& lanes, const float* kv, const bf16* k_norm, const int32_t* n_dev,

@@ -84,13 +84,13 @@ void Qwen4Model::sample_launch(int k, const int32_t* drafts, int D, int first_po
     head_topk(lm_head_.w, head_hi_, k, V, M::kHidden, xq_, xds_, ld, logits, head_ws_, top_l_, top_i_, s_);
   else
     topk_rows(logits, k, V, ld, top_l_, top_i_, s_);
-  if (penalized()) qw4::penalize_chain(top_l_, top_i_, k, counts_d_, chain, smp_.presence, smp_.frequency, s_);
+  if (penalized()) penalize_chain(top_l_, top_i_, k, Penalty{counts_d_, smp_.presence, smp_.frequency}, chain, s_);
   int32_t* li = top_i_ + kSpecMax * 64;
   float* ll = top_l_ + kSpecMax * 64;
   if (smp_.logprobs >= 0) logsoftmax_topk(logits, k, V, kMaxTopLogprobs, li, ll, s_);
-  qw4::spec_chain_accept(top_l_, top_i_, K, ld, drafts, D, spec_temp_, spec_topp_, spec_minp_, spec_seed_,
-                         first_pos, spec_out_d_, s_);
-  if (penalized()) qw4::chain_count(counts_d_, spec_out_d_, 1, s_);
+  spec_chain_accept(top_l_, top_i_, K, ld, drafts, D, spec_temp_, spec_topp_, spec_minp_, spec_seed_, first_pos,
+                    spec_out_d_, s_);
+  if (penalized()) count_out(counts_d_, reinterpret_cast<const SpecOut*>(spec_out_d_), 1, s_);
   if (smp_.logprobs >= 0) {
     qw4::chain_logprobs(logits, V, li, ll, smp_.logprobs, spec_out_d_, lp_d_, s_);
     Q27_CUDA(cudaMemcpyAsync(lp_h_, lp_d_, sizeof(Logprobs), cudaMemcpyDeviceToHost, s_));
@@ -592,22 +592,14 @@ int Qwen4Model::spec_step(int32_t* out, bool ahead) {
     memcpy(ch, io_drafts(), size_t(Dd) * 4);
     memcpy(ch + Dd, ext_tok_, size_t(E) * 4);
     const int32_t* res = io_ti();
-    int na = 0;
-    while (na < D && res[na] == ch[na]) na++;
-    memcpy(out, ch, size_t(na) * 4);
-    out[na] = res[na];
-    m = na + 1;
+    m = accepted_tokens(res, ch, D);
+    memcpy(out, res, size_t(m) * 4);
   }
   const int raw_m = m;
   if (!smp_.masked) ext_result(Dd, E, m);
-  m = std::min(m, spec_left_);
-  bool eos = false, until = false;
-  for (int i = 0; i < m; i++) {
-    if ((eos = !smp_.ignore_eos && is_eos(out[i])) || (until = out[i] == smp_.until)) {
-      m = i + 1;
-      break;
-    }
-  }
+  const auto ends = [&](int32_t t) { return !smp_.ignore_eos && is_eos(t); };
+  m = taken_tokens(out, m, spec_left_, [&](int32_t t) { return ends(t) || t == smp_.until; });
+  const bool eos = ends(out[m - 1]), until = out[m - 1] == smp_.until;
   // sample_launch counted all raw_m accepted tokens; undo any tokens discarded after spec_left_ / EOS / until.
   if (smp_dev() && penalized() && m < raw_m) count_tokens(counts_d_, spec_out_d_ + 1 + m, raw_m - m, -1, s_);
   const bool adapt = adapt_on_ && spec_kind_ != kNoDraft && !smp_.masked;

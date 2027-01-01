@@ -65,14 +65,13 @@ __global__ void rms_rows_kernel(const float* x, int64_t ld, int D, const float* 
 }
 
 // The same for D = 1024 N (N <= 8, rows 16-byte aligned): a thread's float4s loaded once and kept.
-template <int N, bool Packed = false>
+template <int N>
 __global__ void rms_rows_vec_kernel(const float* x, int64_t ld, const float* w, int wrows, float eps, float* out) {
   pdl_trigger();
   pdl_wait();
   constexpr int D = 1024 * N;
-  const int r = Packed ? blockIdx.y * gridDim.x + blockIdx.x : blockIdx.x;
-  const int64_t offset = Packed ? blockIdx.y * ld + blockIdx.x * D : r * ld;
-  const float4* xr = reinterpret_cast<const float4*>(x + offset);
+  const int r = blockIdx.x;
+  const float4* xr = reinterpret_cast<const float4*>(x + r * ld);
   float4 v[N];
   float ss = 0.f;
 #pragma unroll
@@ -3440,14 +3439,6 @@ void mtp_emit(const int4* meta, int n, int depth, int j, const int32_t* top, int
   Q27_CUDA(cudaGetLastError());
 }
 
-void df_rms_drafts(const float* x, int B, int n, int nd, const float* w, float eps, float* out, cudaStream_t s) {
-  // Skip the anchor of each B-row block and pack the nd draft rows in lane order.
-  static_assert(kD % 1024 == 0);
-  launch_pdl(rms_rows_vec_kernel<kD / 1024, true>, dim3(nd, n), dim3(256), 0, s, x + kD, int64_t(B) * kD,
-             w, 1, eps, out);
-  Q27_CUDA(cudaGetLastError());
-}
-
 void df_rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, float eps, float* out, cudaStream_t s) {
   if (rows == 0) return;
   const int wrows = 1;
@@ -4118,21 +4109,6 @@ __global__ void df_chain_kernel(const int32_t* out, int pos, int32_t* anchor, in
   o[0] = o[0] + 1;
 }
 
-__global__ void df_conv_kernel(const float* h, const float* coef, int side, const float* base, int T, float* out,
-                               bool acc, int blk) {
-  pdl_trigger();
-  pdl_wait();
-  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= int64_t(T) * DF::kHidden) return;
-  const int n = int(i / DF::kHidden), d = int(i % DF::kHidden), g = d / DF::kConvGroup;
-  const float* cf = coef + int64_t(n) * DF::kCoef + side * 2 * DF::kGroups;
-  const float c0 = base[(side * 2 + 0) * DF::kHidden + d] + cf[g];
-  const float c1 = base[(side * 2 + 1) * DF::kHidden + d] + cf[DF::kGroups + g];
-  float v = c0 * h[i];
-  if (n % blk > 0) v += c1 * h[i - DF::kHidden];
-  out[i] = acc ? out[i] + v : v;
-}
-
 __device__ __forceinline__ void bf16x8(const bf16* p, float* v) {
   const uint4 r = __ldg(reinterpret_cast<const uint4*>(p));
   const bf16* b = reinterpret_cast<const bf16*>(&r);
@@ -4140,14 +4116,11 @@ __device__ __forceinline__ void bf16x8(const bf16* p, float* v) {
   for (int j = 0; j < 8; j++) v[j] = __bfloat162float(b[j]);
 }
 
-// One sequence's block (T <= 8 rows h [T][2048]) in fewer, larger kernels: a chain of small ones costs its latencies (about
-// 2 us each), not its work. CTA b: kO outputs of the BF16 matrix w for every row (y [T][N], rows of w: out_row), and the
-// 32 inputs from 32 b on quantized to q8_1 (q, ds), warp t row t.
-//   kConv: w is a convolution's kernel_projection; the outputs are the coefficients of the groups 2 b and 2 b + 1 (both
-//     sides), and what is quantized is df_conv's side 0 of h by them (base: its 4 rows).
-//   else: the outputs kO b .. (the selector's hidden projection), and h itself.
-template <int kO, bool kConv>
-__global__ void __launch_bounds__(256) df_proj_quant_kernel(const float* h, const bf16* w, const float* base, int T,
+// The selector's hidden projection y [T][N] = h w^T of one block's rows (T <= 8) and q8_1 of h in one kernel (a chain of
+// small ones costs its latencies, about 2 us each, not its work). CTA b: outputs kO b .. for every row, and the 32 inputs
+// from 32 b on quantized, warp t row t.
+template <int kO>
+__global__ void __launch_bounds__(256) df_proj_quant_kernel(const float* h, const bf16* w, int T,
                                                             float* y, int N, int8_t* q, float2* ds) {
   pdl_trigger();
   pdl_wait();
@@ -4156,9 +4129,9 @@ __global__ void __launch_bounds__(256) df_proj_quant_kernel(const float* h, cons
   static_assert(K == 8 * 32 * 8);
   __shared__ float red[8][kN], sum[kN];
   const int b = blockIdx.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  auto out_row = [&](int o) { return kConv ? (o / 2) * DF::kGroups + 2 * b + o % 2 : kO * b + o; };
+  auto out_row = [&](int o) { return kO * b + o; };
   const float* own = h + int64_t(warp) * K + b * 32 + lane;
-  const float h0 = warp < T ? *own : 0.f, h1 = kConv && warp > 0 && warp < T ? own[-K] : 0.f;
+  const float x = warp < T ? *own : 0.f;
   // the products: warp and lane an eighth of a 256th of the inputs each
   const int k = warp * 256 + lane * 8;
   float wv[kO][8], v[kN];
@@ -4187,45 +4160,7 @@ __global__ void __launch_bounds__(256) df_proj_quant_kernel(const float* h, cons
   }
   __syncthreads();
   if (warp >= T) return;
-  float x = h0;
-  if constexpr (kConv) {
-    const int d = b * 32 + lane, j = lane / 16;
-    x = (base[d] + sum[j * kT + warp]) * h0;
-    if (warp > 0) x += (base[K + d] + sum[(2 + j) * kT + warp]) * h1;
-  }
   q8_1_warp(x, q + int64_t(warp) * K + b * 32 + lane, ds + int64_t(warp) * (K / 32) + b);
-}
-
-// df_conv's side 1 of y added to x, then rms_rows of the new x by w for the rows from `skip` on (packed). CTA a row.
-__global__ void __launch_bounds__(256) df_conv_norm_kernel(const float* y, const float* coef, const float* base, float* x,
-                                                           const float* w, float eps, int skip, float* out) {
-  pdl_trigger();
-  pdl_wait();
-  constexpr int K = DF::kHidden, J = K / 1024;
-  const int n = blockIdx.x, tid = threadIdx.x;
-  const float* cf = coef + int64_t(n) * DF::kCoef + 2 * DF::kGroups;
-  auto at = [&](const float* p, int j) { return reinterpret_cast<const float4*>(p)[j * 256 + tid]; };
-  float4 v[J];
-  float ss = 0.f;
-#pragma unroll
-  for (int j = 0; j < J; j++) {
-    const int g = (j * 1024 + tid * 4) / DF::kConvGroup;
-    const float c0 = cf[g], c1 = cf[DF::kGroups + g];
-    const float4 a = at(y + int64_t(n) * K, j), b0 = at(base + 2 * K, j), b1 = at(base + 3 * K, j), o = at(x + int64_t(n) * K, j);
-    const float4 p = n > 0 ? at(y + int64_t(n - 1) * K, j) : float4{};
-    v[j] = make_float4(o.x + (b0.x + c0) * a.x + (b1.x + c1) * p.x, o.y + (b0.y + c0) * a.y + (b1.y + c1) * p.y,
-                       o.z + (b0.z + c0) * a.z + (b1.z + c1) * p.z, o.w + (b0.w + c0) * a.w + (b1.w + c1) * p.w);
-    reinterpret_cast<float4*>(x + int64_t(n) * K)[j * 256 + tid] = v[j];
-    ss += v[j].x * v[j].x + v[j].y * v[j].y + v[j].z * v[j].z + v[j].w * v[j].w;
-  }
-  const float inv = rsqrtf(block_sum(ss) / K + eps);
-  if (n < skip) return;
-#pragma unroll
-  for (int j = 0; j < J; j++) {
-    const float4 wv = at(w, j);
-    reinterpret_cast<float4*>(out + int64_t(n - skip) * K)[j * 256 + tid] =
-        make_float4(v[j].x * inv * wv.x, v[j].y * inv * wv.y, v[j].z * inv * wv.z, v[j].w * inv * wv.w);
-  }
 }
 
 // RMSNorm over 128 then RoPE (NeoX halves of the whole head) of one head row; thread d.
@@ -4242,311 +4177,23 @@ __device__ __forceinline__ float df_norm_rope(float x, const float* w, int pos, 
   return x * cosf(f) + rot * sinf(f);
 }
 
-template <DfRingType RT>
-__device__ __forceinline__ void df_ring_store(void* ring, int64_t c, float v) {
-  if constexpr (RT == DfRingType::kF16)
-    static_cast<__half*>(ring)[c] = __float2half_rn(v);
-  else
-    static_cast<float*>(ring)[c] = v;
-}
-
-template <DfRingType RT>
-__device__ __forceinline__ float4 df_ring_load4(const void* ring, int64_t c) {
-  if constexpr (RT == DfRingType::kF16) {
-    const uint2 u = *reinterpret_cast<const uint2*>(static_cast<const __half*>(ring) + c);
-    const __half2 h0 = *reinterpret_cast<const __half2*>(&u.x);
-    const __half2 h1 = *reinterpret_cast<const __half2*>(&u.y);
-    const float2 f0 = __half22float2(h0), f1 = __half22float2(h1);
-    return make_float4(f0.x, f0.y, f1.x, f1.y);
-  } else {
-    return *reinterpret_cast<const float4*>(static_cast<const float*>(ring) + c);
-  }
-}
-
-// Block (row t, head slot): slots < nq the query heads, then the key heads (with their values).
-template <DfRingType RT>
-__global__ void __launch_bounds__(DF::kHeadDim) df_qk_kernel(const float* x, int64_t ld, int nq, int koff, int voff,
-                                                             const float* q_norm, const float* k_norm,
-                                                             const int* pos_d, int pos_add, float* q, void* ring_k,
-                                                             void* ring_v) {
+// The context rows' keys (RMSNorm + RoPE) and values into the ring cells of their positions: block (row t, KV head h).
+__global__ void __launch_bounds__(DF::kHeadDim) df_ctx_store_kernel(const float* kv, int64_t ld, const float* k_norm,
+                                                                    const int* pos_d, int pos_add, bf16* ring_k, bf16* ring_v) {
   pdl_trigger();
   __shared__ float xs[DF::kHeadDim];
-  const int t = blockIdx.x, slot = blockIdx.y, d = threadIdx.x;
+  const int t = blockIdx.x, h = blockIdx.y, d = threadIdx.x;
   pdl_wait();
   const int pos = *pos_d + pos_add + t;
-  const float* row = x + t * ld;
-  if (slot < nq) {
-    q[(int64_t(t) * nq + slot) * DF::kHeadDim + d] = df_norm_rope(row[slot * DF::kHeadDim + d], q_norm, pos, xs);
-  } else {
-    const int h = slot - nq;
-    const float k = df_norm_rope(row[koff + h * DF::kHeadDim + d], k_norm, pos, xs);
-    const int64_t c = (int64_t(pos % DF::kRing) * DF::kKvHeads + h) * DF::kHeadDim + d;
-    df_ring_store<RT>(ring_k, c, k);
-    df_ring_store<RT>(ring_v, c, row[voff + h * DF::kHeadDim + d]);
-  }
-}
-
-template <DfRingType RT>
-__global__ void __launch_bounds__(DF::kHeadDim) df_qk_lanes_kernel(const float* x, int64_t ld, int nq, int koff,
-                                                                   int voff, const float* q_norm, const float* k_norm,
-                                                                   DfLanes L, int B, float* q) {
-  pdl_trigger();
-  __shared__ float xs[DF::kHeadDim];
-  const int t = blockIdx.x, slot = blockIdx.y, z = blockIdx.z, d = threadIdx.x;
-  pdl_wait();
-  const DfLanes& D = L.dev ? *L.dev : L;
-  const int pos = *D.pos[z] + t;
-  const int64_t r = int64_t(z) * B + t;
-  const float* row = x + r * ld;
-  if (slot < nq) {
-    q[(r * nq + slot) * DF::kHeadDim + d] = df_norm_rope(row[slot * DF::kHeadDim + d], q_norm, pos, xs);
-  } else {
-    const int h = slot - nq;
-    const float k = df_norm_rope(row[koff + h * DF::kHeadDim + d], k_norm, pos, xs);
-    const int64_t c = (int64_t(pos % DF::kRing) * DF::kKvHeads + h) * DF::kHeadDim + d;
-    df_ring_store<RT>(D.rk[z], c, k);
-    df_ring_store<RT>(D.rv[z], c, row[voff + h * DF::kHeadDim + d]);
-  }
-}
-
-// The drafter's causal sliding-window attention, as qsa_attn_steps_kernel: block (KV head, key split, sequence), a warp
-// per row of the sequence's block (its 8 query heads of the KV head), K and V of 64 cells read once for all rows. The
-// keys: positions lo .. p0 + 7 of a whole block (a trimmed block's rows are the same as the whole block's), cut every
-// kStepCells; a row leaves out those past its own.
-constexpr int kDfSplits = DF::kWindow / kStepCells;
-constexpr int kDfPart = DF::kHeadDim + 4;
-__device__ __forceinline__ int df_first_key(int p0) { return max(0, p0 + DF::kBlock - DF::kWindow); }
-
-// 8 dims of a cell as f16.
-template <DfRingType RT>
-__device__ __forceinline__ uint4 df_ring_load8(const void* ring, int64_t c) {
-  if constexpr (RT == DfRingType::kF16) return *reinterpret_cast<const uint4*>(static_cast<const __half*>(ring) + c);
-  const float4* x = reinterpret_cast<const float4*>(static_cast<const float*>(ring) + c);
-  const float4 u = x[0], v = x[1];
-  return make_uint4(pack_f16(u.x, u.y), pack_f16(u.z, u.w), pack_f16(v.x, v.y), pack_f16(v.z, v.w));
-}
-
-template <DfRingType RT>
-__global__ void __launch_bounds__(256) df_attn_kernel(const float* q, DfLanes L, int B, float* part, int64_t stride) {
-  pdl_trigger();
-  pdl_wait();
-  constexpr int D = DF::kHeadDim, rep = DF::kHeads / DF::kKvHeads, kRow = D + 8, kTiles = kStepCells / kStepTile;
-  static_assert(D == 128 && rep == 8 && DF::kBlock == 8);
-  __shared__ __align__(16) __half ks[kStepTile][kRow], vs[kStepTile][kRow];
-  __shared__ __align__(16) __half ps[DF::kBlock][rep][kStepTile];
-  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, c = lane % 4;
-  const int kvh = blockIdx.x, sp = blockIdx.y, z = blockIdx.z;
-  const DfLanes& X = L.dev ? *L.dev : L;
-  const int p0 = *X.pos[z], first = df_first_key(p0) + sp * kStepCells, last = min(first + kStepCells, p0 + B);
-  const int mine = p0 + warp;  // (the row's last key)
-  const bool live = warp < B;
-  uint32_t qb[D / 16][2];  // (the dims 32 c + 4 kk .. + 3 at step kk)
-  if (live) {
-    const float4* qh = reinterpret_cast<const float4*>(q + ((int64_t(z) * B + warp) * DF::kHeads + kvh * rep + g) * D + 32 * c);
-#pragma unroll
-    for (int kk = 0; kk < D / 16; kk++) {
-      const float4 x = qh[kk];
-      qb[kk][0] = pack_f16(x.x, x.y), qb[kk][1] = pack_f16(x.z, x.w);
-    }
-  }
-  uint4 kr[kTiles], vr[kTiles];  // the thread's 8 values of a cell of each tile, all loads on their way at once
-#pragma unroll
-  for (int u = 0; u < kTiles; u++) {
-    const int p = first + u * kStepTile + threadIdx.x / 16;
-    kr[u] = vr[u] = make_uint4(0, 0, 0, 0);
-    if (p < last) {
-      const int64_t at = (int64_t(p % DF::kRing) * DF::kKvHeads + kvh) * D + threadIdx.x % 16 * 8;
-      kr[u] = df_ring_load8<RT>(X.rk[z], at), vr[u] = df_ring_load8<RT>(X.rv[z], at);
-    }
-  }
-  const float scale = rsqrtf(float(D));
-  float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.f, 0.f};  // (of heads 2 c and 2 c + 1)
-  float acc[D / 16][4];
-#pragma unroll
-  for (int j = 0; j < D / 16; j++) acc[j][0] = acc[j][1] = acc[j][2] = acc[j][3] = 0.f;
-  const uint32_t va = uint32_t(__cvta_generic_to_shared(vs)) +
-                      uint32_t(((lane % 8 + 8 * (lane / 16)) * kRow + 8 * (lane / 8 % 2)) * 2);
-#pragma unroll 1
-  for (int i0 = first; i0 < last; i0 += kStepTile) {
-    __syncthreads();  // (the tile before is read)
-    *reinterpret_cast<uint4*>(&ks[threadIdx.x / 16][threadIdx.x % 16 * 8]) = kr[0];
-    *reinterpret_cast<uint4*>(&vs[threadIdx.x / 16][threadIdx.x % 16 * 8]) = vr[0];
-#pragma unroll
-    for (int u = 1; u < kTiles; u++) kr[u - 1] = kr[u], vr[u - 1] = vr[u];
-    __syncthreads();
-    if (!live) continue;
-    float sc[4] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-    for (int kk = 0; kk < D / 16; kk += 2) {
-      const uint4 u = *reinterpret_cast<const uint4*>(&ks[g][32 * c + 4 * kk]);
-      const uint4 v = *reinterpret_cast<const uint4*>(&ks[g + 8][32 * c + 4 * kk]);
-      const uint32_t a0[4] = {u.x, v.x, u.y, v.y}, a1[4] = {u.z, v.z, u.w, v.w};
-      mma_f16_16816(sc, a0, qb[kk]);
-      mma_f16_16816(sc, a1, qb[kk + 1]);
-    }
-    step_softmax_sum<D>(sc, scale, i0 + g <= mine, i0 + g + 8 <= mine, m, l, ps[warp], va, acc);
-  }
-  if (!live) return;
-#pragma unroll
-  for (int b = 0; b < 2; b++) {
-    float* o = part + z * stride + ((int64_t(sp) * B + warp) * DF::kHeads + kvh * rep + 2 * c + b) * kDfPart;
-    if (g == 0) o[D] = m[b], o[D + 1] = l[b];
-    if (first >= last) continue;
-#pragma unroll
-    for (int j = 0; j < D / 16; j++) o[16 * j + g] = acc[j][b], o[16 * j + g + 8] = acc[j][2 + b];
-  }
-}
-
-// Block (row t, head h, sequence z), thread d: the splits' partials combined to out, or (oq) as q8_1.
-__global__ void __launch_bounds__(DF::kHeadDim) df_attn_combine_kernel(const float* part, DfLanes L, int B, int64_t stride,
-                                                                       float* out, int8_t* oq, float2* ods) {
-  const int t = blockIdx.x, h = blockIdx.y, z = blockIdx.z, d = threadIdx.x;
-  __shared__ float sm[kDfSplits], sl[kDfSplits];
-  const int p0 = *(L.dev ? *L.dev : L).pos[z], used = (p0 + B - df_first_key(p0) + kStepCells - 1) / kStepCells;
-  pdl_trigger();
-  pdl_wait();
-  auto at = [&](int sp) { return part + z * stride + ((int64_t(sp) * B + t) * DF::kHeads + h) * kDfPart; };
-  if (d < kDfSplits) sm[d] = d < used ? at(d)[DF::kHeadDim] : -INFINITY, sl[d] = d < used ? at(d)[DF::kHeadDim + 1] : 0.f;
-  float acc[kDfSplits];  // (all the loads on their way at once)
-#pragma unroll
-  for (int sp = 0; sp < kDfSplits; sp++) acc[sp] = sp < used ? at(sp)[d] : 0.f;
-  __syncthreads();
-  float mx = -INFINITY, l = 0.f, a = 0.f;
-#pragma unroll
-  for (int sp = 0; sp < kDfSplits; sp++) mx = fmaxf(mx, sm[sp]);
-  __syncthreads();
-  if (d < kDfSplits) sm[d] = expf(sm[d] - mx);
-  __syncthreads();
-#pragma unroll
-  for (int sp = 0; sp < kDfSplits; sp++) l += sl[sp] * sm[sp], a += acc[sp] * sm[sp];
-  const int64_t i = ((int64_t(z) * B + t) * DF::kHeads + h) * DF::kHeadDim + d;
-  if (oq)
-    q8_1_warp(a / l, oq + i, ods + i / 32);
-  else
-    out[i] = a / l;
-}
-
-// Top-16 of rows of logits [rows][V]: stage 1, block (chunk c, row r) over 2048 values (warp top-16s, merged) -> 16
-// (value, id); stage 2, block r over the chunks' 16s (at most 128 chunks: 8 a thread). Order: value descending, then
-// the lower id. 16 rounds of a block argmax.
-constexpr int kDfTopChunk = 2048, kDfTopChunksMax = 128;
-__device__ __forceinline__ bool df_better(float a, int ia, float b, int ib) { return a > b || (a == b && ia < ib); }
-__device__ void df_block_top16(float (&v)[8], int (&id)[8], int nv, float* out_v, int32_t* out_i) {
-  __shared__ float sv[8];
-  __shared__ int si[8], sw[8];
-  const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  for (int r = 0; r < DF::kSelK; r++) {
-    float bv = -INFINITY;
-    int bi = INT_MAX, bj = -1;
-    for (int j = 0; j < nv; j++)
-      if (df_better(v[j], id[j], bv, bi)) bv = v[j], bi = id[j], bj = j;
-    float wv = bv;
-    int wi = bi;
-    for (int o = 16; o > 0; o >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, wv, o);
-      const int oi = __shfl_xor_sync(0xffffffffu, wi, o);
-      if (df_better(ov, oi, wv, wi)) wv = ov, wi = oi;
-    }
-    if (lane == 0) sv[warp] = wv, si[warp] = wi;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-      float b = sv[0];
-      int bi2 = si[0];
-      for (int w = 1; w < 8; w++)
-        if (df_better(sv[w], si[w], b, bi2)) b = sv[w], bi2 = si[w];
-      out_v[r] = b, out_i[r] = bi2, sw[0] = bi2;
-    }
-    __syncthreads();
-    if (bj >= 0 && id[bj] == sw[0]) v[bj] = -INFINITY, id[bj] = INT_MAX;
-    __syncthreads();
-  }
-}
-
-// The warp's top-16 of its lanes' n values each (removed as taken) -> out (lane i < 16 holds entry i).
-template <int N>
-__device__ __forceinline__ void df_warp_top16(float (&v)[N], int (&id)[N], float& out_v, int& out_i) {
-  const int lane = threadIdx.x % 32;
-  out_v = -INFINITY, out_i = INT_MAX;
-  for (int r = 0; r < DF::kSelK; r++) {
-    float bv = -INFINITY;
-    int bi = INT_MAX;
-#pragma unroll
-    for (int j = 0; j < N; j++)
-      if (df_better(v[j], id[j], bv, bi)) bv = v[j], bi = id[j];
-    float wv = bv;
-    int wi = bi;
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) {
-      const float ov = __shfl_xor_sync(0xffffffffu, wv, o);
-      const int oi = __shfl_xor_sync(0xffffffffu, wi, o);
-      if (df_better(ov, oi, wv, wi)) wv = ov, wi = oi;
-    }
-    if (lane == r) out_v = wv, out_i = wi;
-#pragma unroll
-    for (int j = 0; j < N; j++)  // (ids are distinct: only the owner matches)
-      if (id[j] == wi) v[j] = -INFINITY, id[j] = INT_MAX;
-  }
-}
-
-// Stage 1, block (chunk c, row r) of 4 warps: each warp the top-16 of its 512 values (16 a lane), then warp 0 the
-// top-16 of the 4 x 16.
-__global__ void __launch_bounds__(128) df_top1_kernel(const float* logits, int V, float* pv, int32_t* pi) {
-  pdl_trigger();
-  pdl_wait();
-  const int c = blockIdx.x, r = blockIdx.y, nc = gridDim.x, warp = threadIdx.x / 32, lane = threadIdx.x % 32;
-  const int b = c * kDfTopChunk + warp * (kDfTopChunk / 4);
-  const float* x = logits + int64_t(r) * V;
-  float v[16];
-  int id[16];
-#pragma unroll
-  for (int j = 0; j < 16; j++) {
-    const int i = b + j * 32 + lane;
-    v[j] = i < V ? x[i] : -INFINITY, id[j] = i < V ? i : INT_MAX;
-  }
-  float wv;
-  int wi;
-  df_warp_top16(v, id, wv, wi);
-  __shared__ float sv[4 * DF::kSelK];
-  __shared__ int si[4 * DF::kSelK];
-  if (lane < DF::kSelK) sv[warp * DF::kSelK + lane] = wv, si[warp * DF::kSelK + lane] = wi;
-  __syncthreads();
-  if (warp != 0) return;
-  float v2[2] = {sv[lane], sv[32 + lane]};
-  int id2[2] = {si[lane], si[32 + lane]};
-  df_warp_top16(v2, id2, wv, wi);
-  if (lane < DF::kSelK) {
-    pv[(int64_t(r) * nc + c) * DF::kSelK + lane] = wv;
-    pi[(int64_t(r) * nc + c) * DF::kSelK + lane] = wi;
-  }
-}
-
-__global__ void __launch_bounds__(256) df_top2_kernel(const float* pv, const int32_t* pi, int nc, float* out_v,
-                                                      int32_t* out_i) {
-  pdl_trigger();
-  pdl_wait();
-  const int r = blockIdx.x, N = nc * DF::kSelK;
-  float v[8];
-  int id[8];
-  for (int j = 0; j < 8; j++) v[j] = -INFINITY, id[j] = INT_MAX;
-  for (int j = 0; j < 8 && j * 256 + int(threadIdx.x) < N; j++) {
-    v[j] = pv[int64_t(r) * N + j * 256 + threadIdx.x];
-    id[j] = pi[int64_t(r) * N + j * 256 + threadIdx.x];
-  }
-  df_block_top16(v, id, 8, out_v + r * DF::kSelK, out_i + r * DF::kSelK);
-}
-
-__global__ void df_silu_mul_kernel(const float* gu, int T, float* out) {
-  pdl_trigger();
-  pdl_wait();
-  const int64_t i = int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-  if (i >= int64_t(T) * DF::kInter) return;
-  const int64_t t = i / DF::kInter, j = i % DF::kInter;
-  out[i] = siluf(gu[t * 2 * DF::kInter + j]) * gu[t * 2 * DF::kInter + DF::kInter + j];
+  const float* row = kv + t * ld + h * DF::kHeadDim + d;
+  const float k = df_norm_rope(row[0], k_norm, pos, xs);
+  const int64_t c = (int64_t(pos % DF::kRing) * DF::kKvHeads + h) * DF::kHeadDim + d;
+  ring_k[c] = __float2bfloat16(k), ring_v[c] = __float2bfloat16(row[DF::kKvHeads * DF::kHeadDim]);
 }
 
 // Block e: lattice[e][p][c] = unary[e][c] + sum_r pred[prev(e, p)][r] hp[e][r] succ[cand[e][c]][r], prev(0, .) the
-// anchor (p = 0 only), prev(e, p) = cand[e - 1][p]. lead > 0: cand_i holds rows of a vocabulary window (window_id),
-// which are the codebooks' too; the anchor is a token id, `lead` rows further.
+// anchor (p = 0 only), prev(e, p) = cand[e - 1][p]. lead > 0: cand_i holds rows of a vocabulary window (window_id gives
+// their token ids, the codebooks' rows).
 __global__ void __launch_bounds__(256) df_lattice_kernel(const float* cand_v, const int32_t* cand_i, const float* hp,
                                                          const bf16* pred_cb, const bf16* succ_cb,
                                                          const int32_t* anchor, float* lattice,
@@ -4560,12 +4207,12 @@ __global__ void __launch_bounds__(256) df_lattice_kernel(const float* cand_v, co
   const float hpv = hp[e * R + tid];
   for (int i = tid; i < K * R / 8; i += blockDim.x) {
     const int c = i / (R / 8), r8 = (i % (R / 8)) * 8;
-    bf16x8(succ_cb + int64_t(cand_i[e * K + c]) * R + r8, &s_succ[c][r8]);
+    bf16x8(succ_cb + int64_t(window_id(cand_i[e * K + c], lead)) * R + r8, &s_succ[c][r8]);
     if (c < np) {
       if (e == 0) {
-        bf16x8(pred_cb + int64_t(*anchor + lead) * R + r8, &s_pred[c][r8]);
+        bf16x8(pred_cb + int64_t(*anchor) * R + r8, &s_pred[c][r8]);
       } else {
-        bf16x8(pred_cb + int64_t(cand_i[(e - 1) * K + c]) * R + r8, &s_pred[c][r8]);
+        bf16x8(pred_cb + int64_t(window_id(cand_i[(e - 1) * K + c], lead)) * R + r8, &s_pred[c][r8]);
       }
     }
   }
@@ -4604,7 +4251,7 @@ __global__ void df_walk_kernel(const float* lattice, const int32_t* cand_i, int3
     prev = idx;
     if (lane == 0) {
       const int32_t id = cand_i[e * K + idx];
-      out[e] = lead ? window_id(id, lead) : id;
+      out[e] = window_id(id, lead);
     }
     if (conf) {
       const float z = warp_sum(expf(own - v));
@@ -4625,94 +4272,17 @@ void df_chain(const int32_t* out, int pos, int32_t* anchor, int* pos_d, int32_t*
   Q27_CUDA(cudaGetLastError());
 }
 
-void df_conv(const float* h, const float* coef, int side, const float* base, int T, float* out, bool acc,
-             cudaStream_t s, int blk) {
-  launch_pdl(df_conv_kernel, dim3(blocks(int64_t(T) * DF::kHidden, 256)), dim3(256), 0, s, h, coef, side, base, T, out,
-             acc, blk > 0 ? blk : DF::kBlock);
-  Q27_CUDA(cudaGetLastError());
-}
-
-void df_proj_conv_quant(const float* h, const bf16* w, const float* base, int T, float* coef, int8_t* q, float2* ds,
-                        cudaStream_t s) {
-  Q27_CHECK(T >= 1 && T <= DF::kBlock, "df_proj_conv_quant: 1..8 rows");
-  launch_pdl(df_proj_quant_kernel<8, true>, dim3(DF::kHidden / 32), dim3(256), 0, s, h, w, base, T, coef, int(DF::kCoef), q, ds);
-  Q27_CUDA(cudaGetLastError());
-}
-
 void df_proj_quant(const float* h, const bf16* w, int T, float* y, int8_t* q, float2* ds, cudaStream_t s) {
   static_assert(DF::kSelRank == 4 * (DF::kHidden / 32));
   Q27_CHECK(T >= 1 && T <= DF::kBlock, "df_proj_quant: 1..8 rows");
-  launch_pdl(df_proj_quant_kernel<4, false>, dim3(DF::kHidden / 32), dim3(256), 0, s, h, w, static_cast<const float*>(nullptr),
-             T, y, int(DF::kSelRank), q, ds);
+  launch_pdl(df_proj_quant_kernel<4>, dim3(DF::kHidden / 32), dim3(256), 0, s, h, w, T, y, int(DF::kSelRank), q, ds);
   Q27_CUDA(cudaGetLastError());
 }
 
-void df_conv_norm(const float* y, const float* coef, const float* base, int T, float* x, const float* w, float eps, int skip,
-                  float* out, cudaStream_t s) {
-  launch_pdl(df_conv_norm_kernel, dim3(T), dim3(256), 0, s, y, coef, base, x, w, eps, skip, out);
-  Q27_CUDA(cudaGetLastError());
-}
-
-void df_qk(const float* x, int64_t ld, int nq, int koff, int voff, const float* q_norm, const float* k_norm,
-           const int* pos_d, int pos_add, int T, float* q, void* ring_k, void* ring_v, cudaStream_t s, DfRingType rt) {
-  if (T == 0) return;
-  const dim3 g(T, nq + DF::kKvHeads), b(DF::kHeadDim);
-  if (rt == DfRingType::kF16)
-    launch_pdl(df_qk_kernel<DfRingType::kF16>, g, b, 0, s, x, ld, nq, koff, voff, q_norm, k_norm, pos_d, pos_add, q,
-               ring_k, ring_v);
-  else
-    launch_pdl(df_qk_kernel<DfRingType::kF32>, g, b, 0, s, x, ld, nq, koff, voff, q_norm, k_norm, pos_d, pos_add, q,
-               ring_k, ring_v);
-  Q27_CUDA(cudaGetLastError());
-}
-
-void df_qk_lanes(const float* x, int64_t ld, int nq, int koff, int voff, const float* q_norm, const float* k_norm,
-                 const DfLanes& L, int B, float* q, cudaStream_t s, DfRingType rt) {
-  if (L.n == 0 || B == 0) return;
-  const dim3 g(B, nq + DF::kKvHeads, L.n), b(DF::kHeadDim);
-  if (rt == DfRingType::kF16)
-    launch_pdl(df_qk_lanes_kernel<DfRingType::kF16>, g, b, 0, s, x, ld, nq, koff, voff, q_norm, k_norm, L, B, q);
-  else
-    launch_pdl(df_qk_lanes_kernel<DfRingType::kF32>, g, b, 0, s, x, ld, nq, koff, voff, q_norm, k_norm, L, B, q);
-  Q27_CUDA(cudaGetLastError());
-}
-
-void df_attn_lanes(const float* q, const DfLanes& L, int B, float* out, float* ws, cudaStream_t s, DfRingType rt,
-                   int8_t* oq, float2* ods) {
-  if (L.n == 0) return;
-  Q27_CHECK(B >= 1 && B <= DF::kBlock, "df_attn_lanes: 1..8 rows");
-  const int64_t stride = int64_t(df_attn_ws_floats());
-  auto kernel = rt == DfRingType::kF16 ? df_attn_kernel<DfRingType::kF16> : df_attn_kernel<DfRingType::kF32>;
-  launch_pdl(kernel, dim3(DF::kKvHeads, kDfSplits, L.n), dim3(256), 0, s, q, L, B, ws, stride);
-  Q27_CUDA(cudaGetLastError());
-  launch_pdl(df_attn_combine_kernel, dim3(B, DF::kHeads, L.n), dim3(DF::kHeadDim), 0, s, ws, L, B, stride, out, oq, ods);
-  Q27_CUDA(cudaGetLastError());
-}
-
-void df_attn(const float* q, void* ring_k, void* ring_v, const int* pos_d, int T, float* out, float* ws, cudaStream_t s,
-             DfRingType rt, int8_t* oq, float2* ods) {
-  DfLanes L{};
-  L.n = 1, L.pos[0] = pos_d, L.rk[0] = ring_k, L.rv[0] = ring_v;
-  df_attn_lanes(q, L, T, out, ws, s, rt, oq, ods);
-}
-
-size_t df_attn_ws_floats() { return size_t(kDfSplits) * DF::kBlock * DF::kHeads * kDfPart; }
-
-void df_top16(const float* logits, int rows, int V, float* vals, int32_t* ids, float* ws, cudaStream_t s) {
-  const int nc = blocks(V, kDfTopChunk);
-  Q27_CHECK(nc <= kDfTopChunksMax, "df_top16: V up to 128 x 2048");
-  float* pv = ws;
-  int32_t* pi = reinterpret_cast<int32_t*>(ws + size_t(rows) * nc * DF::kSelK);
-  launch_pdl(df_top1_kernel, dim3(nc, rows), dim3(128), 0, s, logits, V, pv, pi);
-  Q27_CUDA(cudaGetLastError());
-  launch_pdl(df_top2_kernel, dim3(rows), dim3(256), 0, s, pv, pi, nc, vals, ids);
-  Q27_CUDA(cudaGetLastError());
-}
-
-size_t df_top16_ws_floats(int rows) { return size_t(rows) * kDfTopChunksMax * DF::kSelK * 2; }
-
-void df_silu_mul(const float* gu, int T, float* out, cudaStream_t s) {
-  launch_pdl(df_silu_mul_kernel, dim3(blocks(int64_t(T) * DF::kInter, 256)), dim3(256), 0, s, gu, T, out);
+void df_ctx_store(const float* kv, int64_t ld, const float* k_norm, const int* pos_d, int pos_add, int T, void* ring_k,
+                  void* ring_v, cudaStream_t s) {
+  launch_pdl(df_ctx_store_kernel, dim3(T, DF::kKvHeads), dim3(DF::kHeadDim), 0, s, kv, ld, k_norm, pos_d, pos_add,
+             static_cast<bf16*>(ring_k), static_cast<bf16*>(ring_v));
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -4779,12 +4349,12 @@ __global__ void __launch_bounds__(256) df_lattice_lanes_kernel(const float* cand
   const float hpv = h[e * R + tid];
   for (int i = tid; i < K * R / 8; i += blockDim.x) {
     const int c = i / (R / 8), r8 = (i % (R / 8)) * 8;
-    bf16x8(succ_cb + int64_t(ci[e * K + c]) * R + r8, &s_succ[c][r8]);
+    bf16x8(succ_cb + int64_t(window_id(ci[e * K + c], lead)) * R + r8, &s_succ[c][r8]);
     if (c < np) {
       if (e == 0) {
-        bf16x8(pred_cb + int64_t(*anchor + lead) * R + r8, &s_pred[c][r8]);
+        bf16x8(pred_cb + int64_t(*anchor) * R + r8, &s_pred[c][r8]);
       } else {
-        bf16x8(pred_cb + int64_t(ci[(e - 1) * K + c]) * R + r8, &s_pred[c][r8]);
+        bf16x8(pred_cb + int64_t(window_id(ci[(e - 1) * K + c], lead)) * R + r8, &s_pred[c][r8]);
       }
     }
   }
@@ -4825,7 +4395,7 @@ __global__ void df_walk_lanes_kernel(const float* lattice, const int32_t* cand_i
     prev = idx;
     if (lane == 0) {
       const int32_t id = ci[e * K + prev];
-      o[e] = lead ? window_id(id, lead) : id;
+      o[e] = window_id(id, lead);
     }
     const float sum = warp_sum(expf(own - v));
     if (lane == 0) conf[c0 + e] = 1.f / sum;
@@ -4964,7 +4534,6 @@ __global__ void ple_hist_lanes_kernel(const float* normed, CommitPleLanes L) {
   }
 }
 
-template <DfRingType RT>
 __global__ void __launch_bounds__(DF::kHeadDim) df_ctx_store_lanes_kernel(const float* df_kv, CommitDfLanes L) {
   pdl_trigger();
   __shared__ float xs[DF::kHeadDim];
@@ -4978,8 +4547,8 @@ __global__ void __launch_bounds__(DF::kHeadDim) df_ctx_store_lanes_kernel(const 
   const float k = df_norm_rope(row[h * DF::kHeadDim + d], L.k_norm[l], pos, xs);
   const int64_t c = (int64_t(pos % DF::kRing) * DF::kKvHeads + h) * DF::kHeadDim + d;
   const size_t ring = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim;
-  df_ring_store<RT>(L.rk[z], int64_t(l) * ring + c, k);
-  df_ring_store<RT>(L.rv[z], int64_t(l) * ring + c, row[DF::kKvHeads * DF::kHeadDim + h * DF::kHeadDim + d]);
+  static_cast<bf16*>(L.rk[z])[int64_t(l) * ring + c] = __float2bfloat16(k);
+  static_cast<bf16*>(L.rv[z])[int64_t(l) * ring + c] = __float2bfloat16(row[DF::kKvHeads * DF::kHeadDim + h * DF::kHeadDim + d]);
 }
 
 __global__ void ple_out_lanes_kernel(float* h, const float* gated, const float* normed, PleLanes L, const float* w) {
@@ -5024,13 +4593,10 @@ void ple_commit_lanes(const int32_t* ids, const float* normed, const CommitPleLa
   Q27_CUDA(cudaGetLastError());
 }
 
-void df_ctx_store_lanes(const float* df_kv, int max_m, const CommitDfLanes& L, cudaStream_t s, DfRingType rt) {
+void df_ctx_store_lanes(const float* df_kv, int max_m, const CommitDfLanes& L, cudaStream_t s) {
   if (L.n == 0 || max_m <= 0) return;
   const dim3 g(max_m, DF::kLayers * DF::kKvHeads, L.n), b(DF::kHeadDim);
-  if (rt == DfRingType::kF16)
-    launch_pdl(df_ctx_store_lanes_kernel<DfRingType::kF16>, g, b, 0, s, df_kv, L);
-  else
-    launch_pdl(df_ctx_store_lanes_kernel<DfRingType::kF32>, g, b, 0, s, df_kv, L);
+  launch_pdl(df_ctx_store_lanes_kernel, g, b, 0, s, df_kv, L);
   Q27_CUDA(cudaGetLastError());
 }
 
@@ -5044,93 +4610,7 @@ void argmax_rows(const float* logits, int rows, int V, int32_t* out_i, void* ws,
   Q27_CUDA(cudaGetLastError());
 }
 
-// ---------------------------------------------------------------- speculative sampling
-
-namespace {
-
-// The sampler's distribution over a sorted list v [K] (descending): p (unnormalized) after the temperature, min_p and
-// top-p cuts; returns the entries kept, their mass in `mass` (common/sampling.cu's target_dist).
-__device__ int chain_dist(const float* v, int K, float temperature, float top_p, float min_p, float* p, float& mass) {
-  float total = 0.f;
-  for (int i = 0; i < K; i++) total += p[i] = expf((v[i] - v[0]) / temperature);
-  if (min_p > 0.f) {
-    int m = 1;
-    while (m < K && p[m] >= min_p) m++;
-    if (m < K) {
-      K = m, total = 0.f;
-      for (int i = 0; i < K; i++) total += p[i];
-    }
-  }
-  int n = K;
-  float cum = 0.f;
-  for (int i = 0; i < K; i++) {
-    cum += p[i] / total;
-    if (cum >= top_p) {
-      n = i + 1;
-      break;
-    }
-  }
-  mass = 0.f;
-  for (int i = 0; i < n; i++) mass += p[i];
-  return n;
-}
-
-// Row r's token: the greedy one, or the position-keyed draw (common/spec.h's race_pick) of the token at sequence index
-// pos0 + r; draft r is accepted while it is that token. The tokens are the target's own draws whatever was drafted.
-__device__ __forceinline__ void spec_chain_accept_body(const float* tv, const int32_t* ti, int K, int ld,
-                                                       const int32_t* drafts, int D, float temperature, float top_p,
-                                                       float min_p, uint64_t seed, int64_t pos0, int32_t* out) {
-  float p[64];
-  for (int r = 0;; r++) {
-    int32_t t = ti[r * ld];
-    if (temperature > 0.f) {
-      float mass;
-      const int m = chain_dist(tv + r * ld, K, temperature, top_p, min_p, p, mass);
-      t = q27::race_pick(p, m, ti + r * ld, q27::sample_key(seed, pos0 + r));
-    }
-    out[1 + r] = t;
-    if (r < D && t == drafts[r]) continue;
-    out[0] = r + 1;
-    return;
-  }
-}
-
-__global__ void spec_chain_accept_kernel(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts,
-                                         int D, float temperature, float top_p, float min_p, uint64_t seed,
-                                         int64_t pos0, int32_t* out) {
-  pdl_trigger();
-  pdl_wait();
-  if (threadIdx.x != 0) return;
-  spec_chain_accept_body(tv, ti, K, ld, drafts, D, temperature, top_p, min_p, seed, pos0, out);
-}
-
-__global__ void spec_chain_accept_lanes_kernel(const float* tv, const int32_t* ti, int K, int ld, const int32_t* ids,
-                                               AcceptLanes L, int32_t* out_all, int out_stride) {
-  if (threadIdx.x != 0) return;
-  const int z = blockIdx.x;
-  const int r0 = L.r0[z];
-  spec_chain_accept_body(tv + int64_t(r0) * ld, ti + int64_t(r0) * ld, K, ld, ids + r0 + 1, L.D[z], L.temp[z],
-                         L.topp[z], L.minp[z], L.seed[z], L.pos[z], out_all + size_t(z) * out_stride);
-}
-
-}  // namespace
-
-void spec_chain_accept(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts, int D,
-                       float temperature, float top_p, float min_p, uint64_t seed, int64_t pos0, int32_t* out,
-                       cudaStream_t s) {
-  Q27_CHECK(K >= 1 && K <= 64 && ld >= K && D >= 0 && D < 32, "spec_chain_accept: K 1..64, D 0..31");
-  launch_pdl(spec_chain_accept_kernel, dim3(1), dim3(32), 0, s, tv, ti, K, ld, drafts, D, temperature, top_p, min_p, seed,
-             pos0, out);
-  Q27_CUDA(cudaGetLastError());
-}
-
-void spec_chain_accept_lanes(const float* tv, const int32_t* ti, int K, int ld, const int32_t* ids,
-                             const AcceptLanes& L, int32_t* out, int out_stride, cudaStream_t s) {
-  if (L.n == 0) return;
-  Q27_CHECK(K >= 1 && K <= 64 && ld >= K, "spec_chain_accept_lanes: K 1..64");
-  spec_chain_accept_lanes_kernel<<<L.n, 32, 0, s>>>(tv, ti, K, ld, ids, L, out, out_stride);
-  Q27_CUDA(cudaGetLastError());
-}
+// ---------------------------------------------------------------- speculative sampling (the accept step: common/spec.h)
 
 namespace {
 
@@ -5141,29 +4621,6 @@ __global__ void bias_rows_kernel(float* logits, int V, const int32_t* ids, const
   for (int i = threadIdx.x; i < n; i += blockDim.x) row[ids[i]] += vals[i];
   __syncthreads();
   if (threadIdx.x < neos && first_pos + r < eos_before) row[eos[threadIdx.x]] = -INFINITY;
-}
-
-// One block of 64 threads per row: thread i's entry gets its penalty, then goes to its rank.
-__global__ void penalize_chain_kernel(float* tv, int32_t* ti, const uint32_t* counts, const int32_t* chain,
-                                      float presence, float frequency) {
-  const int r = blockIdx.x, i = threadIdx.x;
-  __shared__ float v[64];
-  __shared__ int32_t id[64];
-  const int32_t t = ti[r * 64 + i];
-  int c = int(counts[t]);
-  for (int j = 1; j <= r; j++) c += chain[j] == t;
-  v[i] = tv[r * 64 + i] - (presence * (c > 0) + frequency * float(c));
-  id[i] = t;
-  __syncthreads();
-  int rank = 0;
-  for (int j = 0; j < 64; j++) rank += v[j] > v[i] || (v[j] == v[i] && j < i);
-  tv[r * 64 + rank] = v[i];
-  ti[r * 64 + rank] = id[i];
-}
-
-__global__ void chain_count_kernel(uint32_t* counts, const int32_t* out, int delta) {
-  if (threadIdx.x != 0) return;
-  for (int i = 0; i < out[0]; i++) counts[out[1 + i]] += uint32_t(delta);
 }
 
 __global__ void chain_logprobs_kernel(const float* logits, int V, const int32_t* li, const float* ll, int top,
@@ -5186,17 +4643,6 @@ void bias_rows(float* logits, int V, int k, const int32_t* ids, const float* val
                int eos_before, int first_pos, cudaStream_t s) {
   Q27_CHECK(k >= 1 && neos <= 32, "bias_rows: out of range");
   bias_rows_kernel<<<k, 128, 0, s>>>(logits, V, ids, vals, n, eos, neos, eos_before, first_pos);
-  Q27_CUDA(cudaGetLastError());
-}
-
-void penalize_chain(float* tv, int32_t* ti, int k, const uint32_t* counts, const int32_t* chain, float presence,
-                    float frequency, cudaStream_t s) {
-  penalize_chain_kernel<<<k, 64, 0, s>>>(tv, ti, counts, chain, presence, frequency);
-  Q27_CUDA(cudaGetLastError());
-}
-
-void chain_count(uint32_t* counts, const int32_t* out, int delta, cudaStream_t s) {
-  chain_count_kernel<<<1, 32, 0, s>>>(counts, out, delta);
   Q27_CUDA(cudaGetLastError());
 }
 

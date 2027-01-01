@@ -110,7 +110,9 @@ counts toward Windows' "shared GPU memory" without slowing anything down.
   members) that the shared kernels take as a template argument, so each library's kernels are compiled for its sizes;
   those kernels are headers (`common/*.cuh`) that the model's directory instantiates. The block drafter (DFlash 2 and
   DSpine, `engine/src/drafter/`) is likewise built into each library that has one, with the sizes of the model's
-  `draft_dims.h`. The forward pass is written per
+  `draft_dims.h`. Qwen4 runs its layers on candidates and a walk of its own. The acceptance of a chain of drafts
+  (each row draws its token with its position's key; the drafts that equal the draws stay) is common code too
+  (`common/spec.h`); Qwen3.8-27B's and Muse Glimmer's trees have their own. The forward pass is written per
   model, with no generic layer graph, so a model's fusions stay its own. The frontend loads the library of the
   checkpoint's `config.json` `model_type`, or of a GGUF file's `general.architecture` (`engine/python/q27lib.py`);
   one server process runs one model.

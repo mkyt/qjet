@@ -583,6 +583,7 @@ def suite_lanes(eng, n, modes=(("dflash", 7), ("mtp", 3), ("none", 1)), b_kw=Non
             where[k] = eng.seq_park()
         runs["D"].begin()
         running = "D"
+        took = {True: [], False: []}  # tokens a batched step gave the running sequence, and the parked ones
 
         def lanes_step(names):
             lanes = [None if k == running else where[k] for k in names]
@@ -596,6 +597,7 @@ def suite_lanes(eng, n, modes=(("dflash", 7), ("mtp", 3), ("none", 1)), b_kw=Non
                     assert chains[z][1:len(new[z])] == new[z][:-1]
                 runs[k].out += new[z]
                 runs[k].lp += eng.logprobs(z)
+                took[k == running].append(len(new[z]))
 
         sched = [("ABCD", 4), ("AB", 2), ("solo", 1), ("CDA", 2), ("BD", 1)]
         turn = 0
@@ -618,6 +620,9 @@ def suite_lanes(eng, n, modes=(("dflash", 7), ("mtp", 3), ("none", 1)), b_kw=Non
         for k in seqs:
             a, b = runs[k].out[:n], ref[k].out[:n]
             check(a == b, f"{k} batched == alone ({n} tokens)" + ("" if a == b else f" (differs at {first_diff(a, b)})"))
+        if kind != "none":  # (a lane drafting from another's position or context still gives the right tokens, one a step)
+            run, parked = (sum(took[x]) / len(took[x]) for x in (True, False))
+            check(min(run, parked) > 1.4, f"drafts accepted: {run:.2f} tokens a step running, {parked:.2f} parked")
         for k in "BC":
             check(runs[k].lp[:n] == ref[k].lp[:n] and len(runs[k].lp) >= n, f"{k} logprobs == alone")
         release(eng, where, pool)

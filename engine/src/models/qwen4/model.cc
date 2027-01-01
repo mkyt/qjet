@@ -114,6 +114,7 @@ Qwen4Model::Qwen4Model(const std::string& gguf, int max_tokens, int prefill_chun
   Q27_CUDA(cudaEventCreateWithFlags(&ev_sready_, cudaEventDisableTiming));
   Q27_CUDA(cudaEventCreateWithFlags(&ev_pfork_, cudaEventDisableTiming));
   Q27_CUDA(cudaEventCreateWithFlags(&ev_pjoin_, cudaEventDisableTiming));
+  if (const char* e = getenv("MAX_SEQS"); e && *e) nlanes_ = std::clamp(atoi(e), 1, kMaxLanes);
   const std::string mf = model_file(gguf);
   model_file_ = mf;
   load(mf, table_file(mf));
@@ -1666,7 +1667,6 @@ void Qwen4Model::alloc_buffers() {
   int gl = 0;
   for (int i = 0; i < M::kLayers; i++)
     if (!M::is_attn(i)) st_[i].gi = gl++;
-  if (const char* e = getenv("MAX_SEQS"); e && *e) nlanes_ = std::clamp(atoi(e), 1, kMaxLanes);
   if (const char* e = getenv("QWEN4_BATCH_ROWS"); e && *e) {
     int requested = kMaxBatchRows;
     if (std::strcmp(e, "auto") == 0) {
@@ -3211,7 +3211,7 @@ void Qwen4Model::drop_pending() {
   front_ = false;    // (and its verify's front: only the spare copy of layer 0's states)
   if (!pending_) return;
   if (spec_k_ && smp_dev() && penalized())  // (its counted tokens: the step runs again as it would have)
-    qw4::chain_count(counts_d_, spec_out_d_, -1, s_);
+    count_out(counts_d_, reinterpret_cast<const SpecOut*>(spec_out_d_), -1, s_);
   // (an MTP-drafted step: its kept rows back, so the step drafts again as it would have; the draft rewrites the same
   // MTP cells. Without them the next step would run undrafted: the same tokens greedy, other ones sampled.)
   if (spec_k_ && spec_src_ == kMtp) mtp_rows_ = mtp_draft_rows_;

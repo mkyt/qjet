@@ -405,56 +405,20 @@ void mtp_pick(const int4* meta, int n, int width, int* pos, const float* h, cons
 void mtp_emit(const int4* meta, int n, int depth, int j, const int32_t* top, int32_t* drafts, int32_t* ids,
               cudaStream_t s);
 
-// ---- DFlash 2 drafter (Qwen4DFlash2; rows [T][2048], T a multiple of the block of 8 for the convolutions)
+// ---- DFlash 2 drafter (Qwen4DFlash2; its layers: src/drafter, Draft::backbone)
 // rms_rows with one weight row (another order of the sums: the drafter's only; float4 rows when D is 1024 N <= 8192).
-void df_rms_drafts(const float* x, int B, int n, int nd, const float* w, float eps, float* out, cudaStream_t s);
 void df_rms_rows(const float* x, int64_t ld, int rows, int D, const float* w, float eps, float* out, cudaStream_t s);
-// The 2-tap dynamic convolution: v[n] = c0 h[n] + c1 h[n - 1] (no second term on a block's first row), c_tap[d] =
-// base[side][tap][d] + coef[n][side][tap][d / 16]; out = v (acc: out += v). Blocks of blk rows (a batched step's
-// trimmed blocks; else DF::kBlock).
 // A DFlash 2 draft and its confidences to mapped host memory, then its last word counted up: the host polls that (under
 // WSL2 a stream synchronization returned ~35 us later).
 void df_post(const int32_t* drafts, const float* conf, int32_t* host, cudaStream_t s);
 // The next step's anchor and position from a step's sampler output (spec_chain_accept: count, tokens) at pos.
 void df_chain(const int32_t* out, int pos, int32_t* anchor, int* pos_d, int32_t* host, cudaStream_t s);
-void df_conv(const float* h, const float* coef, int side, const float* base, int T, float* out, bool acc,
-             cudaStream_t s, int blk = 0);
-// The same in fewer kernels, for one block (T <= 8 rows of 2048, packed). coef [T][kCoef] = h w^T, and q8_1 of df_conv's side 0:
-void df_proj_conv_quant(const float* h, const bf16* w, const float* base, int T, float* coef, int8_t* q, float2* ds,
-                        cudaStream_t s);
-// y [T][kSelRank] = h w^T, and q8_1 of h:
+// The selector's projection y [T][kSelRank] = h w^T of one block's rows (T <= 8 rows of 2048, packed), and q8_1 of h:
 void df_proj_quant(const float* h, const bf16* w, int T, float* y, int8_t* q, float2* ds, cudaStream_t s);
-// df_conv's side 1 of y added to x, then df_rms_rows of x's rows from `skip` on -> out (packed):
-void df_conv_norm(const float* y, const float* coef, const float* base, int T, float* x, const float* w, float eps, int skip,
-                  float* out, cudaStream_t s);
-// Rows x [T] (ld apart): heads 0..nq-1 RMSNorm + RoPE into q [T][nq][128]; the 2 key heads at koff RMSNorm + RoPE and
-// the values at voff into the ring cells of positions *pos_d + pos_add + t.
-enum class DfRingType : int { kF32 = 0, kF16 = 1 };
-struct DfLanes {
-  int n;
-  const int* pos[kMaxLanes];
-  void* rk[kMaxLanes];
-  void* rv[kMaxLanes];
-  const DfLanes* dev = nullptr;
-};
-void df_qk(const float* x, int64_t ld, int nq, int koff, int voff, const float* q_norm, const float* k_norm,
-           const int* pos_d, int pos_add, int T, float* q, void* ring_k, void* ring_v, cudaStream_t s,
-           DfRingType rt = DfRingType::kF32);
-void df_qk_lanes(const float* x, int64_t ld, int nq, int koff, int voff, const float* q_norm, const float* k_norm,
-                 const DfLanes& L, int B, float* q, cudaStream_t s, DfRingType rt = DfRingType::kF32);
-// Causal sliding-window attention of the B (<= 8) rows of each of n blocks, at positions *pos[z] + t, over their rings:
-// out [n][B][16][128], or (oq) as q8_1. ws: n * df_attn_ws_floats(), the partial sums of the keys.
-void df_attn_lanes(const float* q, const DfLanes& L, int B, float* out, float* ws, cudaStream_t s,
-                   DfRingType rt = DfRingType::kF32, int8_t* oq = nullptr, float2* ods = nullptr);
-void df_attn(const float* q, void* ring_k, void* ring_v, const int* pos_d, int T, float* out, float* ws, cudaStream_t s,
-             DfRingType rt = DfRingType::kF32, int8_t* oq = nullptr, float2* ods = nullptr);
-size_t df_attn_ws_floats();
-// The 16 largest values of each row of logits [rows][V] (descending, ties: the lower index) -> vals / ids [rows][16].
-// ws: df_top16_ws_floats(rows).
-void df_top16(const float* logits, int rows, int V, float* vals, int32_t* ids, float* ws, cudaStream_t s);
-size_t df_top16_ws_floats(int rows);
-// out [T][6144] = silu(gu[t][:6144]) * gu[t][6144:].
-void df_silu_mul(const float* gu, int T, float* out, cudaStream_t s);
+// The context rows kv [T] (ld apart: k | v of a layer) into its ring: the 2 key heads RMSNorm + RoPE and the values, BF16,
+// in the cells of positions *pos_d + pos_add + t.
+void df_ctx_store(const float* kv, int64_t ld, const float* k_norm, const int* pos_d, int pos_add, int T, void* ring_k,
+                  void* ring_v, cudaStream_t s);
 // The candidate selector, greedy: the lattice [7][16][16] of the 7 positions' top-16 candidates (cand_v their
 // logits (log-probs or logits: a row's constant does not change its walk), cand_i their ids, hp [7][256] the hidden
 // projection), then the walk -> out [7].
@@ -497,17 +461,6 @@ struct PleLanes {
 };
 void ple_out_lanes(float* h, const float* gated, const float* normed, const PleLanes& L, const float* w, int max_k,
                    cudaStream_t s);
-
-struct AcceptLanes {
-  int n;
-  int r0[kMaxLanes], D[kMaxLanes];
-  float temp[kMaxLanes], topp[kMaxLanes], minp[kMaxLanes];
-  uint64_t seed[kMaxLanes];
-  int64_t pos[kMaxLanes];  // (the sequence index of the lane's first sampled token)
-};
-// Batched spec_chain_accept across n lanes -> out [n][stride] (stride = 1 + kSpecMax).
-void spec_chain_accept_lanes(const float* tv, const int32_t* ti, int K, int ld, const int32_t* ids,
-                             const AcceptLanes& L, int32_t* out, int out_stride, cudaStream_t s);
 
 // Batched commit across n lanes (spec_step_lanes): each lane z commits its first m[z] rows from r0[z].
 struct CommitSsmLanes {
@@ -564,34 +517,17 @@ void gdn_recurrent_commit_lanes(const float* q, const float* k, const float* v, 
                                 SsmType stype = SsmType::kF32);
 void gdn_conv_commit_lanes(const float* raw, int rs, int layers, const CommitConvLanes& L, cudaStream_t s);
 void ple_commit_lanes(const int32_t* ids, const float* normed, const CommitPleLanes& L, cudaStream_t s);
-void df_ctx_store_lanes(const float* df_kv, int max_m, const CommitDfLanes& L, cudaStream_t s,
-                        DfRingType rt = DfRingType::kF32);
+void df_ctx_store_lanes(const float* df_kv, int max_m, const CommitDfLanes& L, cudaStream_t s);
 
 // Fast split-V argmax over logits [rows, V] -> out_i [rows] (ties: smaller index, matching logsoftmax_topk k=1).
 // ws needs at least rows * 16 * 8 bytes.
 void argmax_rows(const float* logits, int rows, int V, int32_t* out_i, void* ws, cudaStream_t s);
 
-// ---- speculative sampling
-// Accept step of a chain block of D + 1 verify rows (the anchor's, then the D drafts'), point-mass proposals: row r's
-// target distribution is the sampler's over the first K entries of its sorted top logits tv / ti (rows ld apart, ld >=
-// K; temperature > 0, min_p, top-p); row r's token is the draw of the token at sequence index pos0 + r keyed by (seed,
-// pos0 + r) (common/spec.h's race_pick: the same token whatever the drafts, the step's depth or batch), and draft r is
-// accepted when it is that token, else the step ends with it. temperature <= 0: greedy (row r's first entry).
-// out[0] = tokens n, out[1..n] the tokens.
-void spec_chain_accept(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts, int D,
-                       float temperature, float top_p, float min_p, uint64_t seed, int64_t pos0, int32_t* out,
-                       cudaStream_t s);
+// ---- speculative sampling (the accept step, its penalties and counts: common/spec.h, spec_chain_accept)
 // Logit bias (OpenAI logit_bias) of k rows of logits [k][V]: + vals[i] at ids[i] (i < n), and min_tokens: the
 // end-of-sequence ids eos[0..neos) get -inf in row r when its token's position first_pos + r is below eos_before.
 void bias_rows(float* logits, int V, int k, const int32_t* ids, const float* vals, int n, const int32_t* eos, int neos,
                int eos_before, int first_pos, cudaStream_t s);
-// Presence / frequency penalties of a chain block's k rows of sorted top-64 lists tv / ti (ld = 64 apart): an entry's
-// value -= presence * (c > 0) + frequency * c, c = counts[id] + its count among chain[1..r] (the drafts row r follows);
-// each row is sorted again (descending, ties by the earlier entry).
-void penalize_chain(float* tv, int32_t* ti, int k, const uint32_t* counts, const int32_t* chain, float presence,
-                    float frequency, cudaStream_t s);
-// counts[out[1 + i]] += delta for i < out[0] (a step's tokens, spec_chain_accept's out).
-void chain_count(uint32_t* counts, const int32_t* out, int delta, cudaStream_t s);
 // Logprobs of a step's tokens (out as spec_chain_accept's): token j came from row j of logits [k][V], whose raw
 // log-softmax top entries are li / ll (rows 20 apart, `top` of them asked for, at least 1 computed): dst->lp[j] its own
 // log-prob, dst->top_* the first `top` entries.

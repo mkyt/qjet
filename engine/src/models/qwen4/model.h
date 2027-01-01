@@ -24,6 +24,7 @@
 #include "disk_cache.h"
 #include "prefix_cache.h"
 #include "qwen4.h"
+#include "draft.h"
 #include "vision.h"
 
 namespace q27 {
@@ -486,7 +487,8 @@ class Qwen4Model {
   bool lanes_in_place_ = false;    // all lanes have D=0 (k=1): update GDN/conv in place, skip commit replay
   bool lanes_drafted_ = false;     // spec_draft_lanes drafted lanes_ (spec_step_lanes verifies them)
   struct DfDraftDesc {
-    qw4::DfLanes lanes[Qwen4DFlash2::kLayers];
+    const bf16 *rk[kMaxLanes], *rv[kMaxLanes];  // the lanes' rings
+    int32_t pos[kMaxLanes];
     qw4::DfLaneRows rows;
   };
   DfDraftDesc *dfdesc_h_ = nullptr, *dfdesc_d_ = nullptr;
@@ -907,25 +909,18 @@ class Qwen4Model {
   std::map<int64_t, cudaGraphExec_t> mgraphs_;  // draft graphs by (rows, D, dv_full_)
   // DFlash 2
   using DF = Qwen4DFlash2;
-  struct DfLayer {
-    const float *in_norm = nullptr, *post_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
-    const float *attn_base = nullptr, *mlp_base = nullptr;  // [2][2][2048]
-    const bf16 *attn_kproj = nullptr, *mlp_kproj = nullptr;  // [512][2048] (BF16 as stored)
-    LinearGg qkv, o, gate_up, down;  // Q8_0 (rounded at load): [2560][2048], [2048][2048], [12288][2048], [2048][6144]
-  };
   bool dflash_ = false;
-  qw4::DfRingType df_ring_type_ = qw4::DfRingType::kF16;
-  size_t df_ring_elem_bytes() const {
-    return df_ring_type_ == qw4::DfRingType::kF32 ? 4 : 2;
-  }
-  DfLayer df_l_[DF::kLayers];
+  static constexpr int kDfLanes = 16;   // blocks the drafter's buffers hold at most (q27::kMaxLanes)
+  Pool draft_w_{"DFlash 2"}, draft_a_{"DFlash 2 buffers"}, draft_h_{"DFlash 2 host", true};
+  std::unique_ptr<Draft> draft_;        // its layers and the selector's matrices (src/drafter)
+  void* draft_ws_ = nullptr;
+  size_t draft_ws_bytes_ = 0;
+  const float* df_k_norm_[DF::kLayers] = {};
   LinearGg df_fc_, df_ctx_kv_;          // Q8_0: [2048][10240], [5 x 512][2048] (the layers' k | v)
-  const bf16* df_hproj_ = nullptr;      // [256][2048]
-  const bf16 *df_pred_ = nullptr, *df_succ_ = nullptr;  // the codebooks' row 0, kDvLead rows before it as the lm_head's
-  const float *df_hnorm_ = nullptr, *df_norm_ = nullptr;
+  const float* df_hnorm_ = nullptr;
   int df_tap_[M::kLayers + 1] = {};  // layer i's attention input is context feature df_tap_[i] (-1: none)
   int df_rows_ = 0;                  // rows of the context buffers: max(kSpecMax, min(chunk_, kWindow))
-  void *df_ring_k_ = nullptr, *df_ring_v_ = nullptr;  // [layer][kRing][2][128] (FP16; QWEN4_DF_RING=fp32: FP32)
+  void *df_ring_k_ = nullptr, *df_ring_v_ = nullptr;  // [layer][kRing][2][128] (BF16)
   float *df_taps_ = nullptr;  // [df_rows_][10240]: the context features of the rows still to write
   float *df_ctx_ = nullptr, *df_kv_ = nullptr;  // [df_rows_][2048], [df_rows_][2560]
   int8_t* df_xq_ = nullptr;   // q8_1 activations of the drafter's products ([df_rows_][10240] at most)
@@ -933,12 +928,10 @@ class Qwen4Model {
   void df_mm(const LinearGg& l, const float* x, int64_t ld, int T, float* y, cudaStream_t st = nullptr);  // q8_1 of x, then y = x . W^T
   int32_t* df_ids_ = nullptr;  // [8]: the anchor, mask x 7
   int32_t* df_lids_ = nullptr;  // a batched step's blocks (df_draft_lanes_body: nd + 1 rows each when trimmed)
-  float *df_x_ = nullptr, *df_hn_ = nullptr, *df_hc_ = nullptr, *df_coef_ = nullptr, *df_qkv_ = nullptr, *df_q_ = nullptr,
-        *df_ao_ = nullptr, *df_y_ = nullptr, *df_gu_ = nullptr, *df_act_ = nullptr;  // block rows
+  float* df_hn_ = nullptr;      // a batched step's drafted rows, normed
   float *df_hp_ = nullptr, *df_cv_ = nullptr, *df_lat_ = nullptr;
   int32_t *df_ci_ = nullptr, *df_out_ = nullptr;
   float *df_conf_ = nullptr, *df_conf_h_ = nullptr;  // the drafts' shares of their candidates (device, pinned)
-  float* df_ws_ = nullptr;  // the attention's key splits, the top-16's chunks
   std::map<int64_t, cudaGraphExec_t> dgraphs_;  // the context writes of commit(n) by n (key n), the draft (key 0;
                                                 // its variants: dflash.cc)
   void df_alloc();
@@ -946,6 +939,7 @@ class Qwen4Model {
   void df_ctx(int n, int r0 = 0, int back = 0);
   void df_ctx_proj(int n, cudaStream_t st = nullptr);
   void df_ctx_store(int r0, int n, int back = 0);  // the context of n kept rows (positions *pos_d_ - back - n ..)
+  void df_candidates(int R);
   void df_draft_body(bool chained = false);
   int df_draft_lanes_body(int nd);    // (lanes.cc's batched step: every lane's block)
   // Vision

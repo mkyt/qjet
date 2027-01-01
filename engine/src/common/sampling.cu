@@ -494,6 +494,60 @@ __global__ void __launch_bounds__(32) penalize_rows_kernel(float* tv, int32_t* t
   for (int i = lane; i < kMaxK; i += 32) v[i] = sv[i], id[i] = si[i];
 }
 
+// Row r's token: the greedy one, or the position-keyed draw of the token at sequence index pos0 + r; draft r is accepted
+// while it is that token (spec_chain_accept).
+__device__ __forceinline__ void chain_accept_body(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts,
+                                                  int D, float temperature, float top_p, float min_p, uint64_t seed,
+                                                  int64_t pos0, int32_t* out) {
+  float p[kMaxK];
+  for (int r = 0;; r++) {
+    int32_t t = ti[r * ld];
+    if (temperature > 0.f) {
+      float mass;
+      const int m = target_dist(tv + r * ld, K, temperature, top_p, min_p, p, mass);
+      t = race_pick(p, m, ti + r * ld, sample_key(seed, pos0 + r));
+    }
+    out[1 + r] = t;
+    if (r < D && t == drafts[r]) continue;
+    out[0] = r + 1;
+    return;
+  }
+}
+
+__global__ void chain_accept_kernel(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts, int D,
+                                    float temperature, float top_p, float min_p, uint64_t seed, int64_t pos0,
+                                    int32_t* out) {
+  pdl_trigger();
+  pdl_wait();
+  if (threadIdx.x != 0) return;
+  chain_accept_body(tv, ti, K, ld, drafts, D, temperature, top_p, min_p, seed, pos0, out);
+}
+
+__global__ void chain_accept_lanes_kernel(const float* tv, const int32_t* ti, int K, int ld, const int32_t* ids,
+                                          ChainLanes L, int32_t* out, int out_stride) {
+  pdl_trigger();
+  pdl_wait();
+  if (threadIdx.x != 0) return;
+  const int z = blockIdx.x, r0 = L.r0[z];
+  chain_accept_body(tv + int64_t(r0) * ld, ti + int64_t(r0) * ld, K, ld, ids + r0 + 1, L.D[z], L.temp[z], L.topp[z],
+                    L.minp[z], L.seed[z], L.pos[z], out + int64_t(z) * out_stride);
+}
+
+// Block r: row r of the chain.
+__global__ void __launch_bounds__(32) penalize_chain_kernel(float* tv, int32_t* ti, Penalty pen, const int32_t* chain) {
+  pdl_trigger();
+  pdl_wait();
+  const int r = blockIdx.x, lane = threadIdx.x;
+  __shared__ float sv[kMaxK];
+  __shared__ int si[kMaxK];
+  float* v = tv + r * kMaxK;
+  int32_t* id = ti + r * kMaxK;
+  for (int i = lane; i < kMaxK; i += 32) sv[i] = v[i], si[i] = id[i];
+  __syncwarp();
+  penalize_list(sv, si, kMaxK, pen, chain + 1, r);
+  for (int i = lane; i < kMaxK; i += 32) v[i] = sv[i], id[i] = si[i];
+}
+
 __global__ void count_tokens_kernel(uint32_t* counts, const int32_t* ids, int n, int delta) {
   pdl_trigger();
   pdl_wait();
@@ -688,6 +742,29 @@ void spec_logprobs(const LaneRows& lr, const float* logits, int V, const float* 
   for (int z = 0; z < n; z++) Q27_CHECK(ln.n[z] <= std::min(ld, kMaxTopLogprobs), "spec_logprobs: top entries out of range");
   launch_pdl(spec_logprobs_kernel, dim3(kSpecBlock, n), dim3(kThreads), 0, s, logits, V, tv, ti, ld, lr, ln, trees,
              cpath, ncommit, ids, out, par);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void spec_chain_accept(const float* tv, const int32_t* ti, int K, int ld, const int32_t* drafts, int D,
+                       float temperature, float top_p, float min_p, uint64_t seed, int64_t pos0, int32_t* out,
+                       cudaStream_t s) {
+  Q27_CHECK(K >= 1 && K <= kMaxK && ld >= K && D >= 0 && D < kSpecDepth, "spec_chain_accept: K 1..64, D 0..31");
+  launch_pdl(chain_accept_kernel, dim3(1), dim3(32), 0, s, tv, ti, K, ld, drafts, D, temperature, top_p, min_p, seed, pos0,
+             out);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void spec_chain_accept_lanes(const float* tv, const int32_t* ti, int K, int ld, const int32_t* ids, const ChainLanes& L,
+                             int32_t* out, int out_stride, cudaStream_t s) {
+  if (L.n == 0) return;
+  Q27_CHECK(L.n <= kChainLanes && K >= 1 && K <= kMaxK && ld >= K, "spec_chain_accept_lanes: 1..32 lanes, K 1..64");
+  launch_pdl(chain_accept_lanes_kernel, dim3(L.n), dim3(32), 0, s, tv, ti, K, ld, ids, L, out, out_stride);
+  Q27_CUDA(cudaGetLastError());
+}
+
+void penalize_chain(float* tv, int32_t* ti, int k, const Penalty& pen, const int32_t* chain, cudaStream_t s) {
+  Q27_CHECK(k >= 1 && k <= kSpecDepth && pen.counts, "penalize_chain: 1..32 rows, with counts");
+  launch_pdl(penalize_chain_kernel, dim3(k), dim3(32), 0, s, tv, ti, pen, chain);
   Q27_CUDA(cudaGetLastError());
 }
 

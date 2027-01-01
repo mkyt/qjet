@@ -311,28 +311,19 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n, bool expose) {
     return;
   }
   const int nd = std::clamp(max_d, 1, DF::kDraft);
-  // With dfdesc_d_, DFlash 2 draft graphs are area- and per-lane-D-invariant: one graph per (n, nd).
+  // (the rings, positions and rows in dfdesc_d_: the graphs are area- and per-lane-D-invariant, one per (n, nd))
   dv_full_lanes();
   std::vector<int> key = {-2, n, nd, dv_full_, share};
-  if (dfdesc_d_) {
-    DfDraftDesc& dd = *dfdesc_h_;
-    dd = {};
-    const size_t ring_bytes = size_t(DF::kRing) * DF::kKvHeads * DF::kHeadDim * df_ring_elem_bytes();
-    for (int l = 0; l < DF::kLayers; l++) dd.lanes[l].n = n;
-    each_lane([&](int z, int, int) {
-      for (int l = 0; l < DF::kLayers; l++) {
-        dd.lanes[l].pos[z] = pos_d_;
-        dd.lanes[l].rk[z] = static_cast<char*>(df_ring_k_) + l * ring_bytes;
-        dd.lanes[l].rv[z] = static_cast<char*>(df_ring_v_) + l * ring_bytes;
-      }
-      dd.rows.r[z] = lanes_[z].r0;
-      dd.rows.D[z] = lanes_[z].D;
-    });
-  } else {
-    for (const Lane& l : lanes_) key.insert(key.end(), {l.area, l.D});
-  }
+  DfDraftDesc& dd = *dfdesc_h_;
+  dd = {};
+  each_lane([&](int z, int, int) {
+    dd.rk[z] = static_cast<const bf16*>(df_ring_k_), dd.rv[z] = static_cast<const bf16*>(df_ring_v_);
+    dd.pos[z] = pos_;
+    dd.rows.r[z] = lanes_[z].r0;
+    dd.rows.D[z] = lanes_[z].D;
+  });
   lanes_graph(key, [&] {
-    if (dfdesc_d_) Q27_CUDA(cudaMemcpyAsync(dfdesc_d_, dfdesc_h_, sizeof(DfDraftDesc), cudaMemcpyHostToDevice, s_));
+    Q27_CUDA(cudaMemcpyAsync(dfdesc_d_, dfdesc_h_, sizeof(DfDraftDesc), cudaMemcpyHostToDevice, s_));
     const int B = df_draft_lanes_body(nd);
     qw4::DfLaneRows L{};
     if (share) {
@@ -340,11 +331,7 @@ void Qwen4Model::lanes_draft(const int32_t* lanes, int n, bool expose) {
       Q27_CUDA(cudaMemcpyAsync(lane_drafts_h_, df_out_, size_t(n) * nd * 4, cudaMemcpyDeviceToHost, s_));
       return;
     }
-    if (dfdesc_d_) {
-      L.dev = &dfdesc_d_->rows;
-    } else {
-      for (int z = 0; z < n; z++) L.r[z] = lanes_[z].r0, L.D[z] = lanes_[z].D;
-    }
+    L.dev = &dfdesc_d_->rows;
     qw4::df_lanes_rows(df_lids_, B, df_out_, nd, L, n, ids_d_, s_);
     Q27_CUDA(cudaMemcpyAsync(lane_drafts_h_, df_out_, size_t(n) * nd * 4, cudaMemcpyDeviceToHost, s_));
   });
@@ -632,7 +619,8 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
   lanes_on_ = false, moe_vec_max_ = kMoeVecMax;
   // The sampled lanes' accept (batched when topk_mode > 0, else eager per lane).
   if (topk_mode > 0) {
-    qw4::AcceptLanes al{};
+    static_assert(kMaxLanes <= kChainLanes);
+    ChainLanes al{};
     al.n = n;
     for (int z = 0; z < n; z++) {
       lane_bind(z);
@@ -647,7 +635,7 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
       lane_bind(z);
     }
     constexpr int kOutStride = 1 + kSpecMax;
-    qw4::spec_chain_accept_lanes(top_l_, top_i_, topk_mode, topk_mode, ids_d_, al, lane_out_d_, kOutStride, s_);
+    spec_chain_accept_lanes(top_l_, top_i_, topk_mode, topk_mode, ids_d_, al, lane_out_d_, kOutStride, s_);
     Q27_CUDA(cudaMemcpyAsync(lane_out_h_, lane_out_d_, size_t(n) * kOutStride * 4, cudaMemcpyDeviceToHost, s_));
   } else {
     for (int z = 0; z < n; z++) {
@@ -669,7 +657,7 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
   qw4::CommitDfLanes cdf{};
   cconv.n = cple.n = cdf.n = n;
   if (dflash_) {
-    for (int l = 0; l < DF::kLayers; l++) cdf.k_norm[l] = df_l_[l].k_norm;
+    for (int l = 0; l < DF::kLayers; l++) cdf.k_norm[l] = df_k_norm_[l];
   }
   static const bool read_ahead = [] {  // (QWEN4_PLE_ANCHORS=0: off)
     const char* e = getenv("QWEN4_PLE_ANCHORS");
@@ -690,23 +678,15 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
       memcpy(o, ti + 1, size_t(m) * 4);
     } else {
       const int32_t *res = lane_top_h_ + l.r0, *dr = io_drafts();
-      int na = 0;
-      while (na < l.D && res[na] == dr[na]) na++;
-      memcpy(o, dr, size_t(na) * 4);
-      o[na] = res[na];
-      m = na + 1;
+      m = accepted_tokens(res, dr, l.D);
+      memcpy(o, res, size_t(m) * 4);
     }
     const int raw_m = m;
     if (lane_conf_nd_ && !smp_.masked)
       for (int j = 0; j < std::min(m, l.D); j++) conf_seen(lane_conf_h_[z * lane_conf_nd_ + j], j < m - 1);
-    m = std::min(m, spec_left_);
-    bool eos = false;
-    for (int i = 0; i < m; i++) {
-      if ((eos = !smp_.ignore_eos && is_eos(o[i])) || o[i] == smp_.until) {
-        m = i + 1;
-        break;
-      }
-    }
+    const auto ends = [&](int32_t t) { return !smp_.ignore_eos && is_eos(t); };
+    m = taken_tokens(o, m, spec_left_, [&](int32_t t) { return ends(t) || t == smp_.until; });
+    const bool eos = ends(o[m - 1]);
     // sample_launch counted all raw_m accepted tokens (topk_mode == 0 whenever penalized); undo discarded tokens.
     if (smp_dev() && penalized() && m < raw_m) count_tokens(counts_d_, spec_out_d_ + 1 + m, raw_m - m, -1, s_);
     // the commit of the block's first m tokens (the anchor, then the drafts)
@@ -756,7 +736,7 @@ void Qwen4Model::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, int3
   }
   // Batched commit across all n lanes: run lightweight commits on s_ (updating df_ring, pos_d_, ple, conv)
   // and overlap the heavy SSM state replay on s2_ with the next step's DFlash 2 draft on s_ (joined before verify).
-  if (dflash_) qw4::df_ctx_store_lanes(df_kv_, max_m, cdf, s_, df_ring_type_);
+  if (dflash_) qw4::df_ctx_store_lanes(df_kv_, max_m, cdf, s_);
   qw4::ple_commit_lanes(ids_d_, pkey_, cple, s_);
   if (!lanes_in_place_) {
     // s_ was just synchronized after accept, so vraw_ is ready on device; run conv commit on ss_ beside host return

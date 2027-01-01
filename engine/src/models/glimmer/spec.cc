@@ -354,23 +354,16 @@ int GlimmerModel::spec_step(int32_t* out, bool ahead) {
     } else {
       sync();
       const int32_t *tok = io_ + kSpecMax, *drafts = io_ + 1;
-      int na = 0;
-      while (na < D + E && tok[na] == drafts[na]) na++;
-      m = na + 1;
+      m = accepted_tokens(tok, drafts, D + E);
       if (!smp.masked) ext_result(seq_, D, E, m);
       memcpy(out, tok, size_t(m) * 4);
     }
     last_block_ = T;
   }
   const int kept = m;
-  m = std::min(m, seq_.left);
-  bool eos = false;
-  for (int i = 0; i < m; i++) {
-    if ((eos = !seq_.ignore_eos && is_eos(out[i])) || out[i] == seq_.until) {
-      m = i + 1;
-      break;
-    }
-  }
+  const auto ends = [&](int32_t t) { return !seq_.ignore_eos && is_eos(t); };
+  m = taken_tokens(out, m, seq_.left, [&](int32_t t) { return ends(t) || t == seq_.until; });
+  const bool eos = ends(out[m - 1]);
   if (!plain) {  // commit: the anchor and the m - 1 drafts kept (positions P .. P + m - 1)
     seq_.ids.push_back(seq_.last);
     seq_.ids.insert(seq_.ids.end(), out, out + (m - 1));

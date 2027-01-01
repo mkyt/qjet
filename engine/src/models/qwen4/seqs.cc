@@ -42,7 +42,7 @@ std::vector<Qwen4Model::Region> Qwen4Model::seq_regions() const {
     r.push_back({mtp_tok_d_, size_t(kSpecMax) * 4});
   }
   if (dflash_) {
-    const size_t ring = size_t(DF::kLayers) * DF::kRing * DF::kKvHeads * DF::kHeadDim * df_ring_elem_bytes();
+    const size_t ring = size_t(DF::kLayers) * DF::kRing * DF::kKvHeads * DF::kHeadDim * sizeof(bf16);
     r.push_back({df_ring_k_, ring});
     r.push_back({df_ring_v_, ring});
   }

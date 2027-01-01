@@ -617,34 +617,44 @@ void Draft::propose_lanes(const DraftLanes& lanes, const int32_t* block_ids, con
   lanes_select(block_ids, smp, rng, ids_out, trees, s);
 }
 
-void Draft::lanes_forward(const DraftLanes& lanes, const int32_t* block_ids, const bf16* embed, const uint8_t* lm_w,
-                          const uint8_t* lm_sf, float lm_in_scale, float lm_alpha, uint8_t* aq, uint8_t* asf,
-                          float* logits, void* ws, size_t ws_bytes, cudaStream_t s) {
-  Q27_CHECK(!dspine() && lanes.lr.total() <= std::max(block_, batch_row_budget(lanes_)), "draft lanes_forward: rows");
-  for (int z = 0; z < lanes.n; z++) Q27_CHECK(lanes.lr.rows(z) == kBlock, "draft propose_lanes: DFlash2 blocks of 8");
-  const int T = kBlock * lanes.n;
+void Draft::backbone(const DraftLanes& lanes, bool drafts, void* ws, size_t ws_bytes, cudaStream_t s) {
+  const int B = lanes.lr.rows(0), T = B * lanes.n;
+  Q27_CHECK(!dspine() && T <= std::max(block_, batch_row_budget(lanes_)), "draft backbone: rows");
+  for (int z = 0; z < lanes.n; z++)
+    Q27_CHECK(lanes.lr.rows(z) == B && (B == kBlock || (kCausal && B >= 2 && B < kBlock)),
+              "draft backbone: whole DFlash2 blocks, or the first rows of causal ones");
   const ActOut ao = act();
-  if (embed) embed_gather(embed, block_ids, T, kHidden, x_, s);  // (null: the caller wrote x_rows())
   draft_norm(x_, layers_[0].in_norm, T, h_, ao, nullptr, s);
   for (int l = 0; l < kLayers; l++) {
     const auto& L = layers_[l];
     gemm(T, L.attn_kproj, coef_, ws, ws_bytes, s);
-    draft_conv_in(h_, coef_, L.attn_base, T, ao, s);
+    draft_conv_in(h_, coef_, L.attn_base, T, ao, s, B);
     gemm(T, L.qkv, qkv_, ws, ws_bytes, s);
     draft_qk_prep_lanes(lanes, qkv_, L.q_norm, L.k_norm, q_, kb_, vb_, s);
     draft_attention_lanes(ring_layer(lanes, ring_bytes_ / 2, l), q_, kb_, vb_, part_, o32_, s, kWindow, kCausal);
     draft_quant_rows(o32_, T, kHeads * kHeadDim, ao, s);
     gemm(T, L.o, y_, ws, ws_bytes, s);
-    draft_conv_out_norm(y_, coef_, L.attn_base, T, x_, L.post_norm, h_, ao, nullptr, s);
+    draft_conv_out_norm(y_, coef_, L.attn_base, T, x_, L.post_norm, h_, ao, nullptr, s, B);
     gemm(T, L.mlp_kproj, coef_, ws, ws_bytes, s);
-    draft_conv_in(h_, coef_, L.mlp_base, T, ao, s);
+    draft_conv_in(h_, coef_, L.mlp_base, T, ao, s, B);
     gemm(T, L.gate_up, gu_, ws, ws_bytes, s);
     draft_silu_mul(gu_, 2 * kInter, T, kInter, ao, s);
     gemm(T, L.down, y_, ws, ws_bytes, s);
     const bool last = l + 1 == kLayers;
     draft_conv_out_norm(y_, coef_, L.mlp_base, T, x_, last ? norm_ : layers_[l + 1].in_norm, h_,
-                        last ? ActOut{int(DraftQuant::kBf16), act_q_, nullptr, nullptr} : ao, last ? hb_ : nullptr, s);
+                        last ? ActOut{int(DraftQuant::kBf16), act_q_, nullptr, nullptr} : ao, last ? hb_ : nullptr, s, B,
+                        last && drafts);
   }
+}
+
+void Draft::lanes_forward(const DraftLanes& lanes, const int32_t* block_ids, const bf16* embed, const uint8_t* lm_w,
+                          const uint8_t* lm_sf, float lm_in_scale, float lm_alpha, uint8_t* aq, uint8_t* asf,
+                          float* logits, void* ws, size_t ws_bytes, cudaStream_t s) {
+  for (int z = 0; z < lanes.n; z++) Q27_CHECK(lanes.lr.rows(z) == kBlock, "draft propose_lanes: whole DFlash2 blocks");
+  const int T = kBlock * lanes.n;
+  Q27_CHECK(!dspine() && T <= std::max(block_, batch_row_budget(lanes_)), "draft lanes_forward: rows");
+  if (embed) embed_gather(embed, block_ids, T, kHidden, x_, s);  // (null: the caller wrote x_rows())
+  backbone(lanes, false, ws, ws_bytes, s);
   // Candidates of every block row (the anchor rows' are not used; the rows do not depend on each other).
   candidates(h_, hb_, T, lm_w, lm_sf, lm_in_scale, lm_alpha, aq, asf, logits, ws, ws_bytes, s);
   skinny_bf16(T, kSelRank, kHidden, hb_, static_cast<const bf16*>(hproj_.w), 1.f, nullptr, 0.f, hp_, ws, ws_bytes, s);

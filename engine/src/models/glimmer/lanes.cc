@@ -199,9 +199,7 @@ void GlimmerModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, in
   for (int z = 0; z < n; z++) {
     const int32_t* drafts = io.vids + first[z] + 1;
     const int32_t* tok = htok + first[z];
-    int m = 1;
-    while (m - 1 < D[z] && tok[m - 1] == drafts[m - 1]) m++;
-    lane_take(z, *q[z], tok, m, out, counts);
+    lane_take(z, *q[z], tok, accepted_tokens(tok, drafts, D[z]), out, counts);
     kept[z] = counts[z];
     lane_block_[z] = T[z];
     last_lp_[z] = q[z]->smp.logprobs >= 0 ? lp_[z] : Logprobs{};
@@ -231,14 +229,9 @@ void GlimmerModel::spec_step_lanes(const int32_t* lanes, int n, int32_t* out, in
 
 // A lane's m tokens (up to an end-of-sequence id, its until token or its last one): the output and the sequence's state.
 void GlimmerModel::lane_take(int z, Seq& s, const int32_t* tok, int m, int32_t* out, int32_t* counts) {
-  m = std::min(m, s.left);
-  bool eos = false;
-  for (int i = 0; i < m; i++) {
-    if ((eos = !s.ignore_eos && is_eos(tok[i])) || tok[i] == s.until) {
-      m = i + 1;
-      break;
-    }
-  }
+  const auto ends = [&](int32_t t) { return !s.ignore_eos && is_eos(t); };
+  m = taken_tokens(tok, m, s.left, [&](int32_t t) { return ends(t) || t == s.until; });
+  const bool eos = ends(tok[m - 1]);
   int32_t* o = out + kLaneSlot * z;
   memcpy(o, tok, size_t(m) * 4);
   counts[z] = m;

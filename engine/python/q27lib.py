@@ -251,6 +251,8 @@ SIGNATURES = {
     "q27t_attention": ([P, P, I, I, P, P, I, P, P, P, SZ], I),
     "q27t_attention_decode": ([P, P, I, I, P, P, I, P, P, P, SZ], I),
     "q27t_logsoftmax_topk": ([P, I, I, I, P, P], I),
+    "q27t_chain_accept": ([P, P, I, P, I, F, F, F, I64, I64, P, P, F, F], I),
+    "q27t_chain_accept_lanes": ([P, P, I, P, I, P, P, F, F, P, P, P, I], I),
     "q27t_sample": ([P, I, I, F, I, F, P, P, F, P, F, F], I),
 }
 

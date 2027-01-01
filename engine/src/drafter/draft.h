@@ -147,8 +147,8 @@ class Draft {
                   size_t ws_bytes, void* scratch, size_t scratch_bytes, cudaStream_t s,
                   const int32_t* rowmap = nullptr);
   // Batched steps (P6-10): the draft blocks of lanes.n sequences at once (block_ids / ids_out: the lanes' rows packed,
-  // lanes.lr; DFlash2 8 rows each), each computed exactly as propose / append_ctx of that sequence alone with its
-  // rows (chains only).
+  // lanes.lr; DFlash2 kBlock rows each), each as propose / append_ctx of that sequence alone with its rows (chains only;
+  // the attention's split count follows the number of lanes, so the rounding, and rarely a draft, may differ).
   // trees / src: [n]; rng: [n][2]; lattice / counters: the selector's scratch of each lane (see lane_*).
   void propose_lanes(const DraftLanes& lanes, const int32_t* block_ids, const bf16* embed, const uint8_t* lm_w,
                      const uint8_t* lm_sf, float lm_in_scale, float lm_alpha, const SelectLanes& smp,
@@ -159,6 +159,14 @@ class Draft {
   void lanes_forward(const DraftLanes& lanes, const int32_t* block_ids, const bf16* embed, const uint8_t* lm_w,
                      const uint8_t* lm_sf, float lm_in_scale, float lm_alpha, uint8_t* aq, uint8_t* asf, float* logits,
                      void* ws, size_t ws_bytes, cudaStream_t s);
+  // DFlash2: the layers alone, for a caller with candidates and a selector of its own: from x_rows(), rows lanes.lr (the
+  // same for every lane: kBlock, or the first 2 .. of a causal block, whose outputs are then the whole block's) to
+  // out_rows(): the normed output rows, or (drafts) only those after each block's anchor, packed.
+  void backbone(const DraftLanes& lanes, bool drafts, void* ws, size_t ws_bytes, cudaStream_t s);
+  const float* out_rows() const { return h_; }
+  const bf16* selector_projection() const { return static_cast<const bf16*>(hproj_.w); }  // [kSelRank][hidden]
+  const bf16* predecessor_codebook() const { return pred_cb_; }                           // [vocab][kSelRank]
+  const bf16* successor_codebook() const { return succ_cb_; }
   void lanes_select(const int32_t* block_ids, const SelectLanes& smp, const uint64_t* rng, int32_t* ids_out,
                     SpecTree* trees, cudaStream_t s);
   // append_ctx of many rows in two parts, for a target that has the features one layer at a time: context_part adds
@@ -305,10 +313,11 @@ class Draft {
 void draft_norm(const float* x, const bf16* w, int T, float* out, ActOut ao, bf16* hb, cudaStream_t s);
 // h' = c0 * h[n] + c1 * h[n - 1] (row n of the 8-row block; no second term for row 0), with
 // c = base[side][tap][ch] + coef[n][side][tap][ch / 16], into the next GEMM's input.
-void draft_conv_in(const float* h, const float* coef, const bf16* base, int T, ActOut ao, cudaStream_t s);
+void draft_conv_in(const float* h, const float* coef, const bf16* base, int T, ActOut ao, cudaStream_t s, int block = ddims::kBlock);
 // x += conv_side1(y) (residual), then h = RMSNorm(x) * w: fp32 h, GEMM input ao, BF16 copy hb (optional).
 void draft_conv_out_norm(const float* y, const float* coef, const bf16* base, int T, float* x, const bf16* w,
-                         float* h, ActOut ao, bf16* hb, cudaStream_t s);
+                         float* h, ActOut ao, bf16* hb, cudaStream_t s, int block = ddims::kBlock,
+                         bool drafts = false);
 // q / k norm + RoPE for the block at positions *pos + t: q [8][32][128] fp32, block K / V [8][8][128] fp32.
 void draft_qk_prep(const float* qkv, const bf16* q_norm, const bf16* k_norm, const int32_t* pos, float* q, float* kb,
                    float* vb, cudaStream_t s, int T = ddims::kBlock);

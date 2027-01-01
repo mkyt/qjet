@@ -388,6 +388,30 @@ int q27t_topk_rows(const float* logits, int T, int V, int k, float* vals, int32_
 int q27t_logsoftmax_topk(const float* logits, int T, int V, int k, int32_t* ids, float* logp) {
   return kernel([&] { logsoftmax_topk(logits, T, V, k, ids, logp, ts()); });
 }
+// A chain's accept step over sorted lists tv / ti [D + 1][64]; counts (optional): penalized first, the tokens counted.
+int q27t_chain_accept(float* tv, int32_t* ti, int K, const int32_t* chain, int D, float temperature, float top_p,
+                      float min_p, uint64_t seed, int64_t pos0, int32_t* out, uint32_t* counts, float presence,
+                      float frequency) {
+  return kernel([&] {
+    const Penalty pen{counts, presence, frequency};
+    if (counts) penalize_chain(tv, ti, D + 1, pen, chain, ts());
+    spec_chain_accept(tv, ti, K, 64, chain + 1, D, temperature, top_p, min_p, seed, pos0, out, ts());
+    if (counts) count_out(counts, reinterpret_cast<const SpecOut*>(out), 1, ts());
+  });
+}
+// Lanes of a batched step: rows r0[z] .. r0[z] + D[z] of tv / ti [][64] and ids, their own seeds and positions.
+int q27t_chain_accept_lanes(const float* tv, const int32_t* ti, int K, const int32_t* ids, int n, const int32_t* r0,
+                            const int32_t* D, float temperature, float top_p, const uint64_t* seed, const int64_t* pos,
+                            int32_t* out, int stride) {
+  return kernel([&] {
+    Q27_CHECK(n <= kChainLanes, "q27t_chain_accept_lanes: lanes");
+    ChainLanes L{};
+    L.n = n;
+    for (int z = 0; z < n; z++)
+      L.r0[z] = r0[z], L.D[z] = D[z], L.temp[z] = temperature, L.topp[z] = top_p, L.seed[z] = seed[z], L.pos[z] = pos[z];
+    spec_chain_accept_lanes(tv, ti, K, 64, ids, L, out, stride, ts());
+  });
+}
 int q27t_sample(const float* logits, int T, int V, float temperature, int top_k, float top_p, const uint64_t* keys,
                 int32_t* out, float min_p, uint32_t* counts, float presence, float frequency) {
   return kernel([&] {

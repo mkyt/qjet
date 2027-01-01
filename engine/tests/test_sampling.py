@@ -143,3 +143,82 @@ def test_sample_same_key_same_token():
         u.fill_(x)
         sample(logits, 1.0, 4, 1.0, u, out)
         assert out[0].item() == out[1].item()
+
+
+M64 = (1 << 64) - 1
+
+
+def sample_key(seed, pos):
+    """spec.h's sample_key (as a signed int64)."""
+    z = (seed + (pos * 8 + 1) * 0x9E3779B97F4A7C15) & M64
+    z = ((z ^ (z >> 30)) * 0xBF58476D1CE4E5B9) & M64
+    z = ((z ^ (z >> 27)) * 0x94D049BB133111EB) & M64
+    z ^= z >> 31
+    return z - (1 << 64) if z >> 63 else z
+
+
+def top64(logits):
+    v, i = torch.empty(len(logits), 64, device=dev), torch.empty(len(logits), 64, dtype=torch.int32, device=dev)
+    for a in range(0, len(logits), 8):
+        call("q27t_topk_rows", logits[a:a + 8].contiguous(), len(logits[a:a + 8]), V, 64, v[a:], i[a:])
+    return v, i
+
+
+def i32(x):
+    return torch.tensor(x, dtype=torch.int32, device=dev)
+
+
+def test_chain_accept_is_the_plain_draw():
+    """Each token of a chain's accept step is sample()'s at its key, whatever was drafted, and the first draft that is not
+    ends it; alone and as lanes of a batched step."""
+    torch.manual_seed(7)
+    D, seed, pos = 5, 1234567, 900
+    logits = torch.randn(D + 1, V, device=dev) * 3
+    v, i = top64(logits)
+    for temp in (0.8, 0.0):
+        want = torch.empty(D + 1, dtype=torch.int32, device=dev)
+        k = torch.tensor([sample_key(seed, pos + r) for r in range(D + 1)], device=dev)
+        sample(logits, temp, 20, 0.95, k, want, min_p=0.02)
+        want = want.tolist()
+        r0, Ds, ids, rows = [], [], [], []
+        for good in range(D + 1):  # (the first `good` drafts are the target's)
+            chain = [3] + want[:good] + [(t + 1) % V for t in want[good:D]]
+            out = torch.zeros(33, dtype=torch.int32, device=dev)
+            call("q27t_chain_accept", v, i, 20 if temp else 1, i32(chain), D, temp, 0.95, 0.02, seed, pos, out, 0, 0.0, 0.0)
+            assert out[: good + 2].tolist() == [good + 1] + want[: good + 1]
+            r0.append(len(ids)), Ds.append(D), rows.append(torch.arange(D + 1, device=dev))
+            ids += chain
+        n, r = len(r0), torch.cat(rows)
+        out = torch.zeros(n, 33, dtype=torch.int32, device=dev)
+        want = torch.empty(D + 1, dtype=torch.int32, device=dev)
+        sample(logits, temp, 20, 0.95, k, want)  # (the lanes here: no min_p)
+        arr = [torch.tensor(x, dtype=t) for x, t in ((r0, torch.int32), (Ds, torch.int32), ([seed] * n, torch.int64),
+                                                     ([pos] * n, torch.int64))]
+        call("q27t_chain_accept_lanes", v[r].contiguous(), i[r].contiguous(), 20 if temp else 1, i32(ids), n, arr[0],
+             arr[1], temp, 0.95, arr[2], arr[3], out, 33)
+        for z, got in enumerate(out.tolist()):
+            m, w = got[0], want.tolist()
+            d = ids[r0[z] + 1 : r0[z] + 1 + D]
+            assert m == next((j for j in range(D) if d[j] != w[j]), D) + 1 and got[1 : m + 1] == w[:m]
+
+
+def test_chain_accept_penalties():
+    """A chain's row counts the drafts before it; the step's tokens are counted after it."""
+    torch.manual_seed(8)
+    D, seed, pos, pres, freq = 4, 99, 50, 0.7, 0.4
+    logits = torch.randn(1, V, device=dev).repeat(D + 1, 1) * 2  # (the same row: a token taken is penalized in the next)
+    counts = torch.zeros(V, dtype=torch.int32, device=dev)
+    best = logits[0].topk(8).indices
+    counts[best[1]] = 2
+    start = counts.clone()
+    want = []
+    for r in range(D + 1):  # one token at a time
+        out = torch.empty(1, dtype=torch.int32, device=dev)
+        sample(logits[r : r + 1], 0.8, 20, 1.0, torch.tensor([sample_key(seed, pos + r)], device=dev), out, counts=counts,
+               presence=pres, frequency=freq)
+        want.append(out.item())
+    v, i = top64(logits)
+    got, c = torch.zeros(33, dtype=torch.int32, device=dev), start.clone()
+    call("q27t_chain_accept", v, i, 20, i32([best[1].item()] + want[:D]), D, 0.8, 1.0, 0.0, seed, pos, got, c, pres, freq)
+    assert got[: D + 2].tolist() == [D + 1] + want
+    assert torch.equal(c, counts)

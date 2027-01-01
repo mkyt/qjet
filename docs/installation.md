@@ -143,7 +143,7 @@ server then takes no VRAM until the first request and frees it after 30 minutes 
 ([docs/configuration.md](configuration.md#tray-app)). The program is not signed, so Windows may warn about it at the
 first start. To check the download, compare the zip's SHA-256 with the release's, or check its signed
 build provenance with the [GitHub CLI](https://cli.github.com/): `gh attestation verify
-qjet-v0.17.2-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
+qjet-v0.18.0-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
 `app\engine\build\q27.dll`, `qwen4.dll`, `glimmer.dll`, `nemochonk.dll` and `qjet_common.dll` in it).
 
 Or run `start.cmd`, which keeps the server in a console window and loads the engine at once. The first start downloads

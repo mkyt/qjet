@@ -326,13 +326,12 @@ void NemoChonkModel::step_lanes(const int32_t* lanes, int n, int32_t* out, int32
     Seq& q = lane_seq(p.lanes[z]);
     slot[z] = q.slot, from[z] = q.pos;
     const int32_t* t = tok_ + io_->ver.first[z];
-    int m = 0;
-    for (bool go = true; go;) {
-      const int32_t x = t[m++];
-      out[p.at[z] * kSpecBlock + m - 1] = x;
-      const int guess = m <= p.D[z] ? drafts[(m - 1) * kMaxLanes + z] : m <= p.D[z] + p.more ? io_->more[m - 1 - p.D[z]] : -1;
-      go = guess == x && x != q.until && (q.ignore_eos || x != M::kEos);
-    }
+    int32_t guess[nc::kStepRows];
+    for (int d = 0; d < p.D[z]; d++) guess[d] = drafts[d * kMaxLanes + z];
+    std::copy_n(io_->more, p.more, guess + p.D[z]);
+    const int m = taken_tokens(t, accepted_tokens(t, guess, p.D[z] + p.more), INT_MAX,
+                               [&](int32_t x) { return x == q.until || (!q.ignore_eos && x == M::kEos); });
+    std::copy_n(t, m, out + p.at[z] * kSpecBlock);
     counts[p.at[z]] = keep_[z] = m;
     if (more && lookup_on_) lookup_.result(p.D[z], p.more, m);
     lane_block_[p.at[z]] = 1 + p.D[z] + p.more;
