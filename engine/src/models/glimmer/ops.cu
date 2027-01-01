@@ -718,6 +718,24 @@ __host__ __device__ constexpr int pf_split_at(int bend, int window) {
 __host__ __device__ constexpr int pf_splits(int bend, int window) {
   return (window == 0 ? bend > kFSplitMin : pf_split_at(bend, window) > kFSplitMin / 2) ? 2 : 1;
 }
+// INT8 KV (kT 7): a tile that sees more than kFSplitMin keys splits them 4 : 4 : 1 at whole chunks. The CTAs of a
+// 2,048-row chunk, 512 a split, fill 3.01 waves of 170 SMs: equal halves left a seventh wave of 4 CTAs as long as the
+// others. The long splits run first, the short ones fill the SMs up behind them.
+constexpr int kI8Splits = 3;
+__host__ __device__ constexpr int i8_keys_lo(int bend, int window) {  // (the first key a full tile sees, chunk-aligned)
+  return window == 0 || bend - kFQ - window + 1 <= 0 ? 0 : (bend - kFQ - window + 1) / kFQ * kFQ;
+}
+__host__ __device__ constexpr int i8_splits(int bend, int window) {
+  return bend - i8_keys_lo(bend, window) > kFSplitMin ? kI8Splits : 1;
+}
+__host__ __device__ constexpr int i8_split_at(int bend, int window, int split) {  // (split 1 or 2: its first key)
+  const int lo = i8_keys_lo(bend, window);
+  return lo + split * int((int64_t(bend - lo) * 4 / 9 + kFQ / 2) / kFQ * kFQ);
+}
+template <bool kI8>
+__host__ __device__ constexpr int pf_splits_of(int bend, int window) {
+  return kI8 ? i8_splits(bend, window) : pf_splits(bend, window);
+}
 __device__ __forceinline__ uint32_t fswz(int row, int unit) { return row * kFRow + ((unit ^ (row & 7)) << 4); }
 // kT 3 (FP8 MMAs, as Qwen3.8-27B's attention_fa_kernel mode 2): the raw E4M3 rows XOR-swizzled by 16-byte unit (f8swz)
 // for ldmatrix; Q in E4M3 with a scale per row (applied to S); each chunk's V transposed in shared memory into V^T
@@ -804,16 +822,19 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
   extern __shared__ __align__(128) uint8_t fsm[];
   const uint32_t sbase = uint32_t(__cvta_generic_to_shared(fsm)), cbase = sbase + 2 * kStage;
   const int lead = pos0 % kFQ, ntiles = (lead + T + kFQ - 1) / kFQ;
-  const int tile = ntiles - 1 - int(blockIdx.x) / 2, split = int(blockIdx.x) % 2;  // (longest first)
+  constexpr bool kI8 = kT == 7, kF8 = (kT >= 3 && kT <= 5) || kI8;  // (kF8: 8-bit MMAs)
+  // Longest first: kI8 has the heads in x and the splits outermost.
+  const int tile = ntiles - 1 - (kI8 ? int(blockIdx.y) % ntiles : int(blockIdx.x) / 2);
+  const int split = kI8 ? int(blockIdx.y) / ntiles : int(blockIdx.x) % 2;
   const int q0 = tile * kFQ - lead;  // this call's index of the tile's first row (negative: rows before pos0)
-  const int bend = pos0 + q0 + kFQ, nsplit = pf_splits(bend, window);
+  const int bend = pos0 + q0 + kFQ, nsplit = pf_splits_of<kI8>(bend, window);
   if (split >= nsplit) return;
   const int warp = threadIdx.x / 32 % (kFQ / 16), lane = threadIdx.x % 32;
-  const int h = blockIdx.y * kFH + threadIdx.x / (kFQ / 16 * 32), g = h / M::kGqa;
+  const int h = (kI8 ? blockIdx.x : blockIdx.y) * kFH + threadIdx.x / (kFQ / 16 * 32), g = h / M::kGqa;
   const int rfirst = max(pos0, bend - kFQ), rend = min(bend, pos0 + T);  // the tile's rows of this call
   const int kmin = window > 0 ? max(0, rfirst - window + 1) : 0;        // (keys below: no row of the call sees them)
-  const int kbeg = split ? pf_split_at(bend, window) : kmin;
-  const int kend = nsplit > 1 && !split ? pf_split_at(bend, window) : rend;
+  auto cut = [&](int i) { return kI8 ? i8_split_at(bend, window, i) : pf_split_at(bend, window); };
+  const int kbeg = split ? cut(split) : kmin, kend = split + 1 < nsplit ? cut(split + 1) : rend;
   const int cbeg = kbeg / kFK, cend = kend > kbeg ? (kend + kFK - 1) / kFK : cbeg;
   const char* kp = static_cast<const char*>(kv.k);
   const char* vp = static_cast<const char*>(kv.v);
@@ -865,7 +886,6 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
   // Q of this warp's 16 tokens as A fragments (rows = tokens, k = dims); rows outside the call are zeros.
   const int r0 = lane / 4, c2 = 2 * (lane % 4), lm = lane / 8, lr = lane % 8;
   const int ta = warp * 16 + r0, tb = ta + 8;
-  constexpr bool kI8 = kT == 7, kF8 = (kT >= 3 && kT <= 5) || kI8;  // (kF8: 8-bit MMAs)
   uint32_t qa[kF8 ? kD / 32 : kD / 16][4];
   float sq[2] = {1.f, 1.f};  // kF8: the rows' Q scales (times the softmax scale and log2 e)
   if constexpr (kF8) {
@@ -1188,13 +1208,21 @@ __global__ void __launch_bounds__(kFWarps * 32, 1) prefill_attn_kernel(const flo
     if (t < 0 || t >= T) continue;
     const int64_t row = int64_t(t) * M::kHeads + h;
     if (nsplit > 1) {
+      if constexpr (kI8) {  // (normalized, in BF16: half the traffic; then the sum of the weights)
+        const float inv = l[r] > 0.f ? 1.f / l[r] : 0.f;
+        __nv_bfloat162* po = reinterpret_cast<__nv_bfloat162*>(part) + (row * kI8Splits + split) * (kD / 2);
+#pragma unroll
+        for (int dt = 0; dt < kD / 8; dt++) po[(dt * 8 + c2) / 2] = __floats2bfloat162_rn(o[dt][2 * r] * inv, o[dt][2 * r + 1] * inv);
+        if (c2 == 0) part[int64_t(T) * M::kHeads * kI8Splits * (kD / 2) + row * kI8Splits + split] = l[r];
+        continue;
+      }
       float* po = part + (row * 2 + split) * kD;
 #pragma unroll
       for (int dt = 0; dt < kD / 8; dt++)
         *reinterpret_cast<float2*>(po + dt * 8 + c2) = make_float2(o[dt][2 * r], o[dt][2 * r + 1]);
       if (c2 == 0)
         *reinterpret_cast<float2*>(part + int64_t(T) * M::kHeads * 2 * kD + (row * 2 + split) * 2) =
-            make_float2(kI8 ? (l[r] > 0.f ? 0.f : -INFINITY) : kF8 ? m[r] * 0.6931471805599453f : m[r], l[r]);  // (kF8: m in log2 units)
+            make_float2(kF8 ? m[r] * 0.6931471805599453f : m[r], l[r]);  // (kF8: m in log2 units)
       continue;
     }
     const float inv = l[r] > 0.f ? 1.f / l[r] : 0.f;
@@ -1562,24 +1590,34 @@ __global__ void __launch_bounds__(kQ * 32) attention_dec_tc_kernel(const float* 
   }
 }
 
-// Block per token, a thread per (head, 4 dims) of 8 heads: merge the two key splits of the rows whose tile was split,
-// normalize, apply sigmoid(gate).
+// Block per token, a thread per (head, 4 dims) of 8 heads: merge the key splits of the rows whose tile was split,
+// normalize, apply sigmoid(gate). kI8: the splits of an INT8 KV (normalized BF16 rows, then the sums of their weights).
+template <bool kI8>
 __global__ void __launch_bounds__(256) prefill_combine_kernel(const float* gate, int ldg, int T, int pos0, int window,
                                                               const float* part, bf16* out) {
+  constexpr int kS = kI8 ? kI8Splits : 2;
   const int t = blockIdx.x, p = pos0 + t;
-  if (pf_splits((p | (kFQ - 1)) + 1, window) == 1) return;
+  if (pf_splits_of<kI8>((p | (kFQ - 1)) + 1, window) == 1) return;
   const int h = blockIdx.y * 8 + threadIdx.x / (kD / 4), d = threadIdx.x % (kD / 4) * 4;
   const int64_t row = int64_t(t) * M::kHeads + h;
-  const float* ml = part + int64_t(T) * M::kHeads * 2 * kD + row * 2 * 2;
-  const float mx = fmaxf(ml[0], ml[2]);
+  const float* ml = part + int64_t(T) * M::kHeads * kS * (kI8 ? kD / 2 : kD) + row * kS * (kI8 ? 1 : 2);
+  const float mx = kI8 ? 0.f : fmaxf(ml[0], ml[2]);
   float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
   float l = 0.f;
 #pragma unroll
-  for (int s = 0; s < 2; s++) {
-    const float w = ml[2 * s] == -INFINITY ? 0.f : __expf(ml[2 * s] - mx);
-    const float4 o = *reinterpret_cast<const float4*>(part + (row * 2 + s) * kD + d);
+  for (int s = 0; s < kS; s++) {
+    float w;
+    float4 o;
+    if constexpr (kI8) {
+      const uint2 u = *reinterpret_cast<const uint2*>(reinterpret_cast<const bf16*>(part) + (row * kS + s) * kD + d);
+      const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
+      const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
+      o = make_float4(a.x, a.y, b.x, b.y), w = ml[s], l += w;
+    } else {
+      o = *reinterpret_cast<const float4*>(part + (row * kS + s) * kD + d);
+      w = ml[2 * s] == -INFINITY ? 0.f : __expf(ml[2 * s] - mx), l += ml[2 * s + 1] * w;
+    }
     acc.x += o.x * w, acc.y += o.y * w, acc.z += o.z * w, acc.w += o.w * w;
-    l += ml[2 * s + 1] * w;
   }
   const float inv = l > 0.f ? 1.f / l : 0.f;
   const float* gr = gate + int64_t(t) * ldg + h * kD + d;
@@ -2018,7 +2056,48 @@ void attention(const float* q, const float* gate, int ldg, int T, const int32_t*
   Q27_CUDA(cudaGetLastError());
 }
 
-size_t prefill_attention_ws_bytes(int T) { return size_t(T) * M::kHeads * 2 * (kD + 2) * 4; }
+// The sliding layers' keys and values in INT8 for a chunk's attention (swa_i8_kernel): the pages of the keys it sees.
+constexpr size_t kI8PageBytes = size_t(kPageRows) * (kD + kI8Scale);
+static int swa_i8_pages(int T) { return (M::kWindow + T) / kPageTokens + 2; }
+static size_t i8_partial_bytes(int T) { return round_up(size_t(T) * M::kHeads * kI8Splits * (kD * 2 + 4), size_t(16)); }
+size_t prefill_attention_ws_bytes(int T) {
+  return std::max(size_t(T) * M::kHeads * 2 * (kD + 2) * 4,
+                  i8_partial_bytes(T) + swa_i8_pages(T) * (2 * kI8PageBytes + sizeof(int32_t)));
+}
+
+// BF16 K and V rows of the positions key0 .. kend - 1 (from kmin: the ones before it may be gone) -> INT8 pages at dk and
+// dv, page i the one of position key0 + i * kPageTokens, and ids[i] = i, a page table for them. Block = (kSwaKeys
+// positions, K or V), 16 lanes a row: a lane's 8 values, the row's scale in registers.
+constexpr int kSwaKeys = 64 / M::kKvHeads;
+__global__ void __launch_bounds__(256) swa_i8_kernel(GKv kv, int key0, int kmin, int kend, char* dk, char* dv, int32_t* ids) {
+  const int lane = threadIdx.x % 16;
+  const bf16* src = static_cast<const bf16*>(blockIdx.y ? kv.v : kv.k);
+  char* dst = blockIdx.y ? dv : dk;
+  if (threadIdx.x == 0 && blockIdx.y == 0 && blockIdx.x % (kPageTokens / kSwaKeys) == 0)
+    ids[blockIdx.x / (kPageTokens / kSwaKeys)] = blockIdx.x / (kPageTokens / kSwaKeys);
+#pragma unroll
+  for (int j = 0; j < 4; j++) {
+    const int r = j * 16 + threadIdx.x / 16, rel = blockIdx.x * kSwaKeys + r / M::kKvHeads, key = key0 + rel, g = r % M::kKvHeads;
+    if (key < kmin || key >= kend) continue;  // (the same for the lanes of a row; a warp's two rows: one position)
+    const uint4 w = *reinterpret_cast<const uint4*>(src + kv_slot(kv.pages, key, g) * kD + lane * 8);
+    const uint32_t u[4] = {w.x, w.y, w.z, w.w};
+    float2 f[4];
+    float mx = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; i++) {
+      f[i] = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u[i]));
+      mx = fmaxf(mx, fmaxf(fabsf(f[i].x), fabsf(f[i].y)));
+    }
+#pragma unroll
+    for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    const float inv = mx > 0.f ? 127.f / mx : 0.f;
+    const int64_t slot = int64_t(rel) * M::kKvHeads + g;
+    *reinterpret_cast<uint2*>(dst + i8_row(slot) + lane * 8) =
+        make_uint2(pack_i8x4(f[0].x * inv, f[0].y * inv, f[1].x * inv, f[1].y * inv),
+                   pack_i8x4(f[2].x * inv, f[2].y * inv, f[3].x * inv, f[3].y * inv));
+    if (lane == 0) *reinterpret_cast<float*>(dst + i8_scale(slot)) = mx * (1.f / 127.f);
+  }
+}
 
 template <int kT>
 static void prefill_launch(const float* q, const float* gate, int ldg, int T, int pos0, int window, const GKv& kv,
@@ -2029,29 +2108,45 @@ static void prefill_launch(const float* q, const float* gate, int ldg, int T, in
     attr = true;
   }
   const int ntiles = (pos0 % kFQ + T + kFQ - 1) / kFQ;
-  prefill_attn_kernel<kT><<<dim3(2 * ntiles, M::kHeads / kFH), kFWarps * 32, kFSmem<kT>, s>>>(q, gate, ldg, T, pos0,
-                                                                                             window, kv, out, ws);
+  const dim3 grid = kT == 7 ? dim3(M::kHeads / kFH, kI8Splits * ntiles) : dim3(2 * ntiles, M::kHeads / kFH);
+  prefill_attn_kernel<kT><<<grid, kFWarps * 32, kFSmem<kT>, s>>>(q, gate, ldg, T, pos0, window, kv, out, ws);
 }
 
-static bool bf16_fp8_ = true;  // (BF16 KV on FP8 MMAs: set_prefill_bf16_fp8)
-void set_prefill_bf16_fp8(bool on) { bf16_fp8_ = on; }
+static KvType swa_type_ = KvType::INT8;
+void set_prefill_swa(KvType t) { swa_type_ = t; }
 
 void prefill_attention(const float* q, const float* gate, int ldg, int T, int pos0, int window, GKv kv, bf16* out,
                        float* ws, cudaStream_t s, bool fp8_mma) {
   if (T == 0) return;
+  if (kv.ktype == KvType::BF16 && window > 0 && swa_type_ == KvType::INT8) {  // (converted once for all the chunk's CTAs)
+    Q27_CHECK(window <= M::kWindow, "prefill_attention: window");
+    const int kmin = std::max(0, pos0 - window + 1), base = kmin / kPageTokens, key0 = base * kPageTokens, kend = pos0 + T;
+    const int np = swa_i8_pages(T);
+    char* dk = reinterpret_cast<char*>(ws) + i8_partial_bytes(T);
+    char* dv = dk + np * kI8PageBytes;
+    int32_t* ids = reinterpret_cast<int32_t*>(dv + np * kI8PageBytes);
+    swa_i8_kernel<<<dim3((kend - key0 + kSwaKeys - 1) / kSwaKeys, 2), 256, 0, s>>>(kv, key0, kmin, kend, dk, dv, ids);
+    kv.k = dk, kv.v = dv, kv.ktype = kv.vtype = KvType::INT8;
+    kv.pages = ids - base;  // (read at position / kPageTokens >= base)
+  }
   auto launch = [&](auto t) { prefill_launch<decltype(t)::value>(q, gate, ldg, T, pos0, window, kv, out, ws, s); };
   if (kv.ktype == KvType::INT8)
     launch(std::integral_constant<int, 7>());
   else if (kv.ktype == KvType::BF16)
-    fp8_mma && bf16_fp8_ ? launch(std::integral_constant<int, 4>()) : launch(std::integral_constant<int, 0>());
+    fp8_mma && swa_type_ != KvType::BF16 ? launch(std::integral_constant<int, 4>()) : launch(std::integral_constant<int, 0>());
   else if (kv.ktype == KvType::NVFP4)
     launch(std::integral_constant<int, 2>());
   else if (kv.vtype == KvType::NVFP4)
     fp8_mma ? launch(std::integral_constant<int, 5>()) : launch(std::integral_constant<int, 6>());
   else
     fp8_mma ? launch(std::integral_constant<int, 3>()) : launch(std::integral_constant<int, 1>());
-  if (pf_splits(((pos0 + T - 1) | (kFQ - 1)) + 1, window) == 2)  // (the last tile splits: the combine has rows)
-    prefill_combine_kernel<<<dim3(T, M::kHeads / 8), 256, 0, s>>>(gate, ldg, T, pos0, window, ws, out);
+  const int last = ((pos0 + T - 1) | (kFQ - 1)) + 1;  // (the last tile splits: the combine has rows)
+  const dim3 grid(T, M::kHeads / 8);
+  if (kv.ktype == KvType::INT8) {
+    if (i8_splits(last, window) > 1) prefill_combine_kernel<true><<<grid, 256, 0, s>>>(gate, ldg, T, pos0, window, ws, out);
+  } else if (pf_splits(last, window) > 1) {
+    prefill_combine_kernel<false><<<grid, 256, 0, s>>>(gate, ldg, T, pos0, window, ws, out);
+  }
   Q27_CUDA(cudaGetLastError());
 }
 

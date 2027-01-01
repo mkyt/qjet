@@ -791,6 +791,14 @@ gate without an explicit decision, recorded below with its numbers.
   conversions of the accumulators, and no running maximum in the softmax (the queries and keys are normalized, so the
   scores are bounded and FP32 holds the sum). INT8 is the default KV type: it holds 1M tokens with 8 requests, 3% fewer than
   FP8, with a lower KL and faster long contexts.
+- **PU-32: the sliding layers' prefill on the INT8 kernel (`GLIMMER_PREFILL_SWA`).** Rounding their BF16 keys and values to
+  E4M3 was most of a prefill's error. Converted to INT8 instead: KL 0.00161 against 0.00339 (the GGUF, INT8 KV, against BF16
+  throughout), to SGLang with the NVFP4 weights 0.0410 against 0.0421. The conversion runs once a layer and call into a work
+  area (4 to 10 us), not in every block, so the kernel of the INT8 KV serves as it is: 286 us a layer and 2,048-row chunk
+  against 371, prefill 2 to 3% faster. Two changes of that kernel help the global layers too (120K: 11.3 to 10.0-10.6 ms a layer).
+  A chunk's blocks filled 6.02 waves of 170 SMs; keys split 4 : 4 : 1 with the long splits first end the seventh wave early. And
+  the splits' partial results are BF16, not FP32: written and read back, they were up to 100 MB a layer. Unsplit tiles, which
+  need none, were faster for 1,280 to 1,920 rows but slower for a whole chunk and twice as slow for a short one.
 - **PU-28: GGUF files.** The blocks run as they are, on the kernels Qwen3.8-27B's GGUFs use, instead of being requantized to NVFP4:
   the answers are then those of the file (KL to llama.cpp 0.0043), for 0.4 times the prefill speed. The vision tower's
   BF16 matrices are the exception, rounded to MXFP8: it takes 1.9 GB of host memory instead of 3.9, and the 70 image

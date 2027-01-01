@@ -75,7 +75,7 @@ checkpoint. The tokenizer, the chat template and the end-of-turn tokens come fro
 
 - **Weights.** 15.7 GB on the GPU as the checkpoint stores them: NVFP4 weights and activations in the MLPs (FP4 tensor
   cores), NVFP4 weights in attention, with BF16 activations in decode and NVFP4 activations in prefill.
-- **A 1M-token context in VRAM.** Only the 13 global layers keep the whole context (FP8: 6.5 KiB per token), the others
+- **A 1M-token context in VRAM.** Only the 13 global layers keep the whole context (INT8: 6.7 KiB per token), the others
   their window: with eight requests, the vision tower and the drafter, the pool holds 1.49M tokens. A 931K-token
   prompt is answered after 427 s, all 24 needles found at 119K, 477K and 931K tokens.
 - **Speculative decoding** with its [DFlash 2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant)
@@ -217,7 +217,7 @@ the lookup extension when the answer copies the context).
 
 ### KV cache capacity
 
-Only the 13 global layers keep the whole context (INT8 K and V, 8 heads of 128 and their scales: 6.7 KiB per token); the 39
+Only the 13 global layers keep the whole context (INT8 K and V, 2 heads of 128 and their scales: 6.7 KiB per token); the 39
 sliding-window layers keep their last 2,048 tokens. With `MAX_SEQS=8`, the vision tower in host memory and the
 drafter, the pool holds 1,448,640 tokens (9.26 GiB; 1,491,520 with FP8): the full 1,048,576-token context of one request, or eight
 requests sharing about 1.45M tokens. `KV_DTYPE=bf16` does not fit 1M; `nvfp4` costs KL (0.0400 against 0.0367, measured before the NVFP4 prefill projections).
@@ -239,12 +239,14 @@ decoded one at a time.
 | --- | ---: | ---: | ---: | ---: |
 | KV per token | 6.5 KiB | 6.7 KiB | 5.1 KiB | 3.7 KiB |
 | KV pool, tokens | 1,761,088 | 1.71M | 2,254,208 | 3,130,816 |
-| Prefill at 60K / 120K, tok/s | 10,618 / 8,763 | 11,128 / 9,285 | 10,459 / 8,331 | 8,604 / 6,247 |
-| Plain decode at 120K, tok/s | 74.8 | 76.8 | 74.9 | 74.9 |
-| KL, prefill / decode | 0.0425 / 0.0340 | 0.0416 / 0.0337 | 0.0434 / 0.0349 | 0.0458 / 0.0368 |
-| Top-1, prefill / decode | 90.4 / 93.6% | 90.7 / 93.9% | 90.4 / 94.0% | 90.3 / 92.3% |
+| Prefill at 60K / 120K, tok/s | 10,618 / 8,763 | 11,402 / 9,507 | 10,459 / 8,331 | 8,604 / 6,247 |
+| Plain decode at 120K, tok/s | 74.8 | 76.7 | 74.9 | 74.9 |
+| KL, prefill / decode | 0.0425 / 0.0340 | 0.0410 / 0.0324 | 0.0434 / 0.0349 | 0.0458 / 0.0368 |
+| Top-1, prefill / decode | 90.4 / 93.6% | 90.6 / 93.5% | 90.4 / 94.0% | 90.3 / 92.3% |
 
-The `int8` column is from 2027-01-01; `fp8` measured again that day gave the same KL, 10,615 / 8,761 tok/s and 72.4 tok/s. A
+The `int8` column is from 2027-01-01, with the sliding layers' prefill attention in INT8 too (`GLIMMER_PREFILL_SWA`); the others
+are with it in FP8, where `int8` gives 11,012 / 9,215 tok/s and a prefill KL of 0.0421. `fp8` measured again that day gave the same
+KL, 10,602 / 8,742 tok/s and 72.2 tok/s. A
 drafted step takes as long with either at a 1K context, and with `int8` 15.1 ms against 16.0 at 64K and 16.1 against 17.9 at
 120K.
 
@@ -254,13 +256,14 @@ none of it, so they show what the KV type alone costs: KL to the same weights wi
 | | `fp8` | `int8` |
 | --- | ---: | ---: |
 | Read in rows of 16, as decode does | 0.00172 | 0.00119 |
-| Read in prefill chunks | 0.00386 | 0.00341 |
+| Read in prefill chunks, the sliding layers in FP8 | 0.00386 | 0.00339 |
+| Read in prefill chunks, the sliding layers in INT8 (the default) | 0.00227 | 0.00161 |
 
 ## Quality
 
 The engine is compared with SGLang's Muse Glimmer branch (`lmsysorg/sglang:dev-cu13-muse-glimmer-15`) on the same
-checkpoint: next-token distributions over the 23,040 prefill positions of the golden prompts, KL 0.0445 with the default NVFP4 activations in the prefill's attention projections (0.0371 with
-`GLIMMER_PREFILL_X2=2`; before them 0.0367, BF16 KV 0.0364) where a PyTorch reference of the model differs from SGLang by 0.031; with images and videos, the same prompt
+checkpoint: next-token distributions over the 23,040 prefill positions of the golden prompts, KL 0.0410 with the defaults, most of it from the NVFP4 activations in the prefill's attention projections
+(before them 0.0367, BF16 KV 0.0364) where a PyTorch reference of the model differs from SGLang by 0.031; with images and videos, the same prompt
 ids to the token and the same greedy text up to near-ties. Tasks through the server, thinking off, greedy:
 
 | Task | Muse Glimmer 1.5 30B | Qwen3.8-27B, GGUF `UD-Q4_K_XL` | Qwen4-35B-A3B |

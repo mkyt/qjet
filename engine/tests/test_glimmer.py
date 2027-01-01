@@ -103,8 +103,8 @@ def test_rescore(lib, T):
 
 
 HEADS, KV_HEADS, DIM, QKVG, PAGE = 32, 2, 128, 8704, 64
-KV = {"fp8": 1, "int8": 4}
-ROW = {"fp8": 128, "int8": 132}
+KV = {"bf16": 0, "fp8": 1, "int8": 4}
+ROW = {"bf16": 256, "fp8": 128, "int8": 132}
 
 
 class Attention:
@@ -121,7 +121,7 @@ class Attention:
         self.pages = torch.randperm(pages, device=dev, generator=g).int()
         self.k, self.v = (torch.zeros(pages * PAGE * KV_HEADS * ROW[kv], dtype=torch.uint8, device=dev) for _ in range(2))
         self.q = torch.empty(4096, HEADS * DIM, device=dev)
-        self.ws = torch.empty(4096 * HEADS * 2 * (DIM + 2), device=dev)
+        self.ws = torch.empty(lib.q27t_glimmer_prefill_ws_bytes(4096) // 4, device=dev)
         for i in range(0, n, 4096):
             self.call(i, min(n, i + 4096), 0, None)
 
@@ -174,11 +174,28 @@ def test_int8_kv_rows(lib):
 def test_attention_kv_types(lib, n, T, dec):
     """Against the attention in FP32 over the unrounded cache: INT8 KV has at most half of FP8's error."""
     err = {}
-    for kv in KV:
+    for kv in ("fp8", "int8"):
         a = Attention(lib, kv, n)
         err[kv] = rel(a.run(n - T, n, dec), a.reference(n - T, n))
     print(n, T, dec, {k: f"{v:.5f}" for k, v in err.items()})
     assert err["int8"] < 0.05 and err["int8"] < 0.5 * err["fp8"] < 0.1
+
+
+@pytest.fixture
+def swa(lib):
+    """Sets the MMAs of a sliding layer's prefill attention (GLIMMER_PREFILL_SWA)."""
+    yield lambda kv: lib.q27t_glimmer_prefill_swa(KV[kv])
+    lib.q27t_glimmer_prefill_swa(KV["int8"])
+
+
+@pytest.mark.parametrize("lo,hi", [(0, 700), (3000, 5000), (4096, 6144), (5000, 5065)])
+def test_prefill_swa_types(lib, swa, lo, hi):
+    """A sliding layer's prefill against its BF16 MMAs: INT8 has at most half of FP8's error."""
+    a = Attention(lib, "bf16", hi, 2048)
+    out = {kv: (swa(kv), a.run(lo, hi, 0))[1] for kv in ("bf16", "fp8", "int8")}
+    err = {kv: rel(out[kv], out["bf16"].float()) for kv in ("fp8", "int8")}
+    print(lo, hi, {k: f"{v:.5f}" for k, v in err.items()})
+    assert 0 < err["int8"] < 0.05 and err["int8"] < 0.5 * err["fp8"]
 
 
 @pytest.mark.parametrize("dec", [0, 1])
@@ -190,8 +207,7 @@ def test_int8_kv_zero_values(lib, dec):
     assert (a.run(184, 200, dec) == 0).all()
 
 
-@pytest.mark.parametrize("kv", ["fp8", "int8"])
-@pytest.mark.parametrize("window", [0, 2048])
+@pytest.mark.parametrize("kv,window", [("fp8", 0), ("fp8", 2048), ("int8", 0), ("int8", 2048), ("bf16", 2048)])
 def test_attention_rows_independent(lib, kv, window):
     """A row has the same bits whatever rows are computed beside it (decode) and wherever a prompt is cut (prefill)."""
     a = Attention(lib, kv, 5000, window)

@@ -185,6 +185,8 @@ SIGNATURES = {
     "q27t_last_us": ([], F),
     "q27t_gemv_fp4_tc": ([I, I, I, P, P, F, P, P, I, I, P], I),
     "q27t_glimmer_attention": ([I, I, P, I, I, I, P, P, P, P, P, SZ, P, I, P], I),
+    "q27t_glimmer_prefill_swa": ([I], I),
+    "q27t_glimmer_prefill_ws_bytes": ([I], I64),
     "q27t_draft_rescore": ([P, I, I, P, P, P, F, P, P], I),
     "q27t_rmsnorm": ([P, P, I, I, F, I, P], I),
     "q27t_embed_gather": ([P, P, I, I, P], I),

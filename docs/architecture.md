@@ -893,12 +893,14 @@ This lets requests in a different order reuse the same CUDA graph for a given sh
 recently used shape when it reaches `GLIMMER_GRAPH_CAP`.
 Prefill attention runs on tensor cores; with the FP8 KV cache it reads the keys and values in FP8 and multiplies in
 FP8 (`GLIMMER_ATTN_FP8`; with `fp8k_nvfp4v` the NVFP4 values are rounded to FP8 in shared memory for them, with
-`nvfp4` both are widened to BF16), and the sliding layers round their BF16 keys and values to FP8 in shared memory
-for the same MMAs (`GLIMMER_PREFILL_SWA_FP8`). An INT8 KV cache (`KV_DTYPE=int8`) has a scale per row of 128 values (a
+`nvfp4` both are widened to BF16). An INT8 KV cache (`KV_DTYPE=int8`) has a scale per row of 128 values (a
 key or a value of one KV head), and its attention multiplies integers in prefill and in decode: the queries are quantized
 to INT8 with a scale per row, Q K^T is a signed MMA over chunks of 64 keys, and P V takes the probabilities as unsigned 8-bit
 numbers, the scales of the value rows folded into them. The accumulators are exact 32-bit integers, and the sums over the
-chunks are FP32.
+chunks are FP32. The sliding layers' prefill runs on the same kernel whatever `KV_DTYPE` is: the BF16 keys and values a chunk
+sees are converted to INT8 rows in a work area once a layer (`GLIMMER_PREFILL_SWA`). A query tile splits its keys
+4 : 4 : 1 over three blocks, the long ones first, so that the short ones fill the GPU while the last long ones run; the
+splits' partial results are normalized BF16 rows.
 
 **The drafter's candidates.** The drafter shares the target's LM head: 202,048 rows of 6,656, 756 MB in NVFP4, read once a
 step only to name 16 candidates a position. But the drafter's normed output rows vary in few directions: 512 of them hold

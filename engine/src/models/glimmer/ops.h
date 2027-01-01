@@ -111,7 +111,7 @@ void attention(const float* q, const float* gate, int ldg, int T, const int32_t*
                cudaStream_t s);
 
 // The same for prefill chunks on tensor cores (flash attention; pos0: the host's position of row 0). ws: at least
-// prefill_attention_ws_bytes(T) (the key splits' partials of the global layers' long tiles). fp8_mma: FP8 KV on FP8
+// prefill_attention_ws_bytes(T) (the key splits' partials, the sliding layers' keys and values in INT8). fp8_mma: FP8 KV on FP8
 // MMAs (Q in E4M3 per row, P in E4M3) instead of the keys converted to BF16; an NVFP4 V beside FP8 K is rounded to E4M3
 // for them.
 void prefill_attention(const float* q, const float* gate, int ldg, int T, int pos0, int window, GKv kv, bf16* out,
@@ -124,9 +124,10 @@ size_t prefill_attention_ws_bytes(int T);
 size_t attention_dec_ws_bytes();
 bool dec_tc();
 void set_dec_tc(bool on);  // (GLIMMER_DEC_TC=0: the decode attention on CUDA cores)
-// prefill_attention of a BF16 KV (the sliding layers) on FP8 MMAs as an FP8 KV's, K and V rounded to E4M3 in shared
-// memory (GLIMMER_PREFILL_SWA_FP8=0: BF16 MMAs).
-void set_prefill_bf16_fp8(bool on);
+// prefill_attention of a BF16 KV (the sliding layers; GLIMMER_PREFILL_SWA). INT8 (the default): the keys and values the
+// chunk sees go to INT8 rows in ws, once, and the attention is an INT8 KV's, on integer MMAs. FP8: each CTA rounds them to
+// E4M3 in shared memory for the FP8 KV's. BF16: BF16 MMAs, exact. (A global layer's BF16 KV: INT8 counts as FP8.)
+void set_prefill_swa(KvType t);
 void attention_dec(const float* q, const float* gate, int ldg, int T, const int32_t* pos_dev, int window, GKv kv,
                    const int32_t* lgroup_host, bf16* out, float* ws, cudaStream_t s);
 

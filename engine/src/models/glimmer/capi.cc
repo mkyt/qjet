@@ -361,6 +361,11 @@ int q27t_glimmer_attention(int kv, int dec, const float* p, int T, int pos0, int
     if (us) *us = graph_us(iters, run);
   });
 }
+// The MMAs of the sliding layers' prefill attention (GLIMMER_PREFILL_SWA), a KvType: INT8, FP8 or BF16.
+int q27t_glimmer_prefill_swa(int type) {
+  return kernel([&] { glimmer::set_prefill_swa(KvType(type)); });
+}
+int64_t q27t_glimmer_prefill_ws_bytes(int T) { return int64_t(glimmer::prefill_attention_ws_bytes(T)); }
 // A drafter's candidates from approximate scores (draft_head_rescore): vals / ids [T][kSelK].
 int q27t_draft_rescore(const float* score, int T, int N, const float* h, const uint8_t* w, const uint8_t* sf, float alpha,
                        float* vals, int32_t* ids) {

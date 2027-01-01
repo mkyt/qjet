@@ -354,8 +354,10 @@ void GlimmerModel::configure() {
   w4a4_ = !(pw && *pw == '0');
   const char* px = getenv("GLIMMER_PREFILL_X2");  // (A/B: two activation terms: 0 none, 1 the o projection, 2 both)
   x2_ = px && *px ? atoi(px) : 1;
-  const char* sf = getenv("GLIMMER_PREFILL_SWA_FP8");  // (0: the sliding layers' prefill attention on BF16 MMAs)
-  set_prefill_bf16_fp8(!(sf && *sf == '0'));
+  const char* sw = getenv("GLIMMER_PREFILL_SWA");  // (the sliding layers' prefill attention: int8 | fp8 | bf16)
+  const std::string swa = sw && *sw ? sw : "int8";
+  Q27_CHECK(swa == "int8" || swa == "fp8" || swa == "bf16", "GLIMMER_PREFILL_SWA: int8, fp8 or bf16");
+  set_prefill_swa(swa == "int8" ? KvType::INT8 : swa == "fp8" ? KvType::FP8 : KvType::BF16);
   const char* cs = getenv("GLIMMER_PREFILL_CTX_SKIP");  // (0: every prompt chunk into the drafter's context)
   ctx_skip_ = !(cs && *cs == '0');
   const char* en = getenv("GLIMMER_DRAFT_EMBED_NORM");
