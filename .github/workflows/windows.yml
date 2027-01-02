@@ -125,7 +125,7 @@ jobs:
           $app = "dist\qjet-windows-x64\app"
           & $py -c "import sys, os; sys.path.insert(0, r'$app\engine\python'); import q27lib; l = q27lib.lib(); assert l.q27t_sf_bytes(2048, 320) == 655360; bad = {n: q27lib.missing(os.path.join(r'$app\engine\build', n + '.dll')) for n in q27lib.MODEL_LIBS.values()}; assert len(bad) == 4 and not any(bad.values()), bad; import PIL, tokenizers, jinja2; print('ok', sys.version)"
           if ($LASTEXITCODE) { throw "smoke test failed" }
-          & $py -c "import sys; sys.path.insert(0, r'$app'); from qjet import paths, tekken; assert all((paths.ggufmeta.TEMPLATES / f).is_file() for f in ('nemochonk.jinja', 'qwen4.jinja'))"
+          & $py -c "import sys; sys.path.insert(0, r'$app'); from qjet import gguf_tokenizer, tekken; assert all((gguf_tokenizer.TEMPLATES / f).is_file() for f in ('nemochonk.jinja', 'qwen4.jinja'))"
           if ($LASTEXITCODE) { throw "the package misses files of qjet or frontend/templates" }
           # (as the tray app runs it before each start of the server)
           $vars = & $py "$app\frontend\config.py" --json vars | ConvertFrom-Json

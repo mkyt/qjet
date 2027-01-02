@@ -37,7 +37,8 @@ SOURCES = {name: ROOT / f"bench/golden/sources/{name}.txt" for name in ("ja-pros
 def cmd_prompts(args):
     from transformers import AutoTokenizer
 
-    from qjet.paths import GLIMMER, TARGET, snapshot
+    from qjet.checkpoints import GLIMMER, TARGET
+    from qjet.paths import snapshot
 
     # (Muse Glimmer has its own vocabulary: its prompts are bench/golden/prompts-glimmer.jsonl, the same texts)
     tok = AutoTokenizer.from_pretrained(snapshot(*(GLIMMER if args.model == "glimmer" else TARGET)))
@@ -68,7 +69,8 @@ def cmd_ref(args):
     from formats.lora import LoraCheckpoint
     from qwen27b.model import Qwen38Reference, SeqState
     from formats.weights import Checkpoint
-    from qjet.paths import BF16, QUASAR, TARGET, snapshot
+    from qjet.checkpoints import BF16, QUASAR, TARGET
+    from qjet.paths import snapshot
 
     if args.model == "glimmer":
         return cmd_ref_glimmer(args)
@@ -76,7 +78,8 @@ def cmd_ref(args):
         return cmd_ref_nemochonk(args)
     if args.model == "gguf":
         from formats.gguf import GGUFCheckpoint
-        from qjet.paths import GGUF_Q4KXL, gguf_file
+        from qjet.checkpoints import GGUF_Q4KXL
+        from qjet.paths import gguf_file
         ckpt = GGUFCheckpoint(args.gguf or gguf_file(*GGUF_Q4KXL), snapshot(*BF16))
     elif args.model == "quasar":
         ckpt = Checkpoint(snapshot(*QUASAR), lm_head_from=Checkpoint(snapshot(*TARGET)))
@@ -112,7 +115,8 @@ def cmd_ref_glimmer(args):
     from glimmer.model import GlimmerReference, SeqState
     from formats.lora import LoraCheckpoint
     from formats.weights import Checkpoint
-    from qjet.paths import GLIMMER, snapshot
+    from qjet.checkpoints import GLIMMER
+    from qjet.paths import snapshot
 
     ckpt = Checkpoint(snapshot(*GLIMMER))
     if args.lora:
@@ -169,7 +173,7 @@ def cmd_engine(args):
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "engine/python"))
     from q27lib import Engine
 
-    from qjet.paths import engine_target, model_type, engine_source  # (no PyTorch: runs with the serving packages)
+    from qjet.paths import engine_source, engine_target, model_type  # (no PyTorch: runs with the serving packages)
 
     prompts = [p for p in read_jsonl(args.prompts) if not args.max_len or len(p["ids"]) <= args.max_len]
     model = engine_source(args.model) if model_type(args.model) == "nemochonk" else engine_target(args.model)

@@ -6,7 +6,7 @@ the Windows package runs it before the server (no huggingface_hub, uv or symlink
 
 --weights defaults to $WEIGHTS, else gdnfp4; the draft of SPEC comes too (DSpine, or DFlash2 with SPEC=dflash2) unless --no-draft or SPEC=none. --also adds
 more checkpoints (bf16: the BF16 original; scripts/download-weights.sh uses it for --dev, --bf16, --quasar). A weight variant's
-revision is pinned (qjet/paths.py); a repository's branch or tag (default main) is resolved to its
+revision is pinned (qjet/checkpoints.py); a repository's branch or tag (default main) is resolved to its
 commit, recorded under refs/ as huggingface_hub does (a GGUF's quantization, a LoRA adapter or an n-gram table of its own:
 refs/qjet/), and stays at that commit when the repository changes: --update moves what this run downloads to the newest
 once its files are here, --versions says whether there is a newer one, and --version selects one, such as the one
@@ -22,8 +22,8 @@ Q4_K_M, or its only model file). Before a download its header (a few MB) is chec
     downloaded before links that file) or one file, the table QWEN4_PLE_TABLE (model.ple_table) names instead of its
     own, the repository's mmproj GGUF
     (not with VISION=off), llama.cpp's MTP GGUF of the repository with QWEN4_SPEC=mtp:D (of unsloth's repository: the
-    updated one, paths.QWEN4_MTP, at its own commit), and the DFlash 2 drafter
-    (paths.QWEN4_DFLASH2) unless SPEC=none.
+    updated one, checkpoints.QWEN4_MTP, at its own commit), and the DFlash 2 drafter
+    (checkpoints.QWEN4_DFLASH2) unless SPEC=none.
 Qwen4-35B-A3B's NVFP4 release (--weights qwen4-nvfp4 or its repository; 26 GB, the vision tower and the MTP block are
 part of it) comes without the shards of its BF16 n-gram table (21 GB); the table is the one QWEN4_PLE_TABLE names, by
 default that of the tested GGUF (11.5 GB), and the drafter as above.
@@ -31,9 +31,9 @@ NemoChonk Nano 95B A7B (--weights nemochonk or its repository, 63 GB; the MTP bl
 tower are part of it; a GGUF of it is named like any): the release alone, or the GGUF with the repository's mmproj GGUF
 (not with VISION=off) and its MTP GGUF (SPEC=mtp only).
 Muse Glimmer 1.5 30B (--weights glimmer or its repository): the checkpoint, or a GGUF (muse-glimmer, one file) with the
-repository's mmproj GGUF (not with VISION=off), and the model's DFlash 2 drafter (paths.GLIMMER_DFLASH2; not with
+repository's mmproj GGUF (not with VISION=off), and the model's DFlash 2 drafter (checkpoints.GLIMMER_DFLASH2; not with
 --no-draft).
-NemoChonk Nano gets its DFlash 2 drafter (paths.NEMOCHONK_DFLASH2), with SPEC=mtp the repository's MTP GGUF instead. QJET_DRAFT_MODEL
+NemoChonk Nano gets its DFlash 2 drafter (checkpoints.NEMOCHONK_DFLASH2), with SPEC=mtp the repository's MTP GGUF instead. QJET_DRAFT_MODEL
 (model.draft_model) names another DFlash 2 drafter than a model's tested one: its config.json and the headers of its
 tensors are checked first (qjet/drafters.py), and only its config and weights are downloaded.
 The LoRA adapters QJET_LORA (model.lora) names come with the main checkpoint: of their repositories only the
@@ -88,7 +88,7 @@ if __name__ == "__main__":  # (the weights and the draft of the chosen profile, 
     except config.ConfigError as e:
         sys.exit(f"settings: {e}")
 
-from qjet import adapters, drafters, ggufmeta, paths  # noqa: E402
+from qjet import adapters, checkpoints, downloads, drafters, gguf_names, gguf_tokenizer, ggufmeta, paths, releases  # noqa: E402
 
 HF = "https://huggingface.co"
 CHUNK = 8 << 20
@@ -107,7 +107,7 @@ def fail(text):
         say(text, "error")
         sys.exit(1)
     sys.exit(text)
-VARIANT_PINS = {"gdnfp4": [paths.GDNFP4], "nvidia": [paths.TARGET], "quasar": [paths.QUASAR, paths.TARGET]}
+VARIANT_PINS = {"gdnfp4": [checkpoints.GDNFP4], "nvidia": [checkpoints.TARGET], "quasar": [checkpoints.QUASAR, checkpoints.TARGET]}
 # What the server reads besides the weights (frontend/tokenizer.py, launch.py); a chat template in
 # chat_template.jinja or tokenizer_config.json.
 SERVER_FILES = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json")
@@ -218,7 +218,7 @@ def gguf_header(repo, rev, path, local):
 def check_gguf(kv, tensors):
     """None if the server runs a GGUF file with this header (the model, block types, a Qwen vocabulary and chat
     template), else why not."""
-    return ggufmeta.check(kv, tensors) or ggufmeta.vocabulary_problem(kv)
+    return ggufmeta.check(kv, tensors) or gguf_tokenizer.vocabulary_problem(kv)
 
 
 class Progress:
@@ -414,7 +414,7 @@ def fix_links():
     fixed, failed = 0, []
     hub = pathlib.Path(os.path.normpath(paths.HF_HUB))
     for base in sorted(hub.glob("models--*--*")):
-        if not any(w in base.name.lower() for w in paths.MODEL_WORDS):
+        if not any(w in base.name.lower() for w in checkpoints.MODEL_WORDS):
             continue
         for path in base.glob("snapshots/*/**/*"):
             try:
@@ -442,7 +442,7 @@ def version_here(repo, rev, tag=None, kind="weights"):
         if not commit or not (snap := base / "snapshots" / commit).is_dir():
             continue
         names = [f.relative_to(snap).as_posix().removesuffix(".incomplete") for f in snap.rglob("*") if not f.is_dir()]
-        if not tag or any(n == tag or n.startswith(tag + "/") or n.endswith(".gguf") and ggufmeta.file_tag(n).lower() == tag.lower()
+        if not tag or any(n == tag or n.startswith(tag + "/") or n.endswith(".gguf") and gguf_names.file_tag(n).lower() == tag.lower()
                           for n in names):
             return commit
     return None
@@ -453,7 +453,7 @@ def listing_of(repo, rev, tag=None, kind="weights"):
     else the Hub's; without the Hub, the downloaded snapshot's files."""
     commit = version_here(repo, rev, tag, kind)
     if commit and kind == "weights" and not tag and rev == "main" and \
-            ggufmeta.model_files(paths.gguf_files(paths.HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots" / commit)):
+            gguf_names.model_files(paths.gguf_files(paths.HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots" / commit)):
         commit = None  # (a repository of GGUF files as a whole: the newest, which another quantization is downloaded from)
     try:
         commit = commit or commit_of(repo, rev)
@@ -481,7 +481,7 @@ def compare_tokenizer(family, tok):
     """How a checkpoint's tokenizer (tokenizer.json as a dict) compares with its model's (the digests in the model's
     file): {same, vocabulary, added_tokens, text}."""
     m = model_info(family)
-    vocab, added = ggufmeta.vocabulary_digest(tok)
+    vocab, added = gguf_tokenizer.vocabulary_digest(tok)
     if not m.get("vocabulary"):
         return {"same": None, "text": "no tokenizer of the model to compare with"}
     same_vocab, same_added = vocab == m["vocabulary"], added == m.get("added_tokens")
@@ -497,7 +497,7 @@ def compare_tokenizer(family, tok):
 
 def compare_template(family, text):
     """How a checkpoint's chat template compares with those the model's file knows: {same_as, chars, text}."""
-    d = ggufmeta.template_digest(text)
+    d = gguf_tokenizer.template_digest(text)
     if d is None:
         return {"same_as": None, "chars": 0, "text": "no chat template"}
     known = model_info(family).get("templates") or {}
@@ -514,14 +514,14 @@ def missing_bytes(snap, files, sizes):
 def check_table(value):
     """None if the n-gram table QWEN4_PLE_TABLE names is one the engine reads (a repository's: from its header), else
     why not."""
-    spec = ggufmeta.parse(value)
+    spec = gguf_names.parse(value)
     if spec and spec[0] == "file":
         return ggufmeta.check_table(ggufmeta.header(paths.table_path(value))[1])
     repo, rev, quant = spec[1:] if spec else (*(paths.hf_repo(value) or (None, None)), None)
     if not repo:
         return f"QWEN4_PLE_TABLE: a .gguf file or ORG/NAME[@REVISION][:QUANT], not {value!r}"
     commit, listing, _ = listing_of(repo, rev or "main")
-    name = ggufmeta.pick_table([p for p, _, _ in listing], quant)
+    name = gguf_names.pick_table([p for p, _, _ in listing], quant)
     snap = paths.HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots" / commit
     why = ggufmeta.check_table(gguf_header(repo, commit, name, snap / name)[1])
     return f"{repo}/{name}: {why}" if why else None
@@ -569,7 +569,7 @@ def draft_compat(name, family):
         return {**out, "why": str(e)}
     repo, sizes = parts[0], {p: s for p, s, _ in listing}
     snap = paths.HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots" / commit
-    out.update(repo=repo, commit=commit, offline=offline, tested=paths.DFLASH2S.get(repo) == commit)
+    out.update(repo=repo, commit=commit, offline=offline, tested=checkpoints.DFLASH2S.get(repo) == commit)
     try:
         files = draft_files(repo, commit, snap, list(sizes))
         why, notes = check_drafter(repo, commit, snap, files, family)
@@ -608,7 +608,7 @@ def extra_compat(what, name, family):
             a = adapters.Adapter(name)
             path, repo, rev, which = a.path, a.repo, a.revision, a.which
         else:
-            spec = ggufmeta.parse(name)
+            spec = gguf_names.parse(name)
             path = spec[1] if spec and spec[0] == "file" else None
             repo, rev, which = spec[1:] if spec and not path else (*(paths.hf_repo(name) or (None, None)), None)
             if not path and not repo:
@@ -632,12 +632,12 @@ def extra_compat(what, name, family):
     snap = paths.HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots" / commit
     names, sizes = [p for p, _, _ in listing], {p: s for p, s, _ in listing}
     out.update(repo=repo, commit=commit, offline=offline)
-    found = adapters.found_in(names, which) if what == "lora" else {f: [f] for f in ggufmeta.table_files(names)}
-    choices = [{"which": k if what == "lora" else ggufmeta.file_tag(k), "file": f[0], "files": f, "ok": None, "why": None,
+    found = adapters.found_in(names, which) if what == "lora" else {f: [f] for f in gguf_names.table_files(names)}
+    choices = [{"which": k if what == "lora" else gguf_names.file_tag(k), "file": f[0], "files": f, "ok": None, "why": None,
                 "format": "gguf" if f[0].endswith(".gguf") else "peft", "bytes": sum(sizes.get(p, 0) for p in f),
                 "download": missing_bytes(snap, f, sizes)} for k, f in found.items()]
     try:
-        chosen = adapters.pick(names, which)[0] if what == "lora" else ggufmeta.pick_table(names, which)
+        chosen = adapters.pick(names, which)[0] if what == "lora" else gguf_names.pick_table(names, which)
     except ValueError as e:  # (NotThere is one: nothing there, or nothing of this name)
         chosen = None
         if which or not choices:
@@ -673,12 +673,12 @@ def extra_compat(what, name, family):
 def gguf_compat(repo, commit, snap, names, sizes, quant, all_quants):
     """compat() of a repository of GGUF files: every quantization with its size, and the chosen one's header checked
     (all of them with all_quants: a few MB each)."""
-    files = ggufmeta.model_files(names)
-    quants = [{"tag": ggufmeta.file_tag(f), "file": f, "bytes": sum(sizes.get(p, 0) for p in ggufmeta.parts(f)),
+    files = gguf_names.model_files(names)
+    quants = [{"tag": gguf_names.file_tag(f), "file": f, "bytes": sum(sizes.get(p, 0) for p in gguf_names.parts(f)),
                "checked": False} for f in files]
     out = {"format": "gguf", "quants": quants}
     try:
-        chosen = ggufmeta.pick(names, quant)
+        chosen = gguf_names.pick(names, quant)
     except ValueError as e:
         if not files or quant:
             return {**out, "why": str(e)}
@@ -696,7 +696,7 @@ def gguf_compat(repo, commit, snap, names, sizes, quant, all_quants):
             why = check_gguf(kv, tensors)
             if not why and model == "qwen4_moe":
                 table = os.environ.get("QWEN4_PLE_TABLE")
-                second = ggufmeta.parts(q["file"])[-1]
+                second = gguf_names.parts(q["file"])[-1]
                 why = check_table(table) if table else ggufmeta.check_table(
                     tensors if second == q["file"] else gguf_header(repo, commit, second, snap / second)[1])
         except (OSError, ValueError, KeyError, IndexError, struct.error) as e:
@@ -705,14 +705,14 @@ def gguf_compat(repo, commit, snap, names, sizes, quant, all_quants):
         if q["file"] == chosen:
             kv_chosen = kv
     q = next(x for x in quants if x["file"] == chosen)
-    wanted = ggufmeta.parts(chosen)
-    extra = ggufmeta.companions(names, chosen, mmproj=True, mtp=False)
+    wanted = gguf_names.parts(chosen)
+    extra = gguf_names.companions(names, chosen, mmproj=True, mtp=False)
     out.update(quant=q["tag"], file=chosen, family=q["family"], ok=q["ok"], why=q["why"], bytes=q["bytes"],
                download=missing_bytes(snap, wanted, sizes), mmproj=extra[0] if extra else None,
                mmproj_bytes=sizes.get(extra[0]) if extra else None)
     if kv_chosen is not None and q["family"]:
         try:
-            out["tokenizer"] = compare_tokenizer(q["family"], ggufmeta.tokenizer_json(kv_chosen))
+            out["tokenizer"] = compare_tokenizer(q["family"], gguf_tokenizer.tokenizer_json(kv_chosen))
         except (ValueError, KeyError) as e:
             out["tokenizer"] = {"same": False, "text": str(e)}
         out["template"] = compare_template(q["family"], kv_chosen.get("tokenizer.chat_template"))
@@ -723,19 +723,19 @@ def safetensors_compat(repo, commit, snap, names, sizes, listing):
     """compat() of a repository of safetensors files: config.json says the model and the format, the engine's plan of
     the headers whether it runs (without the engine library: not checked), tokenizer.json and the template how they
     compare."""
-    if paths.INDEX in names and "config.json" in names and \
+    if releases.INDEX in names and "config.json" in names and \
             json.loads(small_file(repo, commit, "config.json", snap)).get("model_type") == "qwen4_moe":
-        weight_map = json.loads(small_file(repo, commit, paths.INDEX, snap))["weight_map"]
-        shards, why = paths.qwen4_shards(weight_map), paths.qwen4_problem(weight_map)
+        weight_map = json.loads(small_file(repo, commit, releases.INDEX, snap))["weight_map"]
+        shards, why = releases.qwen4_shards(weight_map), releases.qwen4_problem(weight_map)
         return {"format": "bf16" if why else "nvfp4", "family": "qwen4_moe", "ok": why is None, "why": why,
                 "bytes": sum(sizes.get(p, 0) for p in shards), "download": missing_bytes(snap, shards, sizes)}
-    if repo == paths.NEMOCHONK[0]:  # (Mistral's files; the engine checks the shapes when it loads them)
+    if repo == checkpoints.NEMOCHONK[0]:  # (Mistral's files; the engine checks the shapes when it loads them)
         return {"format": "mxfp4", "family": "nemochonk", "ok": True, "why": None, "bytes": sum(sizes.get(p, 0) for p in names),
                 "download": missing_bytes(snap, names, sizes)}
     if "config.json" not in names:
         if "params.json" in names:
             return {"format": None, "why": "a checkpoint in Mistral's format other than the release: the server reads "
-                                           f"{paths.NEMOCHONK[0]} (nemochonk) and GGUF files"}
+                                           f"{checkpoints.NEMOCHONK[0]} (nemochonk) and GGUF files"}
         if any(p.endswith(adapters.WEIGHTS) for p in names):
             return {"format": None, "why": "a LoRA adapter, not a checkpoint: name it in model.lora (QJET_LORA) beside the weights"}
         return {"format": None, "why": "no config.json and no GGUF model file: not a checkpoint the server reads"}
@@ -771,7 +771,7 @@ def compat(weights, all_quants=False):
     they compare with the model's), quants (a GGUF repository's quantizations: tag, file, bytes, and for those checked
     ok and why), mmproj}."""
     out = {"weights": weights, "ok": False, "why": None}
-    spec = ggufmeta.parse(weights)
+    spec = gguf_names.parse(weights)
     if spec and spec[0] == "file":
         f = spec[1]
         if not f.is_file():
@@ -779,12 +779,12 @@ def compat(weights, all_quants=False):
         snap, name = f.parent, f.name
         names = paths.gguf_files(snap)
         sizes = {n: (snap / n).stat().st_size for n in names}
-        return {**out, **gguf_compat(None, None, snap, names, sizes, ggufmeta.file_tag(name), all_quants)}
+        return {**out, **gguf_compat(None, None, snap, names, sizes, gguf_names.file_tag(name), all_quants)}
     quant = None
     if weights in VARIANT_PINS:
         repo, rev = VARIANT_PINS[weights][0][:2]
-    elif weights in paths.RELEASES:
-        repo, rev = paths.RELEASES[weights]
+    elif weights in checkpoints.RELEASES:
+        repo, rev = checkpoints.RELEASES[weights]
     elif spec:
         repo, rev, quant = spec[1], spec[2] or "main", spec[3]
     elif r := paths.hf_repo(weights):
@@ -800,7 +800,7 @@ def compat(weights, all_quants=False):
     names = [p for p, _, _ in listing]
     sizes = {p: s for p, s, _ in listing}
     out.update(repo=repo, commit=commit, offline=offline)
-    gguf = ggufmeta.model_files(names)
+    gguf = gguf_names.model_files(names)
     if quant and not gguf:
         return {**out, "why": f"{repo} has no GGUF model files (no {quant})"}
     if gguf and (quant or not any(p.endswith(".safetensors") for p in names)):  # (unsloth's have a config.json too)
@@ -840,10 +840,10 @@ def tree_of(repo, rev):
 
 
 def versions(kind, name):
-    """paths.local_versions(name, kind) and, from the Hub, whether a newer version has other files than the one in use:
+    """downloads.local_versions(name, kind) and, from the Hub, whether a newer version has other files than the one in use:
     newest: {commit, date}, changed: its files that differ (None: nothing downloaded to compare with), download: bytes,
     log: [{date, title}] of the commits since, titles once, without those of the README; or why not in `error`."""
-    out = paths.local_versions(name, kind)
+    out = downloads.local_versions(name, kind)
     if out is None or out["fixed"]:
         return {"name": name, "kind": kind, **(out or {"error": "a file of this system has no versions"})}
     out = {"name": name, "kind": kind, **out}
@@ -861,13 +861,13 @@ def versions(kind, name):
     except (OSError, IndexError, KeyError) as e:
         return {**out, "error": f"cannot read {repo} at {HF} ({e})"}
     try:
-        wanted = paths.version_files(list(new), tag, kind)
+        wanted = downloads.version_files(list(new), tag, kind)
     except ValueError as e:
         return {**out, "gone": True, "error": f"the newest version does not have it: {e}"}
     if kind == "weights" and wanted[0].endswith(".gguf"):
         if os.environ.get("QWEN4_PLE_TABLE"):  # (the model's own table is not used)
             wanted = wanted[:1]
-        wanted += ggufmeta.companions(list(new), wanted[0], mmproj=os.environ.get("VISION") != "off", mtp=False)
+        wanted += gguf_names.companions(list(new), wanted[0], mmproj=os.environ.get("VISION") != "off", mtp=False)
     snap, known = base / "snapshots" / (current or "-"), sha_cache(base)
     try:
         old = tree_of(repo, current) if current else {}
@@ -970,7 +970,7 @@ def main():
         return
     if args.remove:
         try:
-            done = (paths.removal if args.dry_run else paths.remove)(args.remove)
+            done = (downloads.removal if args.dry_run else downloads.remove)(args.remove)
         except (OSError, ValueError) as e:
             fail(f"--remove {args.remove}: {e}")
         say(f"{args.remove}: {'would delete' if args.dry_run else 'deleted'} {done['bytes'] / 1e9:.2f} GB "
@@ -1019,24 +1019,24 @@ def main():
 
     def add_table(value):
         """Qwen4-35B-A3B's n-gram table that a QWEN4_PLE_TABLE value names: checked (a file) or added to pins."""
-        if (table := ggufmeta.parse(value)) and table[0] == "file":
+        if (table := gguf_names.parse(value)) and table[0] == "file":
             if not args.no_check and (why := check_table(value)):
                 fail(why)
         elif r := table[1:] if table else (*(paths.hf_repo(value) or fail(check_table(value))), None):
             add((r[0], r[1] or "main", "table", r[2]))
 
     for opt, w in [("--weights", args.weights)] + [("--also", a) for a in args.also]:
-        spec = ggufmeta.parse(w)
+        spec = gguf_names.parse(w)
         main = opt == "--weights"
-        repo, rev = paths.RELEASES.get(w) or paths.hf_repo(w) or (None, None)
-        release = next((name for name, pin in paths.RELEASES.items() if pin[0] == repo), None)
+        repo, rev = checkpoints.RELEASES.get(w) or paths.hf_repo(w) or (None, None)
+        release = next((name for name, pin in checkpoints.RELEASES.items() if pin[0] == repo), None)
         if release:  # (another model's release, by its name or its repository: the tested revision unless one is named)
             model = models.named(release)
             check = ("check-main" if main else "check") if model.planner == "engine" else None  # (else checked at the load)
-            add((repo, rev or paths.RELEASES[release][1], check, None))
+            add((repo, rev or checkpoints.RELEASES[release][1], check, None))
             add_drafter(model.family, main)
         elif w in VARIANT_PINS or w == "bf16":
-            add(*[(pin[0], pin[1], None, pin[2] if len(pin) > 2 else None) for pin in VARIANT_PINS.get(w, [paths.BF16])])
+            add(*[(pin[0], pin[1], None, pin[2] if len(pin) > 2 else None) for pin in VARIANT_PINS.get(w, [checkpoints.BF16])])
             add_drafter("qwen3_5", main)
         elif spec and spec[0] == "repo":  # (a GGUF: its header says which model, add_drafter())
             add((spec[1], spec[2] or "main", "gguf-main" if main else "gguf", spec[3]))
@@ -1093,25 +1093,25 @@ def main():
             continue
         names = [p for p, _, _ in listing]
         snap = base / "snapshots" / commit
-        if check == "check" and "config.json" not in names and ggufmeta.model_files(names):
+        if check == "check" and "config.json" not in names and gguf_names.model_files(names):
             check = "gguf"  # (ORG/NAME of a repository of GGUF files: llama.cpp's default file)
         elif check == "check" and "config.json" in names:
             add_drafter(json.loads(small_file(repo, commit, "config.json", snap)).get("model_type"), main)
         gguf_ok = False
-        if check in ("check", None) and only is None and paths.INDEX in names and (
-                repo == paths.QWEN4_NVFP4[0] or check == "check" and "config.json" in names and
+        if check in ("check", None) and only is None and releases.INDEX in names and (
+                repo == checkpoints.QWEN4_NVFP4[0] or check == "check" and "config.json" in names and
                 json.loads(small_file(repo, commit, "config.json", snap)).get("model_type") == "qwen4_moe"):
             # A safetensors checkpoint of Qwen4-35B-A3B: the shards the engine reads, and a table instead of its BF16 one
-            weight_map = json.loads(small_file(repo, commit, paths.INDEX, snap))["weight_map"]
-            if not args.no_check and (why := paths.qwen4_problem(weight_map)):
+            weight_map = json.loads(small_file(repo, commit, releases.INDEX, snap))["weight_map"]
+            if not args.no_check and (why := releases.qwen4_problem(weight_map)):
                 fail(f"{repo}@{commit[:7]} cannot be served: {why}")
-            shards = paths.qwen4_shards(weight_map)
+            shards = releases.qwen4_shards(weight_map)
             listing = [f for f in listing if f[0] in shards or not f[0].endswith((".safetensors", ".py"))]
-            add_table(os.environ.get("QWEN4_PLE_TABLE") or paths.QWEN4_TESTED)
+            add_table(os.environ.get("QWEN4_PLE_TABLE") or checkpoints.QWEN4_TESTED)
             check = None
         if check == "table":  # (Qwen4-35B-A3B's n-gram table from another repository, or another quantization's)
             try:
-                only = ggufmeta.pick_table(names, only)
+                only = gguf_names.pick_table(names, only)
                 why = None if args.no_check else ggufmeta.check_table(gguf_header(repo, commit, only, snap / only)[1])
             except (OSError, ValueError, KeyError, struct.error) as e:
                 why = str(e)
@@ -1142,21 +1142,21 @@ def main():
             listing = [f for f in listing if f[0] in only]
         if check == "gguf":
             try:
-                only = ggufmeta.pick(names, only)
+                only = gguf_names.pick(names, only)
                 kv, tensors = gguf_header(repo, commit, only, snap / only)
             except (OSError, ValueError, KeyError, struct.error) as e:
                 fail(f"{repo}@{commit[:7]}: {e}")
             model = ggufmeta.model_type(kv)
-            wanted = ggufmeta.parts(only)
+            wanted = gguf_names.parts(only)
             other_table = os.environ.get("QWEN4_PLE_TABLE") if model == "qwen4_moe" else None
             if other_table:  # (the n-gram table from another file: the model's second one is not needed)
                 wanted = [only]
                 add_table(other_table)
-            pinned_mtp = mtp and model == "qwen4_moe" and repo == paths.QWEN4_MTP[0]
-            wanted += ggufmeta.companions(names, only, mmproj=vision,
+            pinned_mtp = mtp and model == "qwen4_moe" and repo == checkpoints.QWEN4_MTP[0]
+            wanted += gguf_names.companions(names, only, mmproj=vision,
                                            mtp=not args.no_draft and spec_of(model) != "dflash2" if model == "nemochonk" else mtp and model == "qwen4_moe" and not pinned_mtp)
-            if pinned_mtp:  # (unsloth's updated MTP GGUF, whichever commit the model files are at: paths.QWEN4_MTP)
-                add((paths.QWEN4_MTP[0], paths.QWEN4_MTP[1], None, paths.QWEN4_MTP[2]))
+            if pinned_mtp:  # (unsloth's updated MTP GGUF, whichever commit the model files are at: checkpoints.QWEN4_MTP)
+                add((checkpoints.QWEN4_MTP[0], checkpoints.QWEN4_MTP[1], None, checkpoints.QWEN4_MTP[2]))
             add_drafter(model, main)
             missing_names = [p for p in wanted if p not in names]
             if missing_names:
@@ -1165,7 +1165,7 @@ def main():
             if not args.no_check:
                 why = check_gguf(kv, tensors)
                 if not why and model == "qwen4_moe" and not other_table:
-                    table = ggufmeta.parts(only)[-1]
+                    table = gguf_names.parts(only)[-1]
                     why = ggufmeta.check_table(tensors if table == only else gguf_header(repo, commit, table, snap / table)[1])
                 if why:
                     fail(f"{repo}@{commit[:7]}/{only} cannot be served: {why}")

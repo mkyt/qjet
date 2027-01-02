@@ -77,11 +77,11 @@ SYSTEM_RAM = {"windows": 5, "wsl": 2, "linux": 2}
 def gguf_sizes(model, path):
     """{dense_gib, experts_gib, cpu_experts, format} of a GGUF from its header(s). The token embedding is in neither (the engine
     keeps it in host RAM); the MTP block's experts are in a file of their own."""
-    from qjet import ggml, ggufmeta
+    from qjet import ggml, gguf_names, ggufmeta
 
     dense, experts, types, others = 0, 0, set(), set()
     first = pathlib.Path(path)
-    for name in ggufmeta.parts(first.name):
+    for name in gguf_names.parts(first.name):
         for tensor, (t, shape) in ggufmeta.header(first.with_name(name))[1].items():
             n = ggml.size(t, math.prod(shape))
             if "_exps." in tensor:  # (as the engine keeps them: padded, but MXFP4 as in the file, mx.h)

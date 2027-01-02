@@ -42,7 +42,8 @@ def main():
         os.environ.setdefault("QJET_ATTN_TC", "0")
 
     from q27lib import Engine, KvFull
-    from qjet.paths import TARGET, draft_snapshot, engine_target, snapshot
+    from qjet.checkpoints import TARGET
+    from qjet.paths import draft_snapshot, engine_target, snapshot
 
     eng = Engine(engine_target(args.weights), max_tokens=16384, kv_dtype=args.kv_dtype, draft=draft_snapshot(args.draft))
     chunk = 2048

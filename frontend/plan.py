@@ -11,7 +11,7 @@ with no server running (the configurator). HF_HOME says the cache, and the varia
 server would start with them. QJET_PLAN_REQUEST has the same JSON as the POST ({"settings": {...}}), and optionally
 "device": [free, total] bytes (default: NVML, as the server with no engine). Prints the answer, with "draft" (whether the
 draft of the requested spec, else SPEC (DSpine by default), is in the cache; for Qwen4-35B-A3B, a drafter of its own),
-"drafts" (the same for each draft: dspine, dflash2) and "links" (paths.unreadable_repos), or {"error": ...}. Needs no GPU and allocates nothing.
+"drafts" (the same for each draft: dspine, dflash2) and "links" (downloads.unreadable_repos), or {"error": ...}. Needs no GPU and allocates nothing.
 """
 
 import json
@@ -210,7 +210,7 @@ def main():
     import catalog
     from launch import Launch, set_engine_env, split_plan
     from q27lib import env
-    from qjet import paths
+    from qjet import checkpoints, downloads
     from stats import HUB, Nvml
 
     request = json.loads(env("QJET_PLAN_REQUEST") or "{}")
@@ -222,8 +222,8 @@ def main():
             pass
     spec = (request.get("settings") or {}).get("spec") or os.environ.get("SPEC") or "dspine"
     weights = (request.get("settings") or {}).get("weights") or os.environ.get("WEIGHTS") or "gdnfp4"
-    state = {"draft": spec == "none" or has_draft(spec, weights), "drafts": {s: has_draft(s, weights) for s in paths.DRAFTS},
-             "links": paths.unreadable_repos()}
+    state = {"draft": spec == "none" or has_draft(spec, weights), "drafts": {s: has_draft(s, weights) for s in checkpoints.DRAFTS},
+             "links": downloads.unreadable_repos()}
     device, source = (tuple(request["device"]), "server") if request.get("device") else HUB.plan_device()
     if device is None:
         return {**state, "error": "the device's memory is unknown (no NVML)"}

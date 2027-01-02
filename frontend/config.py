@@ -1119,10 +1119,10 @@ def import_profile(path, file, name=None, allow_env=False, replace=False):
 
 def is_gguf(weights):
     """Whether weights name a GGUF ("ORG/NAME:QUANT" or a .gguf/.basalt file)."""
-    from qjet import ggufmeta
+    from qjet import gguf_names
 
     w = str(weights or "")
-    return ":" in re.sub(r"^[A-Za-z]:[\\/]", "", w) or w.lower().endswith(ggufmeta.FILES)
+    return ":" in re.sub(r"^[A-Za-z]:[\\/]", "", w) or w.lower().endswith(gguf_names.FILES)
 
 
 def base_profile(weights, hf_home=None):

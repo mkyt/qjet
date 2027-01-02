@@ -9,7 +9,8 @@ from transformers import AutoTokenizer
 
 from qwen27b.model import Qwen38Reference, SeqState
 from formats.weights import Checkpoint
-from qjet.paths import TARGET, snapshot
+from qjet.checkpoints import TARGET
+from qjet.paths import snapshot
 
 
 def _kl(p_logits, q_logits):

@@ -12,7 +12,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / p) for p in ("scripts", "frontend", ".", "engine/python")]
 
 import download_weights as dw  # noqa: E402
-from qjet import paths  # noqa: E402
+from qjet import checkpoints, paths  # noqa: E402
 
 FILES = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
          "model.safetensors")
@@ -22,7 +22,7 @@ FILES = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer_c
 def hub(monkeypatch, tmp_path):
     """repos: {repository: its model_type}, on a Hub with nothing downloaded; calls the script with arguments and gives
     the repositories it would download, or its error."""
-    repos = {paths.GLIMMER[0]: "muse_glimmer", paths.GDNFP4[0]: "qwen3_5"}
+    repos = {checkpoints.GLIMMER[0]: "muse_glimmer", checkpoints.GDNFP4[0]: "qwen3_5"}
     monkeypatch.setattr(paths, "HF_HUB", tmp_path / "hub")
     monkeypatch.setattr(dw, "JSON", False)
     monkeypatch.setattr(dw, "commit_of", lambda repo, rev: "c" * 40)
@@ -54,17 +54,17 @@ def hub(monkeypatch, tmp_path):
 
 def test_the_drafter_is_the_models(hub, monkeypatch, capsys):
     hub.repos.update({"org/glimmer-tune": "muse_glimmer", "org/qwen-tune": "qwen3_5"})
-    for weights, drafter in (("gdnfp4", paths.DSPINE), ("org/qwen-tune", paths.DSPINE), ("glimmer", paths.GLIMMER_DFLASH2),
-                             (paths.GLIMMER[0], paths.GLIMMER_DFLASH2), ("org/glimmer-tune", paths.GLIMMER_DFLASH2),
-                             ("nemochonk", paths.NEMOCHONK_DFLASH2)):
+    for weights, drafter in (("gdnfp4", checkpoints.DSPINE), ("org/qwen-tune", checkpoints.DSPINE), ("glimmer", checkpoints.GLIMMER_DFLASH2),
+                             (checkpoints.GLIMMER[0], checkpoints.GLIMMER_DFLASH2), ("org/glimmer-tune", checkpoints.GLIMMER_DFLASH2),
+                             ("nemochonk", checkpoints.NEMOCHONK_DFLASH2)):
         got = hub("--no-check", "--weights", weights, capsys=capsys)
         assert got[1:] == [drafter[0]], (weights, got)
         assert len(hub("--no-check", "--no-draft", "--weights", weights, capsys=capsys)) == 1, weights
     monkeypatch.setenv("SPEC", "mtp")  # (the MTP block is in the release)
     assert len(hub("--no-check", "--weights", "nemochonk", capsys=capsys)) == 1
     monkeypatch.setenv("SPEC", "dflash2")
-    assert hub("--no-check", "--weights", "gdnfp4", capsys=capsys)[1:] == [paths.DFLASH2[0]]
-    assert hub("--no-check", "--weights", "gdnfp4", "--also", "glimmer", capsys=capsys)[1:] == [paths.DFLASH2[0], paths.GLIMMER[0]]
+    assert hub("--no-check", "--weights", "gdnfp4", capsys=capsys)[1:] == [checkpoints.DFLASH2[0]]
+    assert hub("--no-check", "--weights", "gdnfp4", "--also", "glimmer", capsys=capsys)[1:] == [checkpoints.DFLASH2[0], checkpoints.GLIMMER[0]]
 
 
 def test_the_library_that_checks_is_the_models(hub, monkeypatch, capsys):
@@ -83,7 +83,7 @@ def test_the_library_that_checks_is_the_models(hub, monkeypatch, capsys):
     monkeypatch.setattr(q27lib.Engine, "plan", Plan)
     monkeypatch.delenv("QJET_LIB", raising=False)
     monkeypatch.delenv("Q27_LIB", raising=False)
-    assert hub("--weights", "glimmer", capsys=capsys) == [paths.GLIMMER[0], paths.GLIMMER_DFLASH2[0]]
+    assert hub("--weights", "glimmer", capsys=capsys) == [checkpoints.GLIMMER[0], checkpoints.GLIMMER_DFLASH2[0]]
     assert len(planned) == 1 and "glimmer" in planned[0]
     # (a second model in the same run: its library cannot be loaded too, which says nothing about the checkpoint)
     hub.repos["org/qwen-tune"] = "qwen3_5"

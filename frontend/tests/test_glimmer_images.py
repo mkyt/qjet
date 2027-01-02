@@ -20,7 +20,8 @@ GLIMMER = models.of("muse_glimmer")
 
 @pytest.fixture(scope="module")
 def model():
-    from qjet.paths import GLIMMER, snapshot
+    from qjet.checkpoints import GLIMMER
+    from qjet.paths import snapshot
 
     try:
         return snapshot(*GLIMMER)

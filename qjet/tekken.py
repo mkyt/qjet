@@ -44,7 +44,7 @@ def convert(tekken):
 
 def tokenizer_json(names, tokens, merges, pattern):
     """The tokenizer.json object of a tekken vocabulary: the special tokens' names, then the others as byte characters,
-    the merges as pairs and the pre-tokenizer's pattern (a GGUF holds all but the last: ggufmeta.tokenizer_json)."""
+    the merges as pairs and the pre-tokenizer's pattern (a GGUF holds all but the last: gguf_tokenizer.tokenizer_json)."""
     vocab = {s: i for i, s in enumerate(names)} | {t: i + len(names) for i, t in enumerate(tokens)}
     return {
         "version": "1.0", "truncation": None, "padding": None,

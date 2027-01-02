@@ -1,5 +1,5 @@
 """The versions (commits) of a checkpoint, an adapter or an n-gram table: which one a name stands for, moving it to a newer one
-and back (scripts/download_weights.py), deleting one (paths.removal). The Hub is a dictionary here."""
+and back (scripts/download_weights.py), deleting one (downloads.removal). The Hub is a dictionary here."""
 
 import hashlib
 import json
@@ -15,7 +15,7 @@ sys.path[:0] = [str(ROOT / p) for p in ("scripts", "frontend", ".", "engine/pyth
 
 import configurator  # noqa: E402
 import download_weights as dw  # noqa: E402
-from qjet import ggufmeta, paths  # noqa: E402
+from qjet import downloads, ggufmeta, paths  # noqa: E402
 
 REPO = "org/Qwen3.8-27B-GGUF"
 OLD, NEW = "a" * 40, "b" * 40
@@ -96,9 +96,9 @@ def test_update_and_back(hub, capsys):
     assert hub(*move, capsys=capsys)[-1]["event"] == "done"
     assert at() == NEW and at("Q8_0") == OLD  # (only the one updated)
     assert (paths.gguf_path(f"{REPO}:UD-Q4_K_XL")).read_bytes() == b"new4!"
-    here = paths.local_versions(f"{REPO}:UD-Q4_K_XL")
+    here = downloads.local_versions(f"{REPO}:UD-Q4_K_XL")
     assert {x["commit"]: x["current"] for x in here["versions"]} == {OLD: False, NEW: True}
-    assert set(paths.downloaded_repos()) == {f"{REPO}:UD-Q4_K_XL", f"{REPO}@{OLD}:UD-Q4_K_XL", f"{REPO}:Q8_0"}
+    assert set(downloads.downloaded_repos()) == {f"{REPO}:UD-Q4_K_XL", f"{REPO}@{OLD}:UD-Q4_K_XL", f"{REPO}:Q8_0"}
 
     hub.offline = True  # (back to the one before, without the Hub)
     hub("--version", "weights", f"{REPO}:UD-Q4_K_XL", OLD, capsys=capsys)
@@ -138,7 +138,7 @@ def test_delete_a_version(hub, capsys):
     hub("--update", capsys=capsys)
     assert configurator.same_version(f"{REPO}@{NEW}:UD-Q4_K_XL", f"{REPO}:UD-Q4_K_XL")
     assert not configurator.same_version(f"{REPO}@{OLD}:UD-Q4_K_XL", f"{REPO}:UD-Q4_K_XL")
-    plan = paths.remove(f"{REPO}@{OLD}:UD-Q4_K_XL")
+    plan = downloads.remove(f"{REPO}@{OLD}:UD-Q4_K_XL")
     assert plan["bytes"] == 4 and not plan["whole"]  # (its vision tower is a hard link: the bytes stay)
     assert [s.name for s in base.glob("snapshots/*")] == [NEW] and at() == NEW
 
@@ -163,7 +163,7 @@ def test_adapters_and_tables_have_versions_of_their_own(tmp_path, monkeypatch):
     (base / "refs/main").write_text(OLD)
     v = configurator.versions_here([{"key": "model.lora", "name": "o/r:step"}, {"key": "model.lora", "name": "/a/path"}], tmp_path.parent)
     assert [(x["name"], x["current"], x["versions"]) for x in v["versions"]] == [("o/r:step", None, [])]  # (another folder; no path)
-    v = paths.local_versions("o/r:step", "lora")
+    v = downloads.local_versions("o/r:step", "lora")
     assert v["current"] == OLD and [x["bytes"] for x in v["versions"]] == [3, 3]
-    paths.remove(f"o/r@{NEW}:step", "lora")
-    assert [x["commit"] for x in paths.local_versions("o/r:step", "lora")["versions"]] == [OLD]
+    downloads.remove(f"o/r@{NEW}:step", "lora")
+    assert [x["commit"] for x in downloads.local_versions("o/r:step", "lora")["versions"]] == [OLD]

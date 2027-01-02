@@ -49,7 +49,8 @@ def main():
             sys.exit(f"unknown suite {s} ({', '.join(SUITES)})")
 
     from q27lib import Engine
-    from qjet.paths import GLIMMER_DFLASH2, engine_target, snapshot
+    from qjet.checkpoints import GLIMMER_DFLASH2
+    from qjet.paths import engine_target, snapshot
 
     mdir = engine_target(args.weights)
     eng = Engine(mdir, max_tokens=16384, prefill_chunk=4096, kv_dtype=args.kv_dtype, draft=snapshot(*GLIMMER_DFLASH2))

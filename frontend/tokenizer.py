@@ -133,13 +133,13 @@ def fingerprint(path):
 def template_source(path):
     """(chat template, {special token name: text}) of a model directory (chat_template.jinja or tokenizer_config.json)
     or of a GGUF file (tokenizer.chat_template and the special token ids; None for the template when it has none)."""
-    from qjet import ggufmeta
+    from qjet import gguf_names, gguf_tokenizer, ggufmeta
 
     path = pathlib.Path(path)
-    if path.suffix.lower() in ggufmeta.FILES:
+    if path.suffix.lower() in gguf_names.FILES:
         kv, _ = ggufmeta.header(path)
         source = kv.get("tokenizer.chat_template")
-        return (source if isinstance(source, str) and source.strip() else None), ggufmeta.special_tokens(kv)
+        return (source if isinstance(source, str) and source.strip() else None), gguf_tokenizer.special_tokens(kv)
     config = json.loads((path / "tokenizer_config.json").read_text(encoding="utf-8"))
     template = path / "chat_template.jinja"
     source = template.read_text(encoding="utf-8") if template.is_file() else config["chat_template"]

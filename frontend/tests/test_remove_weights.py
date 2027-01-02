@@ -1,4 +1,4 @@
-"""Removing a checkpoint from the models folder: paths.removal / paths.remove, the configurator's /api/remove."""
+"""Removing a checkpoint from the models folder: downloads.removal / downloads.remove, the configurator's /api/remove."""
 
 import os
 import pathlib
@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT))
 
 import config  # noqa: E402
 import configurator  # noqa: E402
-from qjet import paths  # noqa: E402
+from qjet import checkpoints, downloads, paths  # noqa: E402
 
 GGUF_REPO = "someone/Qwen3.8-27B-GGUF"
 COMMIT = "a" * 40
@@ -49,23 +49,23 @@ def hub(tmp_path, monkeypatch):
 def test_one_quantization_of_several(hub, links):
     base = repo(hub, GGUF_REPO, {"Qwen3.8-27B-UD-Q4_K_XL.gguf": 100, "Qwen3.8-27B-Q8_0.gguf": 200,
                                  "mmproj-F16.gguf": 10}, links=links)
-    plan = paths.removal(f"{GGUF_REPO}:UD-Q4_K_XL")
+    plan = downloads.removal(f"{GGUF_REPO}:UD-Q4_K_XL")
     assert not plan["whole"] and plan["bytes"] == 100 and plan["repo"] == GGUF_REPO
-    paths.remove(f"{GGUF_REPO}:UD-Q4_K_XL")
+    downloads.remove(f"{GGUF_REPO}:UD-Q4_K_XL")
     left = sorted(p.name for p in (base / "snapshots" / COMMIT).iterdir())
     assert left == ["Qwen3.8-27B-Q8_0.gguf", "mmproj-F16.gguf"]
     assert sum(b.stat().st_size for b in (base / "blobs").iterdir()) == 210  # (its blob went too)
     # (the last quantization: the whole repository, with its vision projector)
-    plan = paths.removal(f"{GGUF_REPO}:Q8_0")
+    plan = downloads.removal(f"{GGUF_REPO}:Q8_0")
     assert plan["whole"] and plan["bytes"] == 210 + 40  # (and refs/main)
-    paths.remove(f"{GGUF_REPO}:Q8_0")
+    downloads.remove(f"{GGUF_REPO}:Q8_0")
     assert not base.exists()
 
 
 def test_split_file_goes_whole(hub):
     repo(hub, GGUF_REPO, {"Q8_0/Qwen3.8-27B-Q8_0-00001-of-00002.gguf": 50, "Q8_0/Qwen3.8-27B-Q8_0-00002-of-00002.gguf": 60,
                           "Qwen3.8-27B-UD-Q4_K_XL.gguf": 100})
-    plan = paths.removal(f"{GGUF_REPO}:Q8_0")
+    plan = downloads.removal(f"{GGUF_REPO}:Q8_0")
     assert not plan["whole"] and plan["bytes"] == 110
 
 
@@ -76,23 +76,23 @@ def test_a_table_shared_with_another_quantization_frees_nothing(hub):
     base = repo(hub, GGUF_REPO, {q4.format(1): 100, q4.format(2): 70, q5.format(1): 120}, links=False)
     snap = base / "snapshots" / COMMIT
     os.link(snap / q4.format(2), snap / q5.format(2))
-    plan = paths.removal(f"{GGUF_REPO}:Q5")
+    plan = downloads.removal(f"{GGUF_REPO}:Q5")
     assert not plan["whole"] and plan["bytes"] == 120
-    paths.remove(f"{GGUF_REPO}:Q5")
+    downloads.remove(f"{GGUF_REPO}:Q5")
     assert (snap / q4.format(2)).stat().st_size == 70 and not (snap / "Q5").exists() or not any((snap / "Q5").iterdir())
-    assert paths.removal(f"{GGUF_REPO}:Q4")["whole"]
+    assert downloads.removal(f"{GGUF_REPO}:Q4")["whole"]
 
 
 def test_a_repository_and_a_variant(hub):
     other = repo(hub, "someone/Qwen3.8-27B-NVFP4", {"config.json": 5, "model.safetensors": 300})
-    assert paths.removal("someone/Qwen3.8-27B-NVFP4") == {"repo": "someone/Qwen3.8-27B-NVFP4", "paths": [str(other)],
+    assert downloads.removal("someone/Qwen3.8-27B-NVFP4") == {"repo": "someone/Qwen3.8-27B-NVFP4", "paths": [str(other)],
                                                           "bytes": 305 + 40, "whole": True}
-    repo(hub, paths.GDNFP4[0], {"config.json": 5}, commit=paths.GDNFP4[1])
-    assert paths.removal("gdnfp4")["repo"] == paths.GDNFP4[0]
+    repo(hub, checkpoints.GDNFP4[0], {"config.json": 5}, commit=checkpoints.GDNFP4[1])
+    assert downloads.removal("gdnfp4")["repo"] == checkpoints.GDNFP4[0]
     with pytest.raises(FileNotFoundError):
-        paths.removal("nvidia")
+        downloads.removal("nvidia")
     with pytest.raises(ValueError):
-        paths.removal("/somewhere/model.gguf")
+        downloads.removal("/somewhere/model.gguf")
 
 
 def test_the_preset_in_use_is_refused(hub, tmp_path):
@@ -130,9 +130,9 @@ def test_read_only_files(hub, refuses_read_only):
     base = repo(hub, GGUF_REPO, {"Qwen3.8-27B-UD-Q4_K_XL.gguf": 100, "Qwen3.8-27B-Q8_0.gguf": 200}, links=False)
     for f in base.glob("blobs/*"):
         f.chmod(0o444)
-    paths.remove(f"{GGUF_REPO}:UD-Q4_K_XL")
+    downloads.remove(f"{GGUF_REPO}:UD-Q4_K_XL")
     assert [p.name for p in (base / "snapshots" / COMMIT).iterdir()] == ["Qwen3.8-27B-Q8_0.gguf"]
-    paths.remove(f"{GGUF_REPO}:Q8_0")  # (the whole folder)
+    downloads.remove(f"{GGUF_REPO}:Q8_0")  # (the whole folder)
     assert not base.exists()
 
 
@@ -146,7 +146,7 @@ def test_a_file_that_cannot_be_deleted_stays_read_only(tmp_path, monkeypatch):
 
     monkeypatch.setattr(os, "unlink", in_use)
     with pytest.raises(PermissionError, match="in use"):
-        paths._delete(f)
+        downloads._delete(f)
     assert f.stat().st_mode & 0o777 == 0o444
 
 
@@ -168,20 +168,20 @@ def test_the_store_shared_by_repositories(hub, links):
     (other / "blobs" / "same").symlink_to("../../blobs/bb/" + "b" * 64)
     q4, q8 = share(hub, base, "blob0", "a"), share(hub, base, "blob2", "c")
     q5 = share(hub, base, "blob1", "b", [f"{base.name}/blobs/blob1", f"{other.name}/blobs/same"])
-    assert paths.removal(f"{GGUF_REPO}:Q4")["bytes"] == 100
-    paths.remove(f"{GGUF_REPO}:Q4")
+    assert downloads.removal(f"{GGUF_REPO}:Q4")["bytes"] == 100
+    downloads.remove(f"{GGUF_REPO}:Q4")
     assert not q4.exists() and not q4.with_name(q4.name + ".refs").exists() and not os.path.lexists(base / "blobs" / "blob0")
-    assert paths.removal(f"{GGUF_REPO}:Q5")["bytes"] == 0  # (another repository has it)
-    paths.remove(f"{GGUF_REPO}:Q5")
+    assert downloads.removal(f"{GGUF_REPO}:Q5")["bytes"] == 0  # (another repository has it)
+    downloads.remove(f"{GGUF_REPO}:Q5")
     assert (other / "blobs" / "same").stat().st_size == 200 == q5.stat().st_size
     q8.with_name(q8.name + ".refs").rename(hub / "list")
-    assert paths.removal(f"{GGUF_REPO}:Q8_0")["paths"] == [str(base)]  # (no list: it may be in use)
+    assert downloads.removal(f"{GGUF_REPO}:Q8_0")["paths"] == [str(base)]  # (no list: it may be in use)
     (hub / "list").rename(q8.with_name(q8.name + ".refs"))
-    plan = paths.remove(f"{GGUF_REPO}:Q8_0")
+    plan = downloads.remove(f"{GGUF_REPO}:Q8_0")
     assert plan["whole"] and plan["bytes"] >= 400 and not base.exists() and not q8.exists() and q5.exists()
 
 
 def test_a_hard_link_outside_the_folder_frees_nothing(hub, tmp_path):
     base = repo(hub, GGUF_REPO, {"Qwen3.8-27B-Q4.gguf": 100, "Qwen3.8-27B-Q8_0.gguf": 200}, links=False)
     os.link(base / "blobs" / "blob0", tmp_path / "copy.gguf")
-    assert paths.removal(f"{GGUF_REPO}:Q4")["bytes"] == 0
+    assert downloads.removal(f"{GGUF_REPO}:Q4")["bytes"] == 0

@@ -70,7 +70,7 @@ import models  # noqa: E402
 import moe_plan  # noqa: E402
 import pick_folder as picker  # noqa: E402
 import plan as planner  # noqa: E402  (what you want → settings: plain functions, nothing of the engine imported)
-from qjet import paths  # noqa: E402
+from qjet import checkpoints, downloads, paths  # noqa: E402
 
 UI_DIR = ROOT / "frontend/ui/configurator"  # (the page: index.html, ES modules, style.css, vendor/)
 UI_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
@@ -150,7 +150,7 @@ def hub(folder):
 
 def scan(folder):
     """What a folder holds: {path, exists, free, models: [{family, weights, label, known}], links: [repo]}: the
-    known checkpoints downloaded there and the other checkpoints of the models (paths.downloaded_repos)."""
+    known checkpoints downloaded there and the other checkpoints of the models (downloads.downloaded_repos)."""
     folder = pathlib.Path(folder)
     out = {"path": str(folder), "exists": (folder / "hub").is_dir(), "free": None, "models": [], "links": []}
     place = folder
@@ -165,10 +165,10 @@ def scan(folder):
     known = catalog.known_checkpoints()
     with hub(folder):
         for weights, (fam, c) in known.items():
-            if paths.is_downloaded(weights):
+            if downloads.is_downloaded(weights):
                 out["models"].append({"family": fam, "weights": weights, "label": c["label"], "known": True})
         try:
-            others = paths.downloaded_repos()
+            others = downloads.downloaded_repos()
         except OSError:
             others = {}
         for weights in others:
@@ -177,7 +177,7 @@ def scan(folder):
             out["models"].append({"family": paths.model_type(weights), "weights": weights, "known": False,
                                   "label": re.sub(r"@([0-9a-f]{7})[0-9a-f]{33}", r"@\1", weights)})
         try:
-            out["links"] = paths.unreadable_repos()
+            out["links"] = downloads.unreadable_repos()
         except OSError:
             pass
     return out
@@ -248,7 +248,7 @@ def versions_here(items, folder):
         for x in items:
             kind = KINDS[x["key"]]
             try:
-                v = paths.local_versions(x["name"], kind)
+                v = downloads.local_versions(x["name"], kind)
             except (OSError, ValueError):
                 continue
             if v:
@@ -270,7 +270,7 @@ def newer_version(cfg_path, key, name, profile, values, folder):
 
 
 def remove_checkpoint(cfg, weights, folder, dry=True, kind="weights"):
-    """Deleting a checkpoint, or one version of it (ORG/NAME@COMMIT...), from a folder (paths.removal): {repo, paths, bytes,
+    """Deleting a checkpoint, or one version of it (ORG/NAME@COMMIT...), from a folder (downloads.removal): {repo, paths, bytes,
     whole, presets} with the presets that use it, or {error}. The chosen preset's checkpoint in the folder the server uses
     is refused: the server may have it open, and would not start again without it. kind: paths.name_parts'."""
     folder = pathlib.Path(folder)
@@ -287,10 +287,10 @@ def remove_checkpoint(cfg, weights, folder, dry=True, kind="weights"):
         pass
     with hub(folder):
         try:
-            out = (paths.removal if dry else paths.remove)(weights, kind)
+            out = (downloads.removal if dry else downloads.remove)(weights, kind)
         except (OSError, ValueError) as e:
             return {"error": str(e), "presets": presets}
-        if weights == "nvidia" and (paths.HF_HUB / f"models--{paths.QUASAR[0].replace('/', '--')}").is_dir():
+        if weights == "nvidia" and (paths.HF_HUB / f"models--{checkpoints.QUASAR[0].replace('/', '--')}").is_dir():
             out["note"] = "QUASAR reads its output layer from this checkpoint"
     return dict(out, presets=presets)
 

@@ -9,7 +9,8 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Model, Qwen3_5Te
 from qwen27b.vision import VIS, VisionReference, mrope_cos_sin, mrope_positions
 from qjet.image_tokens import ImageSpan
 from formats.weights import Checkpoint
-from qjet.paths import TARGET, snapshot
+from qjet.checkpoints import TARGET
+from qjet.paths import snapshot
 
 
 def make_image(h, w, seed=0):

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Download the pinned checkpoints (revisions from qjet/paths.py) into ./hf, the Hugging Face cache the
+# Download the pinned checkpoints (revisions from qjet/checkpoints.py) into ./hf, the Hugging Face cache the
 # compose services mount at /hf. To keep them elsewhere, make ./hf a symlink first. If a download fails or is
 # interrupted, run the same command again: it resumes where it stopped (scripts/download_weights.py does the work).
 #   scripts/download-weights.sh             # serving: the weights and the draft of the profile config/qjet.toml chooses

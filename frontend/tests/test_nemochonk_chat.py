@@ -133,11 +133,11 @@ def test_release_directory(tmp_path, monkeypatch):
     import base64
     import json
 
-    from qjet import paths
+    from qjet import checkpoints, paths
 
     monkeypatch.setattr(paths, "HF_HUB", tmp_path / "hub")
     monkeypatch.setattr(paths, "LOCAL_COPIES", tmp_path / "none")
-    snap = tmp_path / "hub" / ("models--" + paths.NEMOCHONK[0].replace("/", "--")) / "snapshots" / paths.NEMOCHONK[1]
+    snap = tmp_path / "hub" / ("models--" + checkpoints.NEMOCHONK[0].replace("/", "--")) / "snapshots" / checkpoints.NEMOCHONK[1]
     snap.mkdir(parents=True)
     (snap / "params.json").write_text(json.dumps({"hybrid_layer_pattern": "M-", "gdp": {}}))
     vocab = [{"token_bytes": base64.b64encode(bytes([b])).decode()} for b in range(256)]

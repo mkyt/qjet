@@ -93,7 +93,7 @@ def test_scan_lists_other_checkpoints_under_their_model(tmp_path, monkeypatch):
     repo("org/glimmer-tune", "b" * 40, model_type="muse_glimmer", quantization_config={})
     repo("org/glimmer-old", "c" * 40, main=False, model_type="muse_glimmer", quantization_config={})
     repo("org/glimmer-bf16", "d" * 40, model_type="muse_glimmer")  # (not quantized: nothing the engine reads)
-    repo(configurator.paths.GLIMMER_DFLASH2[0], "e" * 40, model_type="muse_glimmer", quantization_config={})
+    repo(configurator.checkpoints.GLIMMER_DFLASH2[0], "e" * 40, model_type="muse_glimmer", quantization_config={})
     found = {m["weights"]: m["family"] for m in configurator.scan(tmp_path)["models"]
              if not m["known"]}  # (a development checkout has a copy of gdnfp4)
     assert found == {"org/qwen-tune": "qwen3_5", "org/glimmer-tune": "muse_glimmer",

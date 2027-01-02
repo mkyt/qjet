@@ -12,7 +12,8 @@ from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer, Qw
 
 from qwen27b.model import LM, Qwen38Reference, SeqState, rms_norm, rope_cos_sin
 from formats.weights import Checkpoint
-from qjet.paths import TARGET, snapshot
+from qjet.checkpoints import TARGET
+from qjet.paths import snapshot
 
 
 @pytest.fixture(scope="module")

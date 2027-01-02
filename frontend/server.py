@@ -1046,7 +1046,7 @@ class Server:
             return None
         with self.images_lock:
             if self._images is None:
-                # (the model directory: a GGUF of Qwen4-35B-A3B has its own, paths.gguf_model_dir)
+                # (the model directory: a GGUF of Qwen4-35B-A3B has its own, model_dirs.gguf_model_dir)
                 self._images = Images(cfg.get("model_dir") or cfg["model"], int(os.environ.get("IMAGE_MAX_PIXELS", 4194304)),
                                       int(os.environ.get("IMAGE_TOKENS", 16384)), self.model)
             return self._images

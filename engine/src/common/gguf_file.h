@@ -15,7 +15,7 @@ namespace q27 {
 bool is_gguf(const std::string& path);
 
 // The single file of a model that a model path stands for: itself (a .gguf file or a .basalt pack), or the "gguf" of a
-// directory's config.json (the server's directory of a GGUF, qjet/paths.py gguf_model_dir); empty for a safetensors
+// directory's config.json (the server's directory of a GGUF, qjet/model_dirs.py gguf_model_dir); empty for a safetensors
 // checkpoint.
 std::string gguf_of(const std::string& model);
 

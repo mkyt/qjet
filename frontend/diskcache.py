@@ -10,7 +10,7 @@ import re
 import time
 
 import config
-from qjet import ggufmeta, paths
+from qjet import gguf_names, paths
 
 SUFFIX = ".qjc"
 # The engines' variables: any of them may change what they compute (or how a state is laid out).
@@ -59,7 +59,7 @@ def key(cfg, library, environ=os.environ):
     for d in (cfg.get("draft") or "").split(","):  # (directories, or a word: the model's own MTP block)
         add("draft", files_of(d) if os.path.exists(d) else d)
     if gguf := paths.gguf_path(cfg["weights"]):  # (cfg["model"] only names it)
-        for p in ggufmeta.parts(pathlib.Path(gguf).as_posix()):
+        for p in gguf_names.parts(pathlib.Path(gguf).as_posix()):
             add(files_of(p))
     add("kv", cfg["kv_dtype"])
     for k in sorted(k for k in environ if k.startswith(ENGINE_ENV) and environ[k]):

@@ -7,7 +7,7 @@ import json
 import pathlib
 import re
 
-from qjet import ggufmeta, paths
+from qjet import gguf_names, ggufmeta, paths
 
 WEIGHTS, CONFIG = "adapter_model.safetensors", "adapter_config.json"
 NAME = re.compile(r"([\w.-]+/[\w.-]+)(?:@([\w.-]+))?(?::([^:*]+))?")
@@ -45,7 +45,7 @@ class Adapter:
             names = [f.relative_to(snap).as_posix() for f in snap.rglob("*") if f.is_file()] if snap.is_dir() else []
             try:
                 got = pick(names, self.which)
-            except ggufmeta.NotThere:
+            except gguf_names.NotThere:
                 raise FileNotFoundError(missing) from None
             return snap / got[0] if got[0].endswith(".gguf") else (snap / got[0]).parent
         p = self.path
@@ -88,12 +88,12 @@ def pick(names, which=None):
         if found:
             raise ValueError("several adapters, name one after a colon: " + ", ".join(found))
         old = any(pathlib.PurePosixPath(n).name == "adapter_model.bin" for n in names)
-        raise ggufmeta.NotThere(f"no adapter in the repository ({WEIGHTS} with {CONFIG}, or a .gguf file)"
+        raise gguf_names.NotThere(f"no adapter in the repository ({WEIGHTS} with {CONFIG}, or a .gguf file)"
                                 + ("; its adapter_model.bin is not read" if old else ""))
     hits = [k for k in found if which in (k, f"{k}/{WEIGHTS}".lstrip("/"))] \
-        or [k for k in found if k.endswith(".gguf") and ggufmeta.file_tag(k).lower() == which.lower()]
+        or [k for k in found if k.endswith(".gguf") and gguf_names.file_tag(k).lower() == which.lower()]
     if len(hits) != 1:
-        raise ggufmeta.NotThere(f"no adapter {which!r} in the repository (it has: "
+        raise gguf_names.NotThere(f"no adapter {which!r} in the repository (it has: "
                                 f"{', '.join(k or WEIGHTS for k in found) or 'none'})")
     return found[hits[0]]
 

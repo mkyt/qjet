@@ -75,12 +75,13 @@ def main():
 
     import structured
     from q27lib import Engine
-    from qjet.paths import TARGET, draft_snapshot, engine_target, snapshot
+    from qjet.checkpoints import TARGET
+    from qjet.paths import draft_snapshot, engine_target, snapshot
     from worker import write_mask, write_masks
 
     glimmer = args.weights == "glimmer"
     if glimmer:  # (Muse Glimmer: the grammar is the answer message, `<|start|>assistant to=user<|message|>` + format)
-        from qjet.paths import GLIMMER_DFLASH2
+        from qjet.checkpoints import GLIMMER_DFLASH2
 
         mdir = engine_target("glimmer")
         tok = AutoTokenizer.from_pretrained(mdir)

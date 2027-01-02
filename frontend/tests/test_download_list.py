@@ -1,4 +1,4 @@
-"""What the configurator shows for a folder: paths.unreadable_repos, download_weights.py --fix-links."""
+"""What the configurator shows for a folder: downloads.unreadable_repos, download_weights.py --fix-links."""
 
 import pathlib
 import sys
@@ -9,7 +9,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "scripts"), str(ROOT)]
 
 import download_weights as dw  # noqa: E402
-from qjet import paths  # noqa: E402
+from qjet import downloads, paths  # noqa: E402
 
 
 def test_local_copy_finds_the_same_bytes_once(tmp_path, monkeypatch):
@@ -86,4 +86,4 @@ def test_unreadable_repos_names_the_links_that_cannot_be_followed(tmp_path, monk
             (snap / "config.json").write_text("{}")
         else:
             (snap / "config.json").symlink_to(tmp_path / "gone")
-    assert paths.unreadable_repos() == ["a/Qwen3.8-27B-Linked"]
+    assert downloads.unreadable_repos() == ["a/Qwen3.8-27B-Linked"]

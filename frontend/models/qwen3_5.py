@@ -12,7 +12,7 @@ class Qwen38(Model):
     def default_spec(self, downloaded):
         """dspine; dflash2 when only DFlash2 is downloaded (a checkout updated from before DSpine became the default,
         whose weights folder has DFlash2 alone: the server still starts, and logs how to get DSpine)."""
-        from qjet.paths import DFLASH2, DSPINE
+        from qjet.checkpoints import DFLASH2, DSPINE
 
         return "dflash2" if not downloaded(DSPINE) and downloaded(DFLASH2) else "dspine"
 
@@ -26,6 +26,6 @@ class Qwen38(Model):
         return str(path), str(self.draft_dir(spec)) if spec != "none" else None
 
     def drafter(self, spec):
-        from qjet.paths import DRAFTS, DSPINE
+        from qjet.checkpoints import DRAFTS, DSPINE
 
         return DRAFTS.get(spec, DSPINE)

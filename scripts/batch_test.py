@@ -415,7 +415,8 @@ def main():
     from transformers import AutoTokenizer
 
     from q27lib import Engine, KvFull
-    from qjet.paths import DFLASH2, DSPINE, TARGET, engine_target, snapshot
+    from qjet.checkpoints import DFLASH2, DSPINE, TARGET
+    from qjet.paths import engine_target, snapshot
     if args.draft == "dspine" and args.part != "bench" and not args.widths and not args.rule:
         os.environ.setdefault("Q27_DRAFT_BLOCK", "8")
 

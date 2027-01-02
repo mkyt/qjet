@@ -239,20 +239,20 @@ def test_tokenizer_template_of_other_weights():
 
 def test_default_spec_falls_back_to_a_downloaded_dflash2(monkeypatch):
     # A checkout updated from before DSpine became the default has DFlash2 alone: the server still starts.
-    from qjet import paths
+    from qjet import checkpoints
 
     have = set()
     monkeypatch.setattr(launch, "downloaded", lambda pin: pin in have)
     monkeypatch.delenv("SPEC", raising=False)
     monkeypatch.delenv("WEIGHTS", raising=False)
     assert launch.env_settings()["spec"] == "dspine"  # (nothing downloaded: the error names DSpine)
-    have.add(paths.DFLASH2)
+    have.add(checkpoints.DFLASH2)
     assert launch.env_settings()["spec"] == "dflash2"
-    have.add(paths.DSPINE)
+    have.add(checkpoints.DSPINE)
     assert launch.env_settings()["spec"] == "dspine"
     monkeypatch.setenv("SPEC", "")  # (compose.yaml passes an empty SPEC when unset)
     assert launch.env_settings()["spec"] == "dspine"
-    have.discard(paths.DSPINE)
+    have.discard(checkpoints.DSPINE)
     monkeypatch.setenv("SPEC", "dspine")  # (asked for: no fallback)
     assert launch.env_settings()["spec"] == "dspine"
 

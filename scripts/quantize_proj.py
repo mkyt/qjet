@@ -31,7 +31,8 @@ from safetensors.torch import save_file
 sys.path[:0] = [str(pathlib.Path(__file__).resolve().parents[1] / p) for p in (".", "reference")]
 from formats.quant import E2M1_MAX, E4M3_MAX, FP4_BLOCK, dequant_nvfp4, round_e2m1, to_e4m3  # noqa: E402
 from formats.weights import Checkpoint  # noqa: E402
-from qjet.paths import BF16, QUASAR, TARGET, snapshot  # noqa: E402
+from qjet.checkpoints import BF16, QUASAR, TARGET  # noqa: E402
+from qjet.paths import snapshot  # noqa: E402
 
 LM = "model.language_model"
 SHARD = "model-00000-proj-nvfp4.safetensors"

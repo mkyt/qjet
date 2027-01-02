@@ -26,7 +26,8 @@ def generate(tokens):
     from transformers import AutoTokenizer
 
     from q27lib import Engine
-    from qjet.paths import TARGET, snapshot
+    from qjet.checkpoints import TARGET
+    from qjet.paths import snapshot
 
     tok = AutoTokenizer.from_pretrained(snapshot(*TARGET))
     eng = Engine(snapshot(*TARGET), max_tokens=4096)

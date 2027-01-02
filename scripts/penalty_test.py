@@ -51,7 +51,8 @@ def main():
     from transformers import AutoTokenizer
 
     from q27lib import Engine
-    from qjet.paths import TARGET, draft_snapshot, engine_target, snapshot
+    from qjet.checkpoints import TARGET
+    from qjet.paths import draft_snapshot, engine_target, snapshot
 
     mdir = engine_target(args.weights)
     tok = AutoTokenizer.from_pretrained(mdir if (pathlib.Path(mdir) / "tokenizer.json").is_file() else snapshot(*TARGET))

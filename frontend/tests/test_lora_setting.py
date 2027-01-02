@@ -12,7 +12,7 @@ sys.path[:0] = [str(ROOT / "frontend"), str(ROOT), str(ROOT / "engine/python")]
 
 import launch  # noqa: E402
 import models  # noqa: E402
-from qjet import adapters, ggufmeta, paths  # noqa: E402
+from qjet import adapters, gguf_names, ggufmeta, paths  # noqa: E402
 
 PEFT = ["adapter_config.json", "adapter_model.safetensors"]
 
@@ -41,9 +41,9 @@ def test_pick():
     ggufs = ["x-lora-F16.gguf", "x-lora-Q8_0.gguf", "mmproj-F16.gguf"]
     assert pick(ggufs, "Q8_0") == pick(ggufs, "x-lora-Q8_0.gguf") == ["x-lora-Q8_0.gguf"]
     assert pick(["x-Q4_K_M.gguf", "x-LoRA.gguf"]) == ["x-LoRA.gguf"]
-    with pytest.raises(ggufmeta.NotThere, match="F16"):
+    with pytest.raises(gguf_names.NotThere, match="F16"):
         pick(ggufs, "Q4_0")
-    with pytest.raises(ggufmeta.NotThere, match="adapter_model.bin"):
+    with pytest.raises(gguf_names.NotThere, match="adapter_model.bin"):
         pick(["adapter_config.json", "adapter_model.bin"])
 
 

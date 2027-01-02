@@ -16,8 +16,9 @@ import threading
 import models
 import moe_plan
 from qjet import adapters
-from qjet.paths import (WEIGHT_VARIANTS, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem, model_type,
-                           snapshot)
+from qjet.checkpoints import TARGET, WEIGHT_VARIANTS
+from qjet.downloads import downloaded_repos
+from qjet.paths import engine_target, gguf_path, gguf_problem, model_type, snapshot
 
 CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "int8", "bf16", "fp16"), "spec": ("dspine", "dflash2", "mtp", "none"), "vision": ("host", "fp8", "bf16", "disk", "off"),
            "act_a4x2": ("off", "decode", "all")}
@@ -214,7 +215,7 @@ class Launch:
 
     def weights_list(self):
         """The weight variants, the server's own weights, and the checkpoints of the model downloaded from other repositories
-        (paths.downloaded_repos: "org/name" or "org/name@commit")."""
+        (downloads.downloaded_repos: "org/name" or "org/name@commit")."""
         listed = WEIGHT_VARIANTS + self.extra_weights
         return listed + tuple(w for w in downloaded_repos() if w not in listed)
 

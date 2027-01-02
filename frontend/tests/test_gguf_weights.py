@@ -1,4 +1,4 @@
-"""GGUF weights named as llama.cpp names them (qjet/ggufmeta.py, paths.gguf_path), their header checks,
+"""GGUF weights named as llama.cpp names them (qjet/gguf_names.py, paths.gguf_path), their header checks,
 and the chat template a GGUF brings (tokenizer.Tokenizer with a .gguf template). A small GGUF is written here; the
 tests with the real file are skipped when it is not downloaded."""
 
@@ -12,7 +12,7 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "frontend"), str(ROOT)]
 
-from qjet import ggufmeta, paths  # noqa: E402
+from qjet import basalt, checkpoints, downloads, gguf_names, gguf_tokenizer, ggufmeta, model_dirs, paths, releases  # noqa: E402
 
 UNSLOTH = ["Qwen3.8-27B-UD-Q4_K_XL.gguf", "Qwen3.8-27B-UD-Q4_K_M.gguf", "Qwen3.8-27B-Q8_0.gguf", "mmproj-F16.gguf",
            "imatrix_unsloth.gguf", "MTP/mtp-Qwen3.8-27B-Q4_0.gguf", "Qwen3.8-27B-Q4_0.gguf",
@@ -20,38 +20,38 @@ UNSLOTH = ["Qwen3.8-27B-UD-Q4_K_XL.gguf", "Qwen3.8-27B-UD-Q4_K_M.gguf", "Qwen3.8
 
 
 def test_parse():
-    assert ggufmeta.parse("unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL") == ("repo", "unsloth/Qwen3.8-27B-GGUF", None, "UD-Q4_K_XL")
-    assert ggufmeta.parse("a/b@v1.0:Q8_0") == ("repo", "a/b", "v1.0", "Q8_0")
-    assert ggufmeta.parse("C:\\models\\x.GGUF") == ("file", pathlib.Path("C:\\models\\x.GGUF"))
+    assert gguf_names.parse("unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL") == ("repo", "unsloth/Qwen3.8-27B-GGUF", None, "UD-Q4_K_XL")
+    assert gguf_names.parse("a/b@v1.0:Q8_0") == ("repo", "a/b", "v1.0", "Q8_0")
+    assert gguf_names.parse("C:\\models\\x.GGUF") == ("file", pathlib.Path("C:\\models\\x.GGUF"))
     for w in ("gdnfp4", "a/b", "a/b@main", "/models/dir"):
-        assert ggufmeta.parse(w) is None
+        assert gguf_names.parse(w) is None
     assert paths.hf_repo("a/b:Q8_0") is None  # (not a safetensors repository)
 
 
 def test_pick_matches_like_llama_cpp():
-    assert ggufmeta.model_files(UNSLOTH) == sorted(["BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf", "Qwen3.8-27B-Q4_0.gguf",
+    assert gguf_names.model_files(UNSLOTH) == sorted(["BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf", "Qwen3.8-27B-Q4_0.gguf",
                                                     "Qwen3.8-27B-Q8_0.gguf", "Qwen3.8-27B-UD-Q4_K_M.gguf",
                                                     "Qwen3.8-27B-UD-Q4_K_XL.gguf"])
-    assert ggufmeta.tags(ggufmeta.model_files(UNSLOTH)) == ["BF16", "Q4_0", "Q8_0", "UD-Q4_K_M", "UD-Q4_K_XL"]
-    assert ggufmeta.pick(UNSLOTH, "UD-Q4_K_XL") == "Qwen3.8-27B-UD-Q4_K_XL.gguf"
-    assert ggufmeta.pick(UNSLOTH, "ud-q4_k_xl") == "Qwen3.8-27B-UD-Q4_K_XL.gguf"
-    assert ggufmeta.pick(UNSLOTH, "Q4_K_XL") == "Qwen3.8-27B-UD-Q4_K_XL.gguf"  # (the name ends with the tag)
-    assert ggufmeta.pick(UNSLOTH, "Q4_0") == "Qwen3.8-27B-Q4_0.gguf"  # (not the MTP draft)
-    assert ggufmeta.pick(UNSLOTH, None) == "Qwen3.8-27B-UD-Q4_K_M.gguf"  # (llama.cpp's Q4_K_M)
-    assert ggufmeta.pick(["x-Q6_K.gguf", "mmproj-F16.gguf"], None) == "x-Q6_K.gguf"  # (the only model file)
+    assert gguf_names.tags(gguf_names.model_files(UNSLOTH)) == ["BF16", "Q4_0", "Q8_0", "UD-Q4_K_M", "UD-Q4_K_XL"]
+    assert gguf_names.pick(UNSLOTH, "UD-Q4_K_XL") == "Qwen3.8-27B-UD-Q4_K_XL.gguf"
+    assert gguf_names.pick(UNSLOTH, "ud-q4_k_xl") == "Qwen3.8-27B-UD-Q4_K_XL.gguf"
+    assert gguf_names.pick(UNSLOTH, "Q4_K_XL") == "Qwen3.8-27B-UD-Q4_K_XL.gguf"  # (the name ends with the tag)
+    assert gguf_names.pick(UNSLOTH, "Q4_0") == "Qwen3.8-27B-Q4_0.gguf"  # (not the MTP draft)
+    assert gguf_names.pick(UNSLOTH, None) == "Qwen3.8-27B-UD-Q4_K_M.gguf"  # (llama.cpp's Q4_K_M)
+    assert gguf_names.pick(["x-Q6_K.gguf", "mmproj-F16.gguf"], None) == "x-Q6_K.gguf"  # (the only model file)
     both = ["m-Q4_K_XL.gguf", "m-UD-Q4_K_XL.gguf"]
-    assert ggufmeta.pick(both, "Q4_K_XL") == "m-Q4_K_XL.gguf" and ggufmeta.pick(both, "UD-Q4_K_XL") == "m-UD-Q4_K_XL.gguf"
-    with pytest.raises(ggufmeta.NotThere, match="no Q6_K file.*UD-Q4_K_XL"):
-        ggufmeta.pick(UNSLOTH, "Q6_K")
-    assert ggufmeta.pick(UNSLOTH, "BF16") == "BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf"  # (check() refuses it)
-    assert ggufmeta.parts("BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf") == [
+    assert gguf_names.pick(both, "Q4_K_XL") == "m-Q4_K_XL.gguf" and gguf_names.pick(both, "UD-Q4_K_XL") == "m-UD-Q4_K_XL.gguf"
+    with pytest.raises(gguf_names.NotThere, match="no Q6_K file.*UD-Q4_K_XL"):
+        gguf_names.pick(UNSLOTH, "Q6_K")
+    assert gguf_names.pick(UNSLOTH, "BF16") == "BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf"  # (check() refuses it)
+    assert gguf_names.parts("BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf") == [
         "BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf", "BF16/Qwen3.8-27B-BF16-00002-of-00002.gguf"]
-    assert ggufmeta.parts("m-Q8_0.gguf") == ["m-Q8_0.gguf"]
-    assert ggufmeta.companions(UNSLOTH + ["mmproj-BF16.gguf"], "Qwen3.8-27B-Q4_0.gguf") == [
+    assert gguf_names.parts("m-Q8_0.gguf") == ["m-Q8_0.gguf"]
+    assert gguf_names.companions(UNSLOTH + ["mmproj-BF16.gguf"], "Qwen3.8-27B-Q4_0.gguf") == [
         "mmproj-BF16.gguf", "MTP/mtp-Qwen3.8-27B-Q4_0.gguf"]
-    assert ggufmeta.companions(UNSLOTH, "BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf", mtp=False) == ["mmproj-F16.gguf"]
+    assert gguf_names.companions(UNSLOTH, "BF16/Qwen3.8-27B-BF16-00001-of-00002.gguf", mtp=False) == ["mmproj-F16.gguf"]
     with pytest.raises(ValueError, match="several"):
-        ggufmeta.pick(["a/m-Q8_0.gguf", "b/m-Q8_0.gguf"], "Q8_0")
+        gguf_names.pick(["a/m-Q8_0.gguf", "b/m-Q8_0.gguf"], "Q8_0")
 
 
 def _value(v):
@@ -96,7 +96,7 @@ def test_header_checks(tmp_path):
     assert "not a model the server runs" in ggufmeta.check(dict(kv, **{"general.architecture": "llama"}), tensors)
     assert "split into 2 files" in ggufmeta.check(dict(kv, **{"split.count": 2}), tensors)
     assert ggufmeta.model_type(kv) == "qwen3_5"
-    assert ggufmeta.special_tokens(kv) == {"eos_token": "<|im_end|>"}
+    assert gguf_tokenizer.special_tokens(kv) == {"eos_token": "<|im_end|>"}
     with open(f, "rb") as fh:  # (the downloader reads the header through ranged requests: any read(n))
         assert ggufmeta.read_header(fh.read)[0] == kv
     with pytest.raises(ValueError, match="truncated"):
@@ -106,7 +106,7 @@ def test_header_checks(tmp_path):
 def qwen_vocabulary():
     """tokenizer.ggml.* of a vocabulary shaped as Qwen's: 248,044 normal tokens, the added ones at their ids, padding."""
     tokens = [f"t{i}" for i in range(248044)] + [f"<|x{i}|>" for i in range(248044, 248077)]
-    for i, t in ggufmeta.QWEN_TOKENS.items():
+    for i, t in gguf_tokenizer.QWEN_TOKENS.items():
         tokens[i] = t
     types = [1] * 248044 + [3] * 33 + [5] * (248320 - 248077)
     tokens += [f"[PAD{i}]" for i in range(248077, 248320)]
@@ -117,14 +117,14 @@ def qwen_vocabulary():
 
 def test_vocabulary_problem():
     kv = qwen_vocabulary()
-    assert ggufmeta.vocabulary_problem(kv) is None
+    assert gguf_tokenizer.vocabulary_problem(kv) is None
     tokens = list(kv["tokenizer.ggml.tokens"])
     tokens[248056], tokens[248057] = tokens[248057], tokens[248056]
-    assert "248056: <|image_pad|>" in ggufmeta.vocabulary_problem(dict(kv, **{"tokenizer.ggml.tokens": tokens}))
-    assert "248043 of them normal" in ggufmeta.vocabulary_problem(
+    assert "248056: <|image_pad|>" in gguf_tokenizer.vocabulary_problem(dict(kv, **{"tokenizer.ggml.tokens": tokens}))
+    assert "248043 of them normal" in gguf_tokenizer.vocabulary_problem(
         dict(kv, **{"tokenizer.ggml.token_type": [3] + kv["tokenizer.ggml.token_type"][1:]}))
-    assert "no chat template" in ggufmeta.vocabulary_problem(dict(kv, **{"tokenizer.chat_template": ""}))
-    assert "not a vocabulary the server knows" in ggufmeta.vocabulary_problem(dict(kv, **{"tokenizer.ggml.pre": "llama-bpe"}))
+    assert "no chat template" in gguf_tokenizer.vocabulary_problem(dict(kv, **{"tokenizer.chat_template": ""}))
+    assert "not a vocabulary the server knows" in gguf_tokenizer.vocabulary_problem(dict(kv, **{"tokenizer.ggml.pre": "llama-bpe"}))
 
 
 def test_qwen35_gguf_model_dir(tmp_path, monkeypatch):
@@ -148,7 +148,7 @@ def test_qwen35_gguf_model_dir(tmp_path, monkeypatch):
     assert cfg["model_type"] == "qwen3_5" and cfg["gguf"] == str(snap / "m-Q4_K_M.gguf")
     assert json.loads((d / "generation_config.json").read_text())["eos_token_id"] == [248046, 248044]
     assert launch.gguf_check(w) is None and launch.model_dir(w) == d
-    assert ggufmeta.companions(UNSLOTH, "Qwen3.8-27B-UD-Q4_K_XL.gguf", mtp=False) == ["mmproj-F16.gguf"]
+    assert gguf_names.companions(UNSLOTH, "Qwen3.8-27B-UD-Q4_K_XL.gguf", mtp=False) == ["mmproj-F16.gguf"]
 
 
 QWEN4_KV = {"general.architecture": "qwen4exp", "qwen4exp.embedding_length": 2048, "qwen4exp.block_count": 41,
@@ -179,13 +179,13 @@ def test_glimmer_header_checks():
     assert 43 not in ggufmeta.ENGINE_TYPES and ggufmeta.check(GLIMMER_KV, dict(tensors, x=(43, (1, 6656))))
     assert "split into 2 files" in ggufmeta.check(dict(GLIMMER_KV, **{"split.count": 2}), tensors)
     assert "not Muse Glimmer 1.5 30B" in ggufmeta.check(dict(GLIMMER_KV, **{"muse-glimmer.block_count": 40}), tensors)
-    assert ggufmeta.model_files(["m-UD-Q4_K_XL.gguf", "dflash-m-Q8_0.gguf", "mmproj-m-BF16.gguf"]) == ["m-UD-Q4_K_XL.gguf"]
+    assert gguf_names.model_files(["m-UD-Q4_K_XL.gguf", "dflash-m-Q8_0.gguf", "mmproj-m-BF16.gguf"]) == ["m-UD-Q4_K_XL.gguf"]
 
 
 def glimmer_vocabulary():
     """tokenizer.ggml.* of a vocabulary shaped as Muse Glimmer's: 200,000 normal tokens, 2,048 added ones."""
     tokens = [f"t{i}" for i in range(200000)] + [f"<|x{i}|>" for i in range(200000, 202048)]
-    for i, t in ggufmeta.GLIMMER_TOKENS.items():
+    for i, t in gguf_tokenizer.GLIMMER_TOKENS.items():
         tokens[i] = t
     return {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.pre": "inkling2", "tokenizer.ggml.tokens": tokens,
             "tokenizer.ggml.token_type": [1] * 200000 + [3] * 2048, "tokenizer.ggml.merges": [],
@@ -197,16 +197,16 @@ def test_glimmer_gguf_model_dir(tmp_path, monkeypatch):
     import launch
 
     vocab = glimmer_vocabulary()
-    assert ggufmeta.vocabulary_problem({**GLIMMER_KV, **vocab}) is None
+    assert gguf_tokenizer.vocabulary_problem({**GLIMMER_KV, **vocab}) is None
     tokens = list(vocab["tokenizer.ggml.tokens"])
     tokens[200023] = "<|other|>"
-    assert "200023: <|message|>" in ggufmeta.vocabulary_problem({**GLIMMER_KV, **vocab, "tokenizer.ggml.tokens": tokens})
+    assert "200023: <|message|>" in gguf_tokenizer.vocabulary_problem({**GLIMMER_KV, **vocab, "tokenizer.ggml.tokens": tokens})
     # (some GGUFs name Llama 4's pre-tokenizer, the same pattern: the same tokenizer; for another model it stays unknown)
     llama4 = {**GLIMMER_KV, **vocab, "tokenizer.ggml.pre": "llama4"}
-    assert ggufmeta.vocabulary_problem(llama4) is None
-    assert ggufmeta.tokenizer_json(llama4) == ggufmeta.tokenizer_json({**GLIMMER_KV, **vocab})
-    assert "expected 200023: <|message|>" in ggufmeta.vocabulary_problem({**llama4, "tokenizer.ggml.tokens": tokens})
-    assert "pre llama4" in ggufmeta.vocabulary_problem({**llama4, "general.architecture": "qwen35"})
+    assert gguf_tokenizer.vocabulary_problem(llama4) is None
+    assert gguf_tokenizer.tokenizer_json(llama4) == gguf_tokenizer.tokenizer_json({**GLIMMER_KV, **vocab})
+    assert "expected 200023: <|message|>" in gguf_tokenizer.vocabulary_problem({**llama4, "tokenizer.ggml.tokens": tokens})
+    assert "pre llama4" in gguf_tokenizer.vocabulary_problem({**llama4, "general.architecture": "qwen35"})
     hub, commit = tmp_path / "hub", "e" * 40
     snap = hub / "models--org--g-GGUF" / "snapshots" / commit
     snap.mkdir(parents=True)
@@ -227,16 +227,16 @@ def test_glimmer_gguf_model_dir(tmp_path, monkeypatch):
 def test_glimmer_gguf_is_the_checkpoints_tokenizer():
     """tokenizer.json, processor_config.json and the end tokens made for a GGUF: the checkpoint's own."""
     try:
-        gg, own = paths.gguf_path("unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL"), paths.snapshot(*paths.GLIMMER)
+        gg, own = paths.gguf_path("unsloth/Muse-Glimmer-1.5-30B-GGUF:UD-Q4_K_XL"), paths.snapshot(*checkpoints.GLIMMER)
         want = json.loads((own / "tokenizer.json").read_text(encoding="utf-8"))
     except FileNotFoundError:
         pytest.skip("not downloaded")
     kv, tensors = ggufmeta.header(gg)
-    assert ggufmeta.check(kv, tensors) is None and ggufmeta.vocabulary_problem(kv) is None
-    assert ggufmeta.tokenizer_json(kv) == want
+    assert ggufmeta.check(kv, tensors) is None and gguf_tokenizer.vocabulary_problem(kv) is None
+    assert gguf_tokenizer.tokenizer_json(kv) == want
     processor = json.loads((own / "processor_config.json").read_text())
     for part in ("image_processor", "video_processor"):
-        assert paths.GLIMMER_PROCESSOR[part].items() <= processor[part].items()
+        assert model_dirs.GLIMMER_PROCESSOR[part].items() <= processor[part].items()
 
 
 def test_qwen4_header_checks():
@@ -264,31 +264,31 @@ def test_qwen4_table_files():
     ple = [f"ple-Qwen4-35B-A3B-{t}.gguf" for t in ("BF16", "IQ4_NL", "Q8_0")]
     models = ["no-ple-Qwen4-35B-A3B-IQ4_XS.gguf", "Qwen4-35B-A3B-IQ4_XS-engram_Q8.gguf", "Simple-Q4_K_M.gguf"]
     for n in (*ple, "Qwen4-35B-A3B-PLE-Q8_0.gguf", "Qwen4-35B-A3B-ngram-IQ4_NL.gguf", "ngram/n-gram-Q8_0.gguf"):
-        assert ggufmeta.is_table_file(n), n
-    assert not any(ggufmeta.is_table_file(n) for n in models)
-    assert set(ggufmeta.model_files(ple + models)) == set(models)
-    assert ggufmeta.pick_table(ple + models, "q8_0") == ple[2]
-    assert ggufmeta.pick_table(ple[:1], None) == ple[0]
+        assert gguf_names.is_table_file(n), n
+    assert not any(gguf_names.is_table_file(n) for n in models)
+    assert set(gguf_names.model_files(ple + models)) == set(models)
+    assert gguf_names.pick_table(ple + models, "q8_0") == ple[2]
+    assert gguf_names.pick_table(ple[:1], None) == ple[0]
     with pytest.raises(ValueError, match="name one: BF16, IQ4_NL, Q8_0"):
-        ggufmeta.pick_table(ple, None)
+        gguf_names.pick_table(ple, None)
     split = [f"{q}/m-{q}-0000{i}-of-00002.gguf" for q in ("UD-Q4_K_XL", "UD-Q6_K") for i in (1, 2)]
-    assert ggufmeta.pick_table(split, "UD-Q6_K") == split[3]
-    assert ggufmeta.pick_table(models[1:2], None) == models[1]  # (a model in one file: check_table looks inside)
-    with pytest.raises(ggufmeta.NotThere, match="BF16"):
-        ggufmeta.pick_table(ple, "Q5_1")
+    assert gguf_names.pick_table(split, "UD-Q6_K") == split[3]
+    assert gguf_names.pick_table(models[1:2], None) == models[1]  # (a model in one file: check_table looks inside)
+    with pytest.raises(gguf_names.NotThere, match="BF16"):
+        gguf_names.pick_table(ple, "Q5_1")
 
 
 def test_qwen4_tokenizer_json():
     from tokenizers import Tokenizer as RustTokenizer
 
-    tj = ggufmeta.tokenizer_json(QWEN4_KV)
+    tj = gguf_tokenizer.tokenizer_json(QWEN4_KV)
     assert tj["model"]["vocab"] == {"a": 0, "b": 1, "ab": 2} and tj["model"]["merges"] == [["a", "b"]]
     assert [(t["id"], t["content"], t["special"]) for t in tj["added_tokens"]] == [
         (3, "<|endoftext|>", True), (4, "<|im_end|>", True), (5, "<think>", False)]  # (no [PAD6])
     tok = RustTokenizer.from_str(json.dumps(tj))
     assert tok.encode("ab<think>", add_special_tokens=False).ids == [2, 5]
     with pytest.raises(ValueError, match="not a vocabulary the server knows"):
-        ggufmeta.tokenizer_json(dict(QWEN4_KV, **{"tokenizer.ggml.pre": "llama-bpe"}))
+        gguf_tokenizer.tokenizer_json(dict(QWEN4_KV, **{"tokenizer.ggml.pre": "llama-bpe"}))
 
 
 def test_qwen4_gguf_model_dir(tmp_path, monkeypatch):
@@ -308,7 +308,7 @@ def test_qwen4_gguf_model_dir(tmp_path, monkeypatch):
     (hub / "models--org--q4-GGUF" / "refs" / "main").write_text(commit)
     monkeypatch.setattr(paths, "HF_HUB", hub)
     monkeypatch.setattr(paths, "LOCAL_COPIES", tmp_path / "none")
-    monkeypatch.setattr(ggufmeta, "vocabulary_problem", lambda kv: None)  # (a toy vocabulary: test_vocabulary_problem)
+    monkeypatch.setattr(gguf_tokenizer, "vocabulary_problem", lambda kv: None)  # (a toy vocabulary: test_vocabulary_problem)
     w = "org/q4-GGUF:Q4"
     gg = snap / "Q4" / "q4-Q4-00001-of-00002.gguf"
     assert paths.gguf_path(w) == gg and paths.model_type(w) == "qwen4_moe" and launch.family(w) == "qwen4_moe"
@@ -354,25 +354,25 @@ def test_qwen4_gguf_model_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("QWEN4_PLE_TABLE", "nonsense")
     assert "nonsense" in launch.gguf_check(w)
     # (deleting one table leaves the other)
-    gone = paths.removal("org/tables:Q8_0")
+    gone = downloads.removal("org/tables:Q8_0")
     assert "q4-PLE-Q8_0.gguf" in str(gone) and "Q4_K" not in str(gone)
 
 
 def test_qwen4_mtp_pinned(tmp_path, monkeypatch):
-    """A GGUF of unsloth's Qwen4-35B-A3B repository takes the pinned, updated MTP GGUF (paths.QWEN4_MTP) when it is
+    """A GGUF of unsloth's Qwen4-35B-A3B repository takes the pinned, updated MTP GGUF (checkpoints.QWEN4_MTP) when it is
     downloaded, whichever commit the model files are at; before that the MTP GGUF next to the model, as for others."""
     hub = tmp_path / "hub"
-    repo = hub / f"models--{paths.QWEN4[0].replace('/', '--')}" / "snapshots"
-    model = repo / paths.QWEN4[1] / paths.QWEN4[2]
-    old = repo / paths.QWEN4[1] / "MTP" / "mtp-Qwen4-35B-A3B-Q8_0.gguf"
+    repo = hub / f"models--{checkpoints.QWEN4[0].replace('/', '--')}" / "snapshots"
+    model = repo / checkpoints.QWEN4[1] / checkpoints.QWEN4[2]
+    old = repo / checkpoints.QWEN4[1] / "MTP" / "mtp-Qwen4-35B-A3B-Q8_0.gguf"
     for f in (model, old):
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_bytes(b"GGUF")
     monkeypatch.setattr(paths, "HF_HUB", hub)
     monkeypatch.setattr(paths, "LOCAL_COPIES", tmp_path / "none")
-    assert paths.QWEN4_MTP[0] == paths.QWEN4[0] and paths.QWEN4_MTP[1] != paths.QWEN4[1]
+    assert checkpoints.QWEN4_MTP[0] == checkpoints.QWEN4[0] and checkpoints.QWEN4_MTP[1] != checkpoints.QWEN4[1]
     assert paths.qwen4_drafts(model, "mtp") == str(old)
-    new = repo / paths.QWEN4_MTP[1] / paths.QWEN4_MTP[2]
+    new = repo / checkpoints.QWEN4_MTP[1] / checkpoints.QWEN4_MTP[2]
     new.parent.mkdir(parents=True)
     new.write_bytes(b"GGUF")
     assert paths.qwen4_drafts(model, "mtp") == str(new) == paths.qwen4_spec_drafts(model, "mtp:3")
@@ -403,7 +403,7 @@ def test_qwen4_release(tmp_path, monkeypatch):
     import launch
 
     hub = tmp_path / "hub"
-    repo, commit = paths.QWEN4_NVFP4
+    repo, commit = checkpoints.QWEN4_NVFP4
     snap = hub / f"models--{repo.replace('/', '--')}" / "snapshots" / commit
     (snap / "tokenizer-compat").mkdir(parents=True)
     monkeypatch.setattr(paths, "HF_HUB", hub)
@@ -414,7 +414,7 @@ def test_qwen4_release(tmp_path, monkeypatch):
                   lm + "layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight": "a.safetensors",
                   lm + "embed_tokens.weight": "a.safetensors",
                   lm + "layers.0.mlp.experts.0.gate_proj.weight_scale_2": "b.safetensors"}
-    (snap / paths.INDEX).write_text(json.dumps({"weight_map": weight_map}))
+    (snap / releases.INDEX).write_text(json.dumps({"weight_map": weight_map}))
     (snap / "config.json").write_text(json.dumps({"model_type": "qwen4_moe", "text_config": {}, "quantization_config": {}}))
     (snap / "generation_config.json").write_text(json.dumps({"eos_token_id": [248046, 248044]}))
     added = [{"id": i, "content": c, "special": True} for i, c in ((1, "<|im_end|>"), (2, "<think>"), (3, "</tool_call>"))]
@@ -423,14 +423,14 @@ def test_qwen4_release(tmp_path, monkeypatch):
     (compat / "tokenizer_config.json").write_text(json.dumps({"eos_token": "<|im_end|>"}))
     (compat / "chat_template.jinja").write_text("{{ messages }}")
     w = "qwen4-nvfp4"
-    assert paths.qwen4_shards(weight_map) == ["a.safetensors", "b.safetensors"] and paths.qwen4_problem(weight_map) is None
-    assert "NVFP4" in paths.qwen4_problem({lm + "layers.0.mlp.experts.gate_up_proj": "a.safetensors"})
-    assert paths.model_type(w) == launch.family(w) == "qwen4_moe" and not paths.is_downloaded(w)
+    assert releases.qwen4_shards(weight_map) == ["a.safetensors", "b.safetensors"] and releases.qwen4_problem(weight_map) is None
+    assert "NVFP4" in releases.qwen4_problem({lm + "layers.0.mlp.experts.gate_up_proj": "a.safetensors"})
+    assert paths.model_type(w) == launch.family(w) == "qwen4_moe" and not downloads.is_downloaded(w)
     with pytest.raises(FileNotFoundError, match="not downloaded completely"):
         paths.engine_target(w)
     for f in ("a", "b"):  # (not the shard of the table alone)
         (snap / f"{f}.safetensors").write_bytes(b"")
-    assert paths.is_downloaded(w)
+    assert downloads.is_downloaded(w)
     d = paths.engine_target(w)
     assert d == paths.engine_target(repo) and d.parent == tmp_path / "qjet" / "qwen4"  # (by its repository's name too)
     assert paths.model_type(repo) == "qwen4_moe" and paths.engine_source(w) == str(snap)
@@ -438,14 +438,14 @@ def test_qwen4_release(tmp_path, monkeypatch):
     assert [t["special"] for t in json.loads((d / "tokenizer.json").read_text())["added_tokens"]] == [True, False, False]
     # the drafters: DFlash 2, the release's own MTP block without it or when asked for
     assert paths.qwen4_spec_drafts(snap, "mtp:3") == paths.qwen4_spec_drafts(snap, "") == str(snap)
-    dflash = hub / f"models--{paths.QWEN4_DFLASH2[0].replace('/', '--')}" / "snapshots" / paths.QWEN4_DFLASH2[1]
+    dflash = hub / f"models--{checkpoints.QWEN4_DFLASH2[0].replace('/', '--')}" / "snapshots" / checkpoints.QWEN4_DFLASH2[1]
     dflash.mkdir(parents=True)
     assert paths.qwen4_spec_drafts(snap, "") == str(dflash)
     # the n-gram table of the tested GGUF, whose model file is not needed, or model.ple_table's
     model, env = launch.model_of(w), {}
     with pytest.raises(FileNotFoundError, match="not downloaded"):
         model.engine_files(w, d, None, "none", env)
-    table = hub / f"models--{paths.QWEN4[0].replace('/', '--')}" / "snapshots" / paths.QWEN4[1] / paths.QWEN4[2].replace("00001-of", "00002-of")
+    table = hub / f"models--{checkpoints.QWEN4[0].replace('/', '--')}" / "snapshots" / checkpoints.QWEN4[1] / checkpoints.QWEN4[2].replace("00001-of", "00002-of")
     table.parent.mkdir(parents=True)
     table.write_bytes(b"")
     assert model.engine_files(w, d, None, "none", env) == (str(snap), None) and env == {"QWEN4_PLE_TABLE": str(table)}
@@ -457,9 +457,9 @@ def test_qwen4_release(tmp_path, monkeypatch):
     # a fine-tune in the same format is listed; the release has its own name
     tune = hub / "models--org--tune" / "snapshots" / ("f" * 40)
     tune.mkdir(parents=True)
-    for f in (paths.INDEX, "config.json"):
+    for f in (releases.INDEX, "config.json"):
         (tune / f).write_text((snap / f).read_text())
-    assert list(paths.downloaded_repos()) == ["org/tune@" + "f" * 40]
+    assert list(downloads.downloaded_repos()) == ["org/tune@" + "f" * 40]
 
 
 def test_gguf_path(tmp_path, monkeypatch):
@@ -481,7 +481,7 @@ def test_gguf_path(tmp_path, monkeypatch):
         paths.gguf_path("org/other:Q8_0")
     assert paths.gguf_path(str(snap / "m-Q8_0.gguf")) == snap / "m-Q8_0.gguf"
     assert paths.gguf_path("gdnfp4") is None
-    assert {k: v for k, v in paths.downloaded_repos().items()} == {"org/m-GGUF:Q8_0": snap / "m-Q8_0.gguf"}
+    assert {k: v for k, v in downloads.downloaded_repos().items()} == {"org/m-GGUF:Q8_0": snap / "m-Q8_0.gguf"}
 
 
 def basalt_metadata(table=20):
@@ -507,18 +507,18 @@ def test_basalt_range_reader():
         start += size
     header = struct.pack("<8sIIQ40x", b"BASALTMF", 2, len(sections) + 1, start)
     ranges = {(0, 65536): (header + directory).ljust(65536, b"\0"), (start - len(meta), len(meta)): meta}
-    pack = ggufmeta.read_basalt(lambda off, n: ranges.pop((off, n)), start)
+    pack = basalt.read(lambda off, n: ranges.pop((off, n)), start)
     assert not ranges
-    assert ggufmeta.basalt_header(*pack)[1][ggufmeta.QWEN4_TABLE][0] == 8
+    assert basalt.header(*pack)[1][ggufmeta.QWEN4_TABLE][0] == 8
     with pytest.raises(ValueError, match="truncated"):
-        ggufmeta.read_basalt(lambda off, n: b"", start)
+        basalt.read(lambda off, n: b"", start)
 
 
 @pytest.mark.parametrize("kind", ["STQ", "EXL3", "MXFP8"])
 def test_basalt_unsupported(kind):
     sections, model = basalt_metadata()
     model["checkpoint"]["experts"]["format"] = kind.lower()
-    assert kind in ggufmeta.basalt_problem(sections, model)
+    assert kind in basalt.problem(sections, model)
 
 
 def test_basalt_stq_pack():
@@ -526,7 +526,7 @@ def test_basalt_stq_pack():
     sections, model = basalt_metadata()
     model["stq"] = {"avg_bpw": 3.0}
     sections["experts"] = (0, 12236881920)
-    assert ggufmeta.basalt_problem(sections, model) == "unsupported Basalt expert type: STQ"
+    assert basalt.problem(sections, model) == "unsupported Basalt expert type: STQ"
 
 
 def test_basalt_pool_and_template():
@@ -537,24 +537,24 @@ def test_basalt_pool_and_template():
     model["tensors"]["blk.0.attn_qkv.weight"] = {"type_id": 14, "shape": [2048, 8192], "bytes": 13762560,
                                                 "offset": 12060602368}
     model["gguf_kv"]["tokenizer.chat_template"] = "embedded"
-    assert ggufmeta.basalt_header(sections, model)[0]["tokenizer.chat_template"] == "embedded"
+    assert basalt.header(sections, model)[0]["tokenizer.chat_template"] == "embedded"
     del model["tensors"]["output.weight"]
-    assert "output.weight" in ggufmeta.basalt_problem(sections, model)
+    assert "output.weight" in basalt.problem(sections, model)
 
 
 def test_basalt_bad_range_and_missing_section():
     sections, model = basalt_metadata()
     model["tensors"]["token_embd.weight"]["offset"] = -1
-    assert "tensor range" in ggufmeta.basalt_problem(sections, model)
+    assert "tensor range" in basalt.problem(sections, model)
     del sections["hc_fp8"]
-    assert "hc_fp8" in ggufmeta.basalt_problem(sections, model)
+    assert "hc_fp8" in basalt.problem(sections, model)
 
 
 def test_basalt_tools_and_media(tmp_path):
     from tokenizer import Tokenizer
 
-    kv, _ = ggufmeta.basalt_header(*basalt_metadata())
-    (tmp_path / "tokenizer.json").write_text(json.dumps(ggufmeta.tokenizer_json(QWEN4_KV)), encoding="utf-8")
+    kv, _ = basalt.header(*basalt_metadata())
+    (tmp_path / "tokenizer.json").write_text(json.dumps(gguf_tokenizer.tokenizer_json(QWEN4_KV)), encoding="utf-8")
     (tmp_path / "tokenizer_config.json").write_text(json.dumps({"chat_template": kv["tokenizer.chat_template"]}),
                                                     encoding="utf-8")
     user = {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Inspect this"}]}
@@ -590,12 +590,12 @@ def test_the_tested_gguf():
     from tokenizer import Tokenizer, fingerprint
 
     try:
-        gg = paths.gguf_path(paths.GGUF_TESTED)
-        own = launch.model_dir(paths.GGUF_TESTED)
+        gg = paths.gguf_path(checkpoints.GGUF_TESTED)
+        own = launch.model_dir(checkpoints.GGUF_TESTED)
     except FileNotFoundError as e:
         pytest.skip(str(e))
     assert gg.name == "Qwen3.8-27B-UD-Q4_K_XL.gguf" and json.loads((own / "config.json").read_text())["gguf"] == str(gg)
-    assert launch.gguf_check(paths.GGUF_TESTED) is None and launch.template_of(paths.GGUF_TESTED) == gg
+    assert launch.gguf_check(checkpoints.GGUF_TESTED) is None and launch.template_of(checkpoints.GGUF_TESTED) == gg
     assert json.loads((own / "generation_config.json").read_text())["eos_token_id"] == [248046, 248044]
     tok = Tokenizer(own, template=gg)
     msgs = [{"role": "system", "content": "a"}, {"role": "system", "content": "b"}, {"role": "user", "content": "c"}]

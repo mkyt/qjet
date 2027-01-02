@@ -91,7 +91,8 @@ def main():
     from transformers import AutoTokenizer
 
     from q27lib import UNKEYED, Engine
-    from qjet.paths import DFLASH2, DSPINE, TARGET, engine_target, snapshot
+    from qjet.checkpoints import DFLASH2, DSPINE, TARGET
+    from qjet.paths import engine_target, snapshot
 
     mdir = engine_target(os.environ.get("WEIGHTS") or "gdnfp4")
     tok = AutoTokenizer.from_pretrained(mdir if (pathlib.Path(mdir) / "tokenizer.json").is_file() else snapshot(*TARGET))

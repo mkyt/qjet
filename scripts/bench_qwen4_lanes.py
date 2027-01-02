@@ -17,7 +17,8 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / p) for p in (".", "frontend", "engine/python")]
 from q27lib import Engine
-from qjet.paths import gguf_model_dir, qwen4_drafts, qwen4_model, qwen4_model_dir
+from qjet.model_dirs import gguf_model_dir, qwen4_model_dir
+from qjet.paths import qwen4_drafts, qwen4_model
 from tokenizer import Tokenizer
 
 

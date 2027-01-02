@@ -13,7 +13,7 @@ sys.path[:0] = [str(ROOT / "frontend"), str(ROOT), str(ROOT / "scripts")]
 import config  # noqa: E402
 import launch  # noqa: E402
 import models  # noqa: E402
-from qjet import drafters, paths  # noqa: E402
+from qjet import checkpoints, drafters, paths  # noqa: E402
 
 DIMS = {m.family: m.facts["drafter"] for m in models.ALL}
 
@@ -161,7 +161,7 @@ def test_engine_files(family, monkeypatch, tmp_path):
 
 def test_other_specs_keep_their_drafter(monkeypatch, tmp_path):
     monkeypatch.setenv("QJET_DRAFT_MODEL", str(write(tmp_path / "own", *drafter("qwen3_5"))))
-    dspine = tmp_path / "hub/models--tencent--Qwen3.8-27B-DSpine-b16/snapshots" / paths.DSPINE[1]
+    dspine = tmp_path / "hub/models--tencent--Qwen3.8-27B-DSpine-b16/snapshots" / checkpoints.DSPINE[1]
     dspine.mkdir(parents=True)
     assert models.of("qwen3_5").engine_files("w", tmp_path, None, "dspine", {})[1] == str(dspine)
     nemo = models.of("nemochonk")
@@ -172,7 +172,7 @@ def test_other_specs_keep_their_drafter(monkeypatch, tmp_path):
 
 
 def test_the_tested_drafter_without_a_revision():
-    assert paths.name_parts("tlwu/NemoChonk-Nano-95B-A7B-DFlash2", "draft") == (*paths.NEMOCHONK_DFLASH2, None)
+    assert paths.name_parts("tlwu/NemoChonk-Nano-95B-A7B-DFlash2", "draft") == (*checkpoints.NEMOCHONK_DFLASH2, None)
     assert paths.name_parts("tlwu/NemoChonk-Nano-95B-A7B-DFlash2@main", "draft")[1] == "main"
     assert paths.name_parts("org/d", "draft") == ("org/d", None, None) and paths.name_parts("/hf/d", "draft") is None
 
@@ -233,7 +233,7 @@ def hub(monkeypatch):
 def test_download(hub, monkeypatch, capsys):
     good, bad = drafter("nemochonk"), drafter("nemochonk", {"tap_mode": "block_readout"})
     release = ({}, {}, ())
-    main = hub({paths.NEMOCHONK[0]: release, paths.NEMOCHONK_DFLASH2[0]: (*good, ()), "org/d": (*good, ("README.md", "optimizer.bin")), "org/bad": (*bad, ())})
+    main = hub({checkpoints.NEMOCHONK[0]: release, checkpoints.NEMOCHONK_DFLASH2[0]: (*good, ()), "org/d": (*good, ("README.md", "optimizer.bin")), "org/bad": (*bad, ())})
 
     def planned():
         main("--weights", "nemochonk", "--dry-run")
@@ -257,21 +257,21 @@ def test_download(hub, monkeypatch, capsys):
 
 def test_check_draft(hub, capsys, tmp_path):
     good = drafter("nemochonk")
-    main = hub({paths.NEMOCHONK_DFLASH2[0]: (*good, ()), "org/d": (*good, ())})
+    main = hub({checkpoints.NEMOCHONK_DFLASH2[0]: (*good, ()), "org/d": (*good, ())})
 
     def check(name, family="nemochonk"):
         main("--check-draft", name, "--family", family, "--json")
         return json.loads(capsys.readouterr().out)
     c = check("org/d")
     assert c["event"] == "extra" and c["ok"] and c["download"] == c["bytes"] > 0 and not c["tested"]
-    assert check(paths.NEMOCHONK_DFLASH2[0])["tested"]
+    assert check(checkpoints.NEMOCHONK_DFLASH2[0])["tested"]
     assert "another model" in check("org/d", "qwen3_5")["why"]
     assert check(str(write(tmp_path / "here", *good)))["ok"] and check(str(tmp_path / "none"))["missing"]
     assert "ORG/NAME" in check("nonsense")["why"]
 
 
-@pytest.mark.parametrize("family, pin", [("qwen3_5", paths.DFLASH2), ("qwen4_moe", paths.QWEN4_DFLASH2), ("muse_glimmer", paths.GLIMMER_DFLASH2),
-                                         ("nemochonk", paths.NEMOCHONK_DFLASH2)])
+@pytest.mark.parametrize("family, pin", [("qwen3_5", checkpoints.DFLASH2), ("qwen4_moe", checkpoints.QWEN4_DFLASH2), ("muse_glimmer", checkpoints.GLIMMER_DFLASH2),
+                                         ("nemochonk", checkpoints.NEMOCHONK_DFLASH2)])
 def test_the_tested_drafters(family, pin, monkeypatch):
     # The dimensions of the models' files against the real drafters, where they are downloaded.
     monkeypatch.undo()

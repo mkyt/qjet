@@ -45,7 +45,8 @@ def main():
     args = ap.parse_args()
 
     from q27lib import Engine
-    from qjet.paths import TARGET, snapshot
+    from qjet.checkpoints import TARGET
+    from qjet.paths import snapshot
 
     prompts = [json.loads(line) for line in open(ROOT / "bench/golden/prompts.jsonl")]
     base = max(prompts, key=lambda p: len(p["ids"]))["ids"]

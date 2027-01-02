@@ -112,10 +112,12 @@ def load_tasks(rng):
 def model_paths(model):
     """(target directory, drafter directory) of --model."""
     if model == "glimmer":
-        from qjet.paths import GLIMMER_DFLASH2, engine_target, snapshot
+        from qjet.checkpoints import GLIMMER_DFLASH2
+        from qjet.paths import engine_target, snapshot
 
         return engine_target("glimmer"), snapshot(*GLIMMER_DFLASH2)
-    from qjet.paths import DFLASH2, TARGET, snapshot
+    from qjet.checkpoints import DFLASH2, TARGET
+    from qjet.paths import snapshot
 
     return snapshot(*TARGET), snapshot(*DFLASH2)
 

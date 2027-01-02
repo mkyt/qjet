@@ -58,7 +58,8 @@ def cmd_ref(args, tok, proc):
     from qwen27b.model import Qwen38Reference, SeqState
     from qwen27b.vision import VisionReference, mrope_positions
     from formats.weights import Checkpoint
-    from qjet.paths import TARGET, snapshot
+    from qjet.checkpoints import TARGET
+    from qjet.paths import snapshot
 
     ckpt = Checkpoint(snapshot(*TARGET))
     vis = VisionReference(ckpt, args.device)
@@ -220,7 +221,8 @@ def cmd_bench(args, tok, proc):
 def main():
     from transformers import AutoImageProcessor, AutoTokenizer
 
-    from qjet.paths import TARGET, snapshot
+    from qjet.checkpoints import TARGET
+    from qjet.paths import snapshot
 
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["ref", "engine", "spec", "bench"])

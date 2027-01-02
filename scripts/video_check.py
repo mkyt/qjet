@@ -80,7 +80,8 @@ def cmd_embeds(args):
     from q27lib import Engine
     from qwen27b.vision import VisionReference
     from formats.weights import Checkpoint
-    from qjet.paths import snapshot, TARGET
+    from qjet.checkpoints import TARGET
+    from qjet.paths import snapshot
 
     raw, proc, plan, frames, t_dec = load(args, args.seconds)
     t, gh, gw = plan.grid
@@ -171,7 +172,8 @@ def cmd_ref(args):
     from qwen27b.model import Qwen38Reference, SeqState
     from qwen27b.vision import VisionReference, mrope_positions
     from formats.weights import Checkpoint
-    from qjet.paths import snapshot, TARGET
+    from qjet.checkpoints import TARGET
+    from qjet.paths import snapshot
 
     proc = transformers.AutoProcessor.from_pretrained(args.model)
     mine = videoproc.VideoProcessor(args.model)
@@ -323,7 +325,8 @@ def cmd_bench(args):
 
 
 def main():
-    from qjet.paths import TARGET, snapshot
+    from qjet.checkpoints import TARGET
+    from qjet.paths import snapshot
 
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["embeds", "bench", "ref", "engine"])

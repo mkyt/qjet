@@ -44,7 +44,7 @@ class NemoChonk(Model):
         return engine_source(weights), "mtp" if spec != "none" else None
 
     def drafter(self, spec):
-        from qjet.paths import NEMOCHONK_DFLASH2
+        from qjet.checkpoints import NEMOCHONK_DFLASH2
 
         return NEMOCHONK_DFLASH2 if spec == "dflash2" else None  # (the MTP block: the checkpoint's own)
 
@@ -52,7 +52,7 @@ class NemoChonk(Model):
         return super().has_draft(spec, weights) if spec == "dflash2" else True
 
     def template(self, path, gguf):
-        """Always the server's own template, in the model directory (paths.NEMOCHONK_TEMPLATE)."""
+        """Always the server's own template, in the model directory (model_dirs.NEMOCHONK_TEMPLATE)."""
         return path
 
     # ------------------------------------------------------------ chat format
