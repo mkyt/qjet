@@ -11,7 +11,7 @@ and `scripts/serve.sh` do, how to update, and the Windows package.
   - **Linux or WSL2** with Docker and the NVIDIA Container Toolkit, or
   - **Windows** (64-bit, native): nothing else, the [Windows package](#windows-native) brings its own Python.
 - Host RAM: at least 16 GB for Qwen3.8-27B (the engine pins about 8 GB: the embedding table, the prefix cache, the
-  vision tower); 16 GB for Qwen4-35B-A3B (its n-gram table stays on the SSD, about 0.7 GB of RAM;
+  vision tower; with every model up to 4 GiB more for conversations that wait, `QJET_KV_RAM_GIB`, as far as RAM is free); 16 GB for Qwen4-35B-A3B (its n-gram table stays on the SSD, about 0.7 GB of RAM;
   `QWEN4_PLE_IO=ram` pins 11.5 GB more, `QWEN4_EXPERTS_RAM_GIB` pins what it moves out of VRAM, and a 1M context
   pins about 12 GB more for its KV cache, `QWEN4_KV_RAM_GIB`: 32 GB in all); 16 GB for Muse Glimmer 1.5 30B (the
   vision tower and the prefix cache pin about 6 GB); 32 GB for the server alone for NemoChonk Nano's MXFP4 release
@@ -150,7 +150,7 @@ server then takes no VRAM until the first request and frees it after 30 minutes 
 ([docs/configuration.md](configuration.md#tray-app)). The program is not signed, so Windows may warn about it at the
 first start. To check the download, compare the zip's SHA-256 with the release's, or check its signed
 build provenance with the [GitHub CLI](https://cli.github.com/): `gh attestation verify
-qjet-v0.18.1-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
+qjet-v0.19.0-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
 `app\engine\build\q27.dll`, `qwen4.dll`, `glimmer.dll`, `nemochonk.dll` and `qjet_common.dll` in it).
 
 Or run `start.cmd`, which keeps the server in a console window and loads the engine at once. Choose the model first: with

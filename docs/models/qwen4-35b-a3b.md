@@ -16,7 +16,7 @@ Contents: [Specification](#specification) · [Weights](#weights) ([the NVFP4 rel
 | Experts | 256 per layer, 8 per token, plus a shared one (3B active parameters) |
 | Dimensions | hidden size 2048; an n-gram embedding table of 10 million rows |
 | Weight formats | safetensors: **yes** (NVFP4 experts) · GGUF: **yes** |
-| Context | 262,144 tokens; 1,048,576 (the model's limit) with the KV cache partly in host RAM |
+| Context | 262,144 tokens with the NVFP4 release, 223,232 with the default GGUF on a 32 GB card ([more](#settings-and-behavior)); 1,048,576 (the model's limit) with the KV cache partly in host RAM |
 | KV cache | FP8 by default, 12,160 bytes per token (10 layers, with the indexer's keys) |
 | Requests at once | 4 by default, up to 32 |
 | Speculative decoding | DFlash 2 (default) or MTP (`QWEN4_SPEC=mtp:5`) |
@@ -50,7 +50,7 @@ reads every one and says), and nothing else is needed. The engine reads every un
 (BF16 experts) and `BF16`: the token embedding in IQ4_NL, Q5_K, Q6_K or Q8_0, the n-gram table in IQ4_NL (11.5 GB),
 Q5_1 (15.4 GB, `UD-Q5_*`) or Q8_0 (21.8 GB, `UD-Q6_*` and `Q8_0`). Only `UD-Q4_K_XL` is measured. The quantizations
 that share a table share its file: a second one links it rather than downloading it again. What the VRAM holds
-besides the weights, with the default profile (262K tokens, 4 requests, DFlash 2, images), estimated from the
+besides the weights, with the default profile (4 requests, DFlash 2, images), estimated from the
 headers:
 
 | Quantization | Weights in VRAM | The default profile |
@@ -100,6 +100,19 @@ Apache-2.0 Qwen4 template from the unsloth GGUF, with the source revision record
 `frontend/templates/qwen4.jinja`. Row-scaled INT8 and FP8 matrices are adapted to Q8_0 during loading.
 When GDN combines Q6_K projections with BF16 rows it converts both to Q8_0.
 
+**Quality.** `jesdga/Qwen4-35B-A3B-Basalt:NVFP4` (`e986e97`) against the other two checkpoints, on one build through the
+server with each one's defaults, thinking off, greedy, 1 run on 2027-01-02:
+
+| | Basalt NVFP4 | `qwen4-nvfp4` (RadixArk) | `UD-Q4_K_XL` |
+| --- | ---: | ---: | ---: |
+| GSM8K, all 1,319 questions | 96.5% | 96.5% | 96.1% |
+| BFCL v3 tool calls, 1,000 cases | 80.5% | 82.1% | 80.0% |
+| ... simple / multiple / parallel / parallel_multiple | 91.2 / 92.5 / 57.5 / 70.0% | 91.2 / 90.5 / 66.0 / 71.5% | 88.8 / 89.5 / 59.5 / 73.5% |
+| KL against llama.cpp on `UD-Q4_K_XL` (35,328 positions) | 0.161 | 0.161 | |
+
+These tests do not tell the three apart (paired sign tests of the pack against the others: p = 1.00 and 0.50 on GSM8K, 0.22
+and 0.75 on BFCL). Fine-tunes in this format were not measured.
+
 To check a pack from a program of your own, pass a byte-range reader and the file size to
 `qjet.basalt.read(read_at, size)`. The callback takes an offset and a length. Only the directory and
 JSON metadata are read. Pass the returned pair to `basalt.problem(*pair)` for a rejection reason or
@@ -134,7 +147,7 @@ QJET_PROFILE=qwen4-35b-nvfp4 docker compose up -d serve
 | Decode, one request: code / JSON / prose (tok/s, mean of 10) | **887 / 1,129 / 621** | 772 / 978 / 545 |
 | Concurrent requests, total: 1 / 4 / 8 (tok/s) | **1,026 / 2,003 / 2,955** | 926 / 1,854 / 2,609 |
 | GSM8K, all 1,319 questions | 96.1% | 96.5% (p = 0.50) |
-| BFCL v3 tool calls, 800 cases | 82.8% | 81.5% |
+| BFCL v3 tool calls, 1,000 cases | 82.8% | 81.5% |
 | Perplexity of text and code (28,668 tokens) | +1.7%, nearly all of it on Japanese prose | reference |
 
 - **Which to take.** The release for speed and long prompts, or when the VRAM is short (a 1M-token context needs less host
@@ -181,7 +194,8 @@ scripts/download-weights.sh && docker compose up -d serve
   [configuration](../configuration.md)). Host RAM is better spent on experts moved out of VRAM
   (`QWEN4_EXPERTS_RAM_GIB`).
 - **A small KV cache.** Only the 10 attention layers keep one, in FP8 with FP8 indexer keys: 12,160 bytes per token,
-  so the full 262K context fits next to the weights with four requests, the vision tower and the drafter.
+  so a context of 223K tokens (262K with the NVFP4 release) fits next to the weights with four requests, the vision tower
+  and the drafter.
 - **Speculative decoding** with RadixArk's [DFlash 2](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) drafter
   (`QWEN4_SPEC=mtp:5`: the model's own MTP layer, faster on prose; [comparison](#dflash-2-or-mtp)), batched across requests like Qwen3.8-27B's;
   MTP drafts for all of them in one pass per draft depth. `MAX_SEQS` goes up to 32: with 32 requests decoding at once,
@@ -203,7 +217,7 @@ Compared with Qwen3.8-27B:
 | --- | --- |
 | Requests | Up to `MAX_SEQS` at once (default 4 for Qwen4, 1–32); prompts take turns on the GPU (a prefill chunk each, as with Qwen3.8-27B); requests in decode advance together in one batched speculative step (`BATCH_DECODE=1`, the default: each request's tokens and logprobs are the same as alone). The experts each request routes to differ, so the MoE reads grow with the requests: a step of 8 requests with 36 rows takes 10.0 ms (NVFP4 release). With DFlash 2 each request drafts 7 tokens, and the step verifies the rows likeliest to be accepted over all requests. With `SPEC=none` the requests in decode also advance in one batched step (one row each, the recurrent states updated in place). Each request beyond the first has an 88 MiB parking area for its recurrent state (with the vision tower on 32 GB and the defaults, `MAX_SEQS=8` fits a context of 243,712 tokens); the KV cache is paged (64 tokens a page) and shared by all requests |
 | Prefix cache | As Qwen3.8-27B's (`STATE_HOST_CACHE`, `CHECKPOINT_INTERVAL`): checkpoints inside a prompt and after each request, their KV pages shared by reference. A checkpoint is 88 MiB of host memory, so the default 4 GiB holds 46 |
-| Context | `MAX_TOKENS`, lowered to what the free VRAM holds (`MAX_TOKENS_FIT=1`), shared by the requests running at once. On a 32 GB card with `VISION=host` and the defaults (FP8 KV, FP8 indexer keys, DFlash 2 alone) the full 262,144 tokens with `MAX_SEQS=4` and 243,712 with `MAX_SEQS=8`; with FP16 KV (`fp16`) 148,480. The KV cache is `KV_DTYPE` (default `fp8`; see `KV_DTYPE` in [Serving](../configuration.md#engine-memory-and-the-engine)); per token and attention layer it holds K and V (2 KV heads of 256) and the sparse attention's indexer keys (`QWEN4_IDX_DTYPE`: 192 bytes as FP8, 640 as FP32), 1,216 bytes with FP8 KV. MTP adds a layer: with `QWEN4_SPEC=mtp:D` 235,520 tokens |
+| Context | `MAX_TOKENS`, lowered to what the free VRAM holds (`MAX_TOKENS_FIT=1`), shared by the requests running at once. On a 32 GB card with `VISION=host` and the defaults (FP8 KV, FP8 indexer keys, DFlash 2 alone) 223,232 tokens with `MAX_SEQS=4`, or the full 262,144 with the NVFP4 release, with `KV_DTYPE=nvfp4`, or with `PREFILL_CHUNK=2048` (shorter prompt passes take 0.75 GiB less VRAM than the default 5376); with the default and `MAX_SEQS=8` about 196,000. `QWEN4_EXPERTS_LEND=1` also gives the GGUF the full 262,144 and keeps the longer passes: the KV cache takes the VRAM of up to 1 GiB of experts only while it needs it, and decoding is slower while they are in host RAM. The KV cache is `KV_DTYPE` (default `fp8`; see `KV_DTYPE` in [Serving](../configuration.md#engine-memory-and-the-engine)); per token and attention layer it holds K and V (2 KV heads of 256) and the sparse attention's indexer keys (`QWEN4_IDX_DTYPE`: 192 bytes as FP8, 640 as FP32), 1,216 bytes with FP8 KV. MTP adds a layer: with `QWEN4_SPEC=mtp:D` 168,960 tokens |
 | Speculative decoding | The drafter `QWEN4_SPEC` names is loaded alone (default `dflash:7`, DFlash 2; `mtp:5` suits prose, and makes the download take the MTP GGUF), none with `SPEC=none`. The other drafter's VRAM goes to the KV: with both loaded (FP32 indexer keys) the context was 126,976 tokens, with DFlash 2 alone 199,680 |
 | Sampling | Greedy or sampled (lossless with the drafts; a seed gives the same tokens with or without drafts and in any batch), top-k / top-p / min-p, presence / frequency penalties, `logit_bias`, `min_tokens`, `ignore_eos`, logprobs, stop strings, `tool_choice` |
 | Structured output | `response_format`, `structured_outputs`, the Responses / Anthropic formats (the grammar masks every verify row, as with Qwen3.8-27B) |
@@ -282,7 +296,7 @@ v0.16.0 (2026-12-29), the defaults with `MAX_SEQS=8`, the same scripts and setti
 | Concurrent requests, total: 1 / 4 / 8 (tok/s) | **1,026 / 2,003 / 2,955** | 926 / 1,854 / 2,609 | 292 / 924 / 1,353 |
 | Prefill of 19.5K / 73K / 152K tokens (tok/s) | **32,733 / 35,002 / 33,967** | 24,745 / 24,847 / 24,268 | 11,477 / 8,958 / 6,771 |
 | Time to first token for a 152K-token prompt | **4.5 s** | 6.3 s | 22.4 s |
-| Requests at once, at the full 262,144-token context | 8 | 4 by default (8: 239,616 tokens) | 8 by default, up to 16 |
+| Requests at once, at the full 262,144-token context | 8 | 223,232 tokens with 4 (8: about 196,000) | 8 by default, up to 16 |
 
 ### DFlash 2 or MTP
 
@@ -301,7 +315,7 @@ one request (`UD-Q4_K_XL`, 320 tokens, in-process, RTX 5090 at 400 W, 2026-12-28
 | **Harmonic mean of the 14 texts** | **472** | 437 | **471** | 444 |
 
 - **MTP** suits chat and writing; its layer keeps a KV cache of its own, so the context that fits is shorter with a GGUF
-  (235,520 tokens).
+  (168,960 tokens with the defaults).
 - **DFlash 2** suits long mathematical reasoning and repetitive structured output.
 - Choosing between the two within a request does not pay: telling them apart takes as many steps as it gains.
 
@@ -348,7 +362,7 @@ the first token of a later turn). Decode is unchanged (code / JSON / prose 670 /
 ### KV cache capacity
 
 12,160 bytes per token (10 attention layers of FP8 K and V, 2 heads of 256, and FP8 indexer keys): the full
-262,144-token context with `MAX_SEQS=4`, the vision tower and DFlash 2, 1.24 GiB of VRAM still free; 243,712 tokens
+262,144-token context with `MAX_SEQS=4`, the vision tower, DFlash 2 and `PREFILL_CHUNK=2048`, 1.24 GiB of VRAM still free; 243,712 tokens
 with `MAX_SEQS=8`; 148,480 with an FP16 KV cache. Other KV types and drafters:
 [configuration.md](qwen4-35b-a3b.md).
 
