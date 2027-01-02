@@ -20,7 +20,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine/python"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 
 
 def parse(cfg):
@@ -45,7 +45,7 @@ def main():
     args = ap.parse_args()
 
     from q27lib import Engine
-    from qwen27b.weights import TARGET, snapshot
+    from qjet.paths import TARGET, snapshot
 
     prompts = [json.loads(line) for line in open(ROOT / "bench/golden/prompts.jsonl")]
     base = max(prompts, key=lambda p: len(p["ids"]))["ids"]

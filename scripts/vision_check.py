@@ -24,6 +24,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine/python"))
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "reference"))
 
 CASES = {
@@ -38,7 +39,7 @@ def build(name, tok, proc):
     """(ids with image pads, spans, pixel_values, grid) of a case."""
     from PIL import Image
 
-    from qwen27b.vision import expand_image_pads
+    from qjet.image_tokens import expand_image_pads
 
     file, text = CASES[name]
     img = Image.open(ROOT / "bench/vision" / file).convert("RGB")
@@ -56,7 +57,8 @@ def cmd_ref(args, tok, proc):
 
     from qwen27b.model import Qwen38Reference, SeqState
     from qwen27b.vision import VisionReference, mrope_positions
-    from qwen27b.weights import TARGET, Checkpoint, snapshot
+    from formats.weights import Checkpoint
+    from qjet.paths import TARGET, snapshot
 
     ckpt = Checkpoint(snapshot(*TARGET))
     vis = VisionReference(ckpt, args.device)
@@ -102,8 +104,8 @@ def cmd_engine(args, tok, proc):
     import torch
 
     from q27lib import Engine
-    from qwen27b.vision import image_token_ids
-    from qwen27b.weights import engine_target
+    from qjet.image_tokens import image_token_ids
+    from qjet.paths import engine_target
 
     os.environ.setdefault("VISION", "bf16")
     eng = Engine(engine_target(args.weights), max_tokens=8192, kv_dtype=args.kv_dtype, prefill_chunk=args.prefill_chunk)
@@ -147,8 +149,8 @@ def cmd_spec(args, tok, proc):
     import os
 
     from q27lib import Engine
-    from qwen27b.vision import image_token_ids
-    from qwen27b.weights import draft_snapshot, engine_target
+    from qjet.image_tokens import image_token_ids
+    from qjet.paths import draft_snapshot, engine_target
 
     os.environ.setdefault("VISION", "bf16")
     os.environ["QJET_SKINNY_EXACT"] = "1"  # (verify-sized GEMMs with the decode summation order, as bench_spec.py)
@@ -193,7 +195,7 @@ def cmd_bench(args, tok, proc):
     import numpy as np
 
     from q27lib import Engine
-    from qwen27b.weights import engine_target
+    from qjet.paths import engine_target
 
     os.environ.setdefault("VISION", "bf16")
     eng = Engine(engine_target(args.weights), max_tokens=8192, kv_dtype=args.kv_dtype)
@@ -218,7 +220,7 @@ def cmd_bench(args, tok, proc):
 def main():
     from transformers import AutoImageProcessor, AutoTokenizer
 
-    from qwen27b.weights import TARGET, snapshot
+    from qjet.paths import TARGET, snapshot
 
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["ref", "engine", "spec", "bench"])

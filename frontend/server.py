@@ -45,7 +45,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "frontend"))
 sys.path.insert(0, str(ROOT / "engine/python"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 
 import catalog  # noqa: E402
 import config  # noqa: E402

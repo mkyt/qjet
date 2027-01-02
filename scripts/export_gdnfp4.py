@@ -17,8 +17,8 @@ import sys
 from safetensors import safe_open
 from safetensors.torch import save_file
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "reference"))
-from qwen27b.weights import engine_target  # noqa: E402
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+from qjet.paths import engine_target  # noqa: E402
 
 PROJ_SHARD = "model-00000-proj-nvfp4.safetensors"
 SHARD_BYTES = 5 * 1024**3

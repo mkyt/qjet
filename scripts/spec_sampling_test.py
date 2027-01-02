@@ -29,7 +29,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine/python"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 
 PROMPTS = {
     "story": "Write the opening sentence of a short story about a cat who learns to fly.",
@@ -91,7 +91,7 @@ def main():
     from transformers import AutoTokenizer
 
     from q27lib import UNKEYED, Engine
-    from qwen27b.paths import DFLASH2, DSPINE, TARGET, engine_target, snapshot
+    from qjet.paths import DFLASH2, DSPINE, TARGET, engine_target, snapshot
 
     mdir = engine_target(os.environ.get("WEIGHTS") or "gdnfp4")
     tok = AutoTokenizer.from_pretrained(mdir if (pathlib.Path(mdir) / "tokenizer.json").is_file() else snapshot(*TARGET))

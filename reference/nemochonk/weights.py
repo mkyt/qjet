@@ -16,8 +16,8 @@ from dataclasses import dataclass
 import numpy as np
 import torch
 
-from qwen27b.gguf import GGUFFile, dequantize
-from qwen27b.quant import to_e4m3, unpack_e2m1
+from formats.gguf import GGUFFile, dequantize
+from formats.quant import to_e4m3, unpack_e2m1
 
 ARCH = "nemochonk"
 

@@ -59,13 +59,12 @@ if ($LASTEXITCODE) { throw "pip install failed" }
 
 # The server: what the serving image copies (Dockerfile), the weight download and the engine libraries
 $app = Join-Path $dst "app"
-foreach ($d in "bench\draft-vocab", "engine\python", "frontend") {
+foreach ($d in "bench\draft-vocab", "engine\python", "frontend", "qjet") {
   New-Item -ItemType Directory -Force (Split-Path (Join-Path $app $d)) | Out-Null
   Copy-Item -Recurse $d (Join-Path $app $d)
 }
 Remove-Item -Recurse -Force (Join-Path $app "frontend\tests")
-New-Item -ItemType Directory -Force "$app\reference\qwen27b", "$app\scripts", "$app\engine\build" | Out-Null
-foreach ($f in "__init__.py", "paths.py", "ggufmeta.py", "adapters.py", "drafters.py", "tekken.py", "image_tokens.py") { Copy-Item "reference\qwen27b\$f" "$app\reference\qwen27b\" }
+New-Item -ItemType Directory -Force "$app\scripts", "$app\engine\build" | Out-Null
 Copy-Item scripts\download_weights.py, scripts\windows\start_package.py, scripts\windows\update.ps1 "$app\scripts\"
 Copy-Item engine\build\qjet_common.dll, engine\build\q27.dll, engine\build\qwen4.dll, engine\build\glimmer.dll, engine\build\nemochonk.dll "$app\engine\build\"
 Copy-Item scripts\windows\package.toml $app  # (the package's defaults, under qjet.toml: frontend/config.py)

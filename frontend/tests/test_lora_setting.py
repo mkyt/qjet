@@ -8,11 +8,11 @@ import sys
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "frontend"), str(ROOT / "reference"), str(ROOT / "engine/python")]
+sys.path[:0] = [str(ROOT / "frontend"), str(ROOT), str(ROOT / "engine/python")]
 
 import launch  # noqa: E402
 import models  # noqa: E402
-from qwen27b import adapters, ggufmeta, paths  # noqa: E402
+from qjet import adapters, ggufmeta, paths  # noqa: E402
 
 PEFT = ["adapter_config.json", "adapter_model.safetensors"]
 

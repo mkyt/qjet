@@ -8,11 +8,11 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "frontend"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 
 import config  # noqa: E402
 import configurator  # noqa: E402
-from qwen27b import paths  # noqa: E402
+from qjet import paths  # noqa: E402
 
 GGUF_REPO = "someone/Qwen3.8-27B-GGUF"
 COMMIT = "a" * 40

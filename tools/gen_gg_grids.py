@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate engine/src/common/gg_grids.cuh and reference/qwen27b/ggml_grids.py, the codebooks of ggml's i-quants, from
+"""Generate engine/src/common/gg_grids.cuh and reference/formats/ggml_grids.py, the codebooks of ggml's i-quants, from
 llama.cpp's ggml/src/ggml-common.h and its LICENSE (MIT, kept in both files):
 
     python3 tools/gen_gg_grids.py ggml-common.h LICENSE .
@@ -41,5 +41,5 @@ for name, (bits, vals) in tabs.items():
     for i in range(0, len(vals), 8):
         py.append("    " + ", ".join(f"0x{v:0{bits // 4}x}" for v in vals[i:i + 8]) + ",")
     py.append(")")
-(root / "reference/qwen27b/ggml_grids.py").write_text("\n".join(py) + "\n")
+(root / "reference/formats/ggml_grids.py").write_text("\n".join(py) + "\n")
 print({k: len(v[1]) for k, v in tabs.items()})

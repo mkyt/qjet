@@ -7,7 +7,7 @@ import json
 import pathlib
 import re
 
-from qwen27b import ggufmeta, paths
+from qjet import ggufmeta, paths
 
 WEIGHTS, CONFIG = "adapter_model.safetensors", "adapter_config.json"
 NAME = re.compile(r"([\w.-]+/[\w.-]+)(?:@([\w.-]+))?(?::([^:*]+))?")

@@ -64,7 +64,7 @@ def model_type(model_dir):
     """config.json's model_type of a model directory (a release in Mistral's layout has params.json instead: NemoChonk's
     is told by its layer pattern), or what a GGUF file's architecture stands for (None without either)."""
     if str(model_dir).lower().endswith(".basalt"):
-        from qwen27b import ggufmeta
+        from qjet import ggufmeta
         return ggufmeta.model_type(ggufmeta.header(model_dir)[0])
     if str(model_dir).endswith(".gguf"):
         return GGUF_ARCHS.get(gguf_architecture(model_dir))

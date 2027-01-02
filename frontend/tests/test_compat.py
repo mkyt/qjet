@@ -8,11 +8,11 @@ import sys
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "reference"), str(ROOT / "frontend"), str(ROOT / "frontend/tests")]
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT), str(ROOT / "frontend"), str(ROOT / "frontend/tests")]
 
 import catalog  # noqa: E402
 import download_weights as dw  # noqa: E402
-from qwen27b import ggufmeta, paths  # noqa: E402
+from qjet import ggufmeta, paths  # noqa: E402
 from test_gguf_weights import qwen_vocabulary, write_gguf  # noqa: E402
 
 DIMS = {"general.architecture": "qwen35", "qwen35.embedding_length": 5120, "qwen35.block_count": 65}

@@ -88,7 +88,9 @@ engine/       the engine: src/common/ the shared kernels (GEMMs, attention, GDN,
               tower, built as libq27.so, libqwen4.so, libglimmer.so and libnemochonk.so, which load
               libqjet_common.so
 frontend/     the HTTP server (OpenAI / Anthropic APIs, chat template, tool-call parsing, scheduler)
-reference/    PyTorch reference model, golden recordings
+qjet/         shared by the server, the downloads and the scripts: names of weights, headers of model files (no PyTorch)
+reference/    PyTorch reference models (qwen27b/, qwen4/, glimmer/, nemochonk/), the checkpoint formats they share
+              (formats/), golden recordings
 scripts/      weight download, end-to-end tests, benchmarks, quality evaluations, building gdnfp4;
               windows/: the Windows package (package.ps1, start.cmd) and serve.cmd for WSL2
 windows/tray/ the tray app of the Windows package (Win32, C++)

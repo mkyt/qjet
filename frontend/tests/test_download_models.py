@@ -9,10 +9,10 @@ import sys
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / p) for p in ("scripts", "frontend", "reference", "engine/python")]
+sys.path[:0] = [str(ROOT / p) for p in ("scripts", "frontend", ".", "engine/python")]
 
 import download_weights as dw  # noqa: E402
-from qwen27b import paths  # noqa: E402
+from qjet import paths  # noqa: E402
 
 FILES = ("config.json", "generation_config.json", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja",
          "model.safetensors")

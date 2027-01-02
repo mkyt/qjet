@@ -11,11 +11,11 @@ import urllib.error
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / p) for p in ("scripts", "frontend", "reference", "engine/python")]
+sys.path[:0] = [str(ROOT / p) for p in ("scripts", "frontend", ".", "engine/python")]
 
 import configurator  # noqa: E402
 import download_weights as dw  # noqa: E402
-from qwen27b import ggufmeta, paths  # noqa: E402
+from qjet import ggufmeta, paths  # noqa: E402
 
 REPO = "org/Qwen3.8-27B-GGUF"
 OLD, NEW = "a" * 40, "b" * 40

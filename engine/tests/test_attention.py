@@ -8,7 +8,7 @@ import torch
 
 from q27lib import call
 from qwen27b.model import TextConfig, apply_rope, rms_norm, rope_cos_sin
-from qwen27b.quant import quant_act_nvfp4, to_e4m3, unpack_e2m1
+from formats.quant import quant_act_nvfp4, to_e4m3, unpack_e2m1
 
 dev = "cuda"
 H, HKV, D, PAGE = 24, 4, 256, 64

@@ -10,7 +10,7 @@ on:
       - frontend/**
       - compose.yaml
       - docs/**
-      - reference/qwen27b/**
+      - qjet/**
       - scripts/download_weights.py
       - scripts/windows/**
       - Dockerfile

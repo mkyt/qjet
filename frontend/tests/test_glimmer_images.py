@@ -9,7 +9,7 @@ import sys
 import pytest
 from PIL import Image
 
-sys.path[:0] = [str(pathlib.Path(__file__).resolve().parents[1]), str(pathlib.Path(__file__).resolve().parents[2] / "reference")]
+sys.path[:0] = [str(pathlib.Path(__file__).resolve().parents[1]), str(pathlib.Path(__file__).resolve().parents[2])]
 
 import models  # noqa: E402
 import server  # noqa: E402
@@ -20,7 +20,7 @@ GLIMMER = models.of("muse_glimmer")
 
 @pytest.fixture(scope="module")
 def model():
-    from qwen27b.paths import GLIMMER, snapshot
+    from qjet.paths import GLIMMER, snapshot
 
     try:
         return snapshot(*GLIMMER)

@@ -9,7 +9,7 @@ import torch
 from q27lib import call, lib
 from test_gemm import fp4_operand, fp8_operand, ref_prod, rel_err
 
-from qwen27b.quant import quant_act_nvfp4, unpack_e2m1
+from formats.quant import quant_act_nvfp4, unpack_e2m1
 
 dev = "cuda"
 WS = 32 << 20

@@ -1,5 +1,5 @@
 """GGUF block weights (Phase G): the tiled layout and the skinny GEMM against the reference decoders
-(reference/qwen27b/gguf.py, checked against gguf-py) and q8_1 activations."""
+(reference/formats/gguf.py, checked against gguf-py) and q8_1 activations."""
 
 import ctypes
 import struct
@@ -9,8 +9,8 @@ import pytest
 import torch
 
 from q27lib import call, lib
-from qwen27b.gguf import GGML_TYPES, TYPE_IDS, dequantize
-from qwen27b.quant import quant_act_q8_1
+from formats.gguf import GGML_TYPES, TYPE_IDS, dequantize
+from formats.quant import quant_act_q8_1
 
 dev = "cuda"
 TYPES = ["Q4_K", "Q5_K", "Q6_K", "Q3_K", "IQ4_XS", "IQ4_NL", "Q8_0", "Q4_0", "Q4_1", "Q2_K", "IQ2_XXS", "IQ2_XS",

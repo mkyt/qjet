@@ -24,7 +24,7 @@ import sys
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "engine/python"), str(ROOT / "reference"), str(ROOT / "tools")]
+sys.path[:0] = [str(ROOT / "engine/python"), str(ROOT), str(ROOT / "tools")]
 from draft_vocab import load_tasks, model_paths  # noqa: E402
 
 MORE = [

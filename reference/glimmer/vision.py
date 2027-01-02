@@ -2,7 +2,7 @@
 residual stream in BF16) with the checkpoint's MXFP8 / NVFP4 matrices dequantized to BF16 (exact). The reference for
 engine/src/models/glimmer/vision.cu (PU-17).
 
-    v = GlimmerVision(ckpt)                 # reference.qwen27b.weights-style checkpoint (get(name, device))
+    v = GlimmerVision(ckpt)                 # formats.weights-style checkpoint (get(name, device))
     rows = v.encode([rgb])                  # rgb: [28 gh][28 gw][3] uint8 numpy arrays of one size -> [n gh gw][6656]
 """
 
@@ -11,7 +11,7 @@ import math
 import torch
 import torch.nn.functional as F
 
-from qwen27b.quant import dequant_nvfp4
+from formats.quant import dequant_nvfp4
 
 T = "model.vision_tower"
 HIDDEN, HEADS, HEAD_DIM, LAYERS, PATCH, MERGE, POS_SIDE, WINDOW = 1536, 16, 96, 50, 14, 2, 32, 32

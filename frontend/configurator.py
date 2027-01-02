@@ -62,7 +62,7 @@ import urllib.request
 import webbrowser
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "frontend"), str(ROOT / "reference")]
+sys.path[:0] = [str(ROOT / "frontend"), str(ROOT)]
 
 import catalog  # noqa: E402
 import config  # noqa: E402
@@ -70,7 +70,7 @@ import models  # noqa: E402
 import moe_plan  # noqa: E402
 import pick_folder as picker  # noqa: E402
 import plan as planner  # noqa: E402  (what you want → settings: plain functions, nothing of the engine imported)
-from qwen27b import paths  # noqa: E402
+from qjet import paths  # noqa: E402
 
 UI_DIR = ROOT / "frontend/ui/configurator"  # (the page: index.html, ES modules, style.css, vendor/)
 UI_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}

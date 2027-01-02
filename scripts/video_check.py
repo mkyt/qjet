@@ -23,6 +23,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine/python"))
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "reference"))
 sys.path.insert(0, str(ROOT / "frontend"))
 
@@ -78,7 +79,8 @@ def cmd_embeds(args):
 
     from q27lib import Engine
     from qwen27b.vision import VisionReference
-    from qwen27b.weights import Checkpoint, snapshot, TARGET
+    from formats.weights import Checkpoint
+    from qjet.paths import snapshot, TARGET
 
     raw, proc, plan, frames, t_dec = load(args, args.seconds)
     t, gh, gw = plan.grid
@@ -136,7 +138,7 @@ def chunked_head(ckpt, terms, device="cuda", rows=8192):
     head's activations (Qwen38Reference.head_terms)."""
     import torch
 
-    from qwen27b.quant import QLinear, dequant_nvfp4
+    from formats.quant import QLinear, dequant_nvfp4
 
     c = ckpt
     if c.lm_head_from is not None and c.get("lm_head.weight").dtype == torch.bfloat16:
@@ -165,10 +167,11 @@ def cmd_ref(args):
     from transformers.video_utils import VideoMetadata
 
     import videoproc
-    from qwen27b.image_tokens import ImageSpan
+    from qjet.image_tokens import ImageSpan
     from qwen27b.model import Qwen38Reference, SeqState
     from qwen27b.vision import VisionReference, mrope_positions
-    from qwen27b.weights import Checkpoint, snapshot, TARGET
+    from formats.weights import Checkpoint
+    from qjet.paths import snapshot, TARGET
 
     proc = transformers.AutoProcessor.from_pretrained(args.model)
     mine = videoproc.VideoProcessor(args.model)
@@ -320,7 +323,7 @@ def cmd_bench(args):
 
 
 def main():
-    from qwen27b.weights import TARGET, snapshot
+    from qjet.paths import TARGET, snapshot
 
     ap = argparse.ArgumentParser()
     ap.add_argument("mode", choices=["embeds", "bench", "ref", "engine"])

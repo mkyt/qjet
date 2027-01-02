@@ -28,7 +28,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "engine/python"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 
 PROMPTS = {  # scripts/bench_agentic.py scenario_decode
     "code": "Write a complete, well-documented Python module implementing a thread-safe LRU cache "
@@ -117,7 +117,7 @@ def main():
     from transformers import AutoTokenizer
 
     from q27lib import UNKEYED, Engine
-    from qwen27b.paths import DFLASH2, DSPINE, TARGET, engine_target, snapshot
+    from qjet.paths import DFLASH2, DSPINE, TARGET, engine_target, snapshot
 
     def draft_dir(d):
         return snapshot(*{"dflash2": DFLASH2, "dspine": DSPINE}[d]) if d in ("dflash2", "dspine") else d

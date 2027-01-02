@@ -1,6 +1,6 @@
 import torch
 
-from qwen27b.quant import (E2M1_VALUES, QLinear, quant_act_nvfp4, quant_act_nvfp4_terms, round_e2m1, to_e4m3,
+from formats.quant import (E2M1_VALUES, QLinear, quant_act_nvfp4, quant_act_nvfp4_terms, round_e2m1, to_e4m3,
                            unpack_e2m1)
 
 

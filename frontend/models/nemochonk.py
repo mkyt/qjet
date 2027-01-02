@@ -36,7 +36,7 @@ class NemoChonk(Model):
         return None
 
     def engine_files(self, weights, path, gguf, spec, env):
-        from qwen27b.paths import engine_source
+        from qjet.paths import engine_source
 
         env["NEMOCHONK_DRAFTS"] = os.environ.get("NEMOCHONK_DRAFTS") if spec != "none" else "0"
         if spec == "dflash2":  # (the engine leaves the MTP block out)
@@ -44,7 +44,7 @@ class NemoChonk(Model):
         return engine_source(weights), "mtp" if spec != "none" else None
 
     def drafter(self, spec):
-        from qwen27b.paths import NEMOCHONK_DFLASH2
+        from qjet.paths import NEMOCHONK_DFLASH2
 
         return NEMOCHONK_DFLASH2 if spec == "dflash2" else None  # (the MTP block: the checkpoint's own)
 

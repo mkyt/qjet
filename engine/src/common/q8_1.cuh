@@ -1,7 +1,7 @@
 // q8_1 activations for GGUF block weights (Phase G): llama.cpp's quantize_q8_1 on CUDA. Per block of 32
 // elements d = amax / 127, q = roundf(x / d) (halves away from zero, 0 for an all-zero block); the GEMMs use
 // d rounded to f16 (block_q8_1's ds.x). ds[t][b] = (d16, d16 * sum q): the second is what a K-quant's
-// minimum multiplies (dmin * m * sum of the block's dequantized activations). reference/qwen27b/quant.py
+// minimum multiplies (dmin * m * sum of the block's dequantized activations). reference/formats/quant.py
 // quant_act_q8_1 has the same values.
 #pragma once
 

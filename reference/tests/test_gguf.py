@@ -6,8 +6,8 @@ import numpy as np
 import pytest
 import torch
 
-from qwen27b.gguf import GGML_TYPES, KVALUES_IQ4NL, TYPE_IDS, dequantize, tiled_to_grouped, untile_rows
-from qwen27b.quant import QLinear, quant_act_q8_1
+from formats.gguf import GGML_TYPES, KVALUES_IQ4NL, TYPE_IDS, dequantize, tiled_to_grouped, untile_rows
+from formats.quant import QLinear, quant_act_q8_1
 
 
 def f16(b, o):

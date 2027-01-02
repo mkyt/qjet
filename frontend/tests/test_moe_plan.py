@@ -7,7 +7,7 @@ import sys
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "frontend"), str(ROOT / "reference")]
+sys.path[:0] = [str(ROOT / "frontend"), str(ROOT)]
 
 import catalog  # noqa: E402
 import moe_plan  # noqa: E402
@@ -82,7 +82,7 @@ def test_little_vram():
 
 
 def test_sizes_of_weights_the_file_does_not_list(monkeypatch):
-    from qwen27b import ggufmeta
+    from qjet import ggufmeta
     tensors = {"token_embd.weight": (39, (262144, 3072)), "blk.1.ffn_up_exps.weight": (39, (512, 3072, 1024)),
                "blk.1.ffn_down_exps.weight": (18, (512, 1024, 3072)), "output.weight": (8, (262144, 3072))}
     monkeypatch.setattr(ggufmeta, "header", lambda path: ({}, tensors))

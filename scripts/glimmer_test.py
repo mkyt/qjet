@@ -28,7 +28,7 @@ import sys
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "engine/python"), str(ROOT / "reference")]
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "engine/python"), str(ROOT)]
 os.environ.setdefault("MAX_SEQS", "8")
 os.environ.setdefault("STATE_HOST_CACHE", "2")
 
@@ -49,7 +49,7 @@ def main():
             sys.exit(f"unknown suite {s} ({', '.join(SUITES)})")
 
     from q27lib import Engine
-    from qwen27b.paths import GLIMMER_DFLASH2, engine_target, snapshot
+    from qjet.paths import GLIMMER_DFLASH2, engine_target, snapshot
 
     mdir = engine_target(args.weights)
     eng = Engine(mdir, max_tokens=16384, prefill_chunk=4096, kv_dtype=args.kv_dtype, draft=snapshot(*GLIMMER_DFLASH2))

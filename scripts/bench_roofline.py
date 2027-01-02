@@ -17,7 +17,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine/python"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 
 
 class Telemetry:
@@ -86,7 +86,7 @@ def emit(row):
 
 def runtime(args, telemetry):
     from q27lib import Engine
-    from qwen27b.weights import engine_target
+    from qjet.paths import engine_target
     lengths = sorted(set(args.prefill + args.decode))
     eng = Engine(engine_target("nvidia"), max_tokens=max(lengths) + args.tokens + 64,
                  prefill_chunk=2048, kv_dtype=args.kv_dtype)

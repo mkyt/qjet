@@ -21,7 +21,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine/python"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 
 
 def main():
@@ -42,7 +42,7 @@ def main():
         os.environ.setdefault("QJET_ATTN_TC", "0")
 
     from q27lib import Engine, KvFull
-    from qwen27b.weights import TARGET, draft_snapshot, engine_target, snapshot
+    from qjet.paths import TARGET, draft_snapshot, engine_target, snapshot
 
     eng = Engine(engine_target(args.weights), max_tokens=16384, kv_dtype=args.kv_dtype, draft=draft_snapshot(args.draft))
     chunk = 2048

@@ -28,9 +28,10 @@ import time
 import torch
 from safetensors.torch import save_file
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "reference"))
-from qwen27b.quant import E2M1_MAX, E4M3_MAX, FP4_BLOCK, dequant_nvfp4, round_e2m1, to_e4m3  # noqa: E402
-from qwen27b.weights import BF16, QUASAR, TARGET, Checkpoint, snapshot  # noqa: E402
+sys.path[:0] = [str(pathlib.Path(__file__).resolve().parents[1] / p) for p in (".", "reference")]
+from formats.quant import E2M1_MAX, E4M3_MAX, FP4_BLOCK, dequant_nvfp4, round_e2m1, to_e4m3  # noqa: E402
+from formats.weights import Checkpoint  # noqa: E402
+from qjet.paths import BF16, QUASAR, TARGET, snapshot  # noqa: E402
 
 LM = "model.language_model"
 SHARD = "model-00000-proj-nvfp4.safetensors"
@@ -232,7 +233,8 @@ HERE = pathlib.Path(__file__).resolve().parents[1]
 # (--docs, --dumps): text like the requests the server will see.
 CALIB_CODE = ["frontend/*.py", "engine/src/common/*.cc", "engine/src/common/*.cu", "engine/src/common/*.h",
               "engine/src/models/*/*.cc", "engine/src/models/*/*.cu", "engine/src/models/*/*.h", "scripts/needle_test.py",
-              "scripts/soak_test.py", "scripts/quality_tools.py", "reference/qwen27b/*.py"]
+              "scripts/soak_test.py", "scripts/quality_tools.py", "qjet/*.py",
+              "reference/formats/*.py", "reference/qwen27b/*.py"]
 
 
 def calib_sequences(tok, seq_len, long_len, docs, dumps, max_code=14):

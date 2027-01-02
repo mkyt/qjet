@@ -70,7 +70,7 @@ DETAILS = {
         "RAM), with RadixArk's DFlash 2 drafter (`libqwen4.so`; see [Qwen4-35B-A3B](models/qwen4-35b-a3b.md)). `qwen4-nvfp4`: RadixArk's "
         "release of it with NVFP4 experts ([The NVFP4 release](models/qwen4-35b-a3b.md#the-nvfp4-release)). `nemochonk`: Mistral's "
         "release of NemoChonk Nano 95B A7B, or a GGUF of it (see [NemoChonk Nano](models/nemochonk-nano-95b-a7b.md)). Or a model "
-        "directory inside the container. From Python: `qwen27b.weights.engine_target(...)`; scripts take `--weights`"),
+        "directory inside the container. From Python: `qjet.paths.engine_target(...)`; scripts take `--weights`"),
     "model.spec": (
         "`dspine` (speculative decoding with the DSpine draft, `tencent/Qwen3.8-27B-DSpine-b16`: blocks of up to 16, "
         "adaptive width; Qwen3.8-27B only), `dflash2` (the DFlash2 draft, blocks of 8; Qwen4-35B-A3B: the drafter "

@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
     binary = out / "reader"
     flags = ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"] if os.environ.get("Q27_TEST_SANITIZERS") else []
     subprocess.run([compiler, "-std=c++20", "-g", *flags, "-I", str(SRC), str(source), str(SRC / "safetensors.cc"),
-                    str(SRC / "json.cc"), "-o", str(binary)], check=True, capture_output=True)
+                    str(SRC / "basalt.cc"), str(SRC / "json.cc"), "-o", str(binary)], check=True, capture_output=True)
     return binary
 
 

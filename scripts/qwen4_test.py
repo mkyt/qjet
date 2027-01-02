@@ -40,7 +40,7 @@ import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine/python"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 
 EOS = (248046, 248044)  # <|im_end|>, <|endoftext|>
 MODES = [("dflash", 7), ("mtp", 5), ("none", 1)]  # (mtp 5: the depth of each step chosen by the engine)
@@ -730,7 +730,7 @@ def main():
     os.environ.setdefault("MAX_SEQS", "4")  # (park, ckpt and lanes need parking areas; lanes four sequences)
     os.environ.setdefault("STATE_HOST_CACHE", "4")  # (ckpt: the prefix cache, as the server's default)
 
-    from qwen27b import paths
+    from qjet import paths
     from q27lib import Engine
 
     model = args.model or str(paths.qwen4_model())

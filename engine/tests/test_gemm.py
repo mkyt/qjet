@@ -4,7 +4,7 @@ import pytest
 import torch
 
 from q27lib import call, lib
-from qwen27b.quant import unpack_e2m1
+from formats.quant import unpack_e2m1
 from test_elementwise import unswizzle
 
 dev = "cuda"

@@ -20,7 +20,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine/python"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 
 
 def main():
@@ -40,7 +40,7 @@ def main():
         os.environ["Q27_PROFILE"] = "1"
 
     from q27lib import Engine
-    from qwen27b.paths import engine_target
+    from qjet.paths import engine_target
 
     ctxs = [int(x) for x in args.ctx.split(",")]
     prompts = [json.loads(line) for line in open(ROOT / "bench/golden/prompts.jsonl")]

@@ -16,7 +16,7 @@ import sys
 import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "engine/python"), str(ROOT / "reference")]
+sys.path[:0] = [str(ROOT / "engine/python"), str(ROOT)]
 os.environ.setdefault("MAX_SEQS", "1")
 os.environ.setdefault("VISION", "off")
 EOS = 2
@@ -70,7 +70,7 @@ def main():
     args = ap.parse_args()
 
     from q27lib import Engine, lib
-    from qwen27b.paths import engine_target
+    from qjet.paths import engine_target
     from tokenizers import Tokenizer
 
     tok = Tokenizer.from_file(str(engine_target("nemochonk") / "tokenizer.json"))

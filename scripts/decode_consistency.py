@@ -22,11 +22,11 @@ SETTINGS = {"graph+pdl": {}, "eager": {"Q27_NO_GRAPH": "1"}, "graph": {"QJET_NO_
 
 def generate(tokens):
     sys.path.insert(0, str(ROOT / "engine/python"))
-    sys.path.insert(0, str(ROOT / "reference"))
+    sys.path.insert(0, str(ROOT))
     from transformers import AutoTokenizer
 
     from q27lib import Engine
-    from qwen27b.weights import TARGET, snapshot
+    from qjet.paths import TARGET, snapshot
 
     tok = AutoTokenizer.from_pretrained(snapshot(*TARGET))
     eng = Engine(snapshot(*TARGET), max_tokens=4096)

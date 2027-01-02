@@ -22,6 +22,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "frontend"))
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "reference"))
 sys.path.insert(0, str(ROOT / "engine/python"))
 
@@ -112,7 +113,7 @@ def gpu(engine_lib):
 
 @pytest.fixture(scope="module")
 def model():
-    from qwen27b.paths import engine_target
+    from qjet.paths import engine_target
 
     try:
         return engine_target("gdnfp4")
@@ -257,7 +258,7 @@ def test_video_matches_transformers(engine_lib, model, video):
     assert [s[:3] for s in srcs] == [("video", 0, g) for g in range(t)]
     assert videos[0][1] == plan
 
-    from qwen27b.image_tokens import ImageSpan
+    from qjet.image_tokens import ImageSpan
     from qwen27b.vision import mrope_positions
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Model
 

@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 
 from qwen27b.model import gated_delta_chunked, l2norm
-from qwen27b.quant import quant_act_q8_1, to_e4m3
+from formats.quant import quant_act_q8_1, to_e4m3
 
 
 def rms(x, eps):

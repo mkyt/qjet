@@ -6,8 +6,10 @@ from transformers import AutoImageProcessor
 from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5Config, Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5Model, Qwen3_5TextRotaryEmbedding, Qwen3_5VisionModel
 
-from qwen27b.vision import VIS, ImageSpan, VisionReference, mrope_cos_sin, mrope_positions
-from qwen27b.weights import TARGET, Checkpoint, snapshot
+from qwen27b.vision import VIS, VisionReference, mrope_cos_sin, mrope_positions
+from qjet.image_tokens import ImageSpan
+from formats.weights import Checkpoint
+from qjet.paths import TARGET, snapshot
 
 
 def make_image(h, w, seed=0):

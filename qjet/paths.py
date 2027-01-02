@@ -26,7 +26,7 @@ BF16 = ("Qwen/Qwen3.8-27B", "1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0")  # the o
 # The gdnfp4 weight variant as published: scripts/build-gdnfp4.sh + scripts/export_gdnfp4.py (the GDN projections in
 # NVFP4, the rest as TARGET). The serve default; scripts/download-weights.sh fetches it.
 GDNFP4 = ("juzbox/Qwen3.8-27B-NVFP4-GDN", "3e686408cf61c2b579c67ab21696c9fc94e41e25")
-# A GGUF (Phase G): llama.cpp blocks, read by reference/qwen27b/gguf.py (repo, revision, file). The one measured
+# A GGUF (Phase G): llama.cpp blocks, read by reference/formats/gguf.py (repo, revision, file). The one measured
 # (docs/models/qwen3.8-27b.md); WEIGHTS takes any GGUF of the model the way llama.cpp names it (ggufmeta), this one as GGUF_TESTED.
 GGUF_Q4KXL = ("unsloth/Qwen3.8-27B-GGUF", "4af51b3542f775b0a8e4b310bfb3f17e01c306c9", "Qwen3.8-27B-UD-Q4_K_XL.gguf")
 GGUF_TESTED = f"{GGUF_Q4KXL[0]}@{GGUF_Q4KXL[1]}:UD-Q4_K_XL"
@@ -65,7 +65,7 @@ MODEL_WORDS = ("qwen3.8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b", "nemochon
 # Development copy on the Linux file system (gitignored): the HF cache on /mnt/d loads at ~1.1 GB/s,
 # a copy here comes from the page cache. Used when present, e.g.
 #   cp -L <HF cache>/models--nvidia--Qwen3.8-27B-NVFP4/snapshots/<rev>/* cache/weights/nvidia--Qwen3.8-27B-NVFP4/<rev>/
-LOCAL_COPIES = pathlib.Path(__file__).resolve().parents[2] / "cache/weights"
+LOCAL_COPIES = pathlib.Path(__file__).resolve().parents[1] / "cache/weights"
 # A local build of the gdnfp4 weight variant (scripts/build-gdnfp4.sh: a shard of NVFP4 GDN projections + links to TARGET),
 # used when the published GDNFP4 is not downloaded. Its outputs are the same as the published one's.
 GDNFP4_DIR = "allfp4-gdn"
@@ -517,7 +517,7 @@ def table_path(value: str) -> pathlib.Path:
 def draft_path(value: str) -> pathlib.Path:
     """The folder of the DFlash 2 drafter a QJET_DRAFT_MODEL value (model.draft_model) names: a folder, or ORG/NAME[@REVISION]
     of a downloaded repository. FileNotFoundError when it is not there, ValueError for another kind of name."""
-    from qwen27b import drafters
+    from qjet import drafters
 
     if parts := name_parts(value, "draft"):
         try:
@@ -755,7 +755,7 @@ def name_parts(name: str, kind: str = "weights"):
     """(repository, revision or None, tag or None) of a name of a checkpoint (model.weights), an n-gram table (kind "table",
     model.ple_table), a LoRA adapter ("lora", one of model.lora) or a DFlash 2 drafter ("draft", model.draft_model); None for a path, a weight variant or a release."""
     if kind == "lora":
-        from qwen27b import adapters
+        from qjet import adapters
         a = adapters.Adapter(name)
         return (a.repo, a.revision, a.which) if a.repo else None
     if kind == "draft":  # (a tested drafter without a revision: the tested commit)
@@ -772,12 +772,12 @@ def version_files(names, tag, kind="weights"):
     """The files among a repository's that a name stands for (name_parts' tag): an adapter's, a table's, a GGUF's parts, or
     of a safetensors checkpoint all but the documentation. NotThere / ValueError as ggufmeta.pick."""
     if kind == "lora":
-        from qwen27b import adapters
+        from qjet import adapters
         return adapters.pick(names, tag)
     if kind == "table":
         return [ggufmeta.pick_table(names, tag)]
     if kind == "draft":
-        from qwen27b import drafters
+        from qjet import drafters
         return drafters.files(names)
     if tag or ggufmeta.model_files(names) and not any(n.endswith(".safetensors") for n in names):
         return ggufmeta.parts(ggufmeta.pick(names, tag))

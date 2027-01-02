@@ -1,6 +1,6 @@
 """Mistral's tekken.json as a tokenizer.json of the `tokenizers` library (frontend/tokenizer.py reads that).
 
-    python reference/qwen27b/tekken.py <model directory> <output directory>
+    python qjet/tekken.py <model directory> <output directory>
 
 A tekken vocabulary is a list of byte strings in merge order (the token id is the rank plus the number of special
 tokens). BPE by rank equals BPE with one merge per split of a token into two tokens, ordered by the token's rank (then

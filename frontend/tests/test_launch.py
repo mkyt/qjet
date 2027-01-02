@@ -10,7 +10,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "frontend"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 
 import launch  # noqa: E402
 from test_stats import hub  # noqa: E402
@@ -239,7 +239,7 @@ def test_tokenizer_template_of_other_weights():
 
 def test_default_spec_falls_back_to_a_downloaded_dflash2(monkeypatch):
     # A checkout updated from before DSpine became the default has DFlash2 alone: the server still starts.
-    from qwen27b import paths
+    from qjet import paths
 
     have = set()
     monkeypatch.setattr(launch, "downloaded", lambda pin: pin in have)

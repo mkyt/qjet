@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 import torch
 import torch.nn.functional as F
 
-from qwen27b.quant import dequant_nvfp4, quant_act_nvfp4, to_e4m3
+from formats.quant import dequant_nvfp4, quant_act_nvfp4, to_e4m3
 
 LM = "model.language_model"
 

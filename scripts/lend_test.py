@@ -24,7 +24,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine/python"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "frontend"))
 
 
@@ -36,7 +36,7 @@ def main():
     os.environ.update({"MAX_SEQS": "1", "STATE_HOST_CACHE": "1", "KV_POOL_TOKENS": "40960", "Q27_PAGES_HIGH": "1"})
 
     from q27lib import Engine
-    from qwen27b.paths import engine_target
+    from qjet.paths import engine_target
 
     import videoproc
 

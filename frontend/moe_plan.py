@@ -81,7 +81,7 @@ SYSTEM_RAM = {"windows": 5, "wsl": 2, "linux": 2}
 def gguf_sizes(model, path):
     """{dense_gib, experts_gib, cpu_experts, format} of a GGUF from its header(s). The token embedding is in neither (the engine
     keeps it in host RAM); the MTP block's experts are in a file of their own."""
-    from qwen27b import ggufmeta
+    from qjet import ggufmeta
 
     dense, experts, types, others = 0, 0, set(), set()
     first = pathlib.Path(path)

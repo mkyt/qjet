@@ -1,5 +1,5 @@
 """DFlash 2 drafters by name (model.draft_model): what the engines take, from config.json and the headers
-(qwen27b/drafters.py), and how the settings, the models and the download find them."""
+(qjet/drafters.py), and how the settings, the models and the download find them."""
 
 import json
 import pathlib
@@ -9,11 +9,11 @@ import sys
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "frontend"), str(ROOT / "reference"), str(ROOT / "scripts")]
+sys.path[:0] = [str(ROOT / "frontend"), str(ROOT), str(ROOT / "scripts")]
 import config  # noqa: E402
 import launch  # noqa: E402
 import models  # noqa: E402
-from qwen27b import drafters, paths  # noqa: E402
+from qjet import drafters, paths  # noqa: E402
 
 DIMS = {m.family: m.facts["drafter"] for m in models.ALL}
 

@@ -16,8 +16,8 @@ from dataclasses import dataclass, field
 import torch
 import torch.nn.functional as F
 
-from .quant import quant_act_nvfp4, to_e4m3
-from .weights import Checkpoint
+from formats.quant import quant_act_nvfp4, to_e4m3
+from formats.weights import Checkpoint
 
 LM = "model.language_model"
 
@@ -255,7 +255,7 @@ class Qwen38Reference:
         if fmt == "f16":
             return t.to(torch.float16).float()
         if fmt == "q8_0":  # llama.cpp's KV q8_0: 32-dim blocks, d = amax / 127 in f16
-            from .quant import quant_act_q8_1
+            from formats.quant import quant_act_q8_1
             return quant_act_q8_1(t)
         if fmt in ("i8g64", "i4g32"):  # symmetric int8 / int4 blocks, d = amax / qmax in f16 (NInfer's int8 / rk8v4 V)
             return quant_int_blocks(t, *{"i8g64": (64, 127), "i4g32": (32, 7)}[fmt])

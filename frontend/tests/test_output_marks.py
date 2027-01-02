@@ -10,7 +10,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "frontend"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 
 from chat import MARKS, OutputParser, mark_strings, unmark  # noqa: E402
 
@@ -69,7 +69,7 @@ def test_marks_never_reach_the_client():
 
 @pytest.fixture(scope="module")
 def tok():
-    from qwen27b.paths import engine_target
+    from qjet.paths import engine_target
     from tokenizer import Tokenizer
 
     try:

@@ -23,7 +23,7 @@ class Qwen4(Model):
         # The GGUF, the vision tower of the mmproj GGUF next to it (the release: its own), and one drafter (the other's
         # VRAM goes to the KV). The n-gram table: model.ple_table's file, else the model's own, which the engine finds;
         # for the release, that of the tested GGUF.
-        from qwen27b.paths import QWEN4_TESTED, engine_source, qwen4_spec_drafts, table_path
+        from qjet.paths import QWEN4_TESTED, engine_source, qwen4_spec_drafts, table_path
 
         source = str(gguf) if gguf else engine_source(weights)
         if value := os.environ.get("QWEN4_PLE_TABLE") or (None if gguf else QWEN4_TESTED):
@@ -37,12 +37,12 @@ class Qwen4(Model):
         return bool(os.environ.get("QJET_DRAFT_MODEL")) and (os.environ.get("QWEN4_SPEC") or "dflash").startswith("dflash")
 
     def drafter(self, spec):
-        from qwen27b.paths import QWEN4_DFLASH2
+        from qjet.paths import QWEN4_DFLASH2
 
         return QWEN4_DFLASH2  # (the MTP GGUF is a file of the model's repository, or in the release: scripts/download_weights.py)
 
     def has_draft(self, spec, weights):
-        from qwen27b import paths
+        from qjet import paths
 
         if self.own_draft():
             return super().has_draft("dflash2", weights)

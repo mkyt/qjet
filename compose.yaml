@@ -20,7 +20,7 @@ x-dev: &dev
     HF_HUB_OFFLINE: "1"
     HF_HOME: /hf
     HOME: /tmp
-    PYTHONPATH: /work/reference
+    PYTHONPATH: /work:/work/reference
   volumes:
     - .:/work
     # Hugging Face cache (scripts/download-weights.sh). Make ./hf a symlink to keep the weights elsewhere.

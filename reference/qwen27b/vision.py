@@ -24,7 +24,6 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
-from .image_tokens import VOCAB, ImageSpan, expand_image_pads, image_token_ids  # noqa: F401
 
 VIS = "model.visual"
 

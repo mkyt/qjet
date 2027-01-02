@@ -29,7 +29,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine/python"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "frontend"))
 
 SCHEMA = {"type": "object", "properties": {
@@ -75,12 +75,12 @@ def main():
 
     import structured
     from q27lib import Engine
-    from qwen27b.paths import TARGET, draft_snapshot, engine_target, snapshot
+    from qjet.paths import TARGET, draft_snapshot, engine_target, snapshot
     from worker import write_mask, write_masks
 
     glimmer = args.weights == "glimmer"
     if glimmer:  # (Muse Glimmer: the grammar is the answer message, `<|start|>assistant to=user<|message|>` + format)
-        from qwen27b.paths import GLIMMER_DFLASH2
+        from qjet.paths import GLIMMER_DFLASH2
 
         mdir = engine_target("glimmer")
         tok = AutoTokenizer.from_pretrained(mdir)

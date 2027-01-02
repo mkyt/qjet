@@ -6,7 +6,7 @@ the Windows package runs it before the server (no huggingface_hub, uv or symlink
 
 --weights defaults to $WEIGHTS, else gdnfp4; the draft of SPEC comes too (DSpine, or DFlash2 with SPEC=dflash2) unless --no-draft or SPEC=none. --also adds
 more checkpoints (bf16: the BF16 original; scripts/download-weights.sh uses it for --dev, --bf16, --quasar). A weight variant's
-revision is pinned (reference/qwen27b/paths.py); a repository's branch or tag (default main) is resolved to its
+revision is pinned (qjet/paths.py); a repository's branch or tag (default main) is resolved to its
 commit, recorded under refs/ as huggingface_hub does (a GGUF's quantization, a LoRA adapter or an n-gram table of its own:
 refs/qjet/), and stays at that commit when the repository changes: --update moves what this run downloads to the newest
 once its files are here, --versions says whether there is a newer one, and --version selects one, such as the one
@@ -35,7 +35,7 @@ repository's mmproj GGUF (not with VISION=off), and the model's DFlash 2 drafter
 --no-draft).
 NemoChonk Nano gets its DFlash 2 drafter (paths.NEMOCHONK_DFLASH2), with SPEC=mtp the repository's MTP GGUF instead. QJET_DRAFT_MODEL
 (model.draft_model) names another DFlash 2 drafter than a model's tested one: its config.json and the headers of its
-tensors are checked first (qwen27b/drafters.py), and only its config and weights are downloaded.
+tensors are checked first (qjet/drafters.py), and only its config and weights are downloaded.
 The LoRA adapters QJET_LORA (model.lora) names come with the main checkpoint: of their repositories only the
 adapter's files.
 The tokenizer, the chat template and the end-of-turn tokens of a GGUF come from the file.
@@ -76,7 +76,7 @@ import urllib.parse
 import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "frontend"))
 
 import config  # noqa: E402
@@ -88,7 +88,7 @@ if __name__ == "__main__":  # (the weights and the draft of the chosen profile, 
     except config.ConfigError as e:
         sys.exit(f"settings: {e}")
 
-from qwen27b import adapters, drafters, ggufmeta, paths  # noqa: E402
+from qjet import adapters, drafters, ggufmeta, paths  # noqa: E402
 
 HF = "https://huggingface.co"
 CHUNK = 8 << 20

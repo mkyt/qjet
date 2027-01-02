@@ -6,7 +6,7 @@ import sys
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "frontend"), str(ROOT / "reference")]
+sys.path[:0] = [str(ROOT / "frontend"), str(ROOT)]
 import models  # noqa: E402
 from nemochonk_chat import NEMOCHONK_MARKS, NemoChonkParser  # noqa: E402
 from tokenizer import raise_exception, tojson  # noqa: E402
@@ -81,7 +81,7 @@ def matcher():
     tokenizers = pytest.importorskip("tokenizers")
     import json
 
-    from qwen27b import tekken
+    from qjet import tekken
 
     names = {v: k for k, v in SMALL.items()}
     chars = [tekken.byte_chars()[b] for b in range(256)]
@@ -133,7 +133,7 @@ def test_release_directory(tmp_path, monkeypatch):
     import base64
     import json
 
-    from qwen27b import paths
+    from qjet import paths
 
     monkeypatch.setattr(paths, "HF_HUB", tmp_path / "hub")
     monkeypatch.setattr(paths, "LOCAL_COPIES", tmp_path / "none")

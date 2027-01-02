@@ -10,7 +10,7 @@ import re
 import time
 
 import config
-from qwen27b import ggufmeta, paths
+from qjet import ggufmeta, paths
 
 SUFFIX = ".qjc"
 # The engines' variables: any of them may change what they compute (or how a state is laid out).

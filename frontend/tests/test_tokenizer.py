@@ -11,6 +11,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "frontend"))
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "reference"))
 
 from chat import normalize_messages, template_kwargs  # noqa: E402
@@ -25,7 +26,7 @@ from qwen27b.vision import patchify  # noqa: E402
 
 @pytest.fixture(scope="module")
 def model():
-    from qwen27b.paths import engine_target
+    from qjet.paths import engine_target
 
     try:
         path = engine_target("gdnfp4")

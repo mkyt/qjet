@@ -132,7 +132,7 @@ def test_the_configurator_needs_only_the_standard_library():
     # imported only where a server renders prompts.
     import subprocess
     code = ("import sys; sys.modules.update(jinja2=None, tokenizers=None, numpy=None, torch=None); "
-            f"sys.path[:0] = [{str(ROOT / 'frontend')!r}, {str(ROOT / 'reference')!r}, {str(ROOT / 'engine/python')!r}]; "
+            f"sys.path[:0] = [{str(ROOT / 'frontend')!r}, {str(ROOT)!r}, {str(ROOT / 'engine/python')!r}]; "
             "import configurator, plan, launch, stats, q27lib")
     p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
     assert p.returncode == 0, p.stderr

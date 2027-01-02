@@ -15,8 +15,8 @@ import threading
 
 import models
 import moe_plan
-from qwen27b import adapters
-from qwen27b.paths import (WEIGHT_VARIANTS, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem, model_type,
+from qjet import adapters
+from qjet.paths import (WEIGHT_VARIANTS, TARGET, downloaded_repos, engine_target, gguf_path, gguf_problem, model_type,
                            snapshot)
 
 CHOICES = {"kv_dtype": ("nvfp4", "fp8k_nvfp4v", "fp8", "int8", "bf16", "fp16"), "spec": ("dspine", "dflash2", "mtp", "none"), "vision": ("host", "fp8", "bf16", "disk", "off"),
@@ -285,7 +285,7 @@ class Launch:
         eos = eos if isinstance(eos, list) else [eos]
         gg = gguf_path(s["weights"])
         if gg:  # (the GGUF's end of turn too, e.g. a fine-tune's)
-            from qwen27b import ggufmeta
+            from qjet import ggufmeta
 
             e = ggufmeta.header(gg)[0].get("tokenizer.ggml.eos_token_id")
             eos += [e] if isinstance(e, int) and e not in eos else []

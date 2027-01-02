@@ -17,7 +17,7 @@ on:
       - LICENSE
       - engine/**
       - frontend/**
-      - reference/qwen27b/**
+      - qjet/**
       - bench/draft-vocab/**
       - .github/workflows/image.yml
   workflow_dispatch:

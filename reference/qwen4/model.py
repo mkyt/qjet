@@ -18,9 +18,9 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from qwen27b.gguf import GGUFFile, dequantize
+from formats.gguf import GGUFFile, dequantize
 from qwen27b.model import gated_delta_chunked, gated_delta_recurrent, l2norm
-from qwen27b.quant import quant_act_q8_1
+from formats.quant import quant_act_q8_1
 
 from .ngram import ngram_rows
 
@@ -32,7 +32,7 @@ GGUF_Q4KXL = ("unsloth/Qwen4-35B-A3B-GGUF", "85a51187d937d87d799be9a10fa30732ee3
 
 
 def default_checkpoint() -> "Checkpoint":
-    from qwen27b.paths import gguf_file
+    from qjet.paths import gguf_file
     repo, rev, model, table = GGUF_Q4KXL
     return Checkpoint(gguf_file(repo, rev, model), gguf_file(repo, rev, table))
 

@@ -28,7 +28,7 @@ import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine/python"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 DATA = ROOT / "bench/quality-data"
 
 CODE = [
@@ -112,10 +112,10 @@ def load_tasks(rng):
 def model_paths(model):
     """(target directory, drafter directory) of --model."""
     if model == "glimmer":
-        from qwen27b.paths import GLIMMER_DFLASH2, engine_target, snapshot
+        from qjet.paths import GLIMMER_DFLASH2, engine_target, snapshot
 
         return engine_target("glimmer"), snapshot(*GLIMMER_DFLASH2)
-    from qwen27b.weights import DFLASH2, TARGET, snapshot
+    from qjet.paths import DFLASH2, TARGET, snapshot
 
     return snapshot(*TARGET), snapshot(*DFLASH2)
 
@@ -165,6 +165,7 @@ CODE_DIRS = [  # (directory, suffixes): source code in the dev image and the ext
     (pathlib.Path("/opt/cutlass/include"), (".h", ".hpp", ".cuh")),
     (ROOT / "engine", (".cu", ".cc", ".h", ".cuh", ".py")),
     (ROOT / "reference", (".py",)),
+    (ROOT / "qjet", (".py",)),
 ]
 
 

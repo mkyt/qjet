@@ -14,7 +14,7 @@ host_ram = false
 quality_mode = false
 video = false                          # images only
 # The tokenizer and chat templates a checkpoint is compared with (download_weights.py --check): digests of
-# qwen27b/ggufmeta.py's vocabulary_digest and template_digest (the server renders with its own template).
+# qjet/ggufmeta.py's vocabulary_digest and template_digest (the server renders with its own template).
 vocabulary = "03dca7699e18e2dd"
 added_tokens = "9402d1539422cdfe"
 
@@ -27,7 +27,7 @@ nvfp4 = 3789
 efbd88e232fd71fa = "unsloth's GGUF"
 6088f7246d94a720 = "ISTA-DASLab's GGUF"
 
-[drafter]                              # the DFlash 2 drafters the engine is built for (qwen27b/drafters.py)
+[drafter]                              # the DFlash 2 drafters the engine is built for (qjet/drafters.py)
 hidden = 3072
 inter = 6144
 heads = 16

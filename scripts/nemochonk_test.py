@@ -23,7 +23,7 @@ import sys
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "engine/python"), str(ROOT / "reference")]
+sys.path[:0] = [str(ROOT / "engine/python"), str(ROOT)]
 os.environ.setdefault("MAX_SEQS", "8")
 os.environ.setdefault("STATE_HOST_CACHE", "0.2")
 EOS = 2

@@ -723,8 +723,8 @@ def family_of(weights, hf_home=None):
     """The model of weights (models.ALL's families): from the model's config when it is downloaded (in hf_home,
     default: the one paths.py has), else the name."""
     try:
-        sys.path.insert(0, str(ROOT / "reference"))
-        from qwen27b import paths
+        sys.path.insert(0, str(ROOT))
+        from qjet import paths
 
         hub = paths.HF_HUB
         try:
@@ -772,7 +772,7 @@ class Environ:
             else:
                 self.environ[k] = v
         self.applied = {k: v for k, v in want.items() if v is not None}
-        paths = sys.modules.get("qwen27b.paths")  # (it reads HF_HOME at its import, which resolving may have done)
+        paths = sys.modules.get("qjet.paths")  # (it reads HF_HOME at its import, which resolving may have done)
         if paths is not None and self.environ is os.environ:
             paths.HF_HUB = pathlib.Path(os.environ.get("HF_HOME", pathlib.Path.home() / ".cache/huggingface")) / "hub"
         return self.applied
@@ -1119,7 +1119,7 @@ def import_profile(path, file, name=None, allow_env=False, replace=False):
 
 def is_gguf(weights):
     """Whether weights name a GGUF ("ORG/NAME:QUANT" or a .gguf/.basalt file)."""
-    from qwen27b import ggufmeta
+    from qjet import ggufmeta
 
     w = str(weights or "")
     return ":" in re.sub(r"^[A-Za-z]:[\\/]", "", w) or w.lower().endswith(ggufmeta.FILES)

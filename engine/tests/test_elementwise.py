@@ -6,7 +6,7 @@ import torch.nn.functional as F
 
 from q27lib import call, lib
 from qwen27b.model import rms_norm
-from qwen27b.quant import quant_act_fp8, quant_act_nvfp4, unpack_e2m1
+from formats.quant import quant_act_fp8, quant_act_nvfp4, unpack_e2m1
 
 dev = "cuda"
 
@@ -262,7 +262,7 @@ def q8_1_values(q, ds):
 
 @pytest.mark.parametrize("K", [5120, 6144, 17408])
 def test_quant_q8_1_matches_reference(K):
-    from qwen27b.quant import quant_act_q8_1
+    from formats.quant import quant_act_q8_1
     T = 13
     x = torch.randn(T, K + 64, device=dev) * torch.logspace(-3, 2, T, device=dev)[:, None]
     x[2, :32] = 0  # an all-zero block
@@ -278,7 +278,7 @@ def test_quant_q8_1_matches_reference(K):
 
 
 def test_rmsnorm_quant_q8_1():
-    from qwen27b.quant import quant_act_q8_1
+    from formats.quant import quant_act_q8_1
     T = 5
     x = torch.randn(T, 5120, device=dev) * 3
     w = (torch.randn(5120, device=dev) * 0.1).bfloat16()

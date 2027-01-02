@@ -166,7 +166,7 @@ void embed_gather(const bf16* table, const int32_t* ids, int T, int D, float* ou
                   const bf16* mm = nullptr, int vocab = 0);
 // RMSNorm over the last dim D: x / rms(x) * (1 + w) if zero_centered, else * w. In-place allowed.
 void rmsnorm(const float* x, const bf16* w, int T, int D, float eps, bool zero_centered, float* out, cudaStream_t s);
-// Dynamic NVFP4 quantization (modelopt / FlashInfer numerics, see reference/qwen27b/quant.py):
+// Dynamic NVFP4 quantization (modelopt / FlashInfer numerics, see reference/formats/quant.py):
 // q [M][K/2] packed e2m1 (low nibble = even column), sf in the CUTLASS SM1xx swizzled layout.
 void quant_fp4(const float* x, int M, int K, float input_scale, uint8_t* q, uint8_t* sf, cudaStream_t s,
                int row2 = 0);  // row2 > 0: two terms, as QuantOut::row2

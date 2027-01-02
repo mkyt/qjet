@@ -27,7 +27,7 @@ class MuseGlimmer(Model):
         return str(path), str(self.draft_dir(spec)) if spec != "none" else None
 
     def drafter(self, spec):
-        from qwen27b.paths import GLIMMER_DFLASH2
+        from qjet.paths import GLIMMER_DFLASH2
 
         return GLIMMER_DFLASH2
 

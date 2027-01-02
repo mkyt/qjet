@@ -1,5 +1,5 @@
 """Qwen4's row gathers (qw4::gg_rows, libqwen4): the token embedding (any block type, F16, BF16) and the n-gram table
-(IQ4_NL, Q5_0, Q5_1, Q8_0, F16, BF16) against the reference decoders (reference/qwen27b/gguf.py)."""
+(IQ4_NL, Q5_0, Q5_1, Q8_0, F16, BF16) against the reference decoders (reference/formats/gguf.py)."""
 
 import ctypes
 import os
@@ -8,7 +8,7 @@ import pytest
 import torch
 
 import q27lib
-from qwen27b.gguf import TYPE_IDS, dequantize
+from formats.gguf import TYPE_IDS, dequantize
 from test_gguf import random_rows
 
 dev = "cuda"

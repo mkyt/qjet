@@ -18,7 +18,7 @@ import tempfile
 import time
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / d) for d in ("engine/python", "reference", "frontend")]
+sys.path[:0] = [str(ROOT / d) for d in ("engine/python", ".", "frontend")]
 PROMPTS = {"qwen3_5": "prompts.jsonl", "qwen4_moe": "prompts.jsonl", "muse_glimmer": "glimmer-spec-prompts.json",
            "nemochonk": "prompts-nemochonk.jsonl"}
 
@@ -44,7 +44,7 @@ def main():
 
     import launch
     import models
-    from qwen27b.paths import gguf_path
+    from qjet.paths import gguf_path
 
     m = launch.model_of(args.weights)
     env = {}

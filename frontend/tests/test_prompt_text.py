@@ -9,7 +9,7 @@ import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "frontend"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 
 from chat import normalize_messages  # noqa: E402
 from tokenizer import ESC, Tokenizer  # noqa: E402
@@ -17,7 +17,7 @@ from tokenizer import ESC, Tokenizer  # noqa: E402
 
 @pytest.fixture(scope="module")
 def tok():
-    from qwen27b.paths import engine_target
+    from qjet.paths import engine_target
 
     try:
         return Tokenizer(engine_target("gdnfp4"))

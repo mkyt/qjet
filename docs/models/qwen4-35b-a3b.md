@@ -80,7 +80,7 @@ Apache-2.0 Qwen4 template from the unsloth GGUF, with the source revision record
 When GDN combines Q6_K projections with BF16 rows it converts both to Q8_0.
 
 For a compatibility check before downloading weights, pass a byte-range reader and the file size to
-`qwen27b.ggufmeta.read_basalt(read_at, size)`. The callback takes an offset and a length. Only the directory and
+`qjet.ggufmeta.read_basalt(read_at, size)`. The callback takes an offset and a length. Only the directory and
 JSON metadata are read. Pass the returned pair to `ggufmeta.basalt_problem(*pair)` for a rejection reason or
 `None`. The engine validates the dense index and expert layout when it opens the file.
 

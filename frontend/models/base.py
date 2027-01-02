@@ -25,7 +25,7 @@ class Expansion:
 
     def rows(self, key, rows, cols, source, **kw):
         """A span of rows * cols tokens whose ids follow from `key` (bytes: the prefix cache compares ids)."""
-        from qwen27b.image_tokens import image_token_ids
+        from qjet.image_tokens import image_token_ids
 
         self.spans.append((len(self.out), rows, cols))
         self.srcs.append(source)
@@ -75,7 +75,7 @@ class Model:
         return self.facts["profiles"]["gguf" if gguf else "safetensors"]
 
     def default_spec(self, downloaded):
-        """SPEC when unset. downloaded(pin): whether a checkpoint of qwen27b.paths is there."""
+        """SPEC when unset. downloaded(pin): whether a checkpoint of qjet.paths is there."""
         return self.defaults["model.spec"]
 
     def start_spec(self, downloaded):
@@ -102,13 +102,13 @@ class Model:
         raise NotImplementedError
 
     def drafter(self, spec):
-        """The checkpoint (of qwen27b.paths) that is the drafter of spec, or None: the model's own weights have it."""
+        """The checkpoint (of qjet.paths) that is the drafter of spec, or None: the model's own weights have it."""
         return None
 
     def draft_dir(self, spec):
         """The folder of the drafter of spec: the one model.draft_model names instead of the model's own DFlash 2 drafter,
         when the engine runs it (ValueError: why not), else drafter()'s. FileNotFoundError when it is not downloaded."""
-        from qwen27b import drafters, paths
+        from qjet import drafters, paths
 
         name = os.environ.get("QJET_DRAFT_MODEL")
         if not name or spec != "dflash2":

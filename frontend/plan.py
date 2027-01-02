@@ -21,7 +21,7 @@ import pathlib
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-sys.path[:0] = [str(ROOT / "reference"), str(ROOT / "engine/python"), str(ROOT / "frontend")]
+sys.path[:0] = [str(ROOT), str(ROOT / "engine/python"), str(ROOT / "frontend")]
 
 import config  # noqa: E402
 import models  # noqa: E402
@@ -210,7 +210,7 @@ def main():
     import catalog
     from launch import Launch, set_engine_env, split_plan
     from q27lib import env
-    from qwen27b import paths
+    from qjet import paths
     from stats import HUB, Nvml
 
     request = json.loads(env("QJET_PLAN_REQUEST") or "{}")

@@ -6,10 +6,10 @@ import sys
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "scripts"), str(ROOT / "reference")]
+sys.path[:0] = [str(ROOT / "scripts"), str(ROOT)]
 
 import download_weights as dw  # noqa: E402
-from qwen27b import paths  # noqa: E402
+from qjet import paths  # noqa: E402
 
 
 def test_local_copy_finds_the_same_bytes_once(tmp_path, monkeypatch):

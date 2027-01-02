@@ -27,6 +27,7 @@ import sys
 
 TOPK = 20
 ROOT = pathlib.Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))  # (qjet)
 
 # Fixed public texts (bench/golden/sources/README.md): Japanese prose, English prose, Python and C++ code.
 # The prompts are prefixes of 128 / 512 / 4,096 / 16,384 tokens (as far as each text is long).
@@ -36,7 +37,7 @@ SOURCES = {name: ROOT / f"bench/golden/sources/{name}.txt" for name in ("ja-pros
 def cmd_prompts(args):
     from transformers import AutoTokenizer
 
-    from qwen27b.weights import GLIMMER, TARGET, snapshot
+    from qjet.paths import GLIMMER, TARGET, snapshot
 
     # (Muse Glimmer has its own vocabulary: its prompts are bench/golden/prompts-glimmer.jsonl, the same texts)
     tok = AutoTokenizer.from_pretrained(snapshot(*(GLIMMER if args.model == "glimmer" else TARGET)))
@@ -64,17 +65,18 @@ def read_jsonl(path):
 def cmd_ref(args):
     import torch
 
-    from qwen27b.lora import LoraCheckpoint
+    from formats.lora import LoraCheckpoint
     from qwen27b.model import Qwen38Reference, SeqState
-    from qwen27b.weights import BF16, QUASAR, TARGET, Checkpoint, snapshot
+    from formats.weights import Checkpoint
+    from qjet.paths import BF16, QUASAR, TARGET, snapshot
 
     if args.model == "glimmer":
         return cmd_ref_glimmer(args)
     if args.model == "nemochonk":
         return cmd_ref_nemochonk(args)
     if args.model == "gguf":
-        from qwen27b.gguf import GGUFCheckpoint
-        from qwen27b.paths import GGUF_Q4KXL, gguf_file
+        from formats.gguf import GGUFCheckpoint
+        from qjet.paths import GGUF_Q4KXL, gguf_file
         ckpt = GGUFCheckpoint(args.gguf or gguf_file(*GGUF_Q4KXL), snapshot(*BF16))
     elif args.model == "quasar":
         ckpt = Checkpoint(snapshot(*QUASAR), lm_head_from=Checkpoint(snapshot(*TARGET)))
@@ -108,8 +110,9 @@ def cmd_ref_glimmer(args):
     import torch
 
     from glimmer.model import GlimmerReference, SeqState
-    from qwen27b.lora import LoraCheckpoint
-    from qwen27b.weights import GLIMMER, Checkpoint, snapshot
+    from formats.lora import LoraCheckpoint
+    from formats.weights import Checkpoint
+    from qjet.paths import GLIMMER, snapshot
 
     ckpt = Checkpoint(snapshot(*GLIMMER))
     if args.lora:
@@ -141,7 +144,7 @@ def cmd_ref_nemochonk(args):
 
     from nemochonk.model import NemoChonkReference, SeqState
     from nemochonk.weights import open_weights
-    from qwen27b.paths import engine_source
+    from qjet.paths import engine_source
 
     ref = NemoChonkReference(open_weights(args.gguf or engine_source("nemochonk")), device=args.device,
                              act_quant=not args.no_act_quant, kv_dtype=args.kv_dtype)
@@ -166,7 +169,7 @@ def cmd_engine(args):
     sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "engine/python"))
     from q27lib import Engine
 
-    from qwen27b.paths import engine_target, model_type, engine_source  # (no PyTorch: runs with the serving packages)
+    from qjet.paths import engine_target, model_type, engine_source  # (no PyTorch: runs with the serving packages)
 
     prompts = [p for p in read_jsonl(args.prompts) if not args.max_len or len(p["ids"]) <= args.max_len]
     model = engine_source(args.model) if model_type(args.model) == "nemochonk" else engine_target(args.model)

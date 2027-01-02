@@ -1,4 +1,4 @@
-"""GGUF weights named as llama.cpp names them (reference/qwen27b/ggufmeta.py, paths.gguf_path), their header checks,
+"""GGUF weights named as llama.cpp names them (qjet/ggufmeta.py, paths.gguf_path), their header checks,
 and the chat template a GGUF brings (tokenizer.Tokenizer with a .gguf template). A small GGUF is written here; the
 tests with the real file are skipped when it is not downloaded."""
 
@@ -10,9 +10,9 @@ import sys
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(ROOT / "frontend"), str(ROOT / "reference")]
+sys.path[:0] = [str(ROOT / "frontend"), str(ROOT)]
 
-from qwen27b import ggufmeta, paths  # noqa: E402
+from qjet import ggufmeta, paths  # noqa: E402
 
 UNSLOTH = ["Qwen3.8-27B-UD-Q4_K_XL.gguf", "Qwen3.8-27B-UD-Q4_K_M.gguf", "Qwen3.8-27B-Q8_0.gguf", "mmproj-F16.gguf",
            "imatrix_unsloth.gguf", "MTP/mtp-Qwen3.8-27B-Q4_0.gguf", "Qwen3.8-27B-Q4_0.gguf",

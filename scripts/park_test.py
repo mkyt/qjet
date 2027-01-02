@@ -18,7 +18,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine/python"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 
 
 def main():
@@ -32,7 +32,7 @@ def main():
     os.environ.pop("Q27_PAGES_HIGH", None)
 
     from q27lib import Engine, KvFull
-    from qwen27b.paths import engine_target
+    from qjet.paths import engine_target
 
     eng = Engine(engine_target(args.weights), max_tokens=8192, kv_dtype=args.kv_dtype)
     prompts = sorted((json.loads(line)["ids"] for line in open(ROOT / "bench/golden/prompts.jsonl")), key=len)

@@ -1,5 +1,5 @@
 """GGUF weights named the way llama.cpp names them, and the metadata of a GGUF file, with the Python standard library
-only (the API server, the Windows package's downloader and the planner use it; reference/qwen27b/gguf.py reads the
+only (the API server, the Windows package's downloader and the planner use it; reference/formats/gguf.py reads the
 tensors).
 
 A GGUF in WEIGHTS is one of
@@ -24,7 +24,7 @@ import struct
 
 GGUF_REPO = re.compile(r"([\w.-]+/[\w.-]+)(?:@([\w.-]+))?:([\w.+-]+)")
 FILES = (".gguf", ".basalt")  # the files that hold a whole model with its tokenizer (header reads both)
-TEMPLATES = pathlib.Path(__file__).resolve().parents[2] / "frontend/templates"  # the server's own chat templates
+TEMPLATES = pathlib.Path(__file__).resolve().parents[1] / "frontend/templates"  # the server's own chat templates
 DEFAULT_QUANT = "Q4_K_M"  # (llama.cpp's tag when none is given)
 SPLIT = re.compile(r"-(\d{5})-of-(\d{5})$")
 # general.architecture -> the model_type it stands for (engine/python/q27lib.py GGUF_ARCHS picks the library by it)

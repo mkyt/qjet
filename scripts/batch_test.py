@@ -44,7 +44,7 @@ import time
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "engine/python"))
-sys.path.insert(0, str(ROOT / "reference"))
+sys.path.insert(0, str(ROOT))
 
 from bench_spec import PROMPTS, chat_ids  # noqa: E402
 
@@ -415,7 +415,7 @@ def main():
     from transformers import AutoTokenizer
 
     from q27lib import Engine, KvFull
-    from qwen27b.paths import DFLASH2, DSPINE, TARGET, engine_target, snapshot
+    from qjet.paths import DFLASH2, DSPINE, TARGET, engine_target, snapshot
     if args.draft == "dspine" and args.part != "bench" and not args.widths and not args.rule:
         os.environ.setdefault("Q27_DRAFT_BLOCK", "8")
 

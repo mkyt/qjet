@@ -11,7 +11,8 @@ from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5TextRotaryEmbedding
 
 from qwen27b.model import LM, Qwen38Reference, SeqState, rms_norm, rope_cos_sin
-from qwen27b.weights import TARGET, Checkpoint, snapshot
+from formats.weights import Checkpoint
+from qjet.paths import TARGET, snapshot
 
 
 @pytest.fixture(scope="module")
