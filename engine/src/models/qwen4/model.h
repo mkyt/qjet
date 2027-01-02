@@ -1,6 +1,9 @@
-// Qwen4-35B-A3B runner, first version: one sequence, the GGUF weights on the device (GEMMs of common/gguf*.cu
-// with q8_1 activations, as llama.cpp), the n-gram table in mapped pinned host memory, f16 KV, no CUDA Graph.
-// The computation is reference/qwen4/model.py's.
+// Qwen4-35B-A3B runner: the GGUF weights (or the release's, a Basalt pack's) on the device, GEMMs of common/gguf*.cu with
+// q8_1 activations, as llama.cpp, the n-gram table in host memory. The computation is reference/qwen4/model.py's.
+// Its members by file: model.cc (construction, the calls that run tokens, CUDA graphs), weights.cc, experts.cc (experts in
+// VRAM and host RAM), memory.cc (buffers), kv.cc (the KV pool's pages), forward.cc (the layers), verify.cc and spec.cc
+// (speculative steps), lanes.cc (batched ones), mtp.cc and dflash.cc (drafters), seqs.cc (sequences, prefix cache),
+// vision.cc.
 #pragma once
 
 #include <algorithm>
@@ -324,6 +327,7 @@ class Qwen4Model {
   cudaEvent_t ev_copied_[2] = {}, ev_used_[2] = {};
   int ex_staged_ = -1;                  // the index in ex_order_ whose copy was issued last in this chunk
   void ex_ptab_upload(int layer);       // (on s_) the prefill table from ex_tab_h_
+  void ex_stage_init();                 // the staging buffers, once the layers are loaded
   void ex_stage_issue(int k);           // copy ex_order_[k]'s block into buffer k % 2 (after its last use)
   // QWEN4_EXPERTS_LEND=GiB: the KV pool grows past what fits by taking VRAM from the experts. The VRAM experts live
   // in ex_va_'s chunks of kExChunk (the least used packed together at load, an expert's three matrices back to

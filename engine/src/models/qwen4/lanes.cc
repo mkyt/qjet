@@ -14,14 +14,13 @@
 #include <cstring>
 
 #include "common.h"
+#include "dims.h"
 #include "model.h"
 #include "spec.h"  // (common: topk_rows)
 
 namespace q27 {
 
 namespace {
-using M = Qwen4_35B_A3B;
-constexpr int kHD = M::kHc * M::kHidden;
 constexpr int kAllGreedy = -2;  // (a top-k mode of a batched step)
 
 bool is_eos(int32_t t) { return t == Qwen4Model::kEos[0] || t == Qwen4Model::kEos[1]; }

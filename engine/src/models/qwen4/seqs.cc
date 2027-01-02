@@ -11,16 +11,12 @@
 #include <utility>
 
 #include "common.h"
+#include "dims.h"
 #include "kernels.h"
 #include "memory.h"
 #include "model.h"
 
 namespace q27 {
-
-namespace {
-using M = Qwen4_35B_A3B;
-constexpr int kHD = M::kHc * M::kHidden;  // the residual streams' width
-}  // namespace
 
 // The running sequence's device state outside the KV: the committed copy of the GDN / conv / PLE states, the penalty
 // counts, the logit bias, the MTP's kept rows, the DFlash 2 context ring, the M-RoPE positions. Sizes rounded up to 16

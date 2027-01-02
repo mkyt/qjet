@@ -139,6 +139,13 @@ qjet_add_model(qwen4 qwen4 qwen4
   src/models/qwen4/bulk.cu
   src/models/qwen4/gdn.cu
   src/models/qwen4/model.cc
+  src/models/qwen4/weights.cc
+  src/models/qwen4/experts.cc
+  src/models/qwen4/memory.cc
+  src/models/qwen4/kv.cc
+  src/models/qwen4/forward.cc
+  src/models/qwen4/verify.cc
+  src/models/qwen4/mtp.cc
   src/models/qwen4/dflash.cc
   src/models/qwen4/spec.cc
   src/models/qwen4/seqs.cc

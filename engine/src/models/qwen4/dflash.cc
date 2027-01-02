@@ -7,6 +7,7 @@
 #include <cstring>
 #include <vector>
 
+#include "dims.h"
 #include "fs.h"
 #include "model.h"
 #include "safetensors.h"
@@ -16,9 +17,7 @@ namespace q27 {
 
 namespace {
 
-using M = Qwen4_35B_A3B;
 using DF = Qwen4DFlash2;
-constexpr int kD = M::kHidden;
 
 float bf16_bits_to_f32(uint16_t h) {
   const uint32_t u = uint32_t(h) << 16;
