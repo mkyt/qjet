@@ -16,10 +16,13 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 
 import config  # noqa: E402
+import launch  # noqa: E402
 import reconcile  # noqa: E402
 import server  # noqa: E402
 import switching  # noqa: E402
 from test_idle_unload import Client, Hub, until  # noqa: E402
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 
 # ---------------------------------------------------------------- names
@@ -220,13 +223,13 @@ class Tok:
 
 class Engine(Client):
     """Refuses to load, or dies loading, the weights in `refuse` / `dies`."""
-    refuses, dies = {}, set()
+    refuses, dies, load_s = {}, set(), 0.0
 
     def start(self):
         w = self.cfg["weights"]
         self.loads = [*getattr(self, "loads", []), w]
         Client.refuse = self.refuses.get(w)
-        self.load = 0.2 if w in self.dies else 0.0  # (dead before it is ready)
+        self.load = 0.2 if w in self.dies else self.load_s  # (dead before it is ready)
         super().start()
         if w in self.dies:
             self.proc.terminate()
@@ -239,7 +242,7 @@ def make(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "MODEL_NAME", "x-api")
     monkeypatch.setattr(server, "set_engine_env", lambda _root: [])
     monkeypatch.setattr(server.models, "of", lambda _t: types.SimpleNamespace(
-        pads=lambda _tok: {}, video=False, efforts={}, renamed_kv={}, defaults={}, name="fake"))
+        pads=lambda _tok: {}, video=False, efforts={}, renamed_kv={}, defaults={}, specs=(), name="fake"))
     monkeypatch.setattr(config, "family_of", lambda *_: "qwen3_5")
     environ = {k: v for k, v in os.environ.items() if not any(s.env == k for s in config.SCHEMA)}
     monkeypatch.setattr(os, "environ", environ)
@@ -553,3 +556,95 @@ def test_settings_over_http_are_the_running_servers_only(make, monkeypatch):
         assert not rec.waiting and not rec.pending
     finally:
         httpd.shutdown()
+
+
+# ---------------------------------------------------------------- a changed setting reaches the engine
+
+
+def another(s):
+    """A valid value of setting s that is not its default."""
+    default = s.default_for("qwen3_5")
+    if s.kind == "choice":
+        return next(c for c in s.choices if c != default)
+    if s.kind == "bool":
+        return not default
+    if s.kind in ("int", "float"):
+        v = (default or 0) + (64 if s.kind == "int" else 1.0)
+        return max(s.lo or 0, v if s.hi is None or v <= s.hi else s.lo)
+    return ["a"] if s.kind == "list" else "1"
+
+
+def test_every_changed_setting_leaves_the_environment_of_a_fresh_start(make, monkeypatch):
+    """Whatever the files change while the server runs, the next engine gets the environment that a server started with
+    those files gives it: the changed variables and the engine's defaults."""
+    srv, _, path = make(autostart=False)
+    setup = server.model_setup
+
+    def model_setup():
+        m = setup()
+        m.derived = launch.set_engine_env(ROOT)
+        return m
+
+    monkeypatch.setattr(server, "model_setup", model_setup)
+    srv.derived = launch.set_engine_env(ROOT)
+    rec = follow(srv, path)
+    mine, now = path.with_name("profiles") / "x.toml", os.environ
+    base = mine.read_text()
+
+    def fresh():
+        monkeypatch.setattr(os, "environ", dict(srv.environ.own))
+        try:
+            e = config.Environ()
+            e.apply(e.config().resolve())
+            launch.set_engine_env(ROOT)
+            return os.environ
+        finally:
+            monkeypatch.setattr(os, "environ", now)
+
+    assert now == fresh() and now["QJET_KV_RAM_GIB"] == "4"
+    tried = [s for s in config.SCHEMA if s.env and s.apply != "server" and s.key not in ("profile", "model.weights")]
+    assert len(tried) > 30
+    for s in tried:
+        for value in (another(s), None):  # (set, then taken out again)
+            config.write_settings(path, {"server": {s.key: value}} if config.is_global(s) else {"profile": "x", "values": {s.key: value}})
+            settle(rec)
+            assert not (rec.error or rec.waiting or rec.pending), s.key
+            assert now == fresh(), (s.key, value)
+            assert value is None or srv.resolved[s.key] == value, s.key
+    for text, want in ((base + '[env]\nQ27_TEST_SWITCH = "1"\n', "1"), (base, None)):
+        mine.write_text(text)
+        settle(rec)
+        assert now.get("Q27_TEST_SWITCH") == want and now == fresh()
+
+
+def test_a_change_of_env_restarts_the_engine(make):
+    srv, eng, path = make()
+    rec = follow(srv, path)
+    mine = path.with_name("profiles") / "x.toml"
+    mine.write_text(mine.read_text() + '[env]\nQ27_TEST_SWITCH = "secret"\n')
+    settle(rec)
+    assert eng.loads == ["x-weights"] * 2 and os.environ["Q27_TEST_SWITCH"] == "secret"
+    assert config.masked("env.Q27_TEST_SWITCH", "secret") == "(set)"
+
+
+def test_admission_settings_changed_while_the_engine_loads_reach_it(make):
+    srv, eng, path = make(autostart=False)
+    rec = follow(srv, path)
+    eng.cfg.update(server.SCHEDULER_DEFAULTS)
+    eng.load_s = 1.0
+    eng.control("start")
+    config.write_settings(path, {"profile": "x", "values": {"scheduler.min_seq_tps": 7.0}})
+    settle(rec)
+    assert not eng.ready.is_set() and eng.proc.configs == []
+    assert until(lambda: eng.proc.configs == [{"min_seq_tps": 7.0}])
+
+
+def test_another_setting_keeps_the_idle_unload_of_the_command_line(make):
+    srv, eng, path = make(idle=600)
+    rec = follow(srv, path)
+    config.write_settings(path, {"server": {"model_switch_idle_s": 5}})
+    settle(rec)
+    assert eng.idle_unload == 600
+    config.write_settings(path, {"server": {"idle_unload_s": 60}})
+    settle(rec)
+    assert eng.idle_unload == eng.idle_unload_at_start == 60

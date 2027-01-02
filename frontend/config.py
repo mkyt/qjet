@@ -679,7 +679,10 @@ SECRET_KEYS = ("server.api_key",)
 
 
 def masked(key, value):
-    """A secret setting's value as shown (its last 4 characters; nothing of a short one), any other as it is."""
+    """A secret setting's value as shown (its last 4 characters; nothing of a short one), any other as it is. Of a
+    variable of [env] ("env.NAME", reconcile.diff) only whether it is set: it may be a token."""
+    if key.startswith("env."):
+        return None if value is None else "(set)"
     if key in SECRET_KEYS and value:
         return "..." + str(value)[-4:] if len(str(value)) >= 16 else "(set)"
     return value
@@ -762,17 +765,14 @@ class Environ:
         return Config(environ=self.own, temporary=self.temporary)
 
     def apply(self, resolved):
-        """Sets the variables of a resolved profile, and unsets those the previous profile set that it does not."""
-        want = {k: v for k, v in resolved.environ().items() if k not in self.own}
+        """Sets the variables of a resolved profile, and unsets those the previous profile set that it does not. The
+        others stay: the engine's defaults (launch.set_engine_env) are there when a change of the files applies."""
+        want = {k: v for k, v in resolved.environ().items() if k not in self.own and v is not None}
         for k in self.applied:
-            if k not in want or want[k] is None:
+            if k not in want:
                 self.environ.pop(k, None)
-        for k, v in want.items():
-            if v is None:
-                self.environ.pop(k, None)
-            else:
-                self.environ[k] = v
-        self.applied = {k: v for k, v in want.items() if v is not None}
+        self.environ.update(want)
+        self.applied = want
         paths = sys.modules.get("qjet.paths")  # (it reads HF_HOME at its import, which resolving may have done)
         if paths is not None and self.environ is os.environ:
             paths.HF_HUB = pathlib.Path(os.environ.get("HF_HOME", pathlib.Path.home() / ".cache/huggingface")) / "hub"
@@ -796,13 +796,13 @@ def files_hash(path, profile):
 
 def effect(keys):
     """What applying a change of these settings takes: "now", "engine" (the engine restarts) or "server" (the server
-    restarts). "profile" (another profile chosen) restarts the engine. The server's reconcile.py and the screens that
-    say what Apply does use this one function."""
+    restarts). "profile" (another profile chosen) and "env.NAME" (a variable of its [env]) restart the engine. The
+    server's reconcile.py and the screens that say what Apply does use this one function."""
     order = {"now": 0, "engine": 1, "server": 2}
     worst = "now"
     for k in keys:
         s = BY_KEY.get(k)
-        a = s.apply if s else "engine" if k == "profile" else "now"
+        a = s.apply if s else "engine" if k == "profile" or k.startswith("env.") else "now"
         if order[a] > order[worst]:
             worst = a
     return worst

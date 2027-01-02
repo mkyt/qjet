@@ -57,8 +57,11 @@ def files_digest(path):
 
 
 def diff(old, new):
-    """{key: (old value, new value)} of two config.Resolved (the profile's name as "profile")."""
+    """{key: (old value, new value)} of two config.Resolved (the profile's name as "profile", a variable of its
+    [env] as "env.NAME")."""
     out = {k: (old.values.get(k), v) for k, v in new.values.items() if old.values.get(k) != v}
+    a, b = old.raw_env, new.raw_env
+    out.update({f"env.{k}": (a.get(k), b.get(k)) for k in {**a, **b} if a.get(k) != b.get(k)})
     if old.profile != new.profile:
         out["profile"] = (old.profile, new.profile)
     return out
@@ -252,7 +255,7 @@ class Reconciler:
                 r = cfg.resolve(name)
             except config.ConfigError:
                 continue
-            if set(diff(old, r)) == {"profile"} and old.raw_env == r.raw_env:
+            if set(diff(old, r)) == {"profile"}:
                 return name
         return None
 
@@ -306,7 +309,7 @@ class Reconciler:
             old = self.h["resolved"]()
             changes = diff(old, new)
             kind = effect(changes)
-            if set(changes) == {"profile"} and old.raw_env == new.raw_env:  # (a new name, the same settings)
+            if set(changes) == {"profile"}:  # (a new name, the same settings)
                 kind = "now"
             if not changes:
                 self.applied, self.waiting, self.pending = digest, None, None

@@ -58,7 +58,7 @@ profile is shared as its file ([Sharing a profile](#sharing-a-profile)).
   key (in the log, `GET /admin/config`, the stats page and `state/qjet.state.json`). At its start it uses the copy of the
   last settings that applied (`state/last-good/`), or stops with the key named when there is none. A profile's `[env]` table passes other variables
   (such as the [development switches](#development-switches)) to the server and the engine; variables of the
-  environment win over it, including those `compose.yaml` sets with a value.
+  environment win over it, including those `compose.yaml` sets with a value. A change of the table restarts the engine.
 - With Docker, `HOST`, `PORT` and the weights folder stay in `.env` and `./hf`: compose publishes the port and mounts
   the folder before the server reads the file. The image sets `HOST=0.0.0.0`, `PORT=8000` and `HF_HOME=/hf` inside
   the container, so `host`, `port` and `hf_home` of the file do not apply there. The server's log names every setting

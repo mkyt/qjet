@@ -271,6 +271,7 @@ class EngineClient:
         self.failure = None                # the last engine's error, when it died with one
         self.proc = None
         self.saves = False                 # the engine has a prefix cache on disk to write when it stops
+        self.started_with = {}             # admission() the engine process started with
         if autostart:
             self.start()
         elif idle_unload > 0:  # (no VRAM in use until the first request, as after an idle unload)
@@ -280,12 +281,17 @@ class EngineClient:
             HUB.engine_state_set("stopped", "engine not started (ENGINE_AUTOSTART=0)")
         threading.Thread(target=self.idle_watch, daemon=True, name="engine-idle").start()
 
+    def admission(self):
+        """The admission settings of the configuration, which may change while the engine runs."""
+        return {k: self.cfg[k] for k in SCHEDULER_DEFAULTS if k in self.cfg}
+
     def start(self):
         self.metrics = {}  # (a new process counts from zero: the old one's counters would hide its first updates)
         self.handles = {}  # (the reader of the process before still ends its own)
         free = HUB.device_free_now()
         HUB.engine_starting()
         cfg = dict(self.cfg, env=dict(self.cfg.get("env", {}), QJET_DEVICE_FREE_BYTES=None if free is None else str(free)))
+        self.started_with = self.admission()
         ctx = mp.get_context("spawn")
         parent, child = ctx.Pipe()
         self.proc = ctx.Process(target=worker.run, args=(child, cfg), daemon=True, name="q27-engine")
@@ -414,6 +420,10 @@ class EngineClient:
                     self.on_demand = self.refused = None
                     HUB.engine_ready(self.info, self.cfg)
                     self.ready.set()
+                    # (the admission settings that changed while it loaded, when it reads no messages)
+                    if late := {k: v for k, v in self.admission().items() if v != self.started_with.get(k)}:
+                        with self.send_lock:
+                            conn.send(("config", late, None))
                     log(f"engine ready: {self.info}")
                     release_memory()
                 elif kind == "memory":
@@ -2321,16 +2331,15 @@ def follow_settings(srv, http_server, args, from_copy):
         global API_KEY, MODEL_NAME
         srv.environ.apply(new)
         API_KEY = new.values.get("server.api_key") or None
-        idle = float(new.values.get("server.idle_unload_s") or 0)
-        if idle != engine.idle_unload:
-            engine.set_idle_unload(idle)
-            engine.idle_unload_at_start = idle
+        if "server.idle_unload_s" in keys:  # (else --idle-unload's stays)
+            engine.idle_unload_at_start = float(new.values.get("server.idle_unload_s") or 0)
+            engine.set_idle_unload(engine.idle_unload_at_start)
         sched = {SCHEDULER_KEYS[k]: new.values.get(k) for k in SCHEDULER_KEYS if k in keys}
         sched = {k: SCHEDULER_DEFAULTS[k] if v is None else v for k, v in sched.items()}
         if sched:
+            engine.cfg.update(sched)  # (first: an engine that gets ready now compares with it)
             if engine.ready.is_set():
                 engine.configure(sched)
-            engine.cfg.update(sched)
         srv.defaults = dict(DEFAULTS, **{k: v for k, v in new.request_defaults().items() if v is not None})
         srv.resolved = new
         MODEL_NAME = new.model_id

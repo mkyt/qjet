@@ -42,7 +42,7 @@ class FakeProcess:
     def __init__(self, conn, load, hold, refuse=None):
         self.conn, self.load, self.hold, self.refuse = conn, load, hold, refuse
         self.closing = threading.Lock()  # (run and terminate may close the pipe at once: EBADF)
-        self.submitted, self.done = [], threading.Event()
+        self.submitted, self.configs, self.done = [], [], threading.Event()
         self.thread = threading.Thread(target=self.run, daemon=True)
         self.thread.start()
 
@@ -60,6 +60,8 @@ class FakeProcess:
                 msg = self.conn.recv()
                 if msg[0] == "stop":
                     break
+                if msg[0] == "config":
+                    self.configs.append(msg[1])
                 if msg[0] == "submit":
                     self.submitted.append(msg[1])
                     if self.hold:
@@ -88,7 +90,7 @@ class Client(server.EngineClient):
     def start(self):
         self.starts = getattr(self, "starts", 0) + 1
         server.HUB.engine_starting()
-        self.handles = {}
+        self.handles, self.started_with = {}, self.admission()
         parent, child = mp.Pipe()
         self.proc = FakeProcess(child, self.load, self.hold, self.refuse)
         self.conn = parent
