@@ -1197,9 +1197,9 @@ def refusal(error):
     any other failure. Host RAM: what is short and what to do where the server runs (Windows, WSL2 or Linux)."""
     if "not enough VRAM" in error:
         return error
-    import moe_plan
+    import pc_ram
 
-    where, hint = moe_plan.platform(), moe_plan.ram_hint()
+    where, hint = pc_ram.platform(), pc_ram.ram_hint()
     close = "close other programs" + (" in WSL2 (closing Windows programs does not help)" if where == "wsl" else "")
     if m := re.search(r"([^:]*) needs (\d+) MiB of pinned host memory; (\d+) MiB are available and QJET_RAM_RESERVE_GIB keeps (\d+)", error):
         what, (need, available, reserve) = m[1].strip(), (int(m[k]) / 1024 for k in (2, 3, 4))

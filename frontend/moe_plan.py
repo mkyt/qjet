@@ -6,72 +6,18 @@ not list, from its header. Standard library only: the configurator imports it.
 """
 
 import bisect
-import json
 import math
 import os
 import pathlib
 
+import pc_ram
+
 GIB = 1 << 30
-WSL_HINT = 'By default WSL2 gets half of the PC\'s RAM: raise "memory" under [wsl2] in %UserProfile%\\.wslconfig, then run "wsl --shutdown"'
-# Windows lets the GPU use at most half of the RAM (Task Manager's "Shared GPU memory"), pinned host memory included.
-WINDOWS_PINNED = 0.5
 MXFP4 = 39
 # ggml's types by number: those of experts that the CPU computes (cpu_gguf.h; IQ2, IQ3, IQ4_XS), and of the other matrices
 # beside which it does (step_gg.cuh; also F32, F16, Q8_0, Q4_K, BF16)
 CPU_TYPES = {16, 17, 18, 21, 22, 23}
 STEP_TYPES = CPU_TYPES | {0, 1, 8, 12, 30}
-
-
-def host_memory():
-    """(total, available) bytes of host RAM, None where unknown."""
-    try:
-        info = dict(line.split(":", 1) for line in pathlib.Path("/proc/meminfo").read_text(encoding="ascii").splitlines() if ":" in line)
-        return int(info["MemTotal"].split()[0]) * 1024, int(info["MemAvailable"].split()[0]) * 1024
-    except (OSError, KeyError, ValueError):
-        pass
-    if os.name != "nt":
-        return None, None
-    import ctypes
-
-    class Status(ctypes.Structure):
-        _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
-            (n, ctypes.c_ulonglong) for n in ("total", "avail", "pf_total", "pf_avail", "v_total", "v_avail", "ext")]
-    st = Status()
-    st.length = ctypes.sizeof(Status)
-    return (st.total, st.avail) if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)) else (None, None)
-
-
-def platform():
-    """Where the RAM this process sees is: "windows", "wsl" (WSL2's share of the PC's RAM, also in Docker Desktop's
-    containers) or "linux"."""
-    if os.name == "nt":
-        return "windows"
-    try:
-        kernel = pathlib.Path("/proc/version").read_text(encoding="utf-8", errors="replace").lower()
-    except OSError:
-        kernel = ""
-    return "wsl" if "microsoft" in kernel else "linux"
-
-
-def ram_hint():
-    """What gives more RAM where the server runs besides closing programs, or None."""
-    return WSL_HINT if platform() == "wsl" else None
-
-
-def too_little_ram(need, total, pinned):
-    """Why a PC with total GiB of RAM cannot give need GiB of it, pinned of them for the GPU; None: it can. (An idle
-    Windows keeps about 5 GiB for itself, Linux 2.)"""
-    where = platform()
-    if need > total - SYSTEM_RAM[where]:
-        has = f"WSL2 has {total:.0f} GiB in all" if where == "wsl" else f"this PC has {total:.0f} GiB"
-        return f"needs about {math.ceil(need)} GiB of free host RAM; {has}"
-    if where == "windows" and pinned > total * WINDOWS_PINNED:
-        return (f"needs about {math.ceil(pinned)} GiB of host RAM that the GPU reads; Windows allows half of the RAM for "
-                f"that, {total * WINDOWS_PINNED:.0f} GiB on this PC")
-    return None
-
-
-SYSTEM_RAM = {"windows": 5, "wsl": 2, "linux": 2}
 
 
 def gguf_sizes(model, path):
@@ -178,7 +124,7 @@ def plan(model, settings, free, ram=(None, None), path=None, env=None):
         return room, vram, fixed_ram + reserve + (rest + spare if rest > 1e-6 else 0)
 
     chunk = int(env.get("PREFILL_CHUNK") or 0) or split["pass_tokens"]
-    most = None if total is None else total / GIB - SYSTEM_RAM[platform()]  # (what an idle PC has free)
+    most = None if total is None else total / GIB - pc_ram.SYSTEM_RAM[pc_ram.platform()]  # (what an idle PC has free)
     # (as the engine: shorter passes leave the experts more VRAM when host RAM is short)
     while most is not None and chunk >= 8192 and place(chunk)[2] + split["server_ram_gib"] > most:
         chunk //= 2
@@ -189,7 +135,7 @@ def plan(model, settings, free, ram=(None, None), path=None, env=None):
     short = why = None
     # (what the GPU reads: the experts, the token embedding, the prefix cache, the vision tower)
     pinned = rest + spare + split["embedding_gib"] + cache + (split["vision_gib"] if settings["vision"] == "host" else 0)
-    if total is not None and (why := too_little_ram(need, total / GIB, pinned)):
+    if total is not None and (why := pc_ram.too_little_ram(need, total / GIB, pinned)):
         short = "total"
     elif available is not None and need > available / GIB:
         short, why = "now", f"needs about {math.ceil(need)} GiB of free host RAM; {available / GIB:.0f} GiB are free now"
@@ -200,4 +146,4 @@ def plan(model, settings, free, ram=(None, None), path=None, env=None):
             "device": b(device), "fits": short != "total", "pools": {k: b(v) for k, v in pools.items()},
             "host": b(need - reserve), "experts": {"all": b(c["experts_gib"]), "vram": b(vram), "ram": b(rest)}, "pass": chunk,
             "tok_s": None if settings.get("spec") == "none" else speed(c, rest), "ram": {"need": b(need), "total": total, "available": available, "short": short, "why": why,
-                                             "hint": ram_hint() if short else None}}
+                                             "hint": pc_ram.ram_hint() if short else None}}

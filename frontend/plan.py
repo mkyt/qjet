@@ -26,6 +26,7 @@ sys.path[:0] = [str(ROOT), str(ROOT / "engine/python"), str(ROOT / "frontend")]
 import config  # noqa: E402
 import models  # noqa: E402
 import moe_plan  # noqa: E402
+import pc_ram  # noqa: E402
 
 if __name__ == "__main__":  # (the chosen profile's settings under the window's: HF_HOME and the variables win)
     try:
@@ -163,11 +164,11 @@ def want_options(model, values, hardware=None):
                 need = kv_gib + experts
                 note = f"keeps the KV cache in {kv_gib} GiB and {experts} GiB of experts in host RAM"
                 if ram and ram / GIB < need + RAM_LEFT_GIB:
-                    has = "WSL2" if moe_plan.platform() == "wsl" else "this PC"
+                    has = "WSL2" if pc_ram.platform() == "wsl" else "this PC"
                     reason = f"needs about {need + RAM_LEFT_GIB} GiB of host RAM ({need} GiB pinned); {has} has " \
-                             f"{ram / GIB:.0f} GiB" + (f". {hint}" if (hint := moe_plan.ram_hint()) else "")
+                             f"{ram / GIB:.0f} GiB" + (f". {hint}" if (hint := pc_ram.ram_hint()) else "")
                 elif ram:
-                    reason = moe_plan.too_little_ram(0, ram / GIB, need)
+                    reason = pc_ram.too_little_ram(0, ram / GIB, need)
         ctx.append({"value": n, "reason": reason, "note": note, "custom": n not in CONTEXTS})
     lo, hi = model["max_seqs"]
     seqs = [{"value": n, "reason": None if lo <= n <= hi else f"{name} takes {lo} to {hi} requests at once",
@@ -235,7 +236,7 @@ def main():
     try:
         answer = {**state, **launch.plan_answer(changes, device, source)}
         if missing and known.get("experts_gib"):  # (its sizes are in the model's file)
-            answer["plan"] = split_plan({**answer["settings"], "weights": missing}, device[0], moe_plan.host_memory())
+            answer["plan"] = split_plan({**answer["settings"], "weights": missing}, device[0], pc_ram.host_memory())
         elif missing:  # (the other choices still have their estimates)
             answer["plan"] = {"error": f"{missing} is not in this folder"}
         return answer

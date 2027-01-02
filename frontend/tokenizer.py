@@ -250,7 +250,7 @@ class Tokenizer:
         in the tool definitions encodes as ordinary tokens, so it cannot end a turn, open a fake one or stand for an
         image. Assistant messages (content, reasoning, tool calls) are the model's own output and keep their tokens.
         Without such strings the ids are those of encode(render(...)), as transformers has them. post: a function of the
-        rendered text (the model's own rendering changes, glimmer_chat.with_empty_reasoning)."""
+        rendered text (the model's own rendering changes, models/muse_glimmer_chat.with_empty_reasoning)."""
         messages = [m if not isinstance(m, dict) or m.get("role") == "assistant" else self._escape_message(m)
                     for m in messages]
         text = self.render(messages, tools=self._escape(tools), add_generation_prompt=add_generation_prompt, **kwargs)

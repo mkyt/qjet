@@ -1,4 +1,4 @@
-"""Muse Glimmer's output parser (glimmer_chat.py): outputs as the model writes them (greedy, PU-9's probe)."""
+"""Muse Glimmer's output parser (models/muse_glimmer_chat.py): outputs as the model writes them (greedy, PU-9's probe)."""
 
 import pathlib
 import sys
@@ -6,7 +6,7 @@ import types
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 
-from glimmer_chat import GLIMMER_MARKS, GlimmerParser, forced_call, parse_output, with_empty_reasoning  # noqa: E402
+from models.muse_glimmer_chat import GLIMMER_MARKS, GlimmerParser, forced_call, parse_output, with_empty_reasoning  # noqa: E402
 
 TOOLS = [{"type": "function", "function": {"name": "get_weather", "parameters": {
     "type": "object", "properties": {"city": {"type": "string"}, "days": {"type": "integer"}}}}}]

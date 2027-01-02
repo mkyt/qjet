@@ -8,7 +8,8 @@ import pytest
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "frontend"), str(ROOT)]
 import models  # noqa: E402
-from nemochonk_chat import NEMOCHONK_MARKS, NemoChonkParser  # noqa: E402
+from models import nemochonk_grammar  # noqa: E402
+from models.nemochonk_chat import NEMOCHONK_MARKS, NemoChonkParser  # noqa: E402
 from tokenizer import raise_exception, tojson  # noqa: E402
 
 TOOL = {"type": "function", "function": {"name": "f", "description": "d", "parameters": {"type": "object"}}}
@@ -99,17 +100,15 @@ def matcher():
 
 
 def test_grammar(matcher):
-    import structured
-
     marks = [SMALL[t] for t in ("[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]")]
     spec = ("json", {"type": "object", "properties": {"a": {"type": "integer"}}, "required": ["a"]})
-    g = structured.nemochonk_grammar(spec, marks, [("f", None)])
+    g = nemochonk_grammar.answer_grammar(spec, marks, [("f", None)])
     assert matcher(g, '{"a": 1}') and matcher(g, '[THINK]so\n{[/THINK]{"a": 1}')
     assert matcher(g, '[THINK]x[/THINK][TOOL_CALLS]f[ARGS]{"b": 2}')
     assert not matcher(g, "text") and not matcher(g, '[TOOL_CALLS]g[ARGS]{}') and not matcher(g, "[THINK]x")
-    g = structured.nemochonk_grammar(None, marks, [("f", None), ("g", None)])  # (tool_choice required)
+    g = nemochonk_grammar.answer_grammar(None, marks, [("f", None), ("g", None)])  # (tool_choice required)
     assert matcher(g, '[THINK]x[/THINK][TOOL_CALLS]g[ARGS]{}[TOOL_CALLS]f[ARGS]{"x": [1]}') and not matcher(g, "{}")
-    g = structured.nemochonk_grammar(("choice", ["yes", "no"]), marks, [])
+    g = nemochonk_grammar.answer_grammar(("choice", ["yes", "no"]), marks, [])
     assert matcher(g, "yes") and matcher(g, "[THINK]x[/THINK]yes") and not matcher(g, "[THINK]yes")
 
 

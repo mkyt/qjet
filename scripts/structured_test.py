@@ -74,6 +74,7 @@ def main():
     from transformers import AutoTokenizer
 
     import structured
+    from models import muse_glimmer_grammar
     from q27lib import Engine
     from qjet.checkpoints import TARGET
     from qjet.paths import draft_snapshot, engine_target, snapshot
@@ -118,7 +119,7 @@ def main():
         return list(ids["input_ids"]) if not isinstance(ids, list) else ids
 
     def matcher(spec, lead_ws=False):
-        g = structured.grammar(spec, glimmer=(marks, False)) if glimmer else structured.grammar(spec, lead_ws=lead_ws)
+        g = muse_glimmer_grammar.answer_grammar(spec, marks) if glimmer else structured.grammar(spec, lead_ws=lead_ws)
         return llguidance.LLMatcher(lltok, g, log_level=0)
 
     def answer(out):

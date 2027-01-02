@@ -223,7 +223,7 @@ def test_a_loaded_server_does_not_count_against_the_estimate(monkeypatch, tmp_pa
 
 
 def test_a_checkpoint_says_whether_this_pc_runs_it(monkeypatch, tmp_path):
-    monkeypatch.setattr(configurator.moe_plan, "platform", lambda: "wsl")
+    monkeypatch.setattr(configurator.pc_ram, "platform", lambda: "wsl")
 
     def fits(ram):
         monkeypatch.setattr(configurator, "hardware", lambda: {"vram_total": int(31.84 * 2**30), "ram_total": int(ram * 2**30)})

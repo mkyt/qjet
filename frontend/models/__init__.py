@@ -3,7 +3,8 @@ what an adapter answers (its start settings and defaults, its weights and drafte
 videos); a model overrides what differs, and nothing outside this package asks which model it is.
 
 A model is two files here, named after its family (the model_type of its checkpoints): FAMILY.py, how it behaves, and
-FAMILY.toml, its facts and its checkpoints (its format: catalog.py). The engine's side of a model is its library
+FAMILY.toml, its facts and its checkpoints (its format: catalog.py). One whose chat format is not Qwen's (chat.py) has two
+more: FAMILY_chat.py, the parser of its output, and FAMILY_grammar.py, its output as grammars (structured.py). The engine's side of a model is its library
 (engine/src/common/engine_api.h)."""
 
 from models.base import Expansion  # noqa: F401

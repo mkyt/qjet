@@ -1,11 +1,11 @@
-"""Muse Glimmer 1.5 30B (libglimmer): messages with recipients (glimmer_chat.py), Lanczos-resized images, videos with
+"""Muse Glimmer 1.5 30B (libglimmer): messages with recipients (muse_glimmer_chat.py), Lanczos-resized images, videos with
 their own marks; its DFlash 2 as drafter."""
 
 import hashlib
 
-import glimmer_chat
-from glimmer_chat import EOM, MESSAGE, START
+from models import muse_glimmer_chat as glimmer_chat
 from models.base import Model, pair_key
+from models.muse_glimmer_chat import EOM, MESSAGE, START
 
 
 class MuseGlimmer(Model):
@@ -60,6 +60,7 @@ class MuseGlimmer(Model):
         starts with, so with strict tools the grammar holds the whole answer.)"""
         import structured
         from chat import tool_schemas
+        from models import muse_glimmer_grammar as grammars
 
         mode, name = choice
         listed = structured.tool_list(tools, strict, name) if tools and mode != "none" and (name in strict if name else strict) \
@@ -68,11 +69,11 @@ class MuseGlimmer(Model):
             return None
         ids = [token_id(t) for t in (START, MESSAGE, EOM)]
         if listed and (spec is None or mode != "auto"):
-            g = structured.glimmer_strict_grammar(ids, listed, single or mode == "named", may_answer=mode == "auto")
+            g = grammars.strict_grammar(ids, listed, single or mode == "named", may_answer=mode == "auto")
         elif mode == "required":
-            g = structured.glimmer_calls_grammar(ids, list(tool_schemas(tools)))
+            g = grammars.required_grammar(ids, list(tool_schemas(tools)))
         else:
-            g = structured.grammar(spec, glimmer=(ids, bool(tools) and mode == "auto"), tools=listed, single=single)
+            g = grammars.answer_grammar(spec, ids, may_call=bool(tools) and mode == "auto", tools=listed, single=single)
         return g, [ids[2]] if thinking else None
 
     # ------------------------------------------------------------ images and videos

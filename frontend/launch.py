@@ -15,6 +15,7 @@ import threading
 
 import models
 import moe_plan
+import pc_ram
 from qjet import adapters
 from qjet.checkpoints import TARGET, WEIGHT_VARIANTS
 from qjet.downloads import downloaded_repos
@@ -320,7 +321,7 @@ class Launch:
                 fam = family(s["weights"])
                 planner_of = models.of(fam).planner
                 if planner_of == "split":
-                    ram = ram or moe_plan.host_memory()
+                    ram = ram or pc_ram.host_memory()
                     out[i] = split_plan(s, free, ram)
                     continue
                 if planner_of is None:

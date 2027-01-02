@@ -10,6 +10,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "frontend"), str(ROOT)]
 
 import catalog  # noqa: E402
+import pc_ram  # noqa: E402
 import moe_plan  # noqa: E402
 import plan  # noqa: E402
 import worker  # noqa: E402
@@ -31,7 +32,7 @@ def planned(weights=RELEASE, ctx=131072, seqs=8, total=39.2, available=None, fre
     (GGUF, 131072, 8, {}, 23.15, 9.59, 314), (GGUF, 1048576, 8, {}, 18.23, 14.51, 281)])
 def test_the_split_is_the_engines(weights, ctx, seqs, env, vram, ram, tok_s, monkeypatch):
     # These engine measurements use Linux RAM limits, including on Windows test hosts.
-    monkeypatch.setattr(moe_plan, "platform", lambda: "linux")
+    monkeypatch.setattr(pc_ram, "platform", lambda: "linux")
     p = planned(weights, ctx, seqs, **env)
     assert p["experts"]["vram"] / GiB == pytest.approx(vram, abs=0.2) and p["experts"]["ram"] / GiB == pytest.approx(ram, abs=0.2)
     assert p["tok_s"] == pytest.approx(tok_s, abs=3) and p["fits"] and p["ram"]["short"] is None
@@ -41,7 +42,7 @@ def test_the_split_is_the_engines(weights, ctx, seqs, env, vram, ram, tok_s, mon
 @pytest.mark.parametrize("ctx, seqs, env, vram, ram", [(131072, 8, {}, 21.09, 23.53), (40960, 8, {}, 21.53, 23.10)])
 def test_with_a_dflash2_drafter(ctx, seqs, env, vram, ram, monkeypatch):
     # The engine leaves the MTP block's experts and KV out, and the drafter takes some of the VRAM back.
-    monkeypatch.setattr(moe_plan, "platform", lambda: "linux")
+    monkeypatch.setattr(pc_ram, "platform", lambda: "linux")
     p, mtp = planned(ctx=ctx, seqs=seqs, spec="dflash2", **env), planned(ctx=ctx, seqs=seqs, **env)
     assert p["experts"]["vram"] / GiB == pytest.approx(vram, abs=0.2) and p["experts"]["ram"] / GiB == pytest.approx(ram, abs=0.2)
     assert p["pools"]["kv"] < mtp["pools"]["kv"] and p["tok_s"] == pytest.approx(mtp["tok_s"] * 1.09, rel=0.02)
@@ -62,7 +63,7 @@ def test_the_kv_type_sets_the_kvs_size():
 
 
 def test_short_host_ram(monkeypatch):
-    monkeypatch.setattr(moe_plan, "platform", lambda: "wsl")
+    monkeypatch.setattr(pc_ram, "platform", lambda: "wsl")
     # A 32 GB WSL2: shorter prompt passes, and it runs; 1M tokens and 16 GB do not; the GGUF runs with 16 GB.
     p = planned(total=31.3)
     assert p["fits"] and p["pass"] == 4096
@@ -95,11 +96,11 @@ def test_sizes_of_weights_the_file_does_not_list(monkeypatch):
 
 def test_native_linux_and_windows(monkeypatch):
     # Native Linux: the PC's RAM and no word of WSL2. Windows: more of it is the system's, and the GPU reads half at most.
-    monkeypatch.setattr(moe_plan, "platform", lambda: "linux")
+    monkeypatch.setattr(pc_ram, "platform", lambda: "linux")
     assert planned(total=31.3)["fits"]
     p = planned(total=15.5)["ram"]
     assert "this PC has 16 GiB" in p["why"] and "WSL" not in p["why"] and p["hint"] is None
-    monkeypatch.setattr(moe_plan, "platform", lambda: "windows")
+    monkeypatch.setattr(pc_ram, "platform", lambda: "windows")
     assert not planned(total=31.3)["fits"]
     p = planned(total=47.7)
     assert not p["fits"] and "Windows allows half of the RAM for that, 24 GiB on this PC" in p["ram"]["why"] and p["ram"]["hint"] is None
@@ -111,7 +112,7 @@ def test_qwen4s_long_context_names_where_it_runs(monkeypatch):
     values = {"engine.max_tokens": 262144, "engine.max_seqs": 4, "engine.kv_dtype": "fp8"}
 
     def reason(where, ram):
-        monkeypatch.setattr(moe_plan, "platform", lambda: where)
+        monkeypatch.setattr(pc_ram, "platform", lambda: where)
         return next(c for c in plan.want_options(q4, values, {"ram_total": ram << 30})["ctx"] if c["value"] == 1048576)["reason"]
     assert "WSL2 has 16 GiB" in reason("wsl", 16) and ".wslconfig" in reason("wsl", 16)
     for where in ("linux", "windows"):
@@ -120,7 +121,7 @@ def test_qwen4s_long_context_names_where_it_runs(monkeypatch):
 
 
 def test_the_contexts_say_what_they_cost(monkeypatch):
-    monkeypatch.setattr(moe_plan, "platform", lambda: "wsl")
+    monkeypatch.setattr(pc_ram, "platform", lambda: "wsl")
     values = {"engine.max_tokens": 131072, "engine.max_seqs": 8, "engine.state_host_cache": 2.0, "model.weights": RELEASE}
     ctx = lambda hw: {c["value"]: c for c in plan.want_options(MODEL, values, hw)["ctx"]}  # noqa: E731
     big = ctx({"vram_total": 31.84 * GiB, "ram_total": 39.2 * GiB})
@@ -133,7 +134,7 @@ def test_the_contexts_say_what_they_cost(monkeypatch):
 
 
 def test_a_load_that_found_too_little_memory_says_what_to_do(monkeypatch):
-    monkeypatch.setattr(moe_plan, "platform", lambda: "wsl")
+    monkeypatch.setattr(pc_ram, "platform", lambda: "wsl")
     short = "MiB of pinned host memory; 20480 MiB are available and QJET_RAM_RESERVE_GIB keeps 2048 MiB free"
     experts = f"q27_create: the routed experts outside VRAM needs 25231 {short}"
     text = worker.refusal(experts)
@@ -141,9 +142,9 @@ def test_a_load_that_found_too_little_memory_says_what_to_do(monkeypatch):
     assert "GGUF" in text and ".wslconfig" in text and "in WSL2" in text
     pinned = "cudaHostAlloc(reinterpret_cast<void**>(&ex_host_), ram + spare, cudaHostAllocMapped) failed: out of memory at x.cc:77"
     assert "Windows allows the GPU, WSL2 included," in worker.refusal(pinned)
-    monkeypatch.setattr(moe_plan, "platform", lambda: "windows")
+    monkeypatch.setattr(pc_ram, "platform", lambda: "windows")
     assert "Windows allows the GPU about half" in worker.refusal(pinned) and "WSL" not in worker.refusal(experts)
-    monkeypatch.setattr(moe_plan, "platform", lambda: "linux")
+    monkeypatch.setattr(pc_ram, "platform", lambda: "linux")
     assert not any(w in worker.refusal(e) for e in (experts, pinned) for w in ("WSL", "Windows"))
     assert "lower or unset QWEN4_EXPERTS_RAM_GIB." in worker.refusal(f"q27_create: QWEN4_EXPERTS_RAM_GIB needs 9000 {short}")
     assert worker.refusal("cudaMalloc(&p, n) failed: out of memory at x.cc:1") is None

@@ -73,7 +73,7 @@ def with_empty_reasoning(text):
 
 def forced_call(mode, name):
     """What a named tool_choice forces after the reasoning: a message to the tool with the start of its call. None for
-    the other modes (required: structured.glimmer_calls_grammar, as a forced header alone lets the model write to the
+    the other modes (required: muse_glimmer_grammar.required_grammar, as a forced header alone lets the model write to the
     user)."""
     if mode == "named":
         attr = html.escape(name, quote=True)

@@ -5,11 +5,13 @@ Anthropic's output_format / output_config.format) into a spec, makes the grammar
 client's: 400). The engine process (worker.py) matches the output against it and masks the logits of each verify row
 with what the grammar allows there.
 
+The grammars here are those of an output format and of Qwen's tool calls (the models' default chat format, models/base.py);
+Muse Glimmer's and NemoChonk's are in models/FAMILY_grammar.py.
+
 Specs: ("json", schema or None for any JSON object), ("regex", pattern), ("choice", [strings]), ("grammar", Lark or
 GBNF text).
 """
 
-import html
 import json
 import re
 
@@ -155,11 +157,11 @@ def tool_list(tools, strict, name=None):
     return out
 
 
-def _lit(text):
+def lit(text):
     return json.dumps(text, ensure_ascii=False)
 
 
-def _json_rule(schema, root=None):
+def json_rule(schema, root=None):
     """%json of a schema; root: the schema whose definitions its references mean."""
     schema = {k: v for k, v in (root or {}).items() if k in ("$defs", "definitions")} | dict(schema)
     schema["x-guidance"] = dict(JSON_OPTIONS, **(schema.get("x-guidance") or {}))
@@ -183,14 +185,14 @@ def tagged_args(tool, schema, prefix, opening, closing):
         types = schema_types(sub)
         values = [sub["const"]] if "const" in sub else sub.get("enum")
         if values and all(isinstance(v, str) for v in values):
-            rules += f"{r}: ({' | '.join(_lit(v) for v in values)}) {_lit(closing)}\n"
+            rules += f"{r}: ({' | '.join(lit(v) for v in values)}) {lit(closing)}\n"
         elif not types or "string" in types:  # (a union with strings: any text is one)
             pattern = sub.get("pattern") if types == {"string"} else None
             text = pattern_regex(pattern) if isinstance(pattern, str) else "(.|\\n)*"
-            rules += f"{r}[suffix={_lit(closing)}]: /{text}/\n"
+            rules += f"{r}[suffix={lit(closing)}]: /{text}/\n"
         else:
-            rules += f"{r}: {r}_v {_lit(closing)}\n{r}_v: {_json_rule(sub, schema)}\n"
-        part = f"{_lit(opening(name))} {r}"
+            rules += f"{r}: {r}_v {lit(closing)}\n{r}_v: {json_rule(sub, schema)}\n"
+        part = f"{lit(opening(name))} {r}"
         parts.append(part if name in required else f"({part})?")
     return " ".join(parts), rules
 
@@ -209,10 +211,10 @@ def call_rules(tools, opening, args_end, param_open, param_close):
     rules = ""
     for i, (name, schema) in enumerate(tools):
         if schema is None:
-            rules += f"call_{i}: {_lit(opening(name))} /(.|\\n)*/\n"
+            rules += f"call_{i}: {lit(opening(name))} /(.|\\n)*/\n"
             continue
         args, more = tagged_args(name, schema, f"arg_{i}", param_open, param_close)
-        rules += f"call_{i}: {_lit(opening(name))} {args} {_lit(args_end)}\n{more}"
+        rules += f"call_{i}: {lit(opening(name))} {args} {lit(args_end)}\n{more}"
     return " | ".join(f"call_{i}" for i in range(len(tools))), rules
 
 
@@ -234,108 +236,23 @@ def qwen_calls_grammar(marks, tools, single=False, opened=False, lead_ws=False):
     return checked(f"start: {lead}{out}\n{rules}")
 
 
-def nemochonk_calls_grammar(marks, tools, single=False):
-    """The grammar of a NemoChonk answer after its first [TOOL_CALLS]. marks as in nemochonk_grammar."""
-    call, args = marks[2:]
-    ways, rules = _nemochonk_calls(tools, args)
-    return checked(f"start: one_call{'' if single else f' (<[{call}]> one_call)*'}\none_call: {ways}\n{rules}")
-
-
-def _nemochonk_calls(tools, args):
-    ways = " | ".join(f"{_lit(n)} <[{args}]> args_{i}" for i, (n, _) in enumerate(tools))
-    return ways, "".join(f"args_{i}: {_json_rule(s or {'type': 'object'})}\n" for i, (_, s) in enumerate(tools))
-
-
-def glimmer_calls(marks, tools, single=False, notes=True):
-    """(the right side of a rule, its rules) for Muse Glimmer's messages to tools: (notes) notes to the user or itself
-    first, then one or more calls (single: one). marks: the ids of <|start|>, <|message|>, <|eom|>."""
-    start, message, eom = marks
-    ways, rules = call_rules(
-        tools, lambda n: f'<atem:function_calls>\n<atem:invoke name="{html.escape(n, quote=True)}">\n',
-        "</atem:invoke>\n</atem:function_calls>", lambda n: f'<atem:parameter name="{html.escape(n, quote=True)}">',
-        "</atem:parameter>\n")
-    to = " | ".join(f"{_lit('assistant to=' + n)} <[{message}]> call_{i}" for i, (n, _) in enumerate(tools))
-    rules += f"one_call: <[{start}]> ({to})\n"
-    if notes:
-        rules += f'note: <[{start}]> ("assistant to=commentary" | "assistant to=self") <[{message}]> /(.|\\n)*/ <[{eom}]>\n'
-    return ("note* " if notes else "") + "one_call" + ("" if single else f" (<[{eom}]> one_call)*"), rules
-
-
-def glimmer_strict_grammar(marks, tools, single=False, may_answer=False):
-    """The grammar of Muse Glimmer's messages after the reasoning with strict tools: calls, or (may_answer) notes, then
-    calls or an answer. A required call comes at once, as in glimmer_calls_grammar: a model that would rather refuse
-    repeats its note until max_tokens."""
-    start, message, _ = marks
-    out, rules = glimmer_calls(marks, tools, single, notes=may_answer)
-    if may_answer:
-        rules += f'calls: {out}\nanswer: <[{start}]> "assistant to=user" <[{message}]> /(.|\\n)*/\n'
-        out = "calls | note* answer"
-    return checked(f"start: {out}\n{rules}")
-
-
-def nemochonk_grammar(spec, marks, tools):
-    """The grammar of a NemoChonk answer from its first token: the reasoning if the model opens one, then the format or
-    calls of `tools` (tool_list); spec None: calls only. marks: the ids of [THINK], [/THINK], [TOOL_CALLS], [ARGS]."""
-    think, end, call, args = marks
-    out, rules = format_rule(spec) if spec else (None, "")
-    ways = (["out"] if spec else []) + (["call+"] if tools else [])
-    lark = (f"start: think? /[ \\t\\r\\n]{{0,{LEAD_WS_MAX}}}/ ({' | '.join(ways)})\n"
-            + f"think: <[{think}]> /(.|\\n)*/ <[{end}]>\n")
-    if tools:
-        one, more = _nemochonk_calls(tools, args)
-        lark += f"call: <[{call}]> ({one})\n" + more
-    if spec:
-        lark += "out: " + out + "\n"
-    return checked(lark + rules)
-
-
-def glimmer_calls_grammar(marks, names):
-    """The grammar of Muse Glimmer's messages after the reasoning when a call is required: a message to one of the tools
-    `names` with a complete call of it, then anything (more calls: the output parser takes them). marks: the ids of
-    <|start|>, <|message|>, <|eom|>."""
-    start, message, eom = marks
-    ways = []
-    for n in names:
-        to = json.dumps("assistant to=" + n, ensure_ascii=False)
-        head = json.dumps(f'<atem:function_calls>\n<atem:invoke name="{html.escape(n, quote=True)}">\n',
-                          ensure_ascii=False)
-        ways.append(f"{to} <[{message}]> {head}")
-    return checked(f"start: <[{start}]> ({' | '.join(ways)}) rest (<[{eom}]> more*)?\n"
-                   + "rest: /(.|\\n)*<\\/atem:invoke>\\n<\\/atem:function_calls>/\n"
-                   + f"more: <[{start}]> | <[{message}]> | <[{eom}]> | /(.|\\n)+/\n")
-
-
-def grammar(spec, lead_ws=False, calls=None, glimmer=None, tools=None, single=False):
+def grammar(spec, lead_ws=False, calls=None, tools=None, single=False):
     """The llguidance grammar of a spec. lead_ws: whitespace may come first (after the reasoning, the template's blank
     line). calls: (id of <tool_call>, id of </tool_call>) when the model may call tools instead (tool_choice auto):
-    the output is then the format or tool calls. glimmer: ((ids of <|start|>, <|message|>, <|eom|>), calls) for Muse
-    Glimmer's messages after the reasoning: a message to the user with the format, or (calls) messages to tools.
-    tools (tool_list) and single: the calls follow those tools' schemas (strict).
-    Raises ValueError for a format llguidance cannot take."""
+    the output is then the format or tool calls. tools (tool_list) and single: the calls follow those tools' schemas
+    (strict). Raises ValueError for a format llguidance cannot take."""
     out, rules = format_rule(spec)
     lead = f"/[ \\t\\r\\n]{{0,{LEAD_WS_MAX}}}/ " if lead_ws else ""
-    if glimmer:
-        (start, message, eom), may_call = glimmer
-        lark = ("start: answer" + (" | calls" if may_call else "") + "\n"
-                + f'answer: <[{start}]> "assistant to=user" <[{message}]> out\n'
-                + "out: " + out + "\n")
-        if may_call and tools:
-            may, more = glimmer_calls(glimmer[0], tools, single)
-            lark += f"calls: {may}\n{more}"
-        elif may_call:  # (a message to another recipient, then anything: the output parser takes the calls)
-            lark += f'calls: <[{start}]> "assistant to=" (<[{start}]> | <[{message}]> | <[{eom}]> | /(.|\\n)+/)*\n'
-    else:
-        lark = ("start: " + lead + "body\n"
-                + "body: out" + (" | calls" if calls else "") + "\n"
-                + "out: " + out + "\n")
-        if calls and tools:
-            may, more = qwen_calls(calls, tools, single)
-            lark += f"calls: {may}\n{more}"
-        elif calls:
-            a, b = calls
-            lark += f"calls: <[{a}]> (<[{a}]> | <[{b}]> | /(.|\\n)+/)*\n"
-    lark += rules
-    return checked(lark)
+    lark = ("start: " + lead + "body\n"
+            + "body: out" + (" | calls" if calls else "") + "\n"
+            + "out: " + out + "\n")
+    if calls and tools:
+        may, more = qwen_calls(calls, tools, single)
+        lark += f"calls: {may}\n{more}"
+    elif calls:
+        a, b = calls
+        lark += f"calls: <[{a}]> (<[{a}]> | <[{b}]> | /(.|\\n)+/)*\n"
+    return checked(lark + rules)
 
 
 def format_rule(spec):

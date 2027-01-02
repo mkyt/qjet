@@ -14,7 +14,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
 import models  # noqa: E402
 import structured  # noqa: E402
 from chat import parse_output, tool_schemas  # noqa: E402
-from glimmer_chat import parse_output as parse_glimmer  # noqa: E402
+from models.muse_glimmer_chat import parse_output as parse_glimmer  # noqa: E402
 
 SPECIAL = ["<eos>", "<think>", "</think>", "<tool_call>", "</tool_call>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]",
            "<|start|>", "<|message|>", "<|eom|>"]

@@ -4,7 +4,7 @@ RAM (moe_plan.py)."""
 
 import os
 
-import nemochonk_chat
+from models import nemochonk_chat
 from models.base import Model
 
 
@@ -75,6 +75,7 @@ class NemoChonk(Model):
         Without thinking too: the model has no such mode (the prompt asks for low effort and the parser leaves the
         reasoning out), and an answer whose grammar forbids the reasoning is whitespace and repeated words."""
         import structured
+        from models import nemochonk_grammar as grammars
 
         mode, name = choice
         forced = mode in ("required", "named")
@@ -82,8 +83,8 @@ class NemoChonk(Model):
         listed = structured.tool_list(tools, strict, name) if tools and mode != "none" else []
         held = any(schema for _, schema in listed)
         if spec is None and not forced:  # (text is free: the grammar starts at the first call)
-            return (structured.nemochonk_calls_grammar(ids, listed, single), [ids[2]]) if held else None
-        return structured.nemochonk_grammar(None if forced else spec, ids, listed), None
+            return (grammars.calls_grammar(ids, listed, single), [ids[2]]) if held else None
+        return grammars.answer_grammar(None if forced else spec, ids, listed), None
 
     # ------------------------------------------------------------ images
 
