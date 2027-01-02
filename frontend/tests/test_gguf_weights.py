@@ -484,6 +484,78 @@ def test_gguf_path(tmp_path, monkeypatch):
     assert {k: v for k, v in paths.downloaded_repos().items()} == {"org/m-GGUF:Q8_0": snap / "m-Q8_0.gguf"}
 
 
+def basalt_metadata(table=20):
+    kv = {**QWEN4_KV, "qwen4exp.block_count": 40}
+    del kv["tokenizer.chat_template"]
+    model = {"gguf_kv": kv, "checkpoint": {"experts": {"format": "nvfp4"}},
+             "tensors": {"token_embd.weight": {"type_id": 8, "shape": [2048, 248320], "offset": 0, "bytes": 540344320},
+                         ggufmeta.QWEN4_TABLE: {"type_id": table, "shape": [128, 160003584], "offset": 540344320,
+                                              "bytes": 11520258048 if table == 20 else 21760487424}},
+             "head_i8": {}, "dense_i8": {}, "hc_fp8": {}}
+    sections = dict.fromkeys(("dense", "dense.index", "dense_i8", "head_i8", "hc_fp8", "experts.layout"), (0, 1))
+    sections.update(gguf=(0, 22300831744), experts=(0, 40 * 256 * 1769488))
+    return sections, model
+
+
+def test_basalt_range_reader():
+    sections, model = basalt_metadata(8)
+    meta = json.dumps(model).encode()
+    directory = bytearray()
+    start = 65536
+    for name, (_, size) in {**sections, "meta": (0, len(meta))}.items():
+        directory.extend(struct.pack("<64sQQ48x", name.encode(), start, size))
+        start += size
+    header = struct.pack("<8sIIQ40x", b"BASALTMF", 2, len(sections) + 1, start)
+    ranges = {(0, 65536): (header + directory).ljust(65536, b"\0"), (start - len(meta), len(meta)): meta}
+    pack = ggufmeta.read_basalt(lambda off, n: ranges.pop((off, n)), start)
+    assert not ranges
+    assert ggufmeta.basalt_header(*pack)[1][ggufmeta.QWEN4_TABLE][0] == 8
+    with pytest.raises(ValueError, match="truncated"):
+        ggufmeta.read_basalt(lambda off, n: b"", start)
+
+
+@pytest.mark.parametrize("kind", ["STQ", "EXL3", "MXFP8"])
+def test_basalt_unsupported(kind):
+    sections, model = basalt_metadata()
+    model["checkpoint"]["experts"]["format"] = kind.lower()
+    assert kind in ggufmeta.basalt_problem(sections, model)
+
+
+def test_basalt_pool_and_template():
+    sections, model = basalt_metadata()
+    for name in ("dense_i8", "head_i8", "hc_fp8"):
+        del sections[name], model[name]
+    model["tensors"]["output.weight"] = model["tensors"]["token_embd.weight"]
+    model["tensors"]["blk.0.attn_qkv.weight"] = {"type_id": 14, "shape": [2048, 8192], "bytes": 13762560,
+                                                "offset": 12060602368}
+    model["gguf_kv"]["tokenizer.chat_template"] = "embedded"
+    assert ggufmeta.basalt_header(sections, model)[0]["tokenizer.chat_template"] == "embedded"
+    del model["tensors"]["output.weight"]
+    assert "output.weight" in ggufmeta.basalt_problem(sections, model)
+
+
+def test_basalt_bad_range_and_missing_section():
+    sections, model = basalt_metadata()
+    model["tensors"]["token_embd.weight"]["offset"] = -1
+    assert "tensor range" in ggufmeta.basalt_problem(sections, model)
+    del sections["hc_fp8"]
+    assert "hc_fp8" in ggufmeta.basalt_problem(sections, model)
+
+
+def test_basalt_tools_and_media(tmp_path):
+    from tokenizer import Tokenizer
+
+    kv, _ = ggufmeta.basalt_header(*basalt_metadata())
+    (tmp_path / "tokenizer.json").write_text(json.dumps(ggufmeta.tokenizer_json(QWEN4_KV)), encoding="utf-8")
+    (tmp_path / "tokenizer_config.json").write_text(json.dumps({"chat_template": kv["tokenizer.chat_template"]}),
+                                                    encoding="utf-8")
+    user = {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": "Inspect this"}]}
+    tool = {"type": "function", "function": {"name": "inspect_file", "parameters": {"type": "object"}}}
+    text = Tokenizer(tmp_path).render([user], tools=[tool], enable_thinking=False)
+    assert "inspect_file" in text and "<|image_pad|>" in text and "Inspect this" in text
+    assert text.endswith("<|im_start|>assistant\n<think></think>")
+
+
 def test_tokenizer_takes_the_gguf_template(tmp_path):
     from tokenizer import Tokenizer
 

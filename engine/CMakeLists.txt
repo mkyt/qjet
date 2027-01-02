@@ -142,6 +142,7 @@ qjet_add_model(qwen4 qwen4 qwen4
   src/models/qwen4/lanes.cc
   src/models/qwen4/vision.cc
   src/models/qwen4/ple_io.cc
+  src/models/qwen4/basalt.cc
   src/models/qwen4/release.cc
   src/models/qwen4/capi.cc
   src/drafter/draft.cu  # (with the dimensions of the model's draft_dims.h)

@@ -134,7 +134,7 @@ def template_source(path):
     """(chat template, {special token name: text}) of a model directory (chat_template.jinja or tokenizer_config.json)
     or of a GGUF file (tokenizer.chat_template and the special token ids; None for the template when it has none)."""
     path = pathlib.Path(path)
-    if path.suffix.lower() == ".gguf":
+    if path.suffix.lower() in (".gguf", ".basalt"):
         from qwen27b import ggufmeta
 
         kv, _ = ggufmeta.header(path)

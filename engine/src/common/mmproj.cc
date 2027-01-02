@@ -152,10 +152,13 @@ void check_file(const SafeTensors& f, const std::string& path, int out_hidden) {
   }
 }
 
+std::string tower_section(const std::string& path) { return is_basalt(path) ? "vision/mmproj" : ""; }
+
 }  // namespace
 
 std::string gguf_of(const std::string& model) {
-  if (model.size() > 5 && model.compare(model.size() - 5, 5, ".gguf") == 0) return model;
+  if ((model.size() > 5 && model.compare(model.size() - 5, 5, ".gguf") == 0) || is_basalt(model))
+    return model;
   std::ifstream f(fs_path(model + "/config.json"));
   if (!f) return {};
   const Json c = Json::parse(std::string(std::istreambuf_iterator<char>(f), {}));
@@ -165,6 +168,7 @@ std::string gguf_of(const std::string& model) {
 std::string mmproj_file(const std::string& model_gguf) {
   namespace fs = std::filesystem;
   if (std::string e = env_path("QJET_MMPROJ"); !e.empty()) return e;
+  if (is_basalt(model_gguf)) return model_gguf;  // (the tower is in the pack: load_mmproj)
   const fs::path dir = fs_path(model_gguf).parent_path();
   for (const fs::path& d : {dir, dir.parent_path()}) {
     std::vector<std::string> found;
@@ -180,7 +184,7 @@ std::string mmproj_file(const std::string& model_gguf) {
 }
 
 void mmproj_check(const std::string& path, int out_hidden) {
-  SafeTensors f(path, /*skip_missing=*/true);
+  SafeTensors f(path, /*skip_missing=*/true, tower_section(path));
   check_file(f, path, out_hidden);
 }
 
@@ -193,7 +197,7 @@ MmprojBytes mmproj_bytes(int out_hidden, VisionMode mode) {
 
 void load_mmproj(const std::string& path, int out_hidden, VisionMode mode, void* dev, void* host, VisionWeights& V,
                  cudaStream_t s) {
-  SafeTensors f(path, /*skip_missing=*/true);
+  SafeTensors f(path, /*skip_missing=*/true, tower_section(path));
   check_file(f, path, out_hidden);
   const std::vector<Item> it = items(out_hidden, V);
   MmprojBytes bytes;
