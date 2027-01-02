@@ -31,7 +31,7 @@ Design: [architecture.md](../architecture.md#16-nemochonk-nano-95b-a7b).
 | --- | --- | ---: | --- |
 | `nemochonk` | safetensors, MXFP4 | 63 GB | Mistral's release, with its MTP block and vision tower |
 | `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS` | GGUF | 37 GB | less host RAM, and the faster one: 15% more for one request, 35% for four |
-| `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:QUANT` | GGUF | 27–53 GB | `UD-IQ2_XXS`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `UD-Q3_K_XL`, `UD-Q4_K_XL` (speed not measured; slower where the other matrices are K-quants, [below](#gguf-types)) |
+| `unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:QUANT` | GGUF | 27–53 GB | `UD-IQ2_XXS`, `UD-Q2_K_XL`, `UD-IQ3_XXS`, `UD-Q3_K_XL`, `UD-Q4_K_XL` (these files' speed is not measured; [GGUF types](#gguf-types)) |
 
 NemoChonk Nano 95B A7B (Mistral 5 Nano, preview) has its own engine library (`libnemochonk.so`). `WEIGHTS=nemochonk` (or
 the profile `nemochonk-nano-mxfp4`) serves Mistral's release, 63 GB: the routed experts in MXFP4, the other matrices in FP8.
@@ -72,15 +72,28 @@ PC's memory by default, raise `memory` in `.wslconfig` when the engine says it i
 of them, the engine shortens the chunks (its log says so), which slows long prompts. The vision tower (`VISION=disk`, the default) stays on the disk and is read when an
 image comes.
 
-<a id="gguf-types"></a>**GGUF types.** The same holds for a GGUF whose experts are IQ2, IQ3 or IQ4_XS blocks and whose other
-matrices are those, Q4_K or Q8_0 (or not quantized), as ISTA-DASLab's `IQ3_XXS`, and for one with MXFP4 experts
-(`UD-Q4_K_XL`). With free RAM the CPU also keeps up to 4 GiB of second copies that it reads faster
-(`NEMOCHONK_CPU_COPIES_GIB`). With other types (the other unsloth files: Q2_K, Q3_K, Q5_K or Q6_K among the matrices) the GPU reads
-the experts in RAM over PCIe, which takes about twice as long a step.
+<a id="gguf-types"></a>**GGUF types.** The same holds for a GGUF whose experts are Q2_K to Q6_K, IQ1_S to IQ4_XS or MXFP4 blocks, in any mix, and whose other
+matrices are those, Q4_0, Q8_0 or IQ4_NL (or not quantized): ISTA-DASLab's `IQ3_XXS` and unsloth's files. With free RAM the CPU also
+keeps up to 4 GiB of second copies that it reads faster (`NEMOCHONK_CPU_COPIES_GIB`; not of Q5_K and Q6_K experts). With other types
+(Q4_1, Q5_1, or experts in Q4_0, Q8_0 or IQ4_NL) the GPU reads the experts in RAM over PCIe, which takes up to twice as long a step.
+In-process, one request, DFlash 2, 128K, greedy, tok/s (chat / JSON / prose; the files but `IQ3_XXS` made with `llama-quantize`):
+
+| Experts, other matrices | Experts | v0.18.1 | v0.19.0 |
+| --- | ---: | ---: | ---: |
+| MXFP4 and Q3_K up, Q2_K down; Q5_K, Q6_K, Q8_0 | 34.1 GiB | 195 / 412 / 189 | 316 / 687 / 280 |
+| Q3_K; Q6_K | 36.8 GiB | 127 / 365 / 126 | 208 / 582 / 218 |
+| MXFP4; Q8_0 | 44.6 GiB | 182 / 328 / 216 | 293 / 616 / 295 |
+| IQ3_XXS and others (ISTA-DASLab) | 31.2 GiB | 343 / 691 / 323 | 340 / 681 / 320 |
 
 The KV cache is FP8 as the release is trained (`KV_DTYPE=fp8`), or `fp8k_nvfp4v` or `nvfp4`, which take 17% and 35% less
 VRAM and leave it to the experts. That matters for long contexts: 2 GiB at 1M tokens, 0.3 GiB at 128K. Decoding is no
 faster for it, but less host RAM is needed, and a PC short of it can keep longer prompt passes ([measured](#kv-cache-types)).
+
+<a id="kv-cache-size"></a>**Several conversations.** `MAX_TOKENS` is the limit of one request; all requests and the prefix cache share one KV
+pool in VRAM (`KV_POOL_TOKENS`: by default `MAX_TOKENS` and 32,768 tokens more, so 163,840). What no running request needs moves
+to host RAM when the pool is full (`QJET_KV_RAM_GIB`, 4 GiB by default: about 740,000 tokens) and comes back when its
+conversation goes on, instead of being read again ([measured](#more-conversations-than-the-kv-pool-holds)). A larger pool lets more long requests run at the same time; every 131,072
+tokens take 0.6 to 0.7 GiB of VRAM, and that much more of the experts goes to host RAM.
 
 Speculative decoding (`SPEC=dflash2`, the default) drafts up to 15 tokens per step with a DFlash 2 drafter, for a single
 request no more than their probabilities promise; a single request's steps also continue tables, counters and copied text
@@ -135,6 +148,12 @@ it was checked with). With 32 GB of VRAM, 8 requests at once, `SPEC=mtp` and eno
 
 The release also runs with about 1 GiB less, in shorter prompt passes (a WSL2 of 32 GB). The speeds were measured on one
 PC (an RTX 5090 at 400 W, a Core Ultra 9 285K).
+
+That is what must be free for the start. As conversations come the server takes more, which the configurator shows as
+"Host RAM at most" with its parts: with the default settings 32 GiB for the release and 21 GiB for `IQ3_XXS` (the experts, 4 GiB
+for the KV cache of waiting conversations, 2 GiB for the prefix cache's states, and for the GGUF 4 GiB of copies). These parts
+are allocated as needed and stay smaller on a PC that does not have the RAM. Measured through the server: 32.4 and 21.4 GiB, of which
+3.5 GiB for KV cache that six conversations did not fill are added.
 
 What counts as the PC's RAM, and what the messages suggest, depends on where the server runs:
 
@@ -192,6 +211,18 @@ Japanese prose, Python, C++), and its difference to FP8, which the release is tr
 The sampled answers differ between the types, and with them the accepted drafts; a step takes
 about the same time (6.1 / 6.3 / 6.1 ms on conversation at 128K, 6.8 / – / 6.9 ms at 1M). At 1M the VRAM that `nvfp4` leaves kept
 prompt passes of 16,384 tokens within the host RAM (40 GB for WSL2), where FP8 fell back to 8,192: that is its faster prefill.
+
+## More conversations than the KV pool holds
+
+Six conversations that begin with the same 3,000-token prompt, one of 60K and five of 40K tokens (260K in all, as a coding agent
+and its subagents), in a pool of 163,840 tokens: three turns one after the other, then one turn with all six at once. GGUF
+`IQ3_XXS`, DFlash 2, through the server, 1 run on 2027-01-02; the texts of the first three turns are the same.
+
+| | `QJET_KV_RAM_GIB=0` (up to v0.18.1) | 4 GiB, the default |
+| --- | ---: | ---: |
+| Prompt tokens from the cache, turns 2 and 3 | 7% | 100% |
+| Time to first token, 60K / 40K | 7.8 / 5.1 s | 0.18 / 0.15 s |
+| ... with all six at once | 9.1–36.9 s | 0.22–0.54 s |
 
 ## Basalt on the same PC
 

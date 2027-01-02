@@ -17,8 +17,7 @@
 #include "glimmer.h"
 #include "memory.h"
 #include "ops.h"
-#include "disk_cache.h"
-#include "prefix_cache.h"
+#include "kv_pages.h"
 #include "safetensors.h"
 #include "spec.h"
 #include "weights.h"
@@ -236,7 +235,8 @@ class GlimmerModel {
   void drop_pages(Seq& s);
   void upload_tables(int from_page = 0);  // the running sequence's page tables from logical page from_page on
   int alloc_page(bool global);  // -1: none even after evicting every checkpoint
-  void copy_global_page(int dst, int src);
+  bool make_room();             // (CheckpointList::make_room, global pages)
+  PagePlanes global_planes() const;
   // The sliding window of s at s.pos (logical pages sp0 .. sp0 + n - 1) <-> the pinned slot (to_slot) through stage_.
   void window_copy(const std::vector<int32_t>& sp, int sp0, int n, char* slot, bool to_slot);
   int chunk_cut(int T) const;  // a chunk's length from seq_.pos: up to the next planned checkpoint

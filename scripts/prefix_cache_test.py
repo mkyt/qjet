@@ -7,7 +7,9 @@ the generation token by token / by speculative steps, then the rest of the next 
 are kept above 64 tokens: shorter chunks take the decode GEMMs and differ in the last bits.
 Checkpoints are saved at multiples of 64 below the requested positions (the GDN chunks).
 
-    STATE_HOST_CACHE=1 docker compose --profile dev run --rm dev python scripts/prefix_cache_test.py
+    STATE_HOST_CACHE=2 docker compose --profile dev run --rm dev python scripts/prefix_cache_test.py
+
+(With 1 there are 5 slots, and the interval's checkpoint the last case resumes from has gone: interval ones go first.)
 """
 
 import argparse

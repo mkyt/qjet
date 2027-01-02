@@ -102,7 +102,7 @@ services:
       QWEN4_EXPERTS_STAGE: ${QWEN4_EXPERTS_STAGE:-}      # with QWEN4_EXPERTS_RAM_GIB: prefill copies a layer's RAM experts to VRAM ahead from this many tokens (unset: auto | 0: never)
       QWEN4_KV_RAM_GIB: ${QWEN4_KV_RAM_GIB:-}            # Qwen4-35B-A3B: GiB of pinned host RAM the KV pool goes on into past the VRAM (0, default; with MAX_TOKENS up to 1048576)
       QWEN4_KV_STAGE_MIB: ${QWEN4_KV_STAGE_MIB:-}        # with QWEN4_KV_RAM_GIB: MiB of VRAM prefill stages host KV pages through (unset: one sequence's worth)
-      QJET_KV_RAM_GIB: ${QJET_KV_RAM_GIB:-}              # Qwen3.8-27B, Qwen4-35B-A3B: GiB of pinned host RAM for prefix-cache checkpoints' KV pages instead of dropping them (0, default)
+      QJET_KV_RAM_GIB: ${QJET_KV_RAM_GIB:-}              # GiB of pinned host RAM for the KV of conversations the KV pool has no room for (unset: 4 | 0: they are dropped)
       QJET_CACHE_DISK_GIB: ${QJET_CACHE_DISK_GIB:-}      # prefix cache on disk: GiB written when the engine stops, for the next one (0, default: off)
       QJET_CACHE_DISK_DIR: ${QJET_CACHE_DISK_DIR:-}      # its folder in the container (unset: /config/prefix-cache)
       QJET_RAM_RESERVE_GIB: ${QJET_RAM_RESERVE_GIB:-}    # host RAM kept available: no start if pinned memory would leave less (2, default)
@@ -122,7 +122,7 @@ services:
       Q27_DRAFT_QUANT: ${Q27_DRAFT_QUANT:-fp4}     # draft linear layers: fp4 | fp8 | bf16
       Q27_DRAFT_VOCAB: ${Q27_DRAFT_VOCAB:-/work/bench/draft-vocab/vocab-128k.txt}  # candidate vocabulary; none: full
       STATE_HOST_CACHE: ${STATE_HOST_CACHE:-}     # prefix cache: GiB of pinned state checkpoints (0: off) (unset: 4)
-      KV_POOL_TOKENS: ${KV_POOL_TOKENS:-}         # 0: what the VRAM budget leaves
+      KV_POOL_TOKENS: ${KV_POOL_TOKENS:-}         # KV cache of all requests together, in tokens (not Qwen4-35B-A3B; 0: what the VRAM budget leaves, NemoChonk Nano: MAX_TOKENS + 32768)
       CHECKPOINT_INTERVAL: ${CHECKPOINT_INTERVAL:-}  # unset: 8192
       QJET_CKPT_MIN_GAP: ${QJET_CKPT_MIN_GAP:-}  # unset: 0
       VISION: ${VISION:-}                      # off | host | fp8 | bf16: image input (P4-12)

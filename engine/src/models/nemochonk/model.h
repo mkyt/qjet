@@ -21,8 +21,7 @@
 #include "memory.h"
 #include "ops.h"
 #include "sift.h"
-#include "disk_cache.h"
-#include "prefix_cache.h"
+#include "kv_pages.h"
 #include "spec.h"
 #include "step.h"
 #include "vision.h"
@@ -369,7 +368,9 @@ class NemoChonkModel {
   void ensure_pages(Seq& s, int end);  // throws KvFull (nothing launched) when the pool has no page left
   void drop_pages(Seq& s);
   void upload_table(const Seq& s, int from_page = 0);
+  bool make_room();  // (CheckpointList::make_room)
   int alloc_page();
+  PagePlanes kv_planes() const;
   void save_checkpoint(Seq& s);
   bool has_checkpoint(const Seq& s, const int32_t* more, int pos);  // of s's tokens and `more` up to pos (used now)
   void add_checkpoint(const Seq& s, const int32_t* more, int pos, int slot);

@@ -30,6 +30,29 @@ def texts(family):
     return [json.loads(line)["ids"] for line in raw.splitlines()]
 
 
+def opener(weights, kv_dtype=None, max_tokens=32768):
+    """(the model's registry entry, a function that opens its engine with the drafter the server would take)."""
+    import launch
+    import models
+    from qjet.paths import gguf_path
+
+    m = launch.model_of(weights)
+    env = {}
+    model, draft = m.engine_files(weights, launch.model_dir(weights), gguf_path(weights), m.default_spec(launch.downloaded), env)
+    for k, v in env.items():
+        os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+    from q27lib import Engine
+
+    def engine():
+        t0 = time.time()
+        e = Engine(model, max_tokens=max_tokens, prefill_chunk=m.prefill_chunk(model),
+                   kv_dtype=kv_dtype or models.of(m.family).defaults["engine.kv_dtype"], draft=draft)
+        print(f"loaded in {time.time() - t0:.1f} s", flush=True)
+        return e
+
+    return m, engine
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--weights", default="gdnfp4")
@@ -42,25 +65,7 @@ def main():
     os.environ.setdefault("STATE_HOST_CACHE", "1")
     os.environ.setdefault("Q27_DETERMINISTIC", "1")  # (Qwen3.8-27B: a resumed request's tokens do not depend on its cuts)
 
-    import launch
-    import models
-    from qjet.paths import gguf_path
-
-    m = launch.model_of(args.weights)
-    env = {}
-    model, draft = m.engine_files(args.weights, launch.model_dir(args.weights), gguf_path(args.weights),
-                                  m.default_spec(launch.downloaded), env)
-    for k, v in env.items():
-        os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
-    from q27lib import Engine
-
-    def engine():
-        t0 = time.time()
-        e = Engine(model, max_tokens=32768, prefill_chunk=m.prefill_chunk(model),
-                   kv_dtype=args.kv_dtype or models.of(m.family).defaults["engine.kv_dtype"], draft=draft)
-        print(f"loaded in {time.time() - t0:.1f} s", flush=True)
-        return e
-
+    m, engine = opener(args.weights, args.kv_dtype)
     failed = []
 
     def check(ok, what):

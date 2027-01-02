@@ -101,20 +101,37 @@ export function fitPill(fit) {
 
 export const fitWhy = (fit, hint = false) => (!fit || fit.ok ? nothing : html`<div class="small">It ${fit.why}.${hint && fit.hint ? html` ${fit.hint}.` : nothing}</div>`);
 
+// What the engine takes of the VRAM and, with its prefix cache full, of the host RAM at most, with the parts of each.
+function memory(p, total) {
+  const row = (name, bytes, of, parts, title) => html`<div class="mem" title=${title}><span>${name}</span> <b>${gibUp(bytes)}${of ? ` of ${gib(of)}` : ""}</b>
+    <span class="small">${Object.entries(parts).map(([what, b]) => `${what} ${(b / 2 ** 30).toFixed(1)}`).join(" · ")}</span></div>`;
+  return html`${p.vram ? row("VRAM", p.device, S.st?.hardware?.vram_total, p.vram, "Allocated when the engine starts") : nothing}
+    ${p.ram?.most ? row("Host RAM at most", p.ram.most, total, p.ram.parts, `Once the prefix cache is full${p.experts ? "" : ", besides the server's own processes"}`) : nothing}`;
+}
+
+// What a plan that counts the free host RAM says of too little of it.
+function ramShort(p) {
+  const running = S.st?.server?.state === "qjet";  // (its engine holds the RAM that is not free now)
+  const r = p.ram;
+  if (!r?.short || (r.short === "now" && running)) return nothing;
+  return banner(p.fits ? "warn" : "bad", html`It ${r.why}. ${p.fits ? `Close other programs${S.st?.hardware?.platform === "wsl" ? " in WSL2" : ""} before it loads` : "Choose a smaller checkpoint, or a shorter context"}.${r.hint ? html` ${r.hint}.` : nothing}`);
+}
+
 // The estimate of a model whose experts are split between VRAM and host RAM (moe_plan.py).
 function splitEstimate(p) {
-  const running = S.st?.server?.state === "qjet";  // (its engine holds the RAM that is not free now)
-  const r = p.ram, warn = r.short === "total" || (r.short === "now" && !running);
+  const r = p.ram;
   return html`<div class="est"><b>Estimate</b> <span class="muted">(nothing is loaded)</span>
     <div class="kv">
       <div>Context<b>${grouped(p.max_tokens)}</b></div>
       <div>Experts in VRAM<b>${gib(p.experts.vram)} of ${gib(p.experts.all)}</b></div>
       <div>Experts in host RAM<b>${gib(p.experts.ram)}</b></div>
-      <div>Free RAM it needs<b>${gibUp(r.need)}${r.total ? ` of ${gib(r.total)}` : ""}</b></div>
+      <div>KV cache in all<b>${grouped(p.kv_tokens)} tokens</b></div>
+      <div>Free RAM to start<b>${gibUp(r.need)}</b></div>
       ${p.tok_s ? html`<div title="One conversation, on an RTX 5090 at 400 W with a Core Ultra 9 285K">Decode<b>≈ ${Math.round(p.tok_s / 10) * 10} tok/s</b></div>` : nothing}
       <div>Fits<b>${p.fits ? "yes" : "no"}</b></div>
     </div>
-    ${warn ? banner(p.fits ? "warn" : "bad", html`It ${r.why}. ${p.fits ? `Close other programs${S.st?.hardware?.platform === "wsl" ? " in WSL2" : ""} before it loads` : "Choose a smaller checkpoint, or a shorter context"}.${r.hint ? html` ${r.hint}.` : nothing}`) : nothing}</div>`;
+    ${memory(p, r.total)}
+    ${ramShort(p)}</div>`;
 }
 
 // The estimate of plan.py (nothing loaded): /api/plan, or {loading}.
@@ -134,7 +151,9 @@ export function estimate(answer) {
       <div>KV cache<b>${grouped(p.kv_tokens)} tokens</b></div>
       <div>VRAM free now<b>${gib(dev.free)}</b></div>
       <div>Fits<b>${p.fits === false ? "no" : "yes"}</b></div>
-    </div></div>`;
+    </div>
+    ${memory(p, S.st?.hardware?.ram_total)}
+    ${ramShort(p)}</div>`;
 }
 
 // A download in progress: /api/downloads' job.

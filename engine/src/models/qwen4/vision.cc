@@ -45,6 +45,7 @@ void Qwen4Model::load_vision(const std::string& model_gguf) {
   Q27_CUDA(cudaHostAlloc(&p, size_t(image_tokens_) * M::kHidden * 2, cudaHostAllocMapped | cudaHostAllocPortable));
   host_allocs_.push_back(p);
   mm_host_ = static_cast<bf16*>(p);
+  vis_host_bytes_ = mb.host + size_t(image_tokens_) * M::kHidden * 2;
   void* dp = nullptr;
   Q27_CUDA(cudaHostGetDevicePointer(&dp, p, 0));
   mm_ = static_cast<bf16*>(dp);

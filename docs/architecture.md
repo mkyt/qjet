@@ -419,7 +419,15 @@ convolution, the draft's context ring: 189.9 MiB).
   generation. Positions are rounded down to multiples of 64 ([§8](#8-prefill)).
 - **Where they are kept**: in pinned host memory (`STATE_HOST_CACHE`, 4 GiB = 21 checkpoints). Saving copies the
   state to one staging buffer on the GPU and then to the host on a copy stream; restoring copies from the host
-  (4 to 6 ms). Eviction is LRU, and the KV pool also reclaims pages from the least recently used checkpoints.
+  (4 to 6 ms). Eviction is LRU, except that the
+  `CHECKPOINT_INTERVAL` ones go first once their conversation has a later one (Qwen3.8-27B has 21 slots, and they would
+  push out other conversations). The KV pool also reclaims pages from the least recently used checkpoints.
+- **KV pages in host memory** (`QJET_KV_RAM_GIB`, 4 GiB by default; every model): instead of dropping checkpoints, a full pool
+  moves the KV pages that only checkpoints hold to pinned host memory, the least recently used checkpoints' first, and a
+  request that resumes one copies them back. It moves single pages, and a page that several checkpoints share once for all of
+  them: a conversation's checkpoints, and subagents that begin with the same prompt, take its memory once. Which pages move
+  and when is `common/prefix_cache.h`'s (`PagePool`, `CheckpointList::make_room` and `restore`), their memory and copies
+  `common/kv_pages.h`'s; a model says which arrays its pages lie in. `scripts/kv_offload_test.py` checks it with each model.
 - **Lookup** is a linear scan with `memcmp` over the token sequences; there are at most a few dozen checkpoints.
 - **Exactness**: the state is kept in FP32 and the boundaries follow the GDN chunks, so a request resumed from a
   checkpoint produces exactly the tokens it would produce without the cache (`scripts/prefix_cache_test.py`).
@@ -600,9 +608,11 @@ Responses API (for Codex), and Anthropic messages and count_tokens (for Claude C
   `MAX_SEQS`, `MAX_TOKENS` or VRAM budget. What each leaves for the context comes from the engine's own memory
   planner: `q27_plan` runs the constructor's planning (the pools, `MAX_TOKENS_FIT`, the KV pool) for a given free
   and total device memory and stops before the first CUDA call, so the prediction is the startup log's numbers
-  exactly. A helper process per engine library (libq27, libglimmer; libqwen4 has no planner, and libnemochonk's split of the experts is
-  computed by `frontend/moe_plan.py`) runs the plans, since
-  each sets the environment the engine reads and a process loads one engine library.
+  exactly. A helper process per engine library (libq27, libglimmer) runs the plans, since
+  each sets the environment the engine reads and a process loads one engine library. libqwen4 and libnemochonk have no planner:
+  `frontend/pool_plan.py` and `frontend/moe_plan.py` compute theirs from sizes in the model's file, measured from the
+  engine's memory report (for Qwen4-35B-A3B within 0.1 GiB and 1.2% of the context in ten settings). Every plan also has the
+  most host RAM the engine pins, by what it is for, with the prefix cache full.
 - Loading (`engine/src/common/prefetch.cc`): the loaders plan the byte ranges they read, `QJET_LOAD_THREADS` threads read
   them ahead into pinned slots (the embedding straight into its pinned table), and the loaders upload them in plan
   order as before. The prefix cache's pinned state slots (4 GiB) are allocated after startup, one by one while the
@@ -981,11 +991,14 @@ Which experts start in VRAM comes from a table of how often each is used over a 
 (`expert_uses.inc`, written by `scripts/nemochonk_expert_uses.py`), so the first answers move fewer.
 An expert in RAM costs a step 0.03 to 0.04 ms; the bandwidth of the host's memory is the floor.
 
-**A GGUF's experts** run the same way when their types are IQ2, IQ3 or IQ4_XS: the joined launch (`step_gg.cu`) and the CPU
-(`cpu_gguf.cc`, AVX2 or AVX-VNNI) decode the blocks, add up the same integers and round in the same order. ggml's blocks
-are by rows, so the GPU reads the whole second matrix; the CPU uses a copy by columns in ordinary memory where it has one
-(`column_copies.cc`), which a background thread writes after an expert moves. A prompt's passes group the rows by expert as
-for MXFP4, with the GGUF tensor-core kernels.
+**A GGUF's experts** run the same way when their types are Q2_K to Q6_K, IQ1 to IQ4_XS or MXFP4: the joined launch and the CPU
+(`cpu_gguf.cc`, AVX2 or AVX-VNNI) decode the blocks, add up the same integers and round in the same order. All types are in one
+kernel (`step_gg.cu`), whose blocks hold their weights in rings in shared memory: a multiprocessor must hold two blocks, in 100
+KiB, so the types with the widest blocks (Q5_K, Q6_K) come in halves instead of whole tiles. MXFP4 in a GGUF with other block
+types is one more of them, in tiles of 136 bytes per 256 values; a file of MXFP4 and floating-point matrices alone runs as the
+release does. ggml's blocks are by rows, so the GPU reads the whole second matrix; the CPU uses a copy by columns in ordinary
+memory where it has one (`column_copies.cc`), which a background thread writes after an expert moves. A prompt's passes group
+the rows by expert as for MXFP4, with the GGUF tensor-core kernels.
 
 **A decode step.** A step takes 4 to 7 ms and has hundreds of short kernels, so launches would dominate. A
 step's work that can run at the same time goes in one launch whose blocks take items from a list (`step.cu`), captured

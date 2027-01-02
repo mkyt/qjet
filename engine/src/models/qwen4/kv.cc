@@ -30,7 +30,7 @@ bool Qwen4Model::kv_grow(bool lend) {
     if (!lend || (!ex_stage_lend() && !ex_lend_chunk())) return false;
   }
   for (size_t a = 0; a < kv_va_.size(); a++) kv_va_[a]->resize(size_t(to) * kv_bpp_[a], kv_upto(a));
-  for (int p = pool_pages_; p < to; p++) free_pages_.insert(p);
+  pool_.add(pool_pages_, to);
   log("qwen4: KV pool %d -> %d pages (%d tokens)%s, %.2f GiB of experts in RAM lent", pool_pages_, to,
       to * qw4::kPageTokens, ex_lent_ > lent0 ? " with VRAM from the experts" : "", ex_lent_ / 1073741824.0);
   pool_pages_ = to, kv_grows_++;
@@ -38,30 +38,21 @@ bool Qwen4Model::kv_grow(bool lend) {
 }
 
 void Qwen4Model::kv_compact() {
-  const int n = kv_vmm_ ? kv_pages_total() : pool_pages_;
-  std::vector<int> cref(size_t(n), 0);  // (references from checkpoints)
-  for (const Ckpt& c : ckpts_)
-    for (int p : c.h.pt) cref[size_t(p)]++;
-  std::vector<int> to(size_t(n), -1);
-  std::vector<int> from;  // (host pages from the top, then the pool's above where it started)
-  for (int p = kvr_lo_ + kvr_pages_ - 1; p >= kvr_lo_ && kvr_pages_; p--) from.push_back(p);
-  for (int p = pool_pages_ - 1; p >= kv_base_pages_; p--) from.push_back(p);
-  int moved = 0;
-  for (int p : from) {
-    if (!page_refs_[p] || page_refs_[p] != cref[size_t(p)]) continue;
-    const auto q = free_pages_.begin();
-    if (q == free_pages_.end() || *q >= p) break;
-    const int d = *q;
-    free_pages_.erase(q);
-    page_copy(d, p);  // (on s_; kv_shrink synchronizes before it unmaps)
-    page_refs_[d] = page_refs_[p], page_refs_[p] = 0;
-    free_pages_.insert(p);
-    to[size_t(p)] = d, moved++;
+  const PagePlanes planes = kv_planes();
+  const std::vector<int32_t> own = ckpts_.own_list(pool_);
+  PagePairs moved;
+  for (auto p = own.rbegin(); p != own.rend() && *p >= kv_base_pages_; ++p) {  // (host pages from the top, then the pool's)
+    const int q = pool_.alloc();
+    if (q < 0) break;
+    if (q > *p) {
+      pool_.unref(q);
+      break;
+    }
+    copy_kv_page(planes, q, *p, s_);  // (kv_shrink synchronizes before it unmaps)
+    moved.push_back({*p, q});
   }
-  if (!moved) return;
-  for (Ckpt& c : ckpts_)
-    for (int& p : c.h.pt)
-      if (to[size_t(p)] >= 0) p = to[size_t(p)];
+  ckpts_.replace(pool_, moved);
+  for (const auto& m : moved) pool_.unref(m.second);  // (the checkpoints hold it now)
 }
 
 bool Qwen4Model::kv_ram_more() {
@@ -78,7 +69,7 @@ bool Qwen4Model::kv_ram_more() {
     kvr_cap_ = kvr_pages_;
     return false;
   }
-  for (int p = lo; p < hi; p++) free_pages_.insert(free_pages_.end(), p);
+  pool_.add(lo, hi);
   kvr_pages_ += kvr_unit_;
   log("qwen4: KV pages in host RAM %d -> %d (%d tokens)", kvr_pages_ - kvr_unit_, kvr_pages_,
       kvr_pages_ * qw4::kPageTokens);
@@ -188,21 +179,18 @@ void Qwen4Model::kv_shrink() {
   const size_t lent0 = ex_lent_;
   while (kvr_pages_ > 0) {  // (the top unit of host pages back when it is free)
     const int lo = kvr_lo_ + kvr_pages_ - kvr_unit_;
-    const auto top = free_pages_.lower_bound(lo);
-    if (int(std::distance(top, free_pages_.end())) != kvr_unit_) break;
+    if (pool_.free_inside(lo, lo + kvr_unit_) != kvr_unit_) break;
     sync();
-    free_pages_.erase(top, free_pages_.end());
+    pool_.remove(lo, lo + kvr_unit_);
     for (size_t a = 0; a < kv_va_.size(); a++)
       if (kv_host_[a]) kv_va_[a]->unmap(size_t(lo) * kv_bpp_[a] / kv_va_[a]->chunk());
     kvr_pages_ -= kvr_unit_;
   }
   while (pool_pages_ > kv_base_pages_) {  // (the top unit back when it is free and another unit's worth is)
     const int lo = kv_base_pages_ + (pool_pages_ - kv_base_pages_ - 1) / kKvUnit * kKvUnit, n = pool_pages_ - lo;
-    const auto top = free_pages_.lower_bound(lo), end = free_pages_.lower_bound(pool_pages_);
-    if (int(std::distance(free_pages_.begin(), top)) < kKvUnit) break;
-    if (int(std::distance(top, end)) != n) break;
+    if (pool_.free_inside(0, lo) < kKvUnit || pool_.free_inside(lo, pool_pages_) != n) break;
     sync();
-    free_pages_.erase(top, end);
+    pool_.remove(lo, pool_pages_);
     for (size_t a = 0; a < kv_va_.size(); a++) kv_va_[a]->resize(size_t(lo) * kv_bpp_[a], kv_upto(a));
     pool_pages_ = lo, kv_shrinks_++;
   }
@@ -215,104 +203,54 @@ void Qwen4Model::kv_shrink() {
     log("qwen4: KV pool %d -> %d pages, %.2f GiB of experts lent", pool0, pool_pages_, ex_lent_ / 1073741824.0);
 }
 
-int Qwen4Model::page_alloc() {
-  while (free_pages_.empty())
-    if (!kv_more()) throw KvFull("qwen4: the KV pool is out of pages");
-  const int p = *free_pages_.begin();
-  free_pages_.erase(free_pages_.begin());
-  page_refs_[p] = 1;
+PagePlanes Qwen4Model::kv_planes() const {
+  constexpr size_t P = qw4::kPageTokens;
+  const size_t kb = P * M::kKvHeads * kv_row_bytes<M>(kv_type_, true), vb = P * M::kKvHeads * kv_row_bytes<M>(kv_type_, false),
+               rb = P * M::kIdxDim * qw4::idx_raw_bytes(idx_type_),
+               pb = P / M::kGroup * M::kIdxDim * qw4::idx_pooled_bytes(idx_type_);
+  PagePlanes planes;
+  auto layer = [&](const State& S) {
+    for (const auto& [base, bytes] : {std::pair<void*, size_t>{S.kc, kb}, {S.vc, vb}, {S.idx_raw, rb}, {S.idx_pooled, pb}})
+      planes.push_back({static_cast<char*>(base), bytes});
+  };
+  for (int i = 0; i < M::kLayers; i++)
+    if (M::is_attn(i)) layer(st_[i]);
+  if (mtp_) layer(mtp_st_);
+  return planes;
+}
+
+void Qwen4Model::pages_host(const PagePairs& pages, bool to_host) {
+  copy_host_pages(pool_, kv_planes(), pages, to_host, s_, kvr_cap_ ? kvr_lo_ : -1);
+}
+
+int Qwen4Model::alloc_page() {
+  int p;
+  while ((p = pool_.alloc()) < 0 && kv_more()) {}
   return p;
 }
 
-void Qwen4Model::page_unref(int p) {
-  Q27_CHECK(page_refs_[p] > 0, "qwen4: page reference count below zero");
-  if (--page_refs_[p] == 0) free_pages_.insert(p);
-}
-
 bool Qwen4Model::kv_more() {
-  if (kvh_budget_ && evict_one(true, false)) return true;
+  if (ckpts_.to_host(pool_, pool_.host_chunk(), [this](const PagePairs& p) { pages_host(p, true); })) return true;
   if (kv_grow(false)) return true;
-  if (evict_one()) return true;
+  Q27_CUDA(cudaStreamSynchronize(s_));  // (a restore reading the pages or the slot of the one dropped: done)
+  if (ckpts_.evict_page(pool_, ckpt_slots_)) return true;
   return kv_grow(true) || kv_ram_more();
-}
-
-void Qwen4Model::page_copy(int dst, int src) {
-  constexpr size_t P = qw4::kPageTokens;
-  const size_t kb = M::kKvHeads * kv_row_bytes<M>(kv_type_, true), vb = M::kKvHeads * kv_row_bytes<M>(kv_type_, false),
-               rb = M::kIdxDim * qw4::idx_raw_bytes(idx_type_), pb = M::kIdxDim * qw4::idx_pooled_bytes(idx_type_);
-  auto cp = [&](void* base, size_t bytes) {  // (bytes: one page's)
-    char* b = static_cast<char*>(base);
-    Q27_CUDA(cudaMemcpyAsync(b + dst * bytes, b + src * bytes, bytes, cudaMemcpyDeviceToDevice, s_));
-  };
-  auto layer = [&](State& S) {
-    cp(S.kc, P * kb);
-    cp(S.vc, P * vb);
-    cp(S.idx_raw, P * rb);
-    cp(S.idx_pooled, P / M::kGroup * pb);
-  };
-  for (int i = 0; i < M::kLayers; i++)
-    if (M::is_attn(i)) layer(st_[i]);
-  if (mtp_) layer(mtp_st_);
-}
-
-void Qwen4Model::page_xfer(int p, char* host, bool to_host) {
-  constexpr size_t P = qw4::kPageTokens;
-  const size_t kb = M::kKvHeads * kv_row_bytes<M>(kv_type_, true), vb = M::kKvHeads * kv_row_bytes<M>(kv_type_, false),
-               rb = M::kIdxDim * qw4::idx_raw_bytes(idx_type_), pb = M::kIdxDim * qw4::idx_pooled_bytes(idx_type_);
-  size_t off = 0;
-  auto cp = [&](void* base, size_t bytes) {  // (bytes: one page's)
-    char* d = static_cast<char*>(base) + size_t(p) * bytes;
-    if (to_host)
-      Q27_CUDA(cudaMemcpyAsync(host + off, d, bytes, cudaMemcpyDeviceToHost, s_));
-    else
-      Q27_CUDA(cudaMemcpyAsync(d, host + off, bytes, cudaMemcpyHostToDevice, s_));
-    off += bytes;
-  };
-  auto layer = [&](State& S) {
-    cp(S.kc, P * kb);
-    cp(S.vc, P * vb);
-    cp(S.idx_raw, P * rb);
-    cp(S.idx_pooled, P / M::kGroup * pb);
-  };
-  for (int i = 0; i < M::kLayers; i++)
-    if (M::is_attn(i)) layer(st_[i]);
-  if (mtp_) layer(mtp_st_);
-  Q27_CHECK(off == kvh_page_bytes_, "qwen4: KV page bytes");
-}
-
-bool Qwen4Model::kvh_take(int n, std::vector<int>& out) {
-  while (int(kvh_free_.size()) < n) {
-    const size_t chunk = size_t(kKvhChunk) * kvh_page_bytes_;
-    if ((kvh_chunks_.size() + 1) * chunk > kvh_budget_) return false;
-    char* m = static_cast<char*>(
-        host_alloc_optional(chunk, cudaHostAllocDefault, "more checkpoint KV pages (QJET_KV_RAM_GIB)"));
-    if (!m) {  // (the checkpoints beyond are dropped, as past the budget)
-      kvh_budget_ = kvh_chunks_.size() * chunk;
-      return false;
-    }
-    const int base = int(kvh_chunks_.size()) * kKvhChunk;
-    kvh_chunks_.push_back(m);
-    for (int i = kKvhChunk - 1; i >= 0; i--) kvh_free_.push_back(base + i);
-  }
-  out.assign(kvh_free_.end() - n, kvh_free_.end());
-  kvh_free_.resize(kvh_free_.size() - size_t(n));
-  return true;
 }
 
 void Qwen4Model::ensure_pages(int end) {
   const int n = (std::min(end + 2 * kSpecMax, max_tokens_) + qw4::kPageTokens - 1) / qw4::kPageTokens;
   const int n0 = int(pt_.size());
   if (n <= n0) return;
-  while (int(free_pages_.size()) < n - n0)
+  while (pool_.free_pages() < n - n0)
     if (!kv_more()) throw KvFull("qwen4: the KV pool is out of pages");
-  for (int i = n0; i < n; i++) pt_.push_back(page_alloc());
+  for (int i = n0; i < n; i++) pt_.push_back(pool_.alloc());
   // (only entries past the ones queued copies read: a copy still in flight sees its own range unchanged)
   memcpy(pt_host_ + n0, pt_.data() + n0, size_t(n - n0) * sizeof(int));
   Q27_CUDA(cudaMemcpyAsync(pt_d_ + n0, pt_host_ + n0, size_t(n - n0) * sizeof(int), cudaMemcpyHostToDevice, s_));
 }
 
 void Qwen4Model::release_pages() {
-  for (auto it = pt_.rbegin(); it != pt_.rend(); ++it) page_unref(*it);
+  for (int p : pt_) pool_.unref(p);
   pt_.clear();
 }
 

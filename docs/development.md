@@ -61,7 +61,7 @@ They name the model the server has loaded. Where a request's text alone is compa
 Qwen3.8-27B needs a server with `Q27_DETERMINISTIC=1`; without it those checks say `SKIP` when the texts differ.
 
 The integration tests under `scripts/` (`decode_consistency.py`, `multiseq_test.py`, `prefix_cache_test.py`, `cache_disk_test.py`,
-`needle_test.py`, `spec_sampling_test.py`, ...) each describe their use in the docstring at the top.
+`kv_offload_test.py`, `needle_test.py`, `spec_sampling_test.py`, ...) each describe their use in the docstring at the top.
 
 ### Adding a setting
 

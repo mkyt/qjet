@@ -16,6 +16,7 @@ import threading
 import models
 import moe_plan
 import pc_ram
+import pool_plan
 from qjet import adapters
 from qjet.checkpoints import TARGET, WEIGHT_VARIANTS
 from qjet.downloads import downloaded_repos
@@ -38,7 +39,7 @@ GiB = 1 << 30
 # MAX_TOKENS is an upper bound the engine lowers to what the VRAM budget fits (e.g. with MAX_SEQS=8); the prefix
 # cache keeps 4 GiB of pinned state checkpoints. Qwen4-35B-A3B keeps its indexer's keys as FP8 (raw) / BF16
 # (pooled): its quality gate as with FP32 keys (KL 0.053 / 0.034 against 0.053 / 0.033), 27% less KV per token.
-ENGINE_ENV_DEFAULTS = {"MAX_TOKENS_FIT": "1", "STATE_HOST_CACHE": "4", "QWEN4_IDX_DTYPE": "fp8"}
+ENGINE_ENV_DEFAULTS = {"MAX_TOKENS_FIT": "1", "STATE_HOST_CACHE": "4", "QJET_KV_RAM_GIB": "4", "QWEN4_IDX_DTYPE": "fp8"}
 # The settings files' keys of the start settings (config.py; the stats page keeps changes in the profile).
 CONFIG_KEYS = {"weights": "model.weights", "kv_dtype": "engine.kv_dtype", "spec": "model.spec", "vision": "model.vision",
                "max_seqs": "engine.max_seqs", "max_tokens": "engine.max_tokens", "vram_budget_gib": "engine.vram_budget_gib",
@@ -181,17 +182,38 @@ def gguf_check(weights):
     return gguf_problem(gg) if gg else None
 
 
-def split_plan(s, free, ram):
-    """moe_plan.plan of settings s (weights of the model with that planner, downloaded or only in the model's file)."""
-    model = next(m.facts for m in models.ALL if m.planner == "split")
+# The models whose plans are computed here from the sizes in their files, not by their engine library (models/base.py planner)
+FILE_PLANNERS = {"split": moe_plan.plan, "pool": pool_plan.plan}
+
+
+def file_plan(m, s, free, ram):
+    """The plan of settings s with a model of FILE_PLANNERS (weights downloaded or only in the model's file)."""
     try:
         path = gguf_path(s["weights"])
     except (FileNotFoundError, ValueError):
         path = None
     try:
-        return moe_plan.plan(model, s, free, ram, path)
+        return FILE_PLANNERS[m.planner](m.facts, s, free, ram, path)
     except (OSError, KeyError, ValueError) as e:
         return {"error": f"the size of {s['weights']} is unknown ({e})", "unplanned": True}
+
+
+# The engines' pools (q27_memory_report) as the configurator names them
+VRAM_NAMES = {"kv": "KV cache", "state": "sequence states", "activations": "buffers"}
+RAM_NAMES = {"embedding": "token embedding", "state cache": "prefix cache states", "KV in host RAM": "KV cache", "vision (pinned)": "vision tower"}
+
+
+def host_parts(pools, env):
+    """{what: bytes} of the host RAM an engine pins at most: its planned host pools, and the prefix cache when it is full
+    (its memory is allocated as needed, so a plan may not have it)."""
+    parts = {RAM_NAMES.get(p["name"], p["name"]): p["bytes"] for p in pools if p["host"]}
+    gib = lambda k: int(float(env.get(k) or 0) * (1 << 30))  # noqa: E731
+    full = {"prefix cache states": gib("STATE_HOST_CACHE")}
+    if full["prefix cache states"]:
+        full["KV cache"] = gib("QJET_KV_RAM_GIB")
+    for what, n in full.items():
+        parts[what] = max(parts.get(what, 0), n)
+    return {k: v for k, v in parts.items() if v}
 
 
 class Launch:
@@ -319,13 +341,9 @@ class Launch:
         with self.lock:
             for i, s in enumerate(settings_list):
                 fam = family(s["weights"])
-                planner_of = models.of(fam).planner
-                if planner_of == "split":
+                if models.of(fam).planner in FILE_PLANNERS:
                     ram = ram or pc_ram.host_memory()
-                    out[i] = split_plan(s, free, ram)
-                    continue
-                if planner_of is None:
-                    out[i] = {"error": "the model is sized when the engine loads (no planner)", "unplanned": True}
+                    out[i] = file_plan(models.of(fam), s, free, ram)
                     continue
                 try:
                     cfg = self.config(s)
@@ -439,9 +457,11 @@ def planner(conn, engine_python):
                 pools = e.memory_report()["pools"]
                 c, d = e.cache_stats(), e.device_memory()
                 dev = {p["name"]: p["bytes"] for p in pools if not p["host"]}
+                ram = host_parts(pools, os.environ)
                 out.append({"max_tokens": e.max_tokens, "kv_tokens": c["pool_pages"] * 64, "budget": d["budget"],
                             "device": sum(dev.values()), "fits": sum(dev.values()) <= d["budget"], "pools": dev,
-                            "host": sum(p["bytes"] for p in pools if p["host"])})
+                            "host": sum(p["bytes"] for p in pools if p["host"]), "ram": {"most": sum(ram.values()), "parts": ram},
+                            "vram": {VRAM_NAMES.get(k, k): v for k, v in dev.items() if v}})
             finally:
                 e.close()
         conn.send(out)

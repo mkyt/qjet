@@ -10,8 +10,7 @@
 #include "draft.h"
 #include "kernels.h"
 #include "memory.h"
-#include "disk_cache.h"
-#include "prefix_cache.h"
+#include "kv_pages.h"
 #include "qwen38_27b.h"
 #include "safetensors.h"
 #include "vision.h"
@@ -374,16 +373,11 @@ class Model {
   size_t ckpt_bytes_ = 0;            // ssm + conv + draft ring
   StateSlots ckpt_slots_;            // pinned [ckpt_bytes_] each
   std::unique_ptr<DiskCache> disk_;  // (null: no prefix cache on disk)
-  // QJET_KV_RAM_GIB: pinned host memory for evicted checkpoints' KV pages (allocated lazily in chunks of kKvhChunk).
-  static constexpr int kKvhChunk = 64;
-  std::vector<char*> kvh_chunks_;
-  std::vector<int32_t> kvh_free_;
-  size_t kvh_budget_ = 0, kvh_page_bytes_ = 0;
-  int64_t kvh_moved_ = 0, kvh_back_ = 0;
-  char* kvh_page(int32_t i) const { return kvh_chunks_[size_t(i / kKvhChunk)] + size_t(i % kKvhChunk) * kvh_page_bytes_; }
-  bool kvh_take(int n, std::vector<int32_t>& out);
-  void kvh_xfer(int32_t dev_p, char* host_p, bool to_host);
-  bool evict_ckpt(bool for_pages, uint64_t protect_use = 0);
+  void page_host(int p, char* host, bool to_host);
+  void page_copy(int dst, int src);
+  void pages_host(const PagePairs& pages, bool to_host);  // {device, host} each; done when it returns
+  bool make_room();                  // (CheckpointList::make_room)
+  int alloc_page();                  // -1: none to have
   int take_ckpt_slot();
   char* stage_ = nullptr;            // device copy of one checkpoint on its way to the host
   cudaEvent_t stage_ev_ = nullptr, stage_in_ev_ = nullptr;  // staging free again / filled

@@ -91,7 +91,10 @@ def plan(model, settings, free, ram=(None, None), path=None, env=None):
     """The plan of settings (launch.Launch's) with `free` bytes of VRAM after the CUDA context and `ram` = (total,
     available) bytes of host RAM: the keys of the other models' plans (launch.plan_many) and
       experts: {all, vram, ram} bytes, pass: tokens of a prompt pass, tok_s: the measured decode speed or None,
-      ram: {need, total, available, short}: need is the host RAM the engine must find free to start; short is None,
+      vram: {what: bytes} of device,
+      ram: {need, most, parts, total, available, short}: need is the host RAM the engine must find free to start; most
+           what it takes at most once the prefix cache is full (parts: {what: bytes}; the optional ones stay smaller where
+           the RAM does not hold them, and most counts that); short is None,
       "now" (other programs hold it) or "total" (this PC, or its WSL2, has too little: fits is False) with why and hint.
     or {"error"} when the VRAM is too little."""
     env = os.environ if env is None else env
@@ -102,6 +105,7 @@ def plan(model, settings, free, ram=(None, None), path=None, env=None):
     cpu, gguf = c.get("cpu_experts", False), c["format"] == "gguf"
     seqs, ctx = settings["max_seqs"], settings["max_tokens"]
     cache = float(env.get("STATE_HOST_CACHE") or 0)
+    kv_ram = float(env.get("QJET_KV_RAM_GIB") or 0)
     pool = max(ctx, int(env.get("KV_POOL_TOKENS") or 0) or ctx + (split["pool_more_tokens"] if seqs > 1 or cache > 0 else 0))
     kv, states = pool * kv_bytes / GIB, seqs * split["state_gib"]
     widest = c["experts_gib"] / split["layers"] / split["experts"]  # (about: a layer's experts differ in a GGUF)
@@ -133,18 +137,23 @@ def plan(model, settings, free, ram=(None, None), path=None, env=None):
     if room < 0:
         return {"error": f"not enough VRAM: {-room:.1f} GiB short of what the model needs besides its experts"}
     rest = c["experts_gib"] - vram
-    short = why = None
     # (what the GPU reads: the experts, the token embedding, the prefix cache, the vision tower)
     pinned = rest + spare + split["embedding_gib"] + cache + (split["vision_gib"] if settings["vision"] == "host" else 0)
-    if total is not None and (why := pc_ram.too_little_ram(need, total / GIB, pinned)):
-        short = "total"
-    elif available is not None and need > available / GIB:
-        short, why = "now", f"needs about {math.ceil(need)} GiB of free host RAM; {available / GIB:.0f} GiB are free now"
+    short, why = pc_ram.shortage(need, pinned, ram)
+    copies = env.get("NEMOCHONK_CPU_COPIES_GIB")
+    parts = {"experts": rest + (spare if rest > 1e-6 else 0),
+             "experts' copies for the CPU": min(float(copies or COPIES_GIB), COPY_SHARE * rest) if cpu and gguf else 0,
+             "KV cache": kv_ram if cache > 0 else 0, "prefix cache states": cache,
+             "vision tower": split["vision_gib"] if settings["vision"] == "host" else 0,
+             "token embedding and engine": split["ram_gib"]}
+    top = pc_ram.at_most(need - reserve, sum(parts.values()), reserve, total)
     pools = {"weights": c["dense_gib"] + vram, "kv": kv, "state": states, "activations": buffers_gib(split, chunk, gguf)}
     device = sum(pools.values())
     b = lambda gib: int(gib * GIB)  # noqa: E731
     return {"max_tokens": ctx, "kv_tokens": pool, "budget": b(settings.get("vram_budget_gib") or free / GIB - split["margin_gib"]),
             "device": b(device), "fits": short != "total", "pools": {k: b(v) for k, v in pools.items()},
             "host": b(need - reserve), "experts": {"all": b(c["experts_gib"]), "vram": b(vram), "ram": b(rest)}, "pass": chunk,
-            "tok_s": None if settings.get("spec") == "none" else speed(c, rest), "ram": {"need": b(need), "total": total, "available": available, "short": short, "why": why,
-                                             "hint": pc_ram.ram_hint() if short else None}}
+            "vram": {"experts": b(vram), "other weights": b(c["dense_gib"]), "KV cache": b(kv), "buffers": b(states + pools["activations"])},
+            "tok_s": None if settings.get("spec") == "none" else speed(c, rest),
+            "ram": {"need": b(need), "most": b(top), "parts": {k: b(v) for k, v in parts.items() if v}, "total": total, "available": available,
+                    "short": short, "why": why, "hint": pc_ram.ram_hint() if short else None}}

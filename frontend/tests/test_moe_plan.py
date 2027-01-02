@@ -23,7 +23,7 @@ RELEASE, GGUF = "nemochonk", "ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO
 def planned(weights=RELEASE, ctx=131072, seqs=8, total=39.2, available=None, free=30.2, spec="mtp", **env):
     s = {"spec": spec, "weights": weights, "max_tokens": ctx, "max_seqs": seqs, "vision": "disk", "vram_budget_gib": None}
     return moe_plan.plan(MODEL, s, free * GiB, (total and total * GiB, available and available * GiB),
-                         env={"STATE_HOST_CACHE": "2", **env})
+                         env={"STATE_HOST_CACHE": "2", "QJET_KV_RAM_GIB": "4", **env})
 
 
 @pytest.mark.parametrize("weights, ctx, seqs, env, vram, ram, tok_s", [
@@ -62,6 +62,28 @@ def test_the_kv_type_sets_the_kvs_size():
     assert ram == sorted(ram, reverse=True) and ram[0] - ram[2] == pytest.approx(2.03 * GiB, abs=0.1 * GiB)
 
 
+def test_the_total_kv_takes_vram_from_the_experts():
+    base, more, less = planned(), planned(KV_POOL_TOKENS=str(512 * 1024)), planned(KV_POOL_TOKENS="65536")
+    assert (base["kv_tokens"], more["kv_tokens"], less["kv_tokens"]) == (163840, 524288, 131072)  # (one context at least)
+    grown = more["pools"]["kv"] - base["pools"]["kv"]
+    assert grown == pytest.approx(360448 * 5805, rel=0.01)
+    assert more["experts"]["ram"] - base["experts"]["ram"] == pytest.approx(grown, abs=0.1 * GiB)
+
+
+def test_the_most_host_ram(monkeypatch):
+    monkeypatch.setattr(pc_ram, "platform", lambda: "linux")
+    ram = planned(GGUF, total=64)["ram"]
+    assert ram["most"] == pytest.approx(sum(ram["parts"].values()), abs=8) and ram["most"] > ram["need"]
+    gib = {k: v / GiB for k, v in ram["parts"].items()}
+    assert gib["prefix cache states"] == 2 and gib["KV cache"] == 4 and gib["experts' copies for the CPU"] == 4
+    more = planned(GGUF, total=64, QJET_KV_RAM_GIB="12")["ram"]
+    assert more["need"] == ram["need"] and more["most"] - ram["most"] == pytest.approx(8 * GiB, abs=8)
+    none = planned(GGUF, total=64, QJET_KV_RAM_GIB="0")["ram"]
+    assert "KV cache" not in none["parts"]
+    assert "experts' copies for the CPU" not in planned(total=64)["ram"]["parts"]  # (the release: no copies)
+    assert planned(GGUF, total=24)["ram"]["most"] == 22 * GiB  # (the optional parts leave the reserve)
+
+
 def test_short_host_ram(monkeypatch):
     monkeypatch.setattr(pc_ram, "platform", lambda: "wsl")
     # A 32 GB WSL2: shorter prompt passes, and it runs; 1M tokens and 16 GB do not; the GGUF runs with 16 GB.
@@ -89,7 +111,9 @@ def test_sizes_of_weights_the_file_does_not_list(monkeypatch):
     monkeypatch.setattr(ggufmeta, "header", lambda path: ({}, tensors))
     c = moe_plan.sizes_of(MODEL, "someone/Other-GGUF:Q3", "x/model-Q3.gguf")
     n = 512 * 3072 * 1024
-    assert c["experts_gib"] == pytest.approx((n * 17 / 32 + n * 100 / 256) / GiB + 1.59) and not c["cpu_experts"]
+    assert c["experts_gib"] == pytest.approx((n * 17 / 32 + n * 100 / 256) / GiB + 1.59) and c["cpu_experts"]
+    tensors["blk.2.ffn_up_exps.weight"] = (2, (512, 3072, 1024))  # (Q4_0 experts are the GPU's alone)
+    assert not moe_plan.sizes_of(MODEL, "someone/Other-GGUF:Q3", "x/model-Q3.gguf")["cpu_experts"]
     assert c["dense_gib"] == pytest.approx(262144 * 3072 * 34 / 32 / GiB)
     assert moe_plan.sizes_of(MODEL, "someone/fine-tune")["experts_gib"] == 46.22
 

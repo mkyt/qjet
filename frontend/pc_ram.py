@@ -59,3 +59,20 @@ def too_little_ram(need, total, pinned):
         return (f"needs about {math.ceil(pinned)} GiB of host RAM that the GPU reads; Windows allows half of the RAM for "
                 f"that, {total * WINDOWS_PINNED:.0f} GiB on this PC")
     return None
+
+
+def shortage(need, pinned, ram):
+    """(short, why) of a start that must find need GiB of host RAM free and pins up to `pinned`, with ram = (total,
+    available) bytes (None: unknown): "total" (this PC, or its WSL2, has too little), "now" (other programs hold it) or None."""
+    total, available = ram
+    if total is not None and (why := too_little_ram(need, total / (1 << 30), pinned)):
+        return "total", why
+    if available is not None and need > available / (1 << 30):
+        return "now", f"needs about {math.ceil(need)} GiB of free host RAM; {available / (1 << 30):.0f} GiB are free now"
+    return None, None
+
+
+def at_most(start, full, reserve, total):
+    """The GiB a server takes at most: `start` from the beginning, up to `full` with what it allocates as needed, which
+    leaves `reserve` GiB of the PC's total (bytes; None: unknown) free."""
+    return full if total is None else max(start, min(full, total / (1 << 30) - reserve))

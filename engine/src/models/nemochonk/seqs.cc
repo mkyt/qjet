@@ -1,7 +1,8 @@
 // NemoChonk runner (see model.h): the KV pages of the sequences, parking, the prefix cache, the sampler's state.
 //
 // A checkpoint is a token prefix: its KV pages (shared by reference; the last, partial one is copied before a restored
-// sequence writes into it) and the GDP layers' state after it in a pinned host slot.
+// sequence writes into it) and the GDP layers' state after it in a pinned host slot. When the pool runs out, the pages only
+// checkpoints hold move to host memory (QJET_KV_RAM_GIB) before checkpoints are dropped.
 #include <algorithm>
 #include <cstring>
 #include <sstream>
@@ -32,12 +33,20 @@ void NemoChonkModel::upload_table(const Seq& s, int from_page) {
   sync();
 }
 
+PagePlanes NemoChonkModel::kv_planes() const {
+  PagePlanes k;
+  for (int l = 0; l < mqas_; l++) k.push_back({reinterpret_cast<char*>(kv_of(l)), size_t(kvl_.bytes)});
+  return k;
+}
+
+bool NemoChonkModel::make_room() {
+  return ckpts_.make_room(pool_, ckpt_slots_, [this](const PagePairs& p) { copy_host_pages(pool_, kv_planes(), p, true, s_); });
+}
+
 int NemoChonkModel::alloc_page() {
-  for (;;) {
-    const int p = pool_.alloc();
-    if (p >= 0) return p;
-    if (!ckpts_.evict(pool_, ckpt_slots_)) return -1;
-  }
+  int p;
+  while ((p = pool_.alloc()) < 0 && make_room()) {}
+  return p;
 }
 
 void NemoChonkModel::ensure_pages(Seq& s, int end) {
@@ -142,7 +151,8 @@ int NemoChonkModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, i
   if (disk_) {
     auto any = [](const DiskEntry&) { return true; };
     if (const DiskEntry* e = disk_->longest(ids, n, (best ? best->pos() : 0) + DiskCache::kMinGain, any)) {
-      disk_->load(*e, ckpts_, pool_, ckpt_slots_, [](Checkpoint&, const std::vector<char>&) {});
+      disk_->load(*e, ckpts_, pool_, ckpt_slots_, [](Checkpoint&, const std::vector<char>&) {},
+                  [this] { return ckpts_.take_slot(pool_, ckpt_slots_); }, [this] { return make_room(); });
       best = ckpts_.longest(ids, n);  // (it, or without room for it one that is left)
     }
   }
@@ -150,28 +160,21 @@ int NemoChonkModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, i
     Checkpoint& c = *best;
     const int P = c.pos();
     ckpts_.touch(c);
-    // (everything out of the checkpoint first: the partial page's copy below may evict it)
+    // (everything out of the checkpoint first: making room for pages below may evict it)
     Q27_CUDA(cudaMemcpyAsync(slot_at(seq_.slot), ckpt_slots_[c.slot], state_bytes(), cudaMemcpyHostToDevice, s_));
     sync();
-    for (size_t lp = 0; lp < c.pages.size(); lp++) pool_.ref(c.pages[lp]), seq_.pages[lp] = c.pages[lp];
     seq_.ids = c.ids;
     seq_.pos = P;
     seq_.pend = mtp_ ? 1 : 0;
-    if (P % kPageTokens) {
-      const size_t lp = size_t(P / kPageTokens);
-      const int src = seq_.pages[lp], dst = alloc_page();
-      if (dst < 0) {
-        reset();
-        throw KvFull("nemochonk: the KV pool is out of pages");
-      }
-      for (int l = 0; l < mqas_; l++) {
-        uint8_t* base = kv_of(l);
-        Q27_CUDA(cudaMemcpyAsync(base + int64_t(dst) * kvl_.bytes, base + int64_t(src) * kvl_.bytes, size_t(kvl_.bytes),
-                                 cudaMemcpyDeviceToDevice, s_));
-      }
-      pool_.unref(src);
-      seq_.pages[lp] = dst;
+    std::vector<int32_t> pages;
+    const PagePlanes planes = kv_planes();
+    if (!ckpts_.restore(pool_, c.pages, size_t(P / kPageTokens), pages, [this] { return alloc_page(); },
+                        [&](int to, int from) { copy_kv_page(planes, to, from, s_); },
+                        [&](const PagePairs& p) { copy_host_pages(pool_, planes, p, false, s_); })) {
+      reset();
+      throw KvFull("nemochonk: the KV pool is out of pages");
     }
+    std::copy(pages.begin(), pages.end(), seq_.pages.begin());
     upload_table(seq_);
     cached = P;
     ckpts_.stats.hits++;
@@ -184,25 +187,17 @@ int NemoChonkModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, i
 int NemoChonkModel::cache_disk(const std::string& path, double gib) {
   disk_.reset();
   if (ckpt_slots_.max() <= 0 || gib <= 0) return 0;
-  DiskCache::Io io;
-  io.page_bytes = size_t(mqas_) * size_t(kvl_.bytes);
-  io.slot_bytes = state_bytes();
-  io.page = [this](int p, char* host, bool to_host) {
-    for (int l = 0; l < mqas_; l++, host += kvl_.bytes) {
-      uint8_t* d = kv_of(l) + int64_t(p) * kvl_.bytes;
-      if (to_host) Q27_CUDA(cudaMemcpyAsync(host, d, size_t(kvl_.bytes), cudaMemcpyDeviceToHost, s_));
-      else Q27_CUDA(cudaMemcpyAsync(d, host, size_t(kvl_.bytes), cudaMemcpyHostToDevice, s_));
-    }
-  };
-  io.sync = [this] { sync(); };
-  disk_ = std::make_unique<DiskCache>(path, gib, std::move(io));
+  const PagePlanes planes = kv_planes();
+  const size_t page = kv_page_bytes(planes);
+  disk_ = std::make_unique<DiskCache>(path, gib, disk_io(pool_, page, state_bytes(), [=, this](int p, char* host, bool to_host) {
+    copy_kv_run(planes, page, p, 1, host, to_host, s_);
+  }, [this] { sync(); }));
   return disk_->size();
 }
 
 int NemoChonkModel::cache_disk_save(double seconds) {
   if (!disk_) return 0;
-  return disk_->save(ckpts_, ckpt_slots_, seconds, [](const Checkpoint&) { return std::vector<char>(); },
-                     [](const Checkpoint& c) { return c.pages; });
+  return disk_->save(ckpts_, ckpt_slots_, seconds, [](const Checkpoint&) { return std::vector<char>(); });
 }
 
 void NemoChonkModel::cache_stats(int64_t* out) const {
@@ -233,10 +228,11 @@ std::string NemoChonkModel::memory_report() const {
   o << "pool\thost weights\t1\t" << expert_ram_ + emb << "\n";
   o << "item\thost weights\trouted experts\t" << expert_ram_ << "\n";
   o << "item\thost weights\ttoken embedding\t" << emb << "\n";
-  const size_t slots = size_t(ckpt_slots_.size()) * state_bytes();
+  const size_t slots = size_t(ckpt_slots_.max()) * state_bytes();
   o << "pool\tstate cache\t1\t" << slots << "\n";
   if (slots) o << "item\tstate cache\tprefix cache states (STATE_HOST_CACHE)\t" << slots << "\n";
-  o << "slots\t" << ckpt_slots_.size() << "\t" << state_bytes() << "\n";
+  o << host_pages_report(pool_);
+  o << "slots\t" << ckpt_slots_.max() << "\t" << state_bytes() << "\n";
   o << "kvpage\t" << size_t(mqas_) * size_t(kvl_.bytes) << "\n";
   return o.str();
 }

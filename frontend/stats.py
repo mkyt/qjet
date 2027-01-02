@@ -333,9 +333,9 @@ class Hub:
         pools = {p["name"]: p for p in mem["pools"] if not p["host"]}
         kv = pools.get("kv", {"bytes": 0})
         weights = pools.get("weights", {"bytes": 0, "parts": []})
-        pages, spare, lent = c["pool_pages"], 1, 0  # (the 27B's pool keeps page 0 aside)
+        pages, spare, lent = c["pool_pages"], 1, 0  # (without the page's size: the pool keeps page 0 aside)
         if mem.get("kv_page_bytes"):
-            # Qwen4: no page aside. With QWEN4_EXPERTS_LEND the pool is the pages mapped now (pool_pages and
+            # With QWEN4_EXPERTS_LEND the pool is the pages mapped now (pool_pages and
             # free_pages count those it may still grow by) and the experts lent to it left the weights.
             pages, spare, page = c.get("pool_mapped_pages") or pages, 0, mem["kv_page_bytes"]
             lent, staged = c.get("experts_lent_mib", 0) << 20, c.get("staging_lent_mib", 0) << 20
@@ -385,7 +385,7 @@ class Hub:
                  {"name": OTHER, "bytes": other},
                  {"name": "free", "bytes": free}]
         # (the state cache's slots are allocated as needed: show what is allocated)
-        # (and Qwen4's KV pages in host RAM, QJET_KV_RAM_GIB)
+        # (and the KV pages in host RAM, QJET_KV_RAM_GIB)
         host = [dict(p, bytes=c.get("slots_allocated", 0) * mem["checkpoint_bytes"], planned=p["bytes"])
                 if p["name"] == "state cache" else
                 dict(p, bytes=c.get("ram_pages", 0) * (mem.get("kv_page_bytes") or 0), planned=p["bytes"])

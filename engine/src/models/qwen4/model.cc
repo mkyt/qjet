@@ -151,7 +151,6 @@ Qwen4Model::~Qwen4Model() {
     if (t) cudaFreeHost(t);
   for (cudaEvent_t e : {ev_copied_[0], ev_copied_[1], ev_used_[0], ev_used_[1]})
     if (e) cudaEventDestroy(e);
-  if (kvh_moved_) log("qwen4: %lld checkpoints moved to host RAM, %lld brought back", (long long)kvh_moved_, (long long)kvh_back_);
   if (kv_grows_ || ex_lends_)
     log("qwen4: the KV pool grew %lld times and shrank %lld; %lld expert chunks lent, %lld taken back", (long long)kv_grows_,
         (long long)kv_shrinks_, (long long)ex_lends_, (long long)ex_reclaims_);
@@ -159,7 +158,7 @@ Qwen4Model::~Qwen4Model() {
     log("qwen4: prefill layers with more host KV pages than the staging range: %lld pages staged, %lld read directly",
         (long long)kvs_staged_, (long long)kvs_direct_);
   for (uint8_t* c : ex_hextra_) cudaFreeHost(c);
-  for (char* m : kvh_chunks_) cudaFreeHost(m);
+  free_host_pages(pool_);
   if (ex_cnt_h_) cudaFreeHost(ex_cnt_h_);
   if (ex_scratch_) cudaFree(ex_scratch_);
   ple_io_.reset();  // (after the sync above: no kernel waits for it any more)

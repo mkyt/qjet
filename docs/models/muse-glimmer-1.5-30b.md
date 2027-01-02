@@ -103,7 +103,7 @@ than FP8 and faster at long contexts ([KV types](#kv-types-of-the-global-layers)
 finds 24 of 24 needles at 119K, 477K and 931K tokens (the 931K prompt: 427 s with the FP8 attention below, 765 s
 without). A prefix-cache checkpoint keeps its global KV pages in the
 pool and copies the sliding window (80 MiB) and the drafter's context (40 MiB) to pinned host memory
-(`STATE_HOST_CACHE`).
+(`STATE_HOST_CACHE`); when the pool is full, pages that only checkpoints hold move to host memory too (`QJET_KV_RAM_GIB`).
 
 ### Speculative decoding
 

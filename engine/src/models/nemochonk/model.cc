@@ -98,6 +98,7 @@ NemoChonkModel::~NemoChonkModel() {
   tier_.reset();
   clear_graphs();
   for (char* p : ckpt_slots_.memory()) cudaFreeHost(p);
+  free_host_pages(pool_);
   if (mask_host_) cudaFreeHost(mask_host_);
   if (lp_) cudaFreeHost(lp_);
   if (prob_) cudaFreeHost(prob_);
@@ -264,6 +265,7 @@ void NemoChonkModel::alloc_buffers() {
   slots_ = static_cast<float*>(dalloc(state_bytes() * size_t(opt_.max_seqs), "GDP states"));
   areas_.resize(size_t(opt_.max_seqs - 1));
   // (the experts took what host memory there was: past a few slots, some is left for the server)
+  ckpts_.set_interval(opt_.checkpoint_interval);
   ckpt_slots_.init(int(opt_.state_cache_gib * kGiB / double(state_bytes())), [this](int have) {
     constexpr int kFewSlots = 12;
     constexpr size_t kRoom = size_t(3) << 29;
@@ -277,6 +279,7 @@ void NemoChonkModel::alloc_buffers() {
   const int more = opt_.max_seqs > 1 || ckpt_slots_.max() > 0 ? 32768 : 0;
   const int pool = std::max(pages_, (opt_.kv_pool_tokens > 0 ? opt_.kv_pool_tokens : max_tokens_ + more) / kPageTokens) + 1;
   pool_.init(pool);
+  if (ckpt_slots_.max() > 0) init_host_pages(pool_, size_t(mqas_) * size_t(kvl_.bytes));
   kv_ = dalloc_t<uint8_t>(size_t(mqas_) * size_t(pool) * size_t(kvl_.bytes), "KV cache");
   const size_t rows = size_t(opt_.max_seqs);
   pt_ = dalloc_t<int>(rows * size_t(pages_), "page table");

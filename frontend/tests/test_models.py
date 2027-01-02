@@ -38,7 +38,7 @@ def test_defaults_are_settings_the_model_takes(m):
     assert set(m.renamed_kv.values()) <= set(choices["kv_dtype"]) and not set(m.renamed_kv) & set(choices["kv_dtype"])
     shipped = {p.stem for p in config.PROFILE_DIR.glob("*.toml")}
     assert {m.profile(False), m.profile(True)} <= shipped
-    assert m.planner in ("engine", "split", None) and ("split" in m.facts) == (m.planner == "split")
+    assert m.planner in ("engine", *launch.FILE_PLANNERS) and all((p in m.facts) == (m.planner == p) for p in launch.FILE_PLANNERS)
     assert m.prefill_chunk("dir") == config.BY_KEY["engine.prefill_chunk"].default_for(m.family)
 
 

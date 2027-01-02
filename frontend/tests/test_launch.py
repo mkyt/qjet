@@ -300,3 +300,11 @@ def test_dspine_is_qwen38_27bs_only(monkeypatch):
         lc.model, lc.tokenizer = model, None
         assert lc.validate({}, base=settings)["spec"] == want
         assert ("dspine" in launch.choices_of(model)["spec"]) == (model == "qwen3_5")
+
+
+def test_the_most_host_ram_counts_a_full_prefix_cache():
+    pools = [{"name": "weights", "host": False, "bytes": 9}, {"name": "embedding", "host": True, "bytes": 3 * GiB},
+             {"name": "state cache", "host": True, "bytes": 0}]
+    env = {"STATE_HOST_CACHE": "4", "QJET_KV_RAM_GIB": "2"}
+    assert launch.host_parts(pools, env) == {"token embedding": 3 * GiB, "prefix cache states": 4 * GiB, "KV cache": 2 * GiB}
+    assert launch.host_parts(pools, dict(env, STATE_HOST_CACHE="0")) == {"token embedding": 3 * GiB}  # (no cache to move)

@@ -240,8 +240,9 @@ SCHEMA = [
       "automatic one)", lo=4, auto="free VRAM minus server.wddm_margin_gib"),
     S("engine.min_kv_tokens", "MIN_KV_TOKENS", "int", 0, "engine", "Do not start if the KV pool would hold fewer tokens", lo=0,
       family="qwen3_5"),
-    S("engine.kv_pool_tokens", "KV_POOL_TOKENS", "int", 0, "engine", "KV pool size in tokens (0: what the budget leaves)", lo=0,
-      family="qwen3_5"),
+    S("engine.kv_pool_tokens", "KV_POOL_TOKENS", "int", 0, "engine", "KV cache of all requests and the prefix cache together, "
+      "in tokens (0: what the budget leaves; NemoChonk the context limit and 32,768 more)", lo=0,
+      family=("qwen3_5", "muse_glimmer", "nemochonk")),
     S("engine.prefill_chunk", "PREFILL_CHUNK", "int", models.defaults("engine.prefill_chunk"), "engine",
       "Prefill chunk in tokens", lo=64, hi=16384),
     S("engine.state_host_cache", "STATE_HOST_CACHE", "float", 4.0, "engine", "GiB of pinned host memory for "
@@ -281,8 +282,8 @@ SCHEMA = [
       "pool goes on into past the VRAM", lo=0, family=QWEN4, auto="0"),
     S("engine.kv_stage_mib", "QWEN4_KV_STAGE_MIB", "int", None, "engine", "Qwen4-35B-A3B with engine.kv_ram_gib: MiB of "
       "VRAM prefill stages host KV pages through", lo=1, family=QWEN4, auto="one sequence's worth"),
-    S("engine.ckpt_kv_ram_gib", "QJET_KV_RAM_GIB", "float", None, "engine", "Qwen3.8-27B and Qwen4-35B-A3B: GiB of "
-      "pinned host RAM for prefix-cache checkpoints' KV pages instead of dropping them", lo=0, family=("qwen3_5", QWEN4), auto="0"),
+    S("engine.ckpt_kv_ram_gib", "QJET_KV_RAM_GIB", "float", 4.0, "engine", "GiB of pinned host RAM for the KV of "
+      "conversations the KV pool has no room for, which then resume without a prefill (0: they are dropped)", lo=0),
     S("engine.cache_disk_gib", "QJET_CACHE_DISK_GIB", "float", None, "engine", "GiB on disk for the prefix cache: written "
       "when the engine stops, read by the next one with the same weights and settings (0: off)", lo=0, auto="0"),
     S("engine.cache_disk_dir", "QJET_CACHE_DISK_DIR", "str", None, "engine", "Folder of engine.cache_disk_gib's files",

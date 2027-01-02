@@ -111,6 +111,7 @@ format = "gguf"
 size_gb = 26.8
 dense_gib = 2.78
 experts_gib = 23.95
+cpu_experts = true
 
 [[checkpoints]]
 weights = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q2_K_XL"
@@ -120,6 +121,7 @@ format = "gguf"
 size_gb = 38.3
 dense_gib = 3.21
 experts_gib = 34.17
+cpu_experts = true
 
 [[checkpoints]]
 weights = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ3_XXS"
@@ -129,6 +131,7 @@ format = "gguf"
 size_gb = 41.4
 dense_gib = 3.34
 experts_gib = 36.75
+cpu_experts = true
 
 [[checkpoints]]
 weights = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q3_K_XL"
@@ -138,6 +141,7 @@ format = "gguf"
 size_gb = 49.9
 dense_gib = 3.48
 experts_gib = 44.11
+cpu_experts = true
 
 [[checkpoints]]
 weights = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q4_K_XL"

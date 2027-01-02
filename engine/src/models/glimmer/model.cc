@@ -185,10 +185,13 @@ GlimmerModel::GlimmerModel(const Options& opt) : opt_(opt) {
 
   // The prefix cache: pinned slots of one sliding window each, allocated as needed.
   cache_on_ = opt_.state_cache_gib > 0;
+  ckpts_.set_interval(opt_.checkpoint_interval);
   slot_bytes_ = size_t(2 * M::kSwaLayers) * kWindowPages * spage_bytes_ + ring_bytes_;  // (and the drafter's ring)
   ckpt_slots_.init(cache_on_ ? std::max(1, int(opt_.state_cache_gib * kGiB / double(slot_bytes_))) : 0, [this](int) {
     return host_alloc_optional(slot_bytes_, cudaHostAllocDefault, "another prefix cache slot (STATE_HOST_CACHE)");
   });
+
+  if (cache_on_) init_host_pages(gpool_, gpp);
 
   // Every pool is sized above; the plan stops here (nothing allocated or loaded: Options::plan_only).
   if (opt_.plan_only) return;
@@ -317,6 +320,7 @@ GlimmerModel::~GlimmerModel() {
     cudaStreamDestroy(s_);
   }
   for (char* m : ckpt_slots_.memory()) cudaFreeHost(m);
+  free_host_pages(gpool_);
   if (mask_host_) cudaFreeHost(mask_host_);
   if (lp_) cudaFreeHost(lp_);
   clear_graphs();
@@ -720,10 +724,11 @@ std::string GlimmerModel::memory_report() const {
     o << "pool\t" << p->name() << "\t" << (p->host() ? 1 : 0) << "\t" << p->size() << "\n";
     for (auto& [what, bytes] : p->items()) o << "item\t" << p->name() << "\t" << what << "\t" << bytes << "\n";
   }
-  const size_t slots = size_t(ckpt_slots_.size()) * slot_bytes_;
+  const size_t slots = size_t(ckpt_slots_.max()) * slot_bytes_;
   o << "pool\tstate cache\t1\t" << slots << "\n";
   if (slots) o << "item\tstate cache\tprefix cache sliding windows (STATE_HOST_CACHE)\t" << slots << "\n";
-  o << "slots\t" << ckpt_slots_.size() << "\t" << slot_bytes_ << "\n";
+  o << host_pages_report(gpool_);
+  o << "slots\t" << ckpt_slots_.max() << "\t" << slot_bytes_ << "\n";
   o << "kvpage\t" << (gkpage_bytes_ + gvpage_bytes_) * M::kGlobalLayers << "\n";
   return o.str();
 }

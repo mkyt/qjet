@@ -12,7 +12,8 @@ class NemoChonk(Model):
     family = "nemochonk"
     name_pattern = "nemochonk"
     # KV: FP8, what the release is trained for. Context: its KV takes VRAM from the experts, and they RAM from a PC with
-    # 32 GB for the server. Prefill: a pass reads the experts in host memory once, so the longest one.
+    # 32 GB for the server. The KV pool is little more than one context: the conversations it has no room for wait
+    # in host RAM (engine.ckpt_kv_ram_gib). Prefill: a pass reads the experts in host memory once, so the longest one.
     defaults = {"model.spec": "dflash2", "model.vision": "disk",
                 "engine.kv_dtype": "fp8", "engine.max_tokens": 131072, "engine.max_seqs": 8, "engine.prefill_chunk": 16384,
                 "request_defaults.top_k": 0}

@@ -200,8 +200,8 @@ void NemoChonkModel::place_experts() {
     // stays free)
     const char* cg = getenv("NEMOCHONK_CPU_COPIES_GIB");
     at_.copies = std::min(hosts, size_t(std::max(0.0, cg && *cg ? atof(cg) : 4.0) * kGiB) / slot);
-    constexpr size_t kFree = size_t(6) << 30;
-    while (at_.copies && !host_ram_fits(at_.copies * slot + kFree)) at_.copies -= (at_.copies + 15) / 16;
+    const size_t free = std::max(size_t(6) << 30, size_t((opt_.state_cache_gib + 2) * kGiB) + kv_ram_budget());
+    while (at_.copies && !host_ram_fits(at_.copies * slot + free)) at_.copies -= (at_.copies + 15) / 16;
     log("nemochonk: %.2f GiB of host memory for copies of %zu of its %zu experts for the CPU", double(at_.copies * slot) / kGiB, at_.copies, hosts);
   }
   tier_ = std::make_unique<nc::ExpertTier>(std::move(at_), threads);

@@ -62,31 +62,29 @@ class DiskCache {
   // Reads e's state into `slot` and its KV pages into `pages` (as many as e has). False: the file cannot be read.
   bool read(const DiskEntry& e, char* slot, const std::vector<int32_t>& pages);
 
-  // e as a checkpoint of `list`, for a model whose pages are a PagePool; set(c, meta) fills the model's fields in.
+  // e as a checkpoint of `list`; set(c, meta) fills the model's fields in. take_slot(): a slot or -1; make_room(): false
+  // when the pool gets no more free pages (CheckpointList); grow: pages it may gain beside the free and the checkpoints'.
   // False: no slot or pages for it, or the file cannot be read.
-  template <class C, class F>
-  bool load(const DiskEntry& e, CheckpointList<C>& list, PagePool& pool, StateSlots& slots, F set) {
-    return load(e, list, pool, slots, set, [&] { return list.take_slot(pool, slots); }, [&] { return list.evict(pool, slots); });
-  }
-  // The same for a model that evicts its checkpoints itself: take_slot() a slot or -1, evict() false when none is left.
-  template <class C, class F, class S, class E>
-  bool load(const DiskEntry& e, CheckpointList<C>& list, PagePool& pool, StateSlots& slots, F set, S take_slot, E evict) {
-    if (pool.free_pages() + list.own_pages(pool.pages(), [&](int32_t p) { return pool.refs(p); }) < int(e.pages.size()))
+  template <class C, class F, class S, class R>
+  bool load(const DiskEntry& e, CheckpointList<C>& list, PagePool& pool, StateSlots& slots, F set, S take_slot, R make_room,
+            int grow = 0) {
+    if (pool.free_pages() + list.own_pages(pool) + grow < int(e.pages.size()))
       return false;  // (evicting every checkpoint would not do)
     C c;
     c.slot = take_slot();
     if (c.slot < 0) return false;
-    while (c.pages.size() < e.pages.size()) {
+    std::vector<int32_t>& pages = c.kv_pages();
+    while (pages.size() < e.pages.size()) {
       const int p = pool.alloc();
-      if (p >= 0) c.pages.push_back(p);
-      else if (!evict()) break;
+      if (p >= 0) pages.push_back(p);
+      else if (!make_room()) break;
     }
-    if (c.pages.size() < e.pages.size() || !read(e, slots[c.slot], c.pages)) {
-      for (int32_t p : c.pages) pool.unref(p);
+    if (pages.size() < e.pages.size() || !read(e, slots[c.slot], pages)) {
+      for (int32_t p : pages) pool.unref(p);
       slots.give_back(c.slot);
       return false;
     }
-    c.ids = e.ids;
+    c.set_tokens(e.ids);
     set(c, e.meta);
     list.add(std::move(c));
     list.stats.saved--;  // (not a new one)
@@ -94,16 +92,16 @@ class DiskCache {
   }
 
   // Writes the checkpoints, the most recently used first, then the file's entries that are not among them, up to the
-  // size limit and for about `seconds`. pages(c): what Io::page takes for c's pages. Returns the checkpoints in the file.
-  template <class C, class M, class G>
-  int save(const CheckpointList<C>& list, const StateSlots& slots, double seconds, M meta, G pages) {
+  // size limit and for about `seconds`. Returns the checkpoints in the file.
+  template <class C, class M>
+  int save(const CheckpointList<C>& list, const StateSlots& slots, double seconds, M meta) {
     if (list.stats.saved == saved_) return size();  // (nothing the file does not have)
     std::vector<const C*> order;
     for (const C& c : list) order.push_back(&c);
     std::sort(order.begin(), order.end(), [](const C* a, const C* b) { return a->last_use > b->last_use; });
     io_.sync();
     if (!begin(seconds)) return size();
-    for (const C* c : order) put(c->tokens(), meta(*c), slots[c->slot], pages(*c));
+    for (const C* c : order) put(c->tokens(), meta(*c), slots[c->slot], c->kv_pages());
     if (!finish()) return size();
     saved_ = list.stats.saved;
     return size();

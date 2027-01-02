@@ -22,6 +22,7 @@ struct Moved {  // (a model's own checkpoint: tokens and pages elsewhere, as Qwe
   int pos() const { return int(h.hist.size()); }
   const std::vector<int32_t>& tokens() const { return h.hist; }
   const std::vector<int32_t>& kv_pages() const { return h.pt; }
+  std::vector<int32_t>& kv_pages() { return h.pt; }
 };
 
 int slots() {
@@ -41,6 +42,29 @@ int slots() {
   StateSlots none;
   none.init(4, [](int) -> void* { return nullptr; });
   CHECK(none.take() == -1 && none.max() == 0 && none.size() == 0);
+  return 0;
+}
+
+// The checkpoints a prompt's interval saved go before older ones of other conversations, once a later one is there.
+int intervals() {
+  static char mem[8];
+  PagePool pool;
+  pool.init(2);
+  StateSlots s;
+  s.init(4, [&](int n) -> void* { return mem + n; });
+  CheckpointList<Checkpoint> list;
+  list.set_interval(2);
+  auto save = [&](std::vector<int32_t> ids) {
+    Checkpoint c;
+    c.slot = list.take_slot(pool, s), c.ids = ids;
+    list.add(std::move(c));
+  };
+  save({1, 1, 1}), save({2, 2}), save({2, 2, 2, 2});
+  CHECK(list.oldest([](const Checkpoint&) { return true; })->pos() == 2);  // (not conversation 1's)
+  save({2, 2, 2, 2, 2}), save({3, 3});
+  CHECK(list.size() == 4 && !list.same({2, 2}, 2));
+  save({3, 3, 3});
+  CHECK(list.size() == 4 && !list.same({2, 2, 2, 2}, 4) && list.same({1, 1, 1}, 3) && list.same({2, 2, 2, 2, 2}, 5));
   return 0;
 }
 
@@ -70,22 +94,150 @@ int checkpoints() {
   CHECK(list.same(p, 1, p + 1, 1, any) && list.same({1, 2, 9}, 2) && !list.same({1, 3}, 2));
   CHECK(!list.same(p, 2, nullptr, 0, ring));
   // a and b belong to the sequence that made them too, until it gives them back.
-  auto refs = [&](int32_t q) { return pool.refs(q); };
-  CHECK(list.own_pages(10, refs) == 0);
+  CHECK(list.own_pages(pool) == 0);
   pool.unref(a), pool.unref(b);
-  CHECK(list.own_pages(10, refs) == 2 && pool.free_pages() == 7);
+  CHECK(list.own_pages(pool) == 2 && pool.free_pages() == 7);
   list.touch(*list.longest(p, 4));  // ({1, 2} is the oldest now)
   CHECK(save({7}, {}, false) == 0 && list.size() == 2 && !list.longest(p, 3) && list.longest(p, 4));
   CHECK(list.oldest(ring)->pos() == 3 && list.oldest([](const Checkpoint&) { return false; }) == list.end());
-  int64_t out[12];
+  int64_t out[15];
   list.report(out, pool, 5, s.size());
   CHECK(out[4] == 3 && out[5] == 1 && out[6] == 2 && out[7] == 7 && out[8] == 2 && out[9] == 9 && out[10] == 5 && out[11] == 2);
   CHECK(list.evict(pool, s) && list.evict(pool, s) && !list.evict(pool, s) && pool.free_pages() == 9);
   CheckpointList<Moved> own;
   Moved m;
-  m.h.hist = {1, 2}, m.h.pt = {3};
+  m.h.hist = {1, 2}, m.h.pt = {pool.alloc()};
   own.add(m);
-  CHECK(own.longest(p, 4) && own.same({1, 2}, 2) && own.own_pages(10, [](int32_t) { return uint16_t(1); }) == 1);
+  CHECK(own.longest(p, 4) && own.same({1, 2}, 2) && own.own_pages(pool) == 1);
+  return 0;
+}
+
+// Pages in host memory: shared by the checkpoints that have them, the least recently used first, never a sequence's.
+int host_pages() {
+  static char mem[8];
+  static std::vector<char> ram(2 * 256 * 4);  // (two chunks)
+  PagePool pool;
+  pool.init(8);  // (pages 1 .. 7)
+  StateSlots s;
+  s.init(4, [&](int n) -> void* { return mem + n; });
+  CheckpointList<Checkpoint> list;
+  auto save = [&](std::vector<int32_t> ids, std::vector<int32_t> pages) {
+    Checkpoint c;
+    c.slot = list.take_slot(pool, s);
+    c.ids = std::move(ids), c.pages = std::move(pages);
+    for (int p : c.pages) pool.ref(p);
+    list.add(c);
+  };
+  int copies = 0;
+  auto copy = [&](const std::vector<std::pair<int32_t, int32_t>>& m) {
+    for (auto& x : m) pool.host_page(x.second)[0] = char(x.first), copies++;
+  };
+  int p[6];
+  for (int& x : p) x = pool.alloc();
+  save({1}, {p[0]}), save({1, 2}, {p[0], p[1]}), save({5}, {p[2]}), save({6}, {p[3]});
+  for (int i = 0; i < 5; i++)
+    if (i != 2) pool.unref(p[i]);  // (p[2] and p[5] stay a sequence's)
+  CHECK(pool.free_pages() == 2 && list.to_host(pool, 9, copy) == 0);  // (no host memory)
+  int chunks = 0;
+  pool.init_host(ram.size(), 4, [&](size_t n) -> void* { return chunks++ ? nullptr : ram.data() + 0 * n; });
+  CHECK(pool.host_bytes() == ram.size());
+  list.touch(*list.same({1, 2}, 2));
+  CHECK(list.to_host(pool, 1, copy) == 1 && copies == 1);  // {6}'s, the oldest that only checkpoints hold
+  CHECK(list.same({6}, 1)->pages[0] == -1 && pool.host_page(-1)[0] == char(p[3]) && pool.free_pages() == 3);
+  CHECK(list.to_host(pool, 9, copy) == 2 && copies == 3 && pool.free_pages() == 5);
+  const int h = list.same({1}, 1)->pages[0];
+  CHECK(h < 0 && list.same({1, 2}, 2)->pages[0] == h && pool.refs(p[2]) == 2 && list.same({5}, 1)->pages[0] == p[2]);
+  CHECK(pool.host_used() == 3 && list.own_pages(pool) == 0);
+  // Back: every checkpoint has the device page again, and the host page is free.
+  const int d = pool.alloc();
+  list.replace(pool, {{h, d}});
+  CHECK(list.same({1}, 1)->pages[0] == d && list.same({1, 2}, 2)->pages[0] == d && pool.refs(d) == 3 && pool.host_used() == 2);
+  pool.unref(d);
+  while (list.evict(pool, s)) {}
+  CHECK(pool.host_used() == 0 && pool.free_pages() == 5);
+  CHECK(pool.host_chunk() == 256);
+  for (int i = 0; i < 256; i++) CHECK(pool.alloc_host() < 0);
+  CHECK(pool.alloc_host() == 0 && chunks == 2 && pool.host_bytes() == ram.size() / 2);  // (no more memory: it stays)
+  return 0;
+}
+
+// A checkpoint's pages for a sequence that goes on from it, and room made for them.
+int restored() {
+  static char mem[8], ram[1024];
+  PagePool pool;
+  pool.init(8);  // (pages 1 .. 7)
+  StateSlots s;
+  s.init(4, [&](int n) -> void* { return mem + n; });
+  pool.init_host(sizeof ram, 4, [&](size_t) -> void* { return ram; });
+  CheckpointList<Checkpoint> list;
+  char dev[8] = {0, 11, 12, 13, 14, 15, 16, 17};  // (what the pages hold)
+  auto out = [&](const PagePairs& m) { for (auto& x : m) pool.host_page(x.second)[0] = dev[x.first], dev[x.first] = 0; };
+  auto back = [&](const PagePairs& m) { for (auto& x : m) dev[x.first] = pool.host_page(x.second)[0]; };
+  auto dup = [&](int to, int from) { dev[to] = dev[from]; };
+  auto save = [&](std::vector<int32_t> ids, std::vector<int32_t> pages) {
+    Checkpoint c;
+    c.slot = list.take_slot(pool, s), c.ids = std::move(ids), c.pages = std::move(pages);
+    for (int p : c.pages) pool.ref(p);
+    list.add(c);
+  };
+  auto alloc = [&] {
+    int p;
+    while ((p = pool.alloc()) < 0 && list.make_room(pool, s, out)) {}
+    return p;
+  };
+  const int a = pool.alloc(), b = pool.alloc(), c = pool.alloc();
+  save({1, 2, 3}, {a, b, c}), save({1, 2, 4}, {a, b});
+  for (int p : {a, b, c}) pool.unref(p);
+  // On the device: two pages shared, the last one copied.
+  std::vector<int32_t> q;
+  CHECK(list.restore(pool, list.same({1, 2, 3}, 3)->pages, 2, q, alloc, dup, back));
+  CHECK(q.size() == 3 && q[0] == a && q[1] == b && q[2] != c && dev[q[2]] == 13 && pool.refs(a) == 3 && pool.refs(c) == 1);
+  for (int p : q) pool.unref(p);
+  // From host memory: the shared pages are the checkpoints' again, the last one stays there.
+  CHECK(list.to_host(pool, 9, out) == 3 && pool.free_pages() == 7 && pool.host_used() == 3);
+  CHECK(list.restore(pool, list.same({1, 2, 3}, 3)->pages, 2, q, alloc, dup, back) && list.stats.from_host == 3);
+  const auto& p3 = list.same({1, 2, 3}, 3)->pages;
+  CHECK(dev[q[0]] == 11 && dev[q[1]] == 12 && dev[q[2]] == 13 && p3[0] == q[0] && p3[1] == q[1] && p3[2] < 0);
+  CHECK(list.same({1, 2, 4}, 3)->pages[0] == q[0] && pool.refs(q[0]) == 3 && pool.host_used() == 1 && pool.free_pages() == 4);
+  // No room: every reference as before.
+  std::vector<int32_t> rest;
+  while (pool.free_pages()) rest.push_back(pool.alloc());
+  std::vector<int32_t> q2;
+  CHECK(!list.restore(pool, p3, 2, q2, alloc, dup, back) && q2.empty() && pool.refs(q[0]) == 3 && pool.host_used() == 1);
+  CHECK(!list.make_room(pool, s, out) && list.size() == 2);  // (the sequences hold every page: no checkpoint is dropped for nothing)
+  for (int p : rest) pool.unref(p);
+  for (int p : q) pool.unref(p);
+  while (list.evict(pool, s)) {}
+  CHECK(pool.free_pages() == 7 && pool.host_used() == 0);
+  return 0;
+}
+
+// Without host memory checkpoints go, the least recently used one that alone holds a page first. A pool that grows.
+int dropped() {
+  static char mem[8];
+  PagePool pool;
+  pool.init_growing(3, 8);  // (pages 0 .. 2)
+  StateSlots s;
+  s.init(4, [&](int n) -> void* { return mem + n; });
+  CheckpointList<Checkpoint> list;
+  auto save = [&](std::vector<int32_t> ids, std::vector<int32_t> pages) {
+    Checkpoint c;
+    c.slot = list.take_slot(pool, s), c.ids = std::move(ids), c.pages = std::move(pages);
+    for (int p : c.pages) pool.ref(p);
+    list.add(c);
+  };
+  auto copy = [](const PagePairs&) {};
+  CHECK(pool.free_pages() == 3 && pool.alloc() == 0 && pool.alloc() == 1 && pool.alloc() == 2 && pool.alloc() < 0);
+  save({1}, {0}), save({1, 2}, {0, 1}), save({1, 3}, {0}), save({5}, {2});
+  pool.unref(0), pool.unref(1);  // (page 2 stays a sequence's)
+  CHECK(list.own_list(pool) == (std::vector<int32_t>{0, 1}));
+  CHECK(list.make_room(pool, s, copy) && !list.same({1, 2}, 2) && list.same({1}, 1) && pool.free_pages() == 1);
+  CHECK(list.make_room(pool, s, copy) && list.make_room(pool, s, copy) && pool.free_pages() == 2);  // (page 0: both go)
+  CHECK(!list.make_room(pool, s, copy) && list.size() == 1);
+  pool.add(3, 6);
+  CHECK(pool.free_pages() == 5 && pool.free_inside(3, 6) == 3 && pool.free_inside(0, 3) == 2);
+  pool.remove(3, 6);
+  CHECK(pool.free_pages() == 2 && pool.free_inside(3, 8) == 0);
   return 0;
 }
 
@@ -143,7 +295,7 @@ int shared_branch_lru() {
   return 0;
 }
 
-int main() { return slots() || checkpoints() || plan() || shared_branch_lru(); }
+int main() { return slots() || intervals() || checkpoints() || host_pages() || restored() || dropped() || plan() || shared_branch_lru(); }
 """
 
 

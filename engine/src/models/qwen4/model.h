@@ -15,7 +15,6 @@
 #include <thread>
 #include <map>
 #include <memory>
-#include <set>
 #include <string>
 #include <vector>
 
@@ -24,8 +23,7 @@
 #include "mtp_width.h"
 #include "ple_io.h"
 #include "ops.h"
-#include "disk_cache.h"
-#include "prefix_cache.h"
+#include "kv_pages.h"
 #include "qwen4.h"
 #include "draft.h"
 #include "vision.h"
@@ -956,6 +954,7 @@ class Qwen4Model {
   int image_max_pixels_ = 4194304, image_tokens_ = 16384;
   void* vis_ws_ = nullptr;
   size_t vis_ws_bytes_ = 0;
+  size_t vis_host_bytes_ = 0;  // pinned: the tower (VISION=host) and the image table
   bf16* mm_host_ = nullptr;  // pinned [image_tokens_][kHidden] image embeddings
   bf16* mm_ = nullptr;       // its device (UVA) pointer
   std::vector<MmSpan> mm_spans_;
@@ -1044,17 +1043,17 @@ class Qwen4Model {
     SeqHost h;             // h.hist: its tokens; h.pt: its pages (ceil(pos / kPageTokens), a reference each)
     int slot = -1;         // ckpt_slots_[slot]: its seq_regions as an area holds them
     uint64_t last_use = 0;
-    std::vector<int> hp;   // QJET_KV_RAM_GIB: its pages moved to host RAM (kvh_page), h.pt then empty
     int pos() const { return h.pos; }
     const std::vector<int32_t>& tokens() const { return h.hist; }
+    void set_tokens(const std::vector<int32_t>& t) { h.hist = t, h.pos = int(t.size()); }
     const std::vector<int>& kv_pages() const { return h.pt; }
+    std::vector<int>& kv_pages() { return h.pt; }
   };
   CheckpointList<Ckpt> ckpts_;
   StateSlots ckpt_slots_;        // pinned [area_bytes_] each
   std::unique_ptr<DiskCache> disk_;  // (null: no prefix cache on disk)
   std::vector<int32_t> plan_;    // checkpoint positions of the running prefill (ascending)
   int ckpt_interval_ = 8192;     // CHECKPOINT_INTERVAL
-  std::vector<uint16_t> page_refs_;  // per pool page: the sequences, parked sequences and checkpoints holding it
   std::vector<Region> seq_regions() const;
   void alloc_areas();  // (alloc_context: before the KV is fitted to the free memory)
   void seq_exchange(SeqHost& h);
@@ -1063,25 +1062,10 @@ class Qwen4Model {
   Area& parked(int a);
   void area_copy(Area& A, bool to_area);  // the running sequence's device state -> A (or back)
   void area_free(Area& A, bool pages);     // (pages: its pages back to the pool)
-  // The least recently used checkpoint; false: none. pages (a page is needed): with QJET_KV_RAM_GIB, a checkpoint on
-  // the device moves its pages to host RAM first, else one on the device is dropped (one in RAM frees no page).
-  // drop false: only a move to host RAM (false when none is possible).
-  // pages: a checkpoint whose pages the running and parked sequences all hold too is skipped (it would free none).
-  bool evict_one(bool pages = true, bool drop = true);
-  // QJET_KV_RAM_GIB: KV pages in pinned host memory, in chunks of kKvhChunk pages allocated as needed up to the budget.
-  static constexpr int kKvhChunk = 32;
-  std::vector<char*> kvh_chunks_;
-  std::vector<int> kvh_free_;
-  size_t kvh_budget_ = 0, kvh_page_bytes_ = 0;
-  int64_t kvh_moved_ = 0, kvh_back_ = 0;  // checkpoints moved to RAM, brought back
-  char* kvh_page(int i) const { return kvh_chunks_[i / kKvhChunk] + size_t(i % kKvhChunk) * kvh_page_bytes_; }
-  bool kvh_take(int n, std::vector<int>& out);  // n host pages (false: over the budget)
-  void page_xfer(int p, char* host, bool to_host);  // a KV page's every layer <-> host, on s_
-  Ckpt& ckpt_upload(Ckpt& c);  // its pages back from RAM (KvFull: they stay there); c's place in ckpts_ after it
+  int take_ckpt_slot();  // the least recently used checkpoint's when all are in use; -1: none
   int take_area();   // a free area, -1: none
   void save_ckpt(const char* area, const SeqHost& h);  // the state in `area` (null: the running sequence's)
   void restore_ckpt(Ckpt& c);
-  int ckpt_pages() const;  // pages only checkpoints hold
   struct DiskMeta;
   void load_ckpt(const DiskEntry& e);  // into a checkpoint, unless there is no room for it
   int ckpt_count() const { return ckpts_.size(); }
@@ -1102,12 +1086,12 @@ class Qwen4Model {
   // pool is out of pages); release_pages: the running sequence's pages back to the pool.
   void ensure_pages(int end);
   void release_pages();
-  int page_alloc();  // a free page (checkpoints evicted if needed; KvFull: none), one reference
-  void page_ref(int p) { page_refs_[p]++; }
-  void page_unref(int p);
-  void page_copy(int dst, int src);  // every layer's cells of page src -> page dst
+  int alloc_page();  // a free page (kv_more: made if needed), one reference; -1: none to have
+  PagePlanes kv_planes() const;  // (of the attention layers and the MTP)
+  void pages_host(const PagePairs& pages, bool to_host);  // {device, host} each; done when it returns
+  int kv_grow_pages() const { return kv_vmm_ ? kv_cap_pages_ - pool_pages_ + kvr_cap_ - kvr_pages_ : 0; }
   int pool_pages_ = 0;
-  std::set<int> free_pages_;  // (the lowest taken first: the pages at the top stay free for kv_shrink)
+  PagePool pool_;  // (the lowest taken first: the pages at the top stay free for kv_shrink)
   std::vector<int> pt_;
   int* pt_host_ = nullptr;
   int* pt_d_ = nullptr;

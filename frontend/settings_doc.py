@@ -137,7 +137,7 @@ DETAILS = {
         "`nvfp4`, `fp8k_nvfp4v`, `fp8`, for Muse Glimmer also `int8`, or a 16-bit type: `bf16`, for Qwen4-35B-A3B `fp16`. Qwen4-35B-A3B (its "
         "sparse-attention KV; no BF16: `bf16`, the name of `fp16` up to v0.15.0, is read as `fp16` with a note in the log): its quality gate against llama.cpp (KL of prefill / decode tail) is 0.050 / 0.029 "
         "with FP16, 0.053 / 0.033 with FP8, 0.061 / 0.036 with `fp8k_nvfp4v` and 0.068 / 0.044 with NVFP4, so FP8 is "
-        "its default; contexts on a 32 GB card with `MAX_SEQS=4`, the vision tower and the server's drafter (DFlash "
+        "its default; contexts on a 32 GB card with the GGUF, `PREFILL_CHUNK=2048` (the default 5376 holds less: 223,232 with FP8), `MAX_SEQS=4`, the vision tower and the server's drafter (DFlash "
         "2) and FP8 indexer keys (`QWEN4_IDX_DTYPE`): 148,480 (FP16) and the full 262,144 with FP8, `fp8k_nvfp4v` or "
         "NVFP4 (`MAX_SEQS=8`: 132,096 FP16, 243,712 FP8, 262,144 NVFP4), and FP8 / NVFP4 prefill about 4% faster than "
         "FP16. Qwen3.8-27B: `fp8k_nvfp4v` stores K in FP8 and V in NVFP4 (25 KiB per token): with the GGUF weights "
@@ -176,8 +176,13 @@ DETAILS = {
         "Do not start the engine if the KV pool would hold fewer tokens (other programs are using the GPU, or a low "
         "budget). 0: start with the KV pool that fits ([Too little VRAM](#too-little-vram))"),
     "engine.kv_pool_tokens": (
-        "KV pool size in tokens (0 = all the VRAM budget leaves). When set, it is the KV cache with every parking "
-        "area in use; the pool is that plus the parking areas (P7-13)"),
+        "KV cache in VRAM for all requests and the prefix cache together, in tokens; `MAX_TOKENS` is the limit of one "
+        "request. Qwen3.8-27B: 0 = all the VRAM budget leaves; when set, it is the KV cache with every parking area in "
+        "use, and the pool is that plus the parking areas (P7-13). Muse Glimmer: 0 = all the VRAM budget leaves. NemoChonk "
+        "Nano: 0 = `MAX_TOKENS` and 32,768 more; less than `MAX_TOKENS` counts as that. Each 131,072 tokens take 0.6 to "
+        "0.7 GiB of VRAM in FP8, and as much more of the experts goes to host RAM. Worth raising when several long "
+        "requests, such as a coding agent's subagents, run at the same time; those that wait for their turn only need "
+        "`QJET_KV_RAM_GIB`"),
     "engine.prefill_chunk": (
         "Prefill chunk in tokens (Qwen3.8-27B: 8,192 is only 2.5% faster at 32K and needs 4x the activations, P5-4). "
         "Qwen4-35B-A3B: 4,096 takes 4% more energy a token than 5,376, and at the power limit that much more time; "
@@ -346,10 +351,13 @@ DETAILS = {
         "`libqwen4.so`, with `QWEN4_KV_RAM_GIB`: MiB of VRAM for the prefill staging range (unset: as many pages as "
         "`MAX_TOKENS` may put in host RAM; see `QWEN4_KV_RAM_GIB`). Read at startup"),
     "engine.ckpt_kv_ram_gib": (
-        "Pinned host memory (GiB, allocated as needed) for the KV pages of prefix-cache checkpoints. "
-        "When the KV pool runs out of pages, the least recently used checkpoint's pages move to host RAM instead of "
-        "the checkpoint being dropped; a request that resumes it copies them back (the outputs are the same). Needs "
-        "`STATE_HOST_CACHE`"),
+        "Pinned host memory (GiB, allocated as needed) for the KV of conversations that wait, and of requests suspended "
+        "for others; 0: none. When the KV pool runs out of pages, those that only prefix-cache checkpoints hold move to "
+        "host RAM, the least recently used ones first, instead of the checkpoints being dropped; a request that resumes "
+        "one copies them back (the outputs are the same). 4 GiB hold about 230,000 tokens with Qwen3.8-27B (NVFP4), "
+        "350,000 with Qwen4-35B-A3B (FP8), 630,000 with Muse Glimmer (INT8) and 740,000 with NemoChonk Nano (FP8); a "
+        "beginning that conversations share counts once. Needs `STATE_HOST_CACHE`, which also limits the number of "
+        "checkpoints. Without free host memory the engine does with less"),
     "engine.cache_disk_gib": (
         "GiB on disk for the prefix cache ([Prefix cache on disk](#prefix-cache-on-disk)): the engine writes its "
         "checkpoints when it stops, and the next one with the same weights and settings resumes conversations from "

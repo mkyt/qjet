@@ -98,6 +98,7 @@ Model::Model(const Options& opt) : opt_(opt) {
   kv_block_ = int(ceil_div(size_t(2) << 20, kv_page_bytes_));
   if (const char* e = getenv("Q27_KV_BLOCK"); e && atoi(e) > 0) kv_block_ = atoi(e);
   cache_on_ = opt.state_cache_gib > 0;
+  ckpts_.set_interval(opt.checkpoint_interval);
   conv_bytes_ = size_t(kGdnLayers) * kConvDim * (kConvK - 1) * sizeof(float);
   ssm_bytes_ = size_t(kGdnLayers) * kVHeads * kKDim * kVDim * sizeof(float);
   const bool spec = !opt.draft_dir.empty();
@@ -253,6 +254,7 @@ Model::Model(const Options& opt) : opt_(opt) {
   const char* high = getenv("Q27_PAGES_HIGH");
   pool_.init(kv_total, high && atoi(high) != 0);
   const size_t o_kv = kv_.add("K | V pages (and parking areas)", size_t(kv_total) * per_page);
+  if (cache_on_) init_host_pages(pool_, per_page);
   kv_.use_vmm();  // (parts of it can be lent: kv_lend)
   if (opt.plan_only) {  // (the caller compares the device pools with the budget, as check_and_log does)
     ckpt_slots_.init(slots, nullptr);
@@ -289,11 +291,6 @@ Model::Model(const Options& opt) : opt_(opt) {
     Q27_CUDA(cudaEventRecord(stage_ev_, cs_));
     log("prefix cache: %d state slots of %.1f MiB (%.2f GiB pinned, allocated as needed), checkpoint interval %d", slots,
         ckpt_bytes_ / 1048576.0, slots * double(ckpt_bytes_) / (1 << 30), opt.checkpoint_interval);
-    kvh_page_bytes_ = per_page;
-    kvh_budget_ = kv_ram_budget();
-    if (kvh_budget_)
-      log("prefix cache: up to %.2f GiB pinned host RAM for checkpoint KV (QJET_KV_RAM_GIB, %.2f MiB/page)",
-          kvh_budget_ / double(1 << 30), kvh_page_bytes_ / 1048576.0);
   }
 
   kv_base_ = kv_.at<char>(o_kv);
@@ -523,9 +520,7 @@ Model::~Model() {
   if (host_io_) cudaFreeHost(host_io_);
   if (lp_) cudaFreeHost(lp_);
   if (cs_) cudaStreamSynchronize(cs_), cudaStreamDestroy(cs_);
-  if (kvh_moved_)
-    log("q27: %lld checkpoints moved to host RAM, %lld brought back", (long long)kvh_moved_, (long long)kvh_back_);
-  for (char* m : kvh_chunks_) cudaFreeHost(m);
+  free_host_pages(pool_);
   for (char* m : ckpt_slots_.memory()) cudaFreeHost(m);
   for (auto e : {stage_ev_, stage_in_ev_})
     if (e) cudaEventDestroy(e);
@@ -648,85 +643,41 @@ void Model::upload_pages(int32_t* table, const int32_t* pages, size_t n) {
 
 void Model::ensure_pages(int tokens) { ensure_pages_of(seq_pages_, page_table_, tokens); }
 
-bool Model::kvh_take(int n, std::vector<int32_t>& out) {
-  while (int(kvh_free_.size()) < n) {
-    const size_t chunk = size_t(kKvhChunk) * kvh_page_bytes_;
-    if ((kvh_chunks_.size() + 1) * chunk > kvh_budget_) return false;
-    char* m = static_cast<char*>(host_alloc_optional(chunk, cudaHostAllocDefault, "checkpoint KV pages (QJET_KV_RAM_GIB)"));
-    if (!m) {
-      kvh_budget_ = kvh_chunks_.size() * chunk;
-      return false;
-    }
-    const int32_t base = int32_t(kvh_chunks_.size()) * kKvhChunk;
-    kvh_chunks_.push_back(m);
-    for (int i = kKvhChunk - 1; i >= 0; i--) kvh_free_.push_back(base + i);
-  }
-  out.assign(kvh_free_.end() - n, kvh_free_.end());
-  kvh_free_.resize(kvh_free_.size() - size_t(n));
-  return true;
-}
-
-void Model::kvh_xfer(int32_t dev_p, char* host_p, bool to_host) {
+// Starts the copy of a KV page <-> the host: its slices are kv_block_ pages apart on the device.
+void Model::page_host(int p, char* host, bool to_host) {
   const size_t pitch = size_t(kv_block_) * kv_page_bytes_;
   if (to_host)
-    Q27_CUDA(cudaMemcpy2DAsync(host_p, kv_page_bytes_, kv_page(dev_p, 0), pitch, kv_page_bytes_, kv_slices_,
-                               cudaMemcpyDeviceToHost, s_));
+    Q27_CUDA(cudaMemcpy2DAsync(host, kv_page_bytes_, kv_page(p, 0), pitch, kv_page_bytes_, kv_slices_, cudaMemcpyDeviceToHost, s_));
   else
-    Q27_CUDA(cudaMemcpy2DAsync(kv_page(dev_p, 0), pitch, host_p, kv_page_bytes_, kv_page_bytes_, kv_slices_,
-                               cudaMemcpyHostToDevice, s_));
+    Q27_CUDA(cudaMemcpy2DAsync(kv_page(p, 0), pitch, host, kv_page_bytes_, kv_page_bytes_, kv_slices_, cudaMemcpyHostToDevice, s_));
 }
 
-bool Model::evict_ckpt(bool for_pages, uint64_t protect_use) {
-  auto pick = [&](bool need_unique) {
-    return ckpts_.oldest([&](const Checkpoint& c) {
-      if (protect_use && c.last_use == protect_use) return false;
-      if (!for_pages) return true;
-      if (c.pages.empty()) return false;
-      if (!need_unique) return true;
-      return std::any_of(c.pages.begin(), c.pages.end(), [&](int32_t p) { return pool_.refs(p) == 1; });
-    });
-  };
-  auto it = for_pages ? pick(true) : pick(false);
-  if (it == ckpts_.end() && for_pages) it = pick(false);
-  if (it == ckpts_.end()) return false;
-  if (for_pages && kvh_budget_ && !it->pages.empty()) {
-    const uint64_t it_key = it->last_use;
-    const int need = int(it->pages.size());
-    std::vector<int32_t> hp;
-    // 2-tier LRU: if host KV pool is full, evict oldest host-only checkpoints before dropping a newer VRAM checkpoint.
-    while (!kvh_take(need, hp)) {
-      auto hit = ckpts_.oldest([&](const Checkpoint& c) {
-        return c.pages.empty() && !c.hp.empty() && c.last_use != it_key && (!protect_use || c.last_use != protect_use);
-      });
-      if (hit == ckpts_.end()) break;
-      if (cs_) Q27_CUDA(cudaStreamSynchronize(cs_));
-      kvh_free_.insert(kvh_free_.end(), hit->hp.begin(), hit->hp.end());
-      ckpt_slots_.give_back(hit->slot);
-      ckpts_.erase(hit);
-    }
-    // Re-find `it` (erasing host-only checkpoints may have shifted vector elements).
-    it = std::find_if(ckpts_.begin(), ckpts_.end(), [&](const Checkpoint& c) { return c.last_use == it_key; });
-    if (it == ckpts_.end()) return true;
-    if (int(hp.size()) == need) {
-      for (size_t i = 0; i < hp.size(); i++) kvh_xfer(it->pages[i], kvh_page(hp[i]), true);
-      for (int32_t p : it->pages) pool_.unref(p);
-      it->pages.clear();
-      it->hp = std::move(hp);
-      kvh_moved_++;
-      return true;
-    }
-  }
-  if (cs_) Q27_CUDA(cudaStreamSynchronize(cs_));
-  for (int32_t p : it->pages) pool_.unref(p);
-  kvh_free_.insert(kvh_free_.end(), it->hp.begin(), it->hp.end());
-  ckpt_slots_.give_back(it->slot);
-  ckpts_.erase(it);
-  return true;
+void Model::page_copy(int dst, int src) {
+  const size_t pitch = size_t(kv_block_) * kv_page_bytes_;
+  Q27_CUDA(cudaMemcpy2DAsync(kv_page(dst, 0), pitch, kv_page(src, 0), pitch, kv_page_bytes_, kv_slices_, cudaMemcpyDeviceToDevice, s_));
+}
+
+void Model::pages_host(const PagePairs& pages, bool to_host) {
+  for (const auto& [p, h] : pages) page_host(p, pool_.host_page(h), to_host);
+  Q27_CUDA(cudaStreamSynchronize(s_));
+}
+
+bool Model::make_room() {
+  if (cs_) Q27_CUDA(cudaStreamSynchronize(cs_));  // (the copy into a slot that may be given back)
+  return ckpts_.make_room(pool_, ckpt_slots_, [this](const PagePairs& p) { pages_host(p, true); });
+}
+
+int Model::alloc_page() {
+  int p;
+  while ((p = pool_.alloc()) < 0 && make_room()) {}
+  return p;
 }
 
 int Model::take_ckpt_slot() {
   const int slot = ckpt_slots_.take();
-  return slot < 0 && evict_ckpt(false) ? ckpt_slots_.take() : slot;
+  if (slot >= 0) return slot;
+  if (cs_) Q27_CUDA(cudaStreamSynchronize(cs_));
+  return ckpts_.take_slot(pool_, ckpt_slots_);
 }
 
 void Model::ensure_pages_of(std::vector<int32_t>& pages, int32_t* table, int tokens) {
@@ -736,8 +687,7 @@ void Model::ensure_pages_of(std::vector<int32_t>& pages, int32_t* table, int tok
   // A few pages ahead, so decode does not stop for a page table update every 64 tokens.
   const int want = std::min(max_pages_, need + 8);
   while (int(pages.size()) < want) {
-    int p = pool_.alloc();
-    while (p < 0 && int(pages.size()) < need && evict_ckpt(true)) p = pool_.alloc();
+    const int p = int(pages.size()) < need ? alloc_page() : pool_.alloc();
     if (p < 0) {
       if (int(pages.size()) < need) {  // (the pages taken so far stay with the sequence)
         upload_pages(table + have, pages.data() + have, pages.size() - have);
@@ -794,7 +744,7 @@ int Model::prefix_begin(const int32_t* ids, int n, const int32_t* at, int nat, b
     if (const DiskEntry* e = disk_->longest(ids, n, (best ? best->pos() : 0) + DiskCache::kMinGain, on_disk)) {
       disk_->load(*e, ckpts_, pool_, ckpt_slots_,
                   [](Checkpoint& c, const std::vector<char>& m) { c.ring = !m.empty() && m[0]; },
-                  [this] { return take_ckpt_slot(); }, [this] { return evict_ckpt(true); });
+                  [this] { return take_ckpt_slot(); }, [this] { return make_room(); });
       best = ckpts_.longest(ids, n, usable);  // (it, or without room for it one that is left)
     }
   }
@@ -802,7 +752,6 @@ int Model::prefix_begin(const int32_t* ids, int n, const int32_t* at, int nat, b
   if (best) {
     cached = best->pos();
     ckpts_.touch(*best);
-    const uint64_t best_key = best->last_use;
     // The state from its host slot (after its device -> host copy), before anything can evict it.
     Q27_CUDA(cudaStreamSynchronize(cs_));
     const char* src = ckpt_slots_[best->slot];
@@ -815,53 +764,12 @@ int Model::prefix_begin(const int32_t* ids, int n, const int32_t* at, int nat, b
     }
     Q27_CUDA(cudaStreamSynchronize(s_));
     ring_valid_ = best->ring;
-    // If KV pages were spilled to host RAM (QJET_KV_RAM_GIB), bring them back into VRAM first.
-    if (!best->hp.empty()) {
-      const size_t np = best->hp.size();
-      std::vector<int32_t> dev_pages;
-      dev_pages.reserve(np);
-      for (size_t i = 0; i < np; i++) {
-        int p = pool_.alloc();
-        while (p < 0 && evict_ckpt(true, best_key)) p = pool_.alloc();
-        if (p < 0) {
-          for (int32_t q : dev_pages) pool_.unref(q);
-          throw KvFull("KV pool exhausted");
-        }
-        dev_pages.push_back(p);
-      }
-      best = nullptr;
-      for (Checkpoint& c : ckpts_)
-        if (c.last_use == best_key) {
-          best = &c;
-          break;
-        }
-      Q27_CHECK(best != nullptr && best->hp.size() == np, "prefix_begin: restored checkpoint vanished");
-      for (size_t i = 0; i < np; i++) kvh_xfer(dev_pages[i], kvh_page(best->hp[i]), false);
-      Q27_CUDA(cudaStreamSynchronize(s_));  // host pages safe to free once copied
-      kvh_free_.insert(kvh_free_.end(), best->hp.begin(), best->hp.end());
-      best->hp.clear();
-      best->pages = std::move(dev_pages);
-      kvh_back_++;
-    }
     // Full pages are shared; the partial last page is copied (the sequence writes its later rows).
-    const int full = cached / kPageTokens;
-    std::vector<int32_t> pages = best->pages;
-    for (int32_t p : pages) pool_.ref(p);
-    seq_pages_.assign(pages.begin(), pages.begin() + full);
     seq_ids_.assign(ids, ids + cached);
-    best = nullptr;  // (may be evicted below)
-    if (full < int(pages.size())) {
-      int p = pool_.alloc();
-      while (p < 0 && evict_ckpt(true)) p = pool_.alloc();
-      if (p < 0) {  // (the caller retries after another sequence gave pages back; this one is reset then)
-        for (size_t i = full; i < pages.size(); i++) pool_.unref(pages[i]);
-        throw KvFull("KV pool exhausted");
-      }
-      for (int sl = 0; sl < kv_slices_; sl++)
-        Q27_CUDA(cudaMemcpyAsync(kv_page(p, sl), kv_page(pages[full], sl), kv_page_bytes_, cudaMemcpyDeviceToDevice, s_));
-      seq_pages_.push_back(p);
-    }
-    for (size_t i = full; i < pages.size(); i++) pool_.unref(pages[i]);
+    if (!ckpts_.restore(pool_, best->pages, size_t(cached / kPageTokens), seq_pages_, [this] { return alloc_page(); },
+                        [this](int to, int from) { page_copy(to, from); },
+                        [this](const PagePairs& p) { pages_host(p, false); }))
+      throw KvFull("KV pool exhausted");  // (the caller retries after another sequence gave pages back; this one is reset then)
     upload_pages(page_table_, seq_pages_.data(), seq_pages_.size());
     pos_ = cached;
     Q27_CUDA(cudaMemcpyAsync(pos_dev_, &pos_, 4, cudaMemcpyHostToDevice, s_));
@@ -883,35 +791,18 @@ void Model::checkpoint() {
 int Model::cache_disk(const std::string& path, double gib) {
   disk_.reset();
   if (!cache_on_ || gib <= 0) return 0;
-  DiskCache::Io io;
-  io.page_bytes = size_t(kv_slices_) * kv_page_bytes_;
-  io.slot_bytes = ckpt_bytes_;
-  io.page = [this](int p, char* host, bool to_host) {
-    if (p < 0) {  // (cache_disk_save: one in host RAM)
-      memcpy(host, kvh_page(-1 - p), kvh_page_bytes_);
-      return;
-    }
-    for (int sl = 0; sl < kv_slices_; sl++, host += kv_page_bytes_)
-      if (to_host) Q27_CUDA(cudaMemcpyAsync(host, kv_page(p, sl), kv_page_bytes_, cudaMemcpyDeviceToHost, s_));
-      else Q27_CUDA(cudaMemcpyAsync(kv_page(p, sl), host, kv_page_bytes_, cudaMemcpyHostToDevice, s_));
-  };
-  io.sync = [this] {
-    Q27_CUDA(cudaStreamSynchronize(cs_));  // (the slots' copies)
-    Q27_CUDA(cudaStreamSynchronize(s_));
-  };
-  disk_ = std::make_unique<DiskCache>(path, gib, std::move(io));
+  disk_ = std::make_unique<DiskCache>(path, gib, disk_io(pool_, size_t(kv_slices_) * kv_page_bytes_, ckpt_bytes_,
+                                                         [this](int p, char* host, bool to_host) { page_host(p, host, to_host); },
+                                                         [this] {
+                                                           Q27_CUDA(cudaStreamSynchronize(cs_));  // (the slots' copies)
+                                                           Q27_CUDA(cudaStreamSynchronize(s_));
+                                                         }));
   return disk_->size();
 }
 
 int Model::cache_disk_save(double seconds) {
   if (!disk_) return 0;
-  return disk_->save(ckpts_, ckpt_slots_, seconds, [](const Checkpoint& c) { return std::vector<char>{char(c.ring)}; },
-                     [](const Checkpoint& c) {
-                       if (c.hp.empty()) return c.pages;
-                       std::vector<int32_t> pages;
-                       for (int32_t i : c.hp) pages.push_back(-1 - i);
-                       return pages;
-                     });
+  return disk_->save(ckpts_, ckpt_slots_, seconds, [](const Checkpoint& c) { return std::vector<char>{char(c.ring)}; });
 }
 
 void Model::cache_stats(int64_t* out) const {
@@ -925,11 +816,9 @@ std::string Model::memory_report() const {
     for (const auto& [what, bytes] : p->items())
       out += "item\t" + p->name() + "\t" + what + "\t" + std::to_string(bytes) + "\n";
   }
-  if (kvh_budget_) {
-    out += "pool\tKV in host RAM\t1\t" + std::to_string(kvh_budget_) + "\n";
-    out += "item\tKV in host RAM\tcheckpoint KV pages (QJET_KV_RAM_GIB)\t" + std::to_string(kvh_budget_) + "\n";
-  }
+  out += host_pages_report(pool_);
   out += "slots\t" + std::to_string(ckpt_slots_.max()) + "\t" + std::to_string(ckpt_bytes_) + "\n";
+  out += "kvpage\t" + std::to_string(size_t(kv_slices_) * kv_page_bytes_) + "\n";
   return out;
 }
 
@@ -2297,7 +2186,7 @@ void Model::reserve_range(int lo, int hi) {
     return v;
   };
   std::vector<int32_t> moved = held();
-  while (pool_.free_outside(lo, hi) < int(moved.size()) && evict_ckpt(true)) moved = held();
+  while (pool_.free_outside(lo, hi) < int(moved.size()) && make_room()) moved = held();
   if (pool_.free_outside(lo, hi) < int(moved.size())) throw KvFull("KV pool exhausted (parking area)");
   if (!moved.empty()) {
     batch_exit();  // (the lanes' page tables are uploaded when a batch starts)
@@ -2306,10 +2195,7 @@ void Model::reserve_range(int lo, int hi) {
       const int q = pool_.alloc_outside(lo, hi);
       pool_.move(p, q);
       to.emplace_back(p, q);
-      // The page's slices are kv_block_ pages apart: one 2D copy of kv_slices_ rows.
-      const size_t pitch = size_t(kv_block_) * kv_page_bytes_;
-      Q27_CUDA(cudaMemcpy2DAsync(kv_page(q, 0), pitch, kv_page(p, 0), pitch, kv_page_bytes_, kv_slices_,
-                                 cudaMemcpyDeviceToDevice, s_));
+      page_copy(q, p);
     }
     std::sort(to.begin(), to.end());
     auto remap = [&](std::vector<int32_t>& pages) {

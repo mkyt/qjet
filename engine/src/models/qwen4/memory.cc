@@ -253,7 +253,6 @@ size_t context_bytes(int L, int C, bool mtp, KvType kv, qw4::IdxType it) {
 
 void Qwen4Model::alloc_context() {
   alloc_areas();
-  if (ckpt_slots_.max()) kvh_budget_ = kv_ram_budget();
   size_t fr = 0, tot = 0;
   Q27_CUDA(cudaMemGetInfo(&fr, &tot));
   const char* m = getenv("WDDM_MARGIN_GIB");
@@ -376,26 +375,24 @@ void Qwen4Model::alloc_context() {
     Q27_CUDA(cudaHostAlloc(&kvs_hits_h_, size_t(tab) * sizeof(int), cudaHostAllocDefault));
     host_allocs_.push_back(kvs_hits_h_);
   }
-  free_pages_.clear();
-  for (int p = 0; p < pool_pages_; p++) free_pages_.insert(free_pages_.end(), p);
-  kvh_page_bytes_ = page_bytes;
-  page_refs_.assign(kv_vmm_ ? kv_pages_total() : pool_pages_, 0);
+  pool_.init_growing(pool_pages_, kv_vmm_ ? kv_pages_total() : pool_pages_);
+  if (ckpt_slots_.max()) init_host_pages(pool_, page_bytes);
   pt_.clear();
 }
 
 void Qwen4Model::cache_stats(int64_t* out) const {
   // lookups, hits, prompt tokens, cached tokens, saved, evicted, checkpoints, free KV pages, pages only checkpoints
   // hold, pool pages, KV pages of a parking area, state slots (the paged KV pool, 64 tokens a page); then
-  // (QJET_KV_RAM_GIB) checkpoint pages in host RAM, checkpoints moved there, brought back; then (QWEN4_EXPERTS_LEND)
+  // (QJET_KV_RAM_GIB) checkpoint pages in host RAM, pages moved there, brought back; then (QWEN4_EXPERTS_LEND)
   // the pages the pool has now, the MiB of experts and of prefill staging buffers lent to it. With lending the pool's
   // pages and the free ones count the pages it can still grow by (QWEN4_KV_RAM_GIB: and the host pages, which the
   // pages it has now include once mapped).
-  const int64_t grow = kv_vmm_ ? kv_cap_pages_ - pool_pages_ + kvr_cap_ - kvr_pages_ : 0;
+  const int64_t grow = kv_grow_pages();
   const CacheStats& st = ckpts_.stats;
-  const int64_t v[18] = {st.lookups, st.hits, st.prompt_tokens, st.cached_tokens, st.saved, st.evicted, ckpt_count(), int64_t(free_pages_.size()) + grow, ckpt_pages(),
+  const int64_t v[18] = {st.lookups, st.hits, st.prompt_tokens, st.cached_tokens, st.saved, st.evicted, ckpt_count(), pool_.free_pages() + grow, ckpts_.own_pages(pool_),
                          pool_pages_ + kvr_pages_ + grow, 0,
                          ckpt_slots_.size(),
-                         int64_t(kvh_chunks_.size()) * kKvhChunk - int64_t(kvh_free_.size()), kvh_moved_, kvh_back_,
+                         pool_.host_used(), st.to_host, st.from_host,
                          pool_pages_ + kvr_pages_, int64_t(ex_lent_ >> 20),
                          ex_stage_lent_ ? int64_t((ex_sva_->chunks() * ex_sva_->chunk()) >> 20) : 0};
   memcpy(out, v, sizeof v);
@@ -425,15 +422,14 @@ std::string Qwen4Model::memory_report() const {
   size_t hextra = ex_hextra_.size() * kExChunk;
   pool("host weights", true,
        {{ple_io_ ? "n-gram rows read from the file (pinned)" : "n-gram table (pinned)", table_bytes_},
-        {"experts in host RAM (pinned)", ex_host_bytes_ + hextra}});
+        {"experts in host RAM (pinned)", ex_host_bytes_ + hextra},
+        {"vision tower and image table (pinned)", vis_host_bytes_}});
   pool("state cache", true, {{"prefix cache checkpoints (STATE_HOST_CACHE)", size_t(ckpt_slots_.max()) * area_bytes_}});
   size_t kvr = 0;
   for (const auto& a : kv_va_) kvr += a->host_bytes();
-  if (kvh_budget_ || kvr)
-    pool("KV in host RAM", true, {{"checkpoint KV pages (QJET_KV_RAM_GIB)", kvh_budget_},
-                                  {"QSA K / V pages (QWEN4_KV_RAM_GIB)", kvr}});
+  r += host_pages_report(pool_, "QSA K / V pages (QWEN4_KV_RAM_GIB)", kvr);
   r += "slots\t" + std::to_string(ckpt_slots_.max()) + "\t" + std::to_string(area_bytes_) + "\n";
-  r += "kvpage\t" + std::to_string(kvh_page_bytes_) + "\n";
+  r += "kvpage\t" + std::to_string(kv_page_bytes(kv_planes())) + "\n";
   return r;
 }
 

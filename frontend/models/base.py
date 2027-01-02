@@ -41,8 +41,8 @@ class Model:
     visions = ("host", "fp8", "bf16", "off")  # the values of VISION, as the pages list them
     renamed_kv = {}        # {a KV_DTYPE value of an older version: today's}
     extra_weights = ()     # weights offered beside the profile's own
-    # Who sizes its memory before a start: the engine library ("engine", q27lib.Engine.plan), moe_plan.py ("split"), or
-    # nobody (None: the engine when it loads).
+    # Who sizes its memory before a start: the engine library ("engine", q27lib.Engine.plan), or the numbers in the
+    # model's file: moe_plan.py ("split": experts between VRAM and host RAM), pool_plan.py ("pool": the KV takes what is left).
     planner = "engine"
 
     @functools.cached_property

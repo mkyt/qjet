@@ -1,12 +1,12 @@
 # Qwen4-35B-A3B: what the configurator shows of the model (frontend/catalog.py).
 family = "qwen4_moe"
 name = "Qwen4-35B-A3B"
-summary = ["Fastest decode (MoE, 3B active)", "262K x 4, or 1M using host RAM", "Images and video"]
+summary = ["Fastest decode (MoE, 3B active)", "262K x 4 (GGUF: 223K), or 1M using host RAM", "Images and video"]
 base_repos = ["Qwen/Qwen4-35B-A3B"]
 default_profile = "qwen4-35b-gguf"
 profiles = { safetensors = "qwen4-35b-nvfp4", gguf = "qwen4-35b-gguf" }
 max_tokens = 1048576                   # past 262,144 only with KV in host RAM (engine.kv_ram_gib)
-vram_max_tokens = 262144
+vram_max_tokens = 262144                # (the NVFP4 release; the default GGUF starts with 223,232: pool_plan.py)
 max_seqs = [1, 32]
 kv_dtypes = ["fp8", "nvfp4", "fp8k_nvfp4v", "fp16"]
 kv_note = "FP8 is close to FP16 in accuracy and holds 1.8 times the tokens; the types with NVFP4 hold more and are less accurate."
@@ -22,12 +22,38 @@ basalt_tokenizer = ["f417bebb9f5536f0", "f86a6f5db3e79f31"]  # the same as Basal
 
 # KV bytes per token of each engine.kv_dtype with engine.idx_dtype = "fp8" (plan.py sizes engine.kv_ram_gib past the
 # VRAM's context from it): K and V of the 10 global layers, 2 heads x 256 (10,240 values; NVFP4 4.5 bits a value) and
-# about 2 KB of indexer keys. fp8's 12 KiB makes 1M tokens the shipped qwen4-35b-gguf-1m's 12 GiB.
+# 1,920 bytes of indexer keys. fp8 makes 1M tokens the shipped qwen4-35b-gguf-1m's 12 GiB.
 [kv_bytes_per_token]
-fp8 = 12288
-fp8k_nvfp4v = 10048
-nvfp4 = 7808
-fp16 = 22528
+fp8 = 12160
+fp8k_nvfp4v = 9920
+nvfp4 = 7680
+fp16 = 22400
+
+# What the engine takes besides the weights, for the estimate before it loads (pool_plan.py), from its memory report with
+# ten settings (RTX 5090, 2027-01-02). GiB unless the name says otherwise.
+[pool]
+prefill_chunk = 5376
+dense_gib = 3.14                       # of a checkpoint's vram_gib: what engine.experts_ram_gib cannot move
+gguf_more_gib = 0.25                   # a GGUF's tensors in VRAM take this more than their tiled sizes
+ngram_gib = 10.73                      # the n-gram table with engine.ple_io = "ram" (a checkpoint's ngram_gib goes first)
+ngram_rows_gib = 0.09                  # with "ssd": the rows read from the file
+margin_gib = 1.07                      # the CUDA graphs' room (memory.cc) and what the report does not list
+state_gib = [0.18, 0.285]              # the running request's state: engine.max_seqs 1, more
+work_gib = 0.196
+work_mib_per_row = 0.2325              # of a prompt pass (engine.prefill_chunk)
+staging_share = 0.0947                 # two staging buffers of a layer's experts in host RAM, of them all
+experts_ram_gib = 0.1                  # more with experts in host RAM (their tables)
+host_unit = 65536                      # tokens of the KV pages in host RAM come in these
+kv_bytes = { fp8 = 1024, fp8k_nvfp4v = 800, nvfp4 = 576, fp16 = 2048 }          # K and V per token and layer
+index_bytes = { fp8 = [128, 64], bf16 = [256, 64], fp32 = [512, 128] }          # the indexer's keys: raw, pooled
+dflash2 = { weights_gib = 0.404, buffers_gib = 0.18, state_mib = 74.4, kv_layers = 10 }
+mtp = { weights_gib = 0.85, buffers_gib = 0.167, state_mib = 65.0, kv_layers = 11 }
+none = { weights_gib = 0, buffers_gib = 0, state_mib = 64.0, kv_layers = 10 }
+
+[pool.vision]                          # by model.vision; ram_gib: the tower and the image table
+host = { weights_gib = 0.006, buffers_gib = 0.386, ram_gib = 0.89 }
+fp8 = { weights_gib = 0.42, buffers_gib = 0.386, ram_gib = 0.06 }
+bf16 = { weights_gib = 0.832, buffers_gib = 0.298, ram_gib = 0.06 }
 
 [templates]                            # chat templates by digest
 fa5c7fb06ab489f8 = "RadixArk's NVFP4 release (measured)"
@@ -58,7 +84,7 @@ mtp = 2.0
 mmproj = 0.9
 
 # unsloth's other quantizations (85a5118): the engine reads each one's types (the header checks), not yet measured.
-# vram_gib: the first file's tensors but the MTP block's, tiled, plus the 0.54 GiB the measured UD-Q4_K_XL has besides
+# vram_gib: the first file's tensors but the MTP block's, tiled, plus the 0.61 GiB the measured UD-Q4_K_XL has besides
 # them (plan.py sizes the context the VRAM holds from it: UD-Q5_K_S and up need host RAM for 262K x 4). size_gb: both
 # files; the n-gram table (11.5 GB IQ4_NL, 15.4 GB Q5_1 for UD-Q5_*, 21.8 GB Q8_0 for UD-Q6_* and Q8_0) is one file
 # for all the quantizations that share it (download_weights.py links it rather than downloading it again).
@@ -68,7 +94,7 @@ label = "GGUF UD-Q4_K_XL (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 36.2                         # the model file and the 11.5 GB n-gram table
-vram_gib = 23.04                       # (measured: the layers, lm_head and token_embd)
+vram_gib = 23.11                       # (measured: the layers, lm_head and token_embd)
 decode = "669 / 729 / 411 tok/s (code / JSON / prose)"
 measured = true
 tested = "85a51187d937d87d799be9a10fa30732ee31432c"
@@ -81,7 +107,7 @@ label = "NVFP4 (RadixArk)"
 repo = "RadixArk/Qwen4-35B-A3B-NVFP4"
 format = "nvfp4"
 size_gb = 37.9                         # the shards but its BF16 n-gram table's, and the GGUF's 11.5 GB table
-vram_gib = 20.33                       # (measured: 2.71 GiB less than UD-Q4_K_XL)
+vram_gib = 20.01                       # (measured: 3.1 GiB less than UD-Q4_K_XL)
 measured = true
 profile = "qwen4-35b-nvfp4"
 
@@ -91,7 +117,7 @@ label = "GGUF UD-IQ1_S (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 21.3
-vram_gib = 9.15
+vram_gib = 9.22
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ1_M"
@@ -99,7 +125,7 @@ label = "GGUF UD-IQ1_M (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 22.3
-vram_gib = 10.15
+vram_gib = 10.22
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XXS"
@@ -107,7 +133,7 @@ label = "GGUF UD-IQ2_XXS (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 23.4
-vram_gib = 11.14
+vram_gib = 11.21
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_XS"
@@ -115,7 +141,7 @@ label = "GGUF UD-IQ2_XS (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 24.5
-vram_gib = 12.15
+vram_gib = 12.22
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_S"
@@ -123,7 +149,7 @@ label = "GGUF UD-IQ2_S (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 25.5
-vram_gib = 13.13
+vram_gib = 13.20
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ2_M"
@@ -131,7 +157,7 @@ label = "GGUF UD-IQ2_M (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 26.6
-vram_gib = 14.13
+vram_gib = 14.20
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q2_K_XL"
@@ -139,7 +165,7 @@ label = "GGUF UD-Q2_K_XL (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 27.7
-vram_gib = 15.13
+vram_gib = 15.20
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ3_XXS"
@@ -147,7 +173,7 @@ label = "GGUF UD-IQ3_XXS (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 28.7
-vram_gib = 16.11
+vram_gib = 16.18
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ3_S"
@@ -155,7 +181,7 @@ label = "GGUF UD-IQ3_S (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 29.8
-vram_gib = 17.11
+vram_gib = 17.18
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q3_K_XL"
@@ -163,7 +189,7 @@ label = "GGUF UD-Q3_K_XL (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 30.9
-vram_gib = 18.11
+vram_gib = 18.18
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_XS"
@@ -171,7 +197,7 @@ label = "GGUF UD-IQ4_XS (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 32.0
-vram_gib = 19.08
+vram_gib = 19.15
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ4_NL"
@@ -179,7 +205,7 @@ label = "GGUF UD-IQ4_NL (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 33.1
-vram_gib = 20.08
+vram_gib = 20.15
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_S"
@@ -187,7 +213,7 @@ label = "GGUF UD-Q4_K_S (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 34.2
-vram_gib = 21.08
+vram_gib = 21.15
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_M"
@@ -195,7 +221,7 @@ label = "GGUF UD-Q4_K_M (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 35.2
-vram_gib = 22.03
+vram_gib = 22.10
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_S"
@@ -203,7 +229,8 @@ label = "GGUF UD-Q5_K_S (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 41.3
-vram_gib = 24.05
+vram_gib = 24.12
+ngram_gib = 14.34
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_M"
@@ -211,7 +238,8 @@ label = "GGUF UD-Q5_K_M (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 42.4
-vram_gib = 25.11
+vram_gib = 25.18
+ngram_gib = 14.34
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q5_K_XL"
@@ -219,7 +247,8 @@ label = "GGUF UD-Q5_K_XL (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 43.2
-vram_gib = 25.91
+vram_gib = 25.98
+ngram_gib = 14.34
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K"
@@ -227,7 +256,8 @@ label = "GGUF UD-Q6_K (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 50.9
-vram_gib = 27.03
+vram_gib = 27.10
+ngram_gib = 20.30
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:UD-Q6_K_XL"
@@ -235,7 +265,8 @@ label = "GGUF UD-Q6_K_XL (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 52.2
-vram_gib = 28.27
+vram_gib = 28.34
+ngram_gib = 20.30
 
 [[checkpoints]]
 weights = "unsloth/Qwen4-35B-A3B-GGUF:Q8_0"
@@ -243,4 +274,5 @@ label = "GGUF Q8_0 (unsloth)"
 repo = "unsloth/Qwen4-35B-A3B-GGUF"
 format = "gguf"
 size_gb = 60.0
-vram_gib = 35.28
+vram_gib = 35.35
+ngram_gib = 20.30

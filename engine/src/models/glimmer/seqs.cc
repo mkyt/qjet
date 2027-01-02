@@ -3,7 +3,7 @@
 // The global layers keep a sequence's KV from position 0 (pages shared by reference with the checkpoints); the
 // sliding layers only the window the next query reads (positions > pos - kWindow), so their pages behind it go back
 // to the pool after every chunk and a checkpoint copies its window (at most kWindowPages pages of every sliding
-// layer) to a pinned host slot.
+// layer) to a pinned host slot. The global pages that only checkpoints hold move to host memory when the pool runs out.
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
@@ -59,13 +59,22 @@ void GlimmerModel::upload_tables(int from_page) {
   Q27_CUDA(cudaMemcpyAsync(spt_ + from_page, seq_.sp.data() + from_page, n, cudaMemcpyHostToDevice, s_));
 }
 
+PagePlanes GlimmerModel::global_planes() const {
+  PagePlanes k;
+  for (int i = 0; i < M::kLayers; i++)
+    if (M::is_global(i)) k.push_back({kv_k_[i], gkpage_bytes_}), k.push_back({kv_v_[i], gvpage_bytes_});
+  return k;
+}
+
 int GlimmerModel::alloc_page(bool global) {
-  PagePool& pool = global ? gpool_ : spool_;
-  for (;;) {
-    const int p = pool.alloc();
-    if (p >= 0) return p;
-    if (!global || !ckpts_.evict(gpool_, ckpt_slots_)) return -1;  // (the checkpoints hold global pages only)
-  }
+  if (!global) return spool_.alloc();  // (the checkpoints hold global pages only)
+  int p;
+  while ((p = gpool_.alloc()) < 0 && make_room()) {}
+  return p;
+}
+
+bool GlimmerModel::make_room() {
+  return ckpts_.make_room(gpool_, ckpt_slots_, [this](const PagePairs& p) { copy_host_pages(gpool_, global_planes(), p, true, s_); });
 }
 
 int GlimmerModel::add_pages(Seq& s, int end) {
@@ -94,15 +103,6 @@ void GlimmerModel::ensure_pages(int end) {
 
 void GlimmerModel::release_behind(Seq& s) {
   for (int lp = window_page0(s.pos) - 1; lp >= 0 && s.sp[lp]; lp--) spool_.unref(s.sp[lp]), s.sp[lp] = 0;
-}
-
-void GlimmerModel::copy_global_page(int dst, int src) {
-  for (int i = 0; i < M::kLayers; i++) {
-    if (!M::is_global(i)) continue;
-    for (auto [plane, bytes] : {std::pair(kv_k_[i], gkpage_bytes_), std::pair(kv_v_[i], gvpage_bytes_)})
-      Q27_CUDA(cudaMemcpyAsync(plane + size_t(dst) * bytes, plane + size_t(src) * bytes, bytes,
-                               cudaMemcpyDeviceToDevice, s_));
-  }
 }
 
 void GlimmerModel::window_copy(const std::vector<int32_t>& sp, int sp0, int n, char* slot, bool to_slot) {
@@ -230,14 +230,14 @@ int GlimmerModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, int
       disk_->load(*e, ckpts_, gpool_, ckpt_slots_, [](Ckpt& c, const std::vector<char>&) {
         c.sp0 = window_page0(c.pos());
         c.nsp = (c.pos() - 1) / kPageTokens - c.sp0 + 1;
-      });
+      }, [this] { return ckpts_.take_slot(gpool_, ckpt_slots_); }, [this] { return make_room(); });
       best = ckpts_.longest(ids, n);  // (it, or without room for it one that is left)
     }
   }
   if (best) {
     Ckpt& c = *best;
     const int P = c.pos();
-    // The sliding window first (the copy of the partial global page below may evict this checkpoint).
+    // The sliding window first (the global pages below may evict this checkpoint).
     for (int lp = c.sp0; lp < c.sp0 + c.nsp; lp++) {
       const int p = alloc_page(false);
       if (p < 0) {
@@ -248,21 +248,18 @@ int GlimmerModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, int
     }
     window_copy(seq_.sp, c.sp0, c.nsp, ckpt_slots_[c.slot], false);
     ring_slot(ckpt_slots_[c.slot], false);
-    for (size_t lp = 0; lp < c.pages.size(); lp++) gpool_.ref(c.pages[lp]), seq_.gp[lp] = c.pages[lp];
     seq_.ids = c.ids;
     seq_.pos = P;
     ckpts_.touch(c);
-    if (P % kPageTokens) {  // (the restored sequence writes into its last page: a copy of its own)
-      const int lp = P / kPageTokens, src = seq_.gp[size_t(lp)];
-      const int q = alloc_page(true);
-      if (q < 0) {
-        reset();
-        throw KvFull("glimmer: the KV pool is out of pages (global layers)");
-      }
-      copy_global_page(q, src);
-      gpool_.unref(src);
-      seq_.gp[size_t(lp)] = q;
+    std::vector<int32_t> pages;
+    const PagePlanes planes = global_planes();
+    if (!ckpts_.restore(gpool_, c.pages, size_t(P / kPageTokens), pages, [this] { return alloc_page(true); },
+                        [&](int to, int from) { copy_kv_page(planes, to, from, s_); },
+                        [&](const PagePairs& p) { copy_host_pages(gpool_, planes, p, false, s_); })) {
+      reset();
+      throw KvFull("glimmer: the KV pool is out of pages (global layers)");
     }
+    std::copy(pages.begin(), pages.end(), seq_.gp.begin());
     upload_tables(0);
     set_pos_dev();
     cached = P;
@@ -276,29 +273,17 @@ int GlimmerModel::prefix_begin(const int32_t* ids, int n, const int32_t* at, int
 int GlimmerModel::cache_disk(const std::string& path, double gib) {
   disk_.reset();
   if (!cache_on_ || gib <= 0) return 0;
-  DiskCache::Io io;
-  io.page_bytes = (gkpage_bytes_ + gvpage_bytes_) * M::kGlobalLayers;
-  io.slot_bytes = slot_bytes_;
-  io.page = [this](int p, char* host, bool to_host) {
-    for (int i = 0; i < M::kLayers; i++) {
-      if (!M::is_global(i)) continue;
-      for (auto [plane, bytes] : {std::pair(kv_k_[i], gkpage_bytes_), std::pair(kv_v_[i], gvpage_bytes_)}) {
-        char* d = reinterpret_cast<char*>(plane) + size_t(p) * bytes;
-        if (to_host) Q27_CUDA(cudaMemcpyAsync(host, d, bytes, cudaMemcpyDeviceToHost, s_));
-        else Q27_CUDA(cudaMemcpyAsync(d, host, bytes, cudaMemcpyHostToDevice, s_));
-        host += bytes;
-      }
-    }
-  };
-  io.sync = [this] { sync(); };
-  disk_ = std::make_unique<DiskCache>(path, gib, std::move(io));
+  const PagePlanes planes = global_planes();
+  const size_t page = kv_page_bytes(planes);
+  disk_ = std::make_unique<DiskCache>(path, gib, disk_io(gpool_, page, slot_bytes_, [=, this](int p, char* host, bool to_host) {
+    copy_kv_run(planes, page, p, 1, host, to_host, s_);
+  }, [this] { sync(); }));
   return disk_->size();
 }
 
 int GlimmerModel::cache_disk_save(double seconds) {
   if (!disk_) return 0;
-  return disk_->save(ckpts_, ckpt_slots_, seconds, [](const Ckpt&) { return std::vector<char>(); },
-                     [](const Ckpt& c) { return c.pages; });
+  return disk_->save(ckpts_, ckpt_slots_, seconds, [](const Ckpt&) { return std::vector<char>(); });
 }
 
 void GlimmerModel::cache_stats(int64_t* out) const {

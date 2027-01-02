@@ -11,7 +11,7 @@
 #   qwen3.8-27b-nvfp4  Qwen3.8-27B NVFP4 (gdnfp4), DSpine, 262K context, 8 requests at once
 #   qwen3.8-27b-gguf   Qwen3.8-27B GGUF (unsloth UD-Q4_K_XL)
 #   qwen4-35b-nvfp4    Qwen4-35B-A3B NVFP4 (RadixArk), DFlash 2, 262K context, 4 requests at once
-#   qwen4-35b-gguf     Qwen4-35B-A3B GGUF (unsloth UD-Q4_K_XL), DFlash 2, 262K context, 4 requests at once
+#   qwen4-35b-gguf     Qwen4-35B-A3B GGUF (unsloth UD-Q4_K_XL), DFlash 2, 223K context, 4 requests at once
 #   qwen4-35b-gguf-1m  Qwen4-35B-A3B with a 1,048,576-token context (KV and some experts in host RAM)
 #profile = "qwen3.8-27b-nvfp4"
 

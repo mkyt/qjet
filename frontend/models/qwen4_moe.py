@@ -16,7 +16,7 @@ class Qwen4(Model):
                 "engine.kv_dtype": "fp8", "engine.max_tokens": 262144, "engine.max_seqs": 4, "engine.prefill_chunk": 5376,
                 "request_defaults.top_k": 20}
     renamed_kv = {"bf16": "fp16"}  # (what fp16 was called up to v0.15.0)
-    planner = None
+    planner = "pool"
     efforts = chat.QWEN4_EFFORT
 
     def engine_files(self, weights, path, gguf, spec, env):

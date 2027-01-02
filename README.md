@@ -15,7 +15,7 @@ WSL2 and Windows.
 | Model | safetensors | GGUF | Context | Decode, one request (tok/s) | Prefill of a 152K-token prompt (tok/s; first token after) |
 | --- | :---: | :---: | ---: | ---: | ---: |
 | [Qwen3.8-27B](docs/models/qwen3.8-27b.md) | ✅ NVFP4 | ✅ | 262,144 | 452 / 660 / 259 (NVFP4)<br>341 / 559 / 224 (GGUF) | 6,771; 22.4 s (NVFP4)<br>3,184; 47.7 s (GGUF) |
-| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | ✅ NVFP4 | ✅ | 262,144<br>1,048,576 with host RAM | 887 / 1,129 / 621 (NVFP4)<br>772 / 978 / 545 (GGUF) | 33,967; 4.5 s (NVFP4)<br>24,268; 6.3 s (GGUF) |
+| [Qwen4-35B-A3B](docs/models/qwen4-35b-a3b.md) | ✅ NVFP4 | ✅ | 262,144 (NVFP4)<br>223,232 (GGUF)<br>1,048,576 with host RAM | 887 / 1,129 / 621 (NVFP4)<br>772 / 978 / 545 (GGUF) | 33,967; 4.5 s (NVFP4)<br>24,268; 6.3 s (GGUF) |
 | [Muse Glimmer 1.5 30B](docs/models/muse-glimmer-1.5-30b.md) | ✅ NVFP4 | ✅ | 1,048,576 | 357 / 614 / 255 (NVFP4)<br>318 / 498 / 190 (GGUF) | 8,055; 17.5 s (NVFP4)<br>3,196; 44.2 s (GGUF) |
 | [NemoChonk Nano 95B A7B](docs/models/nemochonk-nano-95b-a7b.md) | ✅ MXFP4 | ✅ | 131,072<br>up to 1,048,576 | 281 / 296 / 264 (MXFP4) | 8,023; 8.6 s for 69K tokens |
 

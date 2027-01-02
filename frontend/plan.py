@@ -120,7 +120,8 @@ def split_fit(model, values, vram_total, ram_total, ctx=None):
          "max_seqs": values.get("engine.max_seqs") or model["max_seqs"][1], "vision": values.get("model.vision") or "disk", "spec": values.get("model.spec"),
          "vram_budget_gib": values.get("engine.vram_budget_gib"), "kv_dtype": values.get("engine.kv_dtype")}
     names = {"STATE_HOST_CACHE": "engine.state_host_cache", "PREFILL_CHUNK": "engine.prefill_chunk",
-             "KV_POOL_TOKENS": "engine.kv_pool_tokens", "QJET_RAM_RESERVE_GIB": "server.ram_reserve_gib"}
+             "KV_POOL_TOKENS": "engine.kv_pool_tokens", "QJET_KV_RAM_GIB": "engine.ckpt_kv_ram_gib",
+             "QJET_RAM_RESERVE_GIB": "server.ram_reserve_gib"}
     return moe_plan.plan(model, s, vram_total - CONTEXT_VRAM, (ram_total, None),
                          env={k: str(values[key]) for k, key in names.items() if values.get(key) is not None})
 
@@ -209,7 +210,8 @@ def start_settings(requested):
 
 def main():
     import catalog
-    from launch import Launch, set_engine_env, split_plan
+    import models
+    from launch import FILE_PLANNERS, Launch, file_plan, set_engine_env
     from q27lib import env
     from qjet import checkpoints, downloads
     from stats import HUB, Nvml
@@ -235,8 +237,10 @@ def main():
     missing = changes.pop("weights") if changes.get("weights") not in (None, *launch.weights_list()) else None
     try:
         answer = {**state, **launch.plan_answer(changes, device, source)}
-        if missing and known.get("experts_gib"):  # (its sizes are in the model's file)
-            answer["plan"] = split_plan({**answer["settings"], "weights": missing}, device[0], pc_ram.host_memory())
+        m = models.of(launch.model)
+        if missing and known.get("vram_gib" if m.planner == "pool" else "experts_gib") and m.planner in FILE_PLANNERS:
+            # (its sizes are in the model's file)
+            answer["plan"] = file_plan(m, {**answer["settings"], "weights": missing}, device[0], pc_ram.host_memory())
         elif missing:  # (the other choices still have their estimates)
             answer["plan"] = {"error": f"{missing} is not in this folder"}
         return answer

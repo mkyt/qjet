@@ -9,7 +9,7 @@ A model's file:
   format, safetensors and gguf: what weights run with when no profile is chosen), max_tokens,
   vram_max_tokens (the longest context without host RAM, when lower), max_seqs = [low, high], kv_dtypes, kv_note (what the
   types mean for the model, under the choice), specs,
-  drafters (model.drafter values), video (false: images only), [split] (experts split between VRAM and host RAM: moe_plan.py), host_ram (whether host RAM can take KV or weights), quality_mode (engine.act_a4x2),
+  drafters (model.drafter values), video (false: images only), [split] (experts split between VRAM and host RAM: moe_plan.py), [pool] (pool_plan.py), host_ram (whether host RAM can take KV or weights), quality_mode (engine.act_a4x2),
   [kv_bytes_per_token] (by engine.kv_dtype: the labels of the choice; plan.py sizes the KV in host RAM from it, moe_plan.py the KV), vocabulary and added_tokens
   (digests of the tokenizer: qjet/gguf_tokenizer.py's vocabulary_digest; basalt_tokenizer: both, as Basalt packs write it), [templates] ({digest: name} of the chat
   templates known), [files] (GB another choice downloads: dspine, dflash2, mtp, mmproj) and [[checkpoints]]: weights
@@ -59,7 +59,7 @@ UI = {
     "engine.max_seqs": ("Requests at once", "memory", "basic", None, None),
     "engine.vram_budget_gib": ("VRAM budget", "memory", "advanced", "GiB", None),
     "engine.min_kv_tokens": ("Smallest KV pool to start", "memory", "advanced", "tokens", None),
-    "engine.kv_pool_tokens": ("KV pool size", "memory", "dev", "tokens", None),
+    "engine.kv_pool_tokens": ("KV cache of all requests together", "memory", "advanced", "tokens", None),
     "engine.prefill_chunk": ("Prefill chunk", "memory", "dev", "tokens", None),
     "engine.state_host_cache": ("Prefix cache in host RAM", "memory", "advanced", "GiB", None),
     "engine.checkpoint_interval": ("Prefix cache checkpoint interval", "memory", "dev", "tokens", None),
@@ -80,7 +80,7 @@ UI = {
     "engine.kv_stage_mib": ("Prefill staging range", "offload", "dev", "MiB", {"engine.kv_ram_gib": ">0"}),
     "engine.cache_disk_gib": ("Prefix cache on disk", "memory", "advanced", "GiB", {"engine.state_host_cache": ">0"}),
     "engine.cache_disk_dir": ("Folder of the prefix cache on disk", "memory", "dev", None, {"engine.cache_disk_gib": ">0"}),
-    "engine.ckpt_kv_ram_gib": ("Prefix cache KV in host RAM", "offload", "advanced", "GiB", None),
+    "engine.ckpt_kv_ram_gib": ("Waiting conversations' KV in host RAM", "offload", "advanced", "GiB", None),
     "scheduler.admit_kv": ("Start a request only when its KV fits", "scheduler", "advanced", None, None),
     "scheduler.kv_reserve_tokens": ("Output tokens kept free per request", "scheduler", "advanced", "tokens", None),
     "scheduler.min_seq_tps": ("Slowest speed per request", "scheduler", "advanced", "tok/s", None),
