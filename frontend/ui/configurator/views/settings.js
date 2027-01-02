@@ -90,7 +90,7 @@ function applyNote() {
                 engine: html`<b>Apply reloads the engine</b> when the running requests finish (the prefix cache is emptied).`,
                 server: html`<b>Apply restarts the server</b> when the running requests finish.`}[effect(keys(), S.settings.rows, another() ? "engine" : "now")];
   const fixed = envFixedChanges();
-  return banner("warn", html`${what}${S.files?.bytes ? html` It needs a download first (<b>${gb(S.files.bytes)}</b>); the server keeps the current settings meanwhile.` : nothing}${missing(S.files) === "link" ? " It links files that are in the folder already first: nothing to download." : nothing}
+  return banner("warn", html`${what}${S.files?.bytes ? html` It needs a download first (<b>${gb(S.files.bytes)}</b>); the server keeps the current settings meanwhile.` : nothing}${missing(S.files) === "prepare" ? " It first prepares files whose data is in the folder already: nothing to download." : nothing}
     ${fixed.length ? html`<br><b>Environment variables win over the file:</b> ${fixed.map((f, i) => html`${i ? ", " : ""}<span class="mono">${f.env}</span>`)}
       ${fixed.some(f => f.where === "server") ? "(set where the server starts: Docker's compose file, the shell or the service)" : "(set where this program started)"}.
       ${fixed.length === 1 ? "This change is saved but does nothing" : "These changes are saved but do nothing"} until the variable is removed.` : nothing}`);
@@ -117,7 +117,7 @@ async function apply() {
 
 // The preset in use needs files the folder lacks (a draft model, a vision tower): download or link them, nothing to save.
 async function fetchMissing() {
-  const done = missing(S.files) === "link" ? "Linked" : "Downloaded";
+  const done = missing(S.files) === "prepare" ? "The files are ready" : "Downloaded";
   try {
     const id = await startDownload(S.profile, S.profile, {});
     ui({applying: id, applied: null});
@@ -155,7 +155,7 @@ function tryBlock() {
 function downloading() {
   const j = job(S.ui.applying);
   if (!j) return nothing;
-  return banner("", html`${j.total ? html`Downloading what the settings need: ${gb(j.done)} / ${gb(j.total)}${j.eta ? `, ${duration(j.eta)} left` : ""}.` : "Getting the files the settings need."}
+  return banner("", html`${j.total ? html`Downloading what the settings need: ${gb(j.done)} / ${gb(j.total)}${j.eta ? `, ${duration(j.eta)} left` : ""}.` : html`Getting the files the settings need: ${j.message}.`}
     ${keys().length ? " The settings are saved when it is done." : ""}`);
 }
 
@@ -172,7 +172,7 @@ export function settingsView(show) {
   const dirty = keys().length > 0, unnamed = newPreset().problem !== null;
   return html`<div class="panel"><div class="body">
       <div class="row head"><span class="small muted">Preset</span>${presets()}${renameButton(dirty)}
-        <span class="small muted">${m?.name || ""}</span>${needs(S.files, S.rate)}</div>
+        <span class="small muted">${m?.name || ""}</span>${needs(S.files, S.rate, S.plan)}</div>
       ${renamePanel()}
       ${S.ui.stale && !S.st?.error ? banner("warn", html`<b>The settings files changed</b> since this page read them (an editor or another
         window). Apply would not overwrite them. <button class="btn link" @click=${() => { ui({applied: null}); loadPreset(S.profile); }}>Read them again</button>
@@ -192,7 +192,7 @@ export function settingsView(show) {
     </div><div class="foot">${unnamed ? html`<span class="note">Name the new preset to apply.</span>` : html`<span class="note mono">${S.st?.config || ""}</span>`}
       <button class="btn" ?disabled=${!dirty || !!S.ui.applying} @click=${() => { ui({applied: null}); update({values: {}, serverChanges: {}}); }}>Reset</button>
       ${!dirty && !another() && missing(S.files)
-        ? html`<button class="btn pri" ?disabled=${!!S.ui.applying} @click=${fetchMissing}>${missing(S.files) === "link" ? "Link" : "Download"} what is missing</button>`
+        ? html`<button class="btn pri" ?disabled=${!!S.ui.applying} @click=${fetchMissing}>${missing(S.files) === "prepare" ? "Prepare the files" : "Download what is missing"}</button>`
         : html`<button class="btn pri" ?disabled=${(!dirty && !another()) || unnamed || !!S.ui.applying || S.files?.loading} @click=${apply}>
-            ${{download: "Download, then apply", link: "Link, then apply"}[missing(S.files)] || "Apply"}</button>`}</div></div>`;
+            ${{download: "Download, then apply", prepare: "Prepare the files, then apply"}[missing(S.files)] || "Apply"}</button>`}</div></div>`;
 }

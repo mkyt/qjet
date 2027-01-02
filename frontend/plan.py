@@ -11,7 +11,8 @@ with no server running (the configurator). HF_HOME says the cache, and the varia
 server would start with them. QJET_PLAN_REQUEST has the same JSON as the POST ({"settings": {...}}), and optionally
 "device": [free, total] bytes (default: NVML, as the server with no engine). Prints the answer, with "draft" (whether the
 draft of the requested spec, else SPEC (DSpine by default), is in the cache; for Qwen4-35B-A3B, a drafter of its own),
-"drafts" (the same for each draft: dspine, dflash2) and "links" (downloads.unreadable_repos), or {"error": ...}. Needs no GPU and allocates nothing.
+"drafts" (the same for each draft: dspine, dflash2) "links" (downloads.unreadable_repos) and "problem"
+(why the server would not find its files with these settings, or null), or {"error": ...}. Needs no GPU and allocates nothing.
 """
 
 import json
@@ -228,10 +229,11 @@ def main():
     state = {"draft": spec == "none" or has_draft(spec, weights), "drafts": {s: has_draft(s, weights) for s in checkpoints.DRAFTS},
              "links": downloads.unreadable_repos()}
     device, source = (tuple(request["device"]), "server") if request.get("device") else HUB.plan_device()
-    if device is None:
-        return {**state, "error": "the device's memory is unknown (no NVML)"}
     launch = Launch({"prefill_chunk": int(os.environ.get("PREFILL_CHUNK", 2048)), "engine_python": str(ROOT / "engine/python")},
                     start_settings(request.get("settings") or {}))
+    state["problem"] = launch.files_problem(request.get("settings") or {})
+    if device is None:
+        return {**state, "error": "the device's memory is unknown (no NVML)"}
     changes = dict(request.get("settings") or {})
     known = catalog.known_checkpoints().get(changes.get("weights"), (None, {}))[1]
     missing = changes.pop("weights") if changes.get("weights") not in (None, *launch.weights_list()) else None

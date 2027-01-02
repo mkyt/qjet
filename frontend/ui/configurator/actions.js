@@ -98,6 +98,8 @@ function changed_(want = true) {
   update();
   if (want) refreshWant();
   clearTimeout(timer);
+  asked++;  // (an answer on its way is for the settings before this change)
+  if (S.family) update({files: {loading: true}});  // (Apply waits: what the settings before needed says nothing of these)
   timer = setTimeout(refreshNeeds, 350);
 }
 
@@ -125,9 +127,10 @@ export async function refreshNeeds() {
 }
 
 // Downloads: one polling loop for all of them while any runs.
-let polling = false;
+let polling = false, started = 0;
 export async function startDownload(label, profile, values, version) {
   const id = await api.download(label, profile, values, S.folder, version);
+  started++;
   pollDownloads();
   return id;
 }
@@ -137,18 +140,20 @@ export async function pollDownloads() {
   polling = true;
   try {
     for (;;) {
+      const before = started;
       S.jobs = await api.downloads().catch(() => S.jobs);
       const running = S.jobs.filter(j => j.state === "running");
       const last = running.find(j => j.rate) || S.jobs.find(j => j.rate);
       if (last) S.rate = last.rate;
       update();
-      if (!running.length) break;
+      if (!running.length && before === started) break;  // (else: a download that started meanwhile)
       await new Promise(r => setTimeout(r, 1000));
     }
   } finally {
     polling = false;
   }
   if (S.folder) await loadModels();
+  refreshNeeds();  // (what was missing is here now)
 }
 
 export const job = id => S.jobs.find(j => j.id === id);

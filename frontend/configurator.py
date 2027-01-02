@@ -370,8 +370,8 @@ def plan(cfg_path, profile, values, folder, device=None):
 
 def files(cfg_path, profile, values, folder, weights=None):
     """What download_weights.py would download for these settings (a dry run: the repositories' file lists and the
-    checks of their headers): {repos: [...], bytes, links, free} or {error}; links: the files whose bytes are in the
-    folder under another name, which the same script links."""
+    checks of their headers): {repos: [...], bytes, ready, free} or {error}; ready: the files whose bytes are in the
+    folder already, which the same script puts in place (a link, a download that was stopped before its last check)."""
     env = settings_env(cfg_path, profile, values, folder)
     args = [str(ROOT / "scripts/download_weights.py"), "--dry-run", "--json"]
     if weights:
@@ -384,7 +384,7 @@ def files(cfg_path, profile, values, folder, weights=None):
     if errors or code:
         out["error"] = errors[-1] if errors else (err or f"exit code {code}")
     if planned:
-        out.update(bytes=planned[-1]["bytes"], links=planned[-1]["links"], free=planned[-1]["free"])
+        out.update(bytes=planned[-1]["bytes"], ready=planned[-1]["ready"], free=planned[-1]["free"])
     return out
 
 
@@ -505,36 +505,62 @@ def try_server(port, key=None, timeout=180):
 
 
 class Downloads:
-    """Downloads running in the background (download_weights.py --json), one per set of settings."""
+    """Downloads running in the background (download_weights.py --json), one per set of settings and one at a time in a
+    folder: two would write the same file when they share one (a draft model). The next waits, then takes what is there."""
 
     def __init__(self):
         self.jobs, self.lock = {}, threading.Lock()
+        self.folders = {}  # folder: the lock of the download that writes there
 
     def start(self, label, env, args=()):
+        what = (dict(env), list(args))
         with self.lock:
-            for job in self.jobs.values():
-                if job["state"] == "running" and job["env_key"] == env.get("HF_HOME", "") + label:
+            for job in self.jobs.values():  # (the same settings: not only the same label, whose settings may have changed)
+                if job["state"] == "running" and not job.get("stop") and job["what"] == what:
                     return job["id"]
             jid = secrets.token_hex(4)
-            proc = subprocess.Popen([sys.executable, str(ROOT / "scripts/download_weights.py"), "--json", *args],
-                                    env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                                    encoding="utf-8", cwd=str(ROOT),
-                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             job = {"id": jid, "label": label, "state": "running", "done": 0, "total": None, "rate": None, "eta": None,
-                   "message": "starting", "started": time.time(), "folder": env.get("HF_HOME"), "proc": proc,
-                   "env_key": env.get("HF_HOME", "") + label}
+                   "message": "starting", "started": time.time(), "folder": env.get("HF_HOME"), "proc": None, "what": what}
             self.jobs[jid] = job
-        threading.Thread(target=self.read, args=(job,), daemon=True).start()
+            folder = self.folders.setdefault(env.get("HF_HOME"), threading.Lock())
+        threading.Thread(target=self.run, args=(job, folder), daemon=True).start()
         return jid
 
+    def run(self, job, folder):
+        while not folder.acquire(timeout=0.2):
+            with self.lock:
+                if job.get("stop"):
+                    job["state"] = "stopped"
+                    return
+                job["message"] = "waiting for the other download in this folder"
+        try:
+            env, args = job["what"]
+            with self.lock:
+                if job.get("stop"):
+                    job["state"] = "stopped"
+                    return
+                job["message"] = "starting"
+                job["proc"] = subprocess.Popen([sys.executable, str(ROOT / "scripts/download_weights.py"), "--json", *args],
+                                               env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                               encoding="utf-8", errors="replace", cwd=str(ROOT),
+                                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.read(job)
+        except OSError as e:
+            with self.lock:
+                job.update(state="failed", message=str(e))
+        finally:
+            folder.release()
+
     def read(self, job):
+        other = ""  # (the last line that is no event: the error of a script that broke off)
         for line in job["proc"].stdout:
             line = line.strip()
-            if not line.startswith("{"):
-                continue
             try:
-                ev = json.loads(line)
+                ev = json.loads(line) if line.startswith("{") else None
             except ValueError:
+                ev = None
+            if ev is None:
+                other = line or other
                 continue
             with self.lock:
                 kind = ev.get("event")
@@ -552,17 +578,20 @@ class Downloads:
         with self.lock:
             if job["state"] == "running":
                 job["state"] = "stopped" if job.get("stop") else ("done" if code == 0 else "failed")
+                if job["state"] == "failed":
+                    job["message"] = other or f"exit code {code}"
 
     def stop(self, jid):
         with self.lock:
             job = self.jobs.get(jid)
             if job and job["state"] == "running":
                 job["stop"] = True
-                job["proc"].terminate()
+                if job["proc"]:
+                    job["proc"].terminate()
 
     def list(self):
         with self.lock:
-            return [{k: v for k, v in j.items() if k not in ("proc", "env_key")} for j in self.jobs.values()]
+            return [{k: v for k, v in j.items() if k not in ("proc", "what")} for j in self.jobs.values()]
 
 
 # ------------------------------------------------------------ writing the settings

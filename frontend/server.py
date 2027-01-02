@@ -2241,6 +2241,12 @@ class SetupError(Exception):
     pass
 
 
+def setup_error(e, prefix=""):
+    """The SetupError of a model that cannot be served; for missing files, with the way to get them without a terminal."""
+    hint = " - or in the configurator: open the preset in Settings, which downloads or prepares what is missing" if isinstance(e, FileNotFoundError) else ""
+    return SetupError(f"{prefix}{e}{hint}")
+
+
 def model_setup(cli=None):
     """The server's state for the model of the settings in the environment (load_config, a profile switch): the
     tokenizer, the start settings (launch.Launch) and the engine's configuration, as a namespace. cli: the command
@@ -2264,7 +2270,7 @@ def model_setup(cli=None):
         model = model_of(weights)
         path = model_dir(weights)  # (the tokenizer: other weights of the start settings must have the same)
     except (FileNotFoundError, ValueError) as e:
-        raise SetupError(f"WEIGHTS={weights}: {e}") from None
+        raise setup_error(e, f"WEIGHTS={weights}: ") from None
     if why := gguf_check(weights):
         raise SetupError(f"WEIGHTS={weights}: {why}")
     tok = Tokenizer(path, template=template_of(weights))
@@ -2294,7 +2300,7 @@ def model_setup(cli=None):
     except (ValueError, FileNotFoundError) as e:
         for k in derived:
             os.environ.pop(k, None)
-        raise SetupError(str(e)) from None
+        raise setup_error(e) from None
     note = None if spec_set or os.environ.get("QJET_DRAFT_MODEL") else model.spec_note(spec)
     return types.SimpleNamespace(weights=weights, tok=tok, launch=launch, cfg=cfg, max_tokens=max_tokens,
                                  note=note, derived=derived)

@@ -95,18 +95,18 @@ def test_the_library_that_checks_is_the_models(hub, monkeypatch, capsys):
     assert "model_type 'llama'" in hub("--weights", "org/other", capsys=capsys)
 
 
-def test_files_that_only_need_a_link(hub, monkeypatch, capsys):
-    """A file whose bytes another version has: the dry run counts it (the configurator's button), a run links it."""
+def test_files_that_need_no_download(hub, monkeypatch, capsys):
+    """What a run does without downloading is counted by the dry run (the configurator's button), and then done: a link to
+    the same file of another version, a download stopped before its last check, the commit of a name."""
     import hashlib
 
     import configurator
 
     data = b"weights" * 10
     monkeypatch.setattr(dw, "files_of", lambda repo, rev: [("model.safetensors", len(data), hashlib.sha256(data).hexdigest())])
+    monkeypatch.setattr(configurator, "settings_env", lambda *a: {})
     base = paths.HF_HUB / "models--org--tune"
     old, new = (base / "snapshots" / (c * 40) / "model.safetensors" for c in "bc")
-    old.parent.mkdir(parents=True)
-    old.write_bytes(data)
 
     def events(*args):
         monkeypatch.setattr(sys, "argv", ["download_weights.py", "--json", "--no-check", "--no-draft", "--weights", "org/tune", *args])
@@ -115,14 +115,71 @@ def test_files_that_only_need_a_link(hub, monkeypatch, capsys):
 
     def files():
         lines = events("--dry-run")
-        monkeypatch.setattr(configurator, "settings_env", lambda *a: {})
         monkeypatch.setattr(configurator, "run_json", lambda *a, **kw: (lines, 0, ""))
-        return configurator.files(None, None, {}, None)
+        got = configurator.files(None, None, {}, None)
+        return got["bytes"], got["ready"]
 
-    got = files()
-    assert (got["bytes"], got["links"]) == (0, 1) and not new.exists()
+    assert files() == (len(data), 0)
+    old.parent.mkdir(parents=True)
+    old.write_bytes(data)
+    assert files() == (0, 1) and not new.exists()
     last = events()[-1]
     assert (last["event"], last["bytes"]) == ("done", 0)
-    assert new.stat().st_ino == old.stat().st_ino
-    got = files()
-    assert (got["bytes"], got["links"]) == (0, 0)
+    assert new.stat().st_ino == old.stat().st_ino and files() == (0, 0)
+    (base / "refs" / "main").unlink()
+    assert files() == (0, 1)  # (the files without the name's commit: the server does not find them)
+    events()
+    assert paths.commit_of("org/tune") == "c" * 40 and files() == (0, 0)
+    old.unlink()
+    part = new.with_name(new.name + ".incomplete")
+    new.rename(part)
+    assert files() == (0, 1)
+    monkeypatch.setattr(dw.shutil, "disk_usage", lambda p: type("Usage", (), {"free": 1000}))  # (a full disk: nothing is written)
+    assert events()[-1]["event"] == "done"
+    assert new.read_bytes() == data and not part.exists() and files() == (0, 0)
+
+
+def test_downloads_of_a_folder_run_one_after_another(monkeypatch, tmp_path):
+    import subprocess
+    import time
+
+    import configurator
+
+    log = tmp_path / "log"
+    script = """import json, os, pathlib, sys, time
+log = pathlib.Path(os.environ["LOG"])
+log.open("a").write("+" + os.environ["NAME"])
+while os.environ["NAME"] != "bad" and not pathlib.Path(os.environ["LOG"] + "-go").exists(): time.sleep(0.02)
+log.open("a").write("-" + os.environ["NAME"])
+if os.environ["NAME"] == "bad": sys.exit("no space left")
+print(json.dumps({"event": "done", "text": "ok", "bytes": 0}))"""
+    popen = subprocess.Popen
+    monkeypatch.setattr(configurator.subprocess, "Popen", lambda cmd, **kw: popen([sys.executable, "-c", script], **kw))
+    d = configurator.Downloads()
+    env = lambda name, folder="f": {"LOG": str(log), "NAME": name, "HF_HOME": folder}  # noqa: E731
+
+    def wait(test):
+        end = time.time() + 20
+        while not test():
+            assert time.time() < end, d.list()
+            time.sleep(0.02)
+
+    state = lambda i: next(j for j in d.list() if j["id"] == i)  # noqa: E731
+    a = d.start("x", env("a"))
+    wait(lambda: log.exists() and "+a" in log.read_text())
+    assert d.start("x", env("a")) == a  # (asked twice)
+    b, c = d.start("x", env("b")), d.start("x", env("c"))  # (the same label, other settings)
+    assert len({a, b, c}) == 3
+    wait(lambda: "waiting" in state(b)["message"] and "waiting" in state(c)["message"])
+    d.stop(c)
+    wait(lambda: state(c)["state"] == "stopped")
+    other = d.start("x", env("other", "g"))  # (another folder does not wait)
+    wait(lambda: "+other" in log.read_text())
+    assert "+b" not in log.read_text()
+    (tmp_path / "log-go").touch()
+    wait(lambda: all(state(i)["state"] == "done" for i in (a, b, other)))
+    assert log.read_text().index("-a") < log.read_text().index("+b") and "+c" not in log.read_text()
+    bad = d.start("x", env("bad"))
+    wait(lambda: state(bad)["state"] == "failed")
+    assert state(bad)["message"] == "no space left"
+    json.dumps(d.list())

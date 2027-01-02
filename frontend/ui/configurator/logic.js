@@ -83,9 +83,12 @@ export const apiName = (changes, settings, saveAs) => valueOf("model.served_mode
 // Whether saving the changes makes a new preset, which the user names (a shipped one stays as it is).
 export const needsName = (changes, settings) => !!settings?.shipped && Object.keys(changed(changes, settings.values)).length > 0;
 
-// What the folder lacks for the settings (/api/files): "download", "link" (only files whose bytes are in the folder under
-// another name: the download script links them, 0 bytes), or null.
-export const missing = files => (files?.bytes ? "download" : files?.links ? "link" : null);
+// What the folder lacks for the settings (/api/files): "download", "prepare" (only files whose bytes are in the folder
+// already: the download script links them or finishes them, 0 bytes), or null.
+export const missing = files => (files?.bytes ? "download" : files?.ready ? "prepare" : null);
+
+// Why the server would not start although nothing is missing (/api/plan's problem: its own search for the files), or null.
+export const unusable = (files, plan) => (!files || files.loading || files.error || missing(files) ? null : plan?.problem || null);
 
 // Why a new preset cannot have this name (config.PROFILE_NAME; "" while there is none yet), or null.
 export function presetNameProblem(name, taken) {

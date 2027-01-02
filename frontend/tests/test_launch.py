@@ -308,3 +308,21 @@ def test_the_most_host_ram_counts_a_full_prefix_cache():
     env = {"STATE_HOST_CACHE": "4", "QJET_KV_RAM_GIB": "2"}
     assert launch.host_parts(pools, env) == {"token embedding": 3 * GiB, "prefix cache states": 4 * GiB, "KV cache": 2 * GiB}
     assert launch.host_parts(pools, dict(env, STATE_HOST_CACHE="0")) == {"token embedding": 3 * GiB}  # (no cache to move)
+
+
+def test_files_problem_is_what_the_start_would_say(monkeypatch):
+    """The configurator's last check of the files (plan.py's "problem"): the server's own search for them."""
+    la = launch.Launch.__new__(launch.Launch)
+    la.settings = {"weights": "w", "spec": "none"}
+    monkeypatch.setattr(launch, "gguf_check", lambda w: "no table" if w == "bad" else None)
+    monkeypatch.setattr(la, "config", lambda s: asked.append(s), raising=False)
+    asked = []
+    assert la.files_problem({"spec": "dflash2", "weights": None, "other": 1}) is None
+    assert asked == [{"weights": "w", "spec": "dflash2"}]
+    assert la.files_problem({"weights": "bad"}) == "no table"
+
+    def gone(s):
+        raise FileNotFoundError("x is not downloaded")
+
+    monkeypatch.setattr(la, "config", gone)
+    assert la.files_problem({}) == "x is not downloaded"

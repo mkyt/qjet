@@ -329,6 +329,17 @@ class Launch:
                     max_seqs=s["max_seqs"],
                     eos=eos, env=env, settings=dict(s))
 
+    def files_problem(self, changes):
+        """None, or why the server would not start with these settings: the files it looks for, as it does (model_setup)."""
+        s = dict(self.settings, **{k: v for k, v in changes.items() if k in self.KEYS and v is not None})
+        try:
+            if why := gguf_check(s["weights"]):
+                return why
+            self.config(s)
+        except (OSError, ValueError, KeyError) as e:
+            return str(e)
+        return None
+
     # ------------------------------------------------------------ plans
 
     def plan_many(self, settings_list, device):

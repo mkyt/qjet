@@ -105,7 +105,7 @@ function stepModel() {
     <p class="muted small">You can add others later from <b>Models</b>, without stopping this one. Speeds: one request on an RTX 5090 at 400 W.</p>
     <div class="cards">${S.models.models.map(card)}</div>
     ${m ? html`
-      <div class="row chosen"><b>${m.name}</b> ${needs(S.files, S.rate)}</div>${current(m)}${smaller(m)}
+      <div class="row chosen"><b>${m.name}</b> ${needs(S.files, S.rate, S.plan)}</div>${current(m)}${smaller(m)}
       ${details(S.ui.customOpen, open => { S.ui.customOpen = open; }, "Customize", "context, requests, images, and this model's settings", html`
         ${wantBlock(m)}${estimate(S.plan)}
         ${details(S.ui.modelSettingsOpen, open => { S.ui.modelSettingsOpen = open; }, `${m.name} settings`, null, modelSettings())}`)}
@@ -117,8 +117,8 @@ function stepModel() {
 function stepDownload() {
   const j = job(S.ui.job);
   if (!j) return html`<p>${loading("Starting the download")}</p>`;
-  return html`<h3>${missing(S.files) === "link" ? "Linking the files of" : "Downloading"} ${model().name}</h3>
-    ${j.total || missing(S.files) !== "link" ? progress(j) : nothing}
+  return html`<h3>${j.total ? "Downloading" : "Getting the files of"} ${model().name}</h3>
+    ${j.total ? progress(j) : nothing}
     <p class="small muted">${j.message}</p>
     ${j.state === "failed" ? banner("bad", html`The download stopped: ${j.message}. Resume continues where it stopped.`) : nothing}
     ${j.state === "stopped" ? banner("warn", "Paused. Resume continues where it stopped.") : nothing}
@@ -179,8 +179,8 @@ function footer(show) {
     buttons = html`<button class="btn pri" ?disabled=${!S.folder} @click=${next}>Next</button>`;
   } else if (step === 2) {
     const unnamed = newPreset().problem !== null;
-    note = !S.family ? "Choose a model." : unnamed ? "Name your preset to go on." : busy || f.error ? "" : f.bytes ? `${gb(f.bytes)} to download.` : missing(f) ? "Files to link: nothing to download." : "Everything is in this folder: nothing to download.";
-    buttons = html`${back}<button class="btn pri" ?disabled=${busy || !!f?.error || unnamed} @click=${next}>${busy ? "Next" : {download: "Download", link: "Link"}[missing(f)] || "Next"}</button>`;
+    note = !S.family ? "Choose a model." : unnamed ? "Name your preset to go on." : busy || f.error ? "" : f.bytes ? `${gb(f.bytes)} to download.` : missing(f) ? "Files to prepare: nothing to download." : "Everything is in this folder: nothing to download.";
+    buttons = html`${back}<button class="btn pri" ?disabled=${busy || !!f?.error || unnamed} @click=${next}>${busy ? "Next" : {download: "Download", prepare: "Prepare"}[missing(f)] || "Next"}</button>`;
   } else if (step === 3) {
     buttons = !j ? nothing : j.state === "running" ? html`<button class="btn" @click=${() => api.stopDownload(j.id)}>Pause</button>`
       : j.state === "done" ? html`<button class="btn pri" @click=${next}>Next</button>`

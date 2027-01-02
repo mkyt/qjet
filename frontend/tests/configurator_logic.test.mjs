@@ -155,7 +155,51 @@ test("the n-gram table", () => {
 });
 
 test("what the folder lacks", () => {
-  assert.equal(L.missing({bytes: 5, links: 1}), "download");  // (the same run links the rest)
-  assert.equal(L.missing({bytes: 0, links: 1}), "link");
-  for (const f of [null, {loading: true}, {error: "x"}, {bytes: 0, links: 0}]) assert.equal(L.missing(f), null);
+  assert.equal(L.missing({bytes: 5, ready: 1}), "download");  // (the same run prepares the rest)
+  assert.equal(L.missing({bytes: 0, ready: 1}), "prepare");
+  for (const f of [null, {loading: true}, {error: "x"}, {bytes: 0, ready: 0}]) assert.equal(L.missing(f), null);
+  const plan = {problem: "no table"};
+  assert.equal(L.unusable({bytes: 0, ready: 0}, plan), "no table");
+  for (const f of [null, {loading: true}, {error: "x"}, {bytes: 1}, {bytes: 0, ready: 1}]) assert.equal(L.unusable(f, plan), null);
+  for (const q of [null, {loading: true}, {problem: null}]) assert.equal(L.unusable({bytes: 0, ready: 0}, q), null);
+});
+
+// actions.js with the configurator's answers made up here (fetch), and no page.
+const answers = {};
+globalThis.location ??= {hash: "#t=x", search: "", pathname: "/"};
+globalThis.history ??= {replaceState() {}};
+globalThis.document ??= {createTreeWalker: () => ({}), createComment: () => ({}), createElement: () => ({})};
+globalThis.fetch = async path => {
+  const a = answers[path.split("?")[0]], body = await (a ? a() : {});
+  return {ok: true, status: 200, json: async () => body, text: async () => JSON.stringify(body)};
+};
+const {S} = await import("../ui/configurator/store.js");
+const A = await import("../ui/configurator/actions.js");
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+test("a change waits for its own file check", async () => {
+  let n = 0, late;
+  answers["/api/files"] = () => (++n === 1 ? new Promise(r => { late = r; }) : {bytes: 7, ready: 0});
+  Object.assign(S, {family: "q", profile: "p", folder: "/f", settings: {rows: [], values: {"model.weights": "w"}}, values: {}, files: {bytes: 0, ready: 0}});
+  A.setValue("model.vision", "host");
+  assert.ok(S.files.loading);  // (at once: Apply cannot go on with what the settings before needed)
+  await sleep(400);
+  A.setValue("model.vision", "off");
+  late({bytes: 0, ready: 0});
+  await sleep(50);
+  assert.ok(S.files.loading);  // (the answer for the settings before)
+  await sleep(400);
+  assert.equal(S.files.bytes, 7);
+});
+
+test("a download that starts while the list is read is followed to its end", async () => {
+  let first, reads = 0;
+  answers["/api/download"] = () => ({id: "b"});
+  answers["/api/downloads"] = () => (++reads === 1 ? new Promise(r => { first = r; }) : {downloads: [{id: "b", state: "done"}]});
+  S.folder = null;
+  A.pollDownloads();
+  await sleep(10);
+  const id = await A.startDownload("b", "p", {});
+  first({downloads: []});  // (the list from before it)
+  assert.equal((await A.finished(id)).state, "done");
 });
