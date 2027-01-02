@@ -102,13 +102,13 @@ scripts/download-weights.sh && docker compose up -d serve
 
 ## Downloads
 
-`WEIGHTS` names the weights for both the download and the server. Put it in `.env` next to `compose.yaml` so that
-every later command uses it, or choose a [profile](../configuration.md#settings-files-and-profiles) that has them (the
-Windows package: `profile` in `qjet.toml`, or **Settings** in the tray menu):
+The [configurator](../configuration.md#configurator) (`scripts/configurator.sh`; Windows: **Models** or **Settings** in the
+tray menu) downloads a model with its draft and makes it the one the server runs. These are the checkpoints of the shipped
+[profiles](../configuration.md#settings-files-and-profiles); it lists more, and searches Hugging Face for others:
 
-| Model | `WEIGHTS` | Downloads (into `./hf`) | Size |
+| Model | `model.weights` (`WEIGHTS`) | Downloads (into `./hf`) | Size |
 | --- | --- | --- | ---: |
-| Qwen3.8-27B, NVFP4 | `gdnfp4` (the default) | the gdnfp4 checkpoint (19.5 GB) and the DSpine draft (4.1 GB) | 23 GB |
+| Qwen3.8-27B, NVFP4 | `gdnfp4` | the gdnfp4 checkpoint (19.5 GB) and the DSpine draft (4.1 GB) | 23 GB |
 | Qwen3.8-27B, GGUF | `unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL` | the one GGUF file (17.7 GB), `mmproj-BF16.gguf` (the vision tower, 0.9 GB) and the DSpine draft | 22.7 GB |
 | Qwen4-35B-A3B, GGUF | `unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL` | the two GGUF files (24.7 GB and the 11.5 GB n-gram table), `mmproj-BF16.gguf` and RadixArk's DFlash 2 drafter (0.8 GB) | 37.9 GB |
 | Qwen4-35B-A3B, NVFP4 | `qwen4-nvfp4` | RadixArk's release without its BF16 n-gram table (26.4 GB; its MTP layer and vision tower are in it), the GGUF's 11.5 GB table and the DFlash 2 drafter | 38.7 GB |
@@ -117,15 +117,25 @@ Windows package: `profile` in `qjet.toml`, or **Settings** in the tray menu):
 | NemoChonk Nano 95B A7B, MXFP4 | `nemochonk` | Mistral's release (63.3 GB, its vision tower is in it) and a DFlash 2 drafter (1.1 GB) | 64 GB |
 | NemoChonk Nano 95B A7B, GGUF | `ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF:IQ3_XXS` | the GGUF (37 GB, for a PC with less host RAM), its mmproj GGUF and the DFlash 2 drafter | 41.5 GB |
 
+### From the command line
+
+Without the configurator, for example on a machine without a browser: choose a profile, download what it needs, start.
+
 ```bash
-scripts/download-weights.sh --profile qwen4-35b-gguf     # its weights and drafter into ./hf
-scripts/serve.sh up --profile qwen4-35b-gguf             # or profile = "qwen4-35b-gguf" in config/qjet.toml, kept for later starts
-# the same with a variable: WEIGHTS=unsloth/Qwen4-35B-A3B-GGUF:UD-Q4_K_XL in .env, then
-# scripts/download-weights.sh and docker compose up -d serve (which recreates the container with it)
+python3 frontend/config.py list                          # the profiles
+python3 frontend/config.py set profile qwen4-35b-gguf    # kept in config/qjet.toml for later starts
+scripts/download-weights.sh                              # its weights and drafter into ./hf
+scripts/serve.sh up
 ```
+
+`--profile NAME` on `scripts/download-weights.sh` and `scripts/serve.sh up` takes another profile for that command only.
+For other weights, put `WEIGHTS=ORG/NAME:QUANT` in `.env` next to `compose.yaml` (it wins over the profile's), then
+`scripts/download-weights.sh` and `docker compose up -d serve`, which recreates the container with it.
 
 Without `--profile` or `--weights`, `scripts/download-weights.sh` downloads what the server would start with: the
 profile of `config/qjet.toml` (or `QJET_PROFILE`), with `WEIGHTS` and `SPEC` of the environment or `.env` over it.
+
+### Good to know
 
 - **Resuming and checking.** An interrupted download resumes when the command is run again; every file is checked
   against its SHA-256 before it takes its final name, and files already there are not downloaded again. Before it

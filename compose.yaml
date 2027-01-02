@@ -1,6 +1,7 @@
 name: qjet
 
 # The engine served on port 8000 (its own small image, Dockerfile), and the development services (dev/Dockerfile).
+#   scripts/configurator.sh                                   # first: choose a model, download it, write config/qjet.toml
 #   docker compose pull serve && docker compose up -d serve   # the published serving image; the OpenAI / Anthropic API on 127.0.0.1:8000
 #   docker compose up -d --build serve                    # the same, with the image built from this checkout
 #   docker compose --profile dev run --rm dev-cpu <cmd>   # no GPU attached (safe while another env is serving)

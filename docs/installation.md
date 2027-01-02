@@ -1,6 +1,7 @@
 # Installation and updating
 
-The shortest way is the [quick start](../README.md#quick-start). This page has the requirements, what the serving image
+The shortest way is the [quick start](../README.md#quick-start): run the configurator, which downloads the model you choose
+and writes the settings, then start the server. This page has the requirements, what the serving image
 and `scripts/serve.sh` do, how to update, and the Windows package.
 
 ## Requirements
@@ -16,13 +17,24 @@ and `scripts/serve.sh` do, how to update, and the Windows package.
   vision tower and the prefix cache pin about 6 GB); 32 GB for the server alone for NemoChonk Nano's MXFP4 release
   (it pins about 24 GB of experts), so a PC with more; 64 GB with the Windows package, where the GPU can use half of the
   RAM ([what fits](models/nemochonk-nano-95b-a7b.md#what-fits)).
-- Disk: the weights of the models you use (23 GB for the default, [Models and downloads](models/README.md#downloads)); 140 MB
+- Disk: the weights of the models you use (19 to 64 GB each, [Models and downloads](models/README.md#downloads)); 140 MB
   for the serving image (a 60 MB download) or 90 MB for the Windows package (a 43 MB zip; the development image, for the tests
   and benchmarks, is 20 GB).
-- To download the weights on Linux: Python 3.11+ (standard library only) or [uv](https://docs.astral.sh/uv/) for
-  `scripts/download-weights.sh`.
+- On Linux, only to download weights [without the configurator](models/README.md#from-the-command-line): Python 3.11+
+  (standard library only) or [uv](https://docs.astral.sh/uv/) for `scripts/download-weights.sh`.
 
 ## Docker image and scripts
+
+`scripts/configurator.sh` comes first: it opens the settings and the models in the browser ([the
+configurator](configuration.md#configurator)). The first time it asks for the model, downloads it into `./hf` and writes
+`config/qjet.toml`; later the same command changes the model or the settings, and a running server follows the file. It runs in the serving image, which
+it pulls if there is none and which has the engine library its estimates of the context and the memory need. With Docker the
+address and the port are `HOST` and `PORT` in `.env`, not the ones its last step asks for
+([other machines](configuration.md#using-it-from-other-machines)).
+
+`scripts/serve.sh up` then starts the server and waits until it answers (`up --idle`: the server only, no VRAM until
+the engine is started at `/ui`; `up --build`; `update`: pull first; `down`, `status`). Started without settings
+(no `config/qjet.toml`, no `WEIGHTS`), it looks for the weights of `qwen3.8-27b-nvfp4`.
 
 The serving image ([Dockerfile](../Dockerfile), published by [a workflow](../.github/workflows/image.yml)) compiles the
 engine libraries in the CUDA devel image and keeps only the result on a distroless base (glibc and libstdc++): the CUDA runtime library (the driver comes
@@ -30,16 +42,11 @@ from the NVIDIA Container Toolkit), the engine libraries (`libq27.so`, `libqwen4
 tokenizers, jinja2, pillow). No compiler, PyTorch or transformers. `docker compose up -d --build serve` builds it from the checkout instead (a few minutes the first
 time, then only the engine sources that changed), e.g. after changing the code.
 
-`scripts/serve.sh up` starts the server and waits until the server answers (`up --idle`: the server only, no VRAM until
-the engine is started at `/ui`; `up --build`; `update`: pull first; `down`, `status`). From Windows, double-click
+To start the server in WSL2 from Windows, double-click
 `\\wsl.localhost\<distro>\<path to the checkout>\scripts\windows\serve.cmd`, or put a shortcut to it on the desktop
 or in `shell:startup` (`serve.cmd idle` there, to start with the logon without taking the GPU). It starts the
 container in the WSL distro the checkout is in, opens the stats page, and keeps the distro running while the
 container runs (WSL shuts an idle distro down, and Docker with it).
-
-`scripts/configurator.sh` opens the settings and the models in the browser ([the
-configurator](configuration.md#configurator)): it runs in the serving image, which has the engine library its
-estimates of the context and the memory need, and writes `config/qjet.toml`; the server follows the file.
 
 ## Updating
 
@@ -146,11 +153,11 @@ build provenance with the [GitHub CLI](https://cli.github.com/): `gh attestation
 qjet-v0.18.1-windows-x64.zip --repo mkyt/qjet` (also for `qjet-tray.exe` and
 `app\engine\build\q27.dll`, `qwen4.dll`, `glimmer.dll`, `nemochonk.dll` and `qjet_common.dll` in it).
 
-Or run `start.cmd`, which keeps the server in a console window and loads the engine at once. The first start downloads
-the weights (23 GB for the default, into the folder; an interrupted download resumes), then the server listens on
-http://127.0.0.1:8000 and the browser opens its stats page. For another model, choose its profile (`profile =
-"qwen4-35b-gguf"` in `qjet.toml`, copied from `qjet.example.toml`, or **Settings** in the tray menu) before the start; its
-weights are downloaded then. `update.cmd` rewrites the settings of an older package (`settings.ini`, or the profile
+Or run `start.cmd`, which keeps the server in a console window and loads the engine at once. Choose the model first: with
+the configurator (`python\python.exe app\frontend\configurator.py --open`, or the tray app), or by its profile (`profile =
+"qwen4-35b-gguf"` in `qjet.toml`, copied from `qjet.example.toml`); without a choice it is `qwen3.8-27b-nvfp4`. `start.cmd`
+downloads the weights if they are missing (into the folder; an interrupted download resumes), then the server listens on
+http://127.0.0.1:8000 and the browser opens its stats page. `update.cmd` rewrites the settings of an older package (`settings.ini`, or the profile
 tables of v0.11.0) into the files of the new one.
 
 The package is portable: its settings (`qjet.toml`), weights and log stay in its folder, so

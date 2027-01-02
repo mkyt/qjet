@@ -25,8 +25,8 @@ profile is shared as its file ([Sharing a profile](#sharing-a-profile)).
 | `nemochonk-nano-gguf` | The same model from ISTA-DASLab's GGUF `IQ3_XXS`, for a PC with less RAM: about 9 GiB of experts in host RAM instead of 24, and faster for it |
 
 - **The file**: `QJET_CONFIG`, by default `config/qjet.toml` (Docker mounts `config/` at `/config`; the Windows
-  package: `qjet.toml` next to the program), with the global settings and the profile to use. Start from
-  `config/qjet.example.toml`. An update does not touch it. A relative `hf_home` is from the folder of the file.
+  package: `qjet.toml` next to the program), with the global settings and the profile to use. The
+  [configurator](#configurator) makes it; by hand, start from `config/qjet.example.toml`. An update does not touch it. A relative `hf_home` is from the folder of the file.
 - **Your profiles**: one file each, `profiles/NAME.toml` next to that file (`config/profiles/`; the Windows package:
   `profiles\` next to the program), of the same form as the shipped ones in `frontend/profiles/`: `description` at the
   top, then the tables `[model]`, `[engine]`, `[scheduler]`, `[request_defaults]` and `[env]`. A profile has all its

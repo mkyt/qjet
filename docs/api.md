@@ -11,8 +11,9 @@ http://127.0.0.1:8000, with all models.
   [switch to the model a request names](configuration.md#switching-models-by-request), and then a name it does not know is a 404. Reasoning comes back in both `reasoning_content` and `reasoning`; [`reasoning_effort`](#reasoning-effort) and
   `chat_template_kwargs.enable_thinking` are honored.
 - **Anthropic-compatible** (messages, count_tokens), e.g. Claude Code:
-  `ANTHROPIC_BASE_URL=http://127.0.0.1:8000`, `ANTHROPIC_MODEL=qwen3.8-27b-nvfp4` and `ANTHROPIC_DEFAULT_HAIKU_MODEL=qwen3.8-27b-nvfp4` (the
-  small, fast model), `CLAUDE_CODE_MAX_CONTEXT_TOKENS=262144`.
+  `ANTHROPIC_BASE_URL=http://127.0.0.1:8000`, `ANTHROPIC_MODEL` and `ANTHROPIC_DEFAULT_HAIKU_MODEL` (the small, fast
+  model) with the name of the profile in use, and `CLAUDE_CODE_MAX_CONTEXT_TOKENS` with its context, such as `262144`.
+  The configurator's last step shows these lines for your settings, and Codex's.
 - **Codex** (Responses API): a provider with `base_url = "http://127.0.0.1:8000/v1"` and `wire_api = "responses"`.
 - **Responses that continue one another:** `previous_response_id` puts the input and output of that response and those
   before it, reasoning included, in front of the new `input` (`instructions` and `tools` are the request's own, as with

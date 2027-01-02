@@ -24,7 +24,7 @@ with each model's defaults, on 2026-12-29 (v0.16.0); NemoChonk Nano and the GGUF
 earlier: [benchmarks](docs/benchmarks.md#all-models).
 
 The formats are quantized checkpoints; unquantized (BF16) ones do not run. Which files and quantizations each model
-takes, and how to download them: [Models](docs/models/README.md#weight-formats).
+takes: [Models](docs/models/README.md#weight-formats).
 
 ## What it does
 
@@ -45,49 +45,61 @@ It is not a general engine: the kernels, the memory plan and the scheduler are w
 - Linux or WSL2 with Docker and the NVIDIA Container Toolkit, or 64-bit Windows with the [Windows package](#windows-native).
 - 16 GB of host RAM; 32 GB for Qwen4-35B-A3B with 1M tokens; about 28 GB free for NemoChonk Nano's release (13 GB for
   its GGUF `IQ3_XXS`).
-- 19 to 63 GB of disk for a model's weights.
+- 19 to 64 GB of disk for a model's weights.
 
 Details: [Installation](docs/installation.md#requirements).
 
 ## Quick start
 
+First the configurator, then the server. The configurator is a page in the browser that asks which model to run, shows
+the download size and how much context it leaves on your card, downloads the model and writes the settings.
+
+### Linux and WSL2 (Docker)
+
 ```bash
-scripts/download-weights.sh                 # Qwen3.8-27B in NVFP4 (gdnfp4) and its draft into ./hf (23 GB)
-docker compose pull serve                   # the serving image from ghcr.io
-docker compose up -d serve                  # serves 127.0.0.1:8000
+git clone https://github.com/mkyt/qjet && cd qjet
+scripts/configurator.sh                     # 1. choose a model, download it, press Start to save (Ctrl-C closes it)
+scripts/serve.sh up                         # 2. serves it on 127.0.0.1:8000
 docker compose logs -f serve                # wait for "engine ready"; the log shows the memory plan
 ```
 
-```bash
-curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
-  -d '{"model": "qwen3.8-27b-nvfp4", "messages": [{"role": "user", "content": "Hello!"}]}'
-```
+The first command also downloads the serving image (60 MB). The models go into `./hf`; to keep them on another disk,
+make it a symlink first.
 
-Another model, by its profile:
-
-```bash
-scripts/download-weights.sh --profile qwen4-35b-gguf
-scripts/serve.sh up --profile qwen4-35b-gguf
-```
-
-| Profile | Model and weights | Download |
-| --- | --- | ---: |
-| `qwen3.8-27b-nvfp4` (the default settings) | Qwen3.8-27B, safetensors NVFP4 (`gdnfp4`) | 23 GB |
-| `qwen3.8-27b-gguf` | Qwen3.8-27B, GGUF `UD-Q4_K_XL` | 22.7 GB |
-| `qwen4-35b-nvfp4` | Qwen4-35B-A3B, safetensors NVFP4 (RadixArk) | 37.9 GB |
-| `qwen4-35b-gguf`, `qwen4-35b-gguf-1m` | Qwen4-35B-A3B, GGUF `UD-Q4_K_XL` | 37.9 GB |
-| `muse-glimmer-30b-nvfp4` | Muse Glimmer 1.5 30B, safetensors NVFP4 | 19.3 GB |
-| `muse-glimmer-30b-gguf` | Muse Glimmer 1.5 30B, GGUF `UD-Q4_K_XL` | 21.4 GB |
-| `nemochonk-nano-mxfp4` | NemoChonk Nano 95B A7B, safetensors MXFP4 | 64 GB |
-| `nemochonk-nano-gguf` | NemoChonk Nano 95B A7B, GGUF `IQ3_XXS` | 41.5 GB |
-
-Other quantizations and fine-tunes: [Downloads](docs/models/README.md#downloads).
-
-## Windows (native)
+### Windows (native)
 
 Unzip `qjet-<version>-windows-x64.zip` from the [releases](https://github.com/mkyt/qjet/releases) and run
-`qjet-tray.exe`: it asks which model to use, downloads it and starts the server, without WSL2, Docker or administrator
-rights, and as fast as under WSL2. More: [Windows (native)](docs/installation.md#windows-native).
+`qjet-tray.exe`. It opens the configurator at the first start, and starts the server when you are done there. It needs no WSL2,
+Docker or administrator rights, and is as fast as under WSL2. More: [Windows (native)](docs/installation.md#windows-native).
+
+### Try it
+
+Open http://127.0.0.1:8000/chat, or send a request (the server answers with the model it runs, whatever the name):
+
+```bash
+curl -s http://127.0.0.1:8000/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "qjet", "messages": [{"role": "user", "content": "Hello!"}]}'
+```
+
+### Changing the model
+
+Run the configurator again (Windows: **Models** or **Settings** in the tray menu). Several models can be downloaded; the
+server runs one at a time and follows the configurator's changes while it is running. Each model comes with ready-made
+profiles, its weights with the settings for them:
+
+| Model | Profile | Weights | Download |
+| --- | --- | --- | ---: |
+| Qwen3.8-27B | `qwen3.8-27b-nvfp4` | safetensors NVFP4 (`gdnfp4`) | 23 GB |
+| | `qwen3.8-27b-gguf` | GGUF `UD-Q4_K_XL` | 22.7 GB |
+| Qwen4-35B-A3B | `qwen4-35b-nvfp4` | safetensors NVFP4 (RadixArk) | 38.7 GB |
+| | `qwen4-35b-gguf`, `qwen4-35b-gguf-1m` | GGUF `UD-Q4_K_XL` | 37.9 GB |
+| Muse Glimmer 1.5 30B | `muse-glimmer-30b-nvfp4` | safetensors NVFP4 | 19.3 GB |
+| | `muse-glimmer-30b-gguf` | GGUF `UD-Q4_K_XL` | 21.4 GB |
+| NemoChonk Nano 95B A7B | `nemochonk-nano-mxfp4` | safetensors MXFP4 | 64 GB |
+| | `nemochonk-nano-gguf` | GGUF `IQ3_XXS` | 41.5 GB |
+
+The configurator also finds other quantizations and fine-tunes on Hugging Face and checks whether they run before it
+downloads them. Everything works [from the command line](docs/models/README.md#from-the-command-line) too.
 
 ## Using it
 
@@ -122,8 +134,7 @@ Docker: `git pull`, then `scripts/serve.sh update`. Windows package: `update.cmd
 
 ## License
 
-MIT ([LICENSE](LICENSE)). The
-model weights (Qwen3.8-27B, NVIDIA's NVFP4 checkpoint, DSpine, DFlash2, the gdnfp4 build) are Apache-2.0 and are downloaded,
-not distributed here; other checkpoints (the GGUF files, Qwen4-35B-A3B and its drafter) carry their own licenses. The Windows package also contains Python and its
+MIT ([LICENSE](LICENSE)). The model weights are downloaded from their publishers, not distributed here, and carry their own
+licenses (Qwen3.8-27B, NVIDIA's NVFP4 checkpoint of it, its drafts and the gdnfp4 build: Apache-2.0). The Windows package also contains Python and its
 packages under their own licenses (in the package). The golden prompt texts are public domain or from this repository
 ([bench/golden/sources/README.md](bench/golden/sources/README.md)).

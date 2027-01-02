@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# The downloads from the command line; the configurator (scripts/configurator.sh) chooses a model and does them in the browser.
 # Download the pinned checkpoints (revisions from qjet/checkpoints.py) into ./hf, the Hugging Face cache the
 # compose services mount at /hf. To keep them elsewhere, make ./hf a symlink first. If a download fails or is
 # interrupted, run the same command again: it resumes where it stopped (scripts/download_weights.py does the work).
