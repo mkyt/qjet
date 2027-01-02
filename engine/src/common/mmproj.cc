@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include "basalt.h"
 #include "check.h"
 #include "common.h"
 #include "fs.h"

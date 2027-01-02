@@ -9,9 +9,6 @@
 
 namespace q27::qw4 {
 
-// Map the sections of a Basalt pack into the same tensor names.
-void map_basalt(SafeTensors& f);
-
 // A directory with the release (its config.json and shard index).
 bool is_release(const std::string& path);
 

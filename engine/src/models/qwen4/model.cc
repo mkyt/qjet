@@ -1,5 +1,6 @@
 // Qwen4-35B-A3B runner (model.h). The layer code follows reference/qwen4/model.py line by line.
 #include "model.h"
+#include "basalt.h"
 #include "release.h"
 #include "spec.h"
 

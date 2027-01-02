@@ -6,7 +6,7 @@ A GGUF in WEIGHTS is one of
   - ORG/NAME:QUANT or ORG/NAME@REVISION:QUANT: the file of quantization QUANT in a Hugging Face repository, as
     llama.cpp's `-hf ORG/NAME:QUANT` picks it (e.g. unsloth/Qwen3.8-27B-GGUF:UD-Q4_K_XL). ORG/NAME alone, for a
     repository of GGUF files, takes Q4_K_M as llama.cpp does, or the repository's only model file;
-  - a path to a .gguf file.
+  - a path to a .gguf file, or to a single-file Basalt v2 pack of Qwen4-35B-A3B (.basalt: read_basalt).
 The model is the one of the file's header (general.architecture): Qwen3.8-27B (qwen35), Qwen4-35B-A3B (qwen4exp),
 Muse Glimmer 1.5 30B (muse-glimmer) or NemoChonk Nano 95B A7B (nemochonk). None needs anything else: the tokenizer,
 the chat template and the end-of-turn tokens are made from the GGUF's (tokenizer_json, paths.gguf_model_dir), whose
@@ -23,6 +23,8 @@ import re
 import struct
 
 GGUF_REPO = re.compile(r"([\w.-]+/[\w.-]+)(?:@([\w.-]+))?:([\w.+-]+)")
+FILES = (".gguf", ".basalt")  # the files that hold a whole model with its tokenizer (header reads both)
+TEMPLATES = pathlib.Path(__file__).resolve().parents[2] / "frontend/templates"  # the server's own chat templates
 DEFAULT_QUANT = "Q4_K_M"  # (llama.cpp's tag when none is given)
 SPLIT = re.compile(r"-(\d{5})-of-(\d{5})$")
 # general.architecture -> the model_type it stands for (engine/python/q27lib.py GGUF_ARCHS picks the library by it)
@@ -47,7 +49,7 @@ GGML_NAMES = {1: "F16", 6: "Q5_0", 9: "Q8_1", 30: "BF16", 34: "TQ1_0", 35: "TQ2_
 def parse(weights):
     """("repo", repo, revision or None, quant) for ORG/NAME[@REVISION]:QUANT, ("file", path) for a .gguf/.basalt path,
     else None (ORG/NAME alone is a repository of either kind: paths.engine_target looks at what was downloaded)."""
-    if weights.lower().endswith((".gguf", ".basalt")):
+    if weights.lower().endswith(FILES):
         return ("file", pathlib.Path(weights))
     m = GGUF_REPO.fullmatch(weights)
     return ("repo", m[1], m[2], m[3]) if m else None
@@ -276,7 +278,8 @@ def basalt_header(sections, model):
         kv = dict(model["gguf_kv"])
         if model_type(kv) != "qwen4_moe":
             raise ValueError(f"unsupported Basalt architecture: {kv.get('general.architecture')}")
-        expert = model.get("checkpoint", {}).get("experts", {}).get("format", "nvfp4").upper()
+        # (the packs with STQ experts keep "nvfp4" as the checkpoint's format, and have a table "stq")
+        expert = "STQ" if "stq" in model else model.get("checkpoint", {}).get("experts", {}).get("format", "nvfp4").upper()
         if expert != "NVFP4":
             raise ValueError(f"unsupported Basalt expert type: {expert}")
         needed = {"dense", "dense.index", "experts", "experts.layout", "gguf"}
@@ -314,8 +317,7 @@ def basalt_header(sections, model):
         if not kv.get("tokenizer.chat_template"):
             if kv.get("tokenizer.chat_protocol", "qwen4") != "qwen4":
                 raise ValueError("unsupported Basalt chat protocol")
-            template = pathlib.Path(__file__).with_name("templates") / "qwen4.jinja"
-            kv["tokenizer.chat_template"] = template.read_text(encoding="utf-8")
+            kv["tokenizer.chat_template"] = (TEMPLATES / "qwen4.jinja").read_text(encoding="utf-8")
         return kv, tensors
     except (AttributeError, KeyError, TypeError, IndexError) as e:
         raise ValueError(f"invalid Basalt metadata: {e}") from e

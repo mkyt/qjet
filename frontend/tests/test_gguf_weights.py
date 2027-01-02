@@ -521,6 +521,14 @@ def test_basalt_unsupported(kind):
     assert kind in ggufmeta.basalt_problem(sections, model)
 
 
+def test_basalt_stq_pack():
+    """The published STQ packs name their checkpoint's experts nvfp4; only the table "stq" tells them apart."""
+    sections, model = basalt_metadata()
+    model["stq"] = {"avg_bpw": 3.0}
+    sections["experts"] = (0, 12236881920)
+    assert ggufmeta.basalt_problem(sections, model) == "unsupported Basalt expert type: STQ"
+
+
 def test_basalt_pool_and_template():
     sections, model = basalt_metadata()
     for name in ("dense_i8", "head_i8", "hc_fp8"):

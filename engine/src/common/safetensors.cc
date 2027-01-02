@@ -18,6 +18,7 @@
 #include <set>
 #include <sstream>
 
+#include "basalt.h"
 #include "check.h"
 #include "fs.h"
 
@@ -87,37 +88,8 @@ void pread_all(int fd, void* dst, int64_t len, int64_t off) {
   }
 }
 
-// ggml type id -> (values, bytes) per block; 0 for the types this runtime does not read.
-std::pair<int, int> ggml_block(int type) {
-  switch (type) {
-    case 0: return {1, 4};      // F32
-    case 1: return {1, 2};      // F16
-    case 30: return {1, 2};     // BF16
-    case 8: return {32, 34};    // Q8_0
-    case 6: return {32, 22};    // Q5_0 (such a table in others' files)
-    case 7: return {32, 24};    // Q5_1 (the n-gram table of unsloth's UD-Q5_* of Qwen4-35B-A3B)
-    case 20: return {32, 18};   // IQ4_NL
-    case 11: return {256, 110}; // Q3_K
-    case 12: return {256, 144}; // Q4_K
-    case 13: return {256, 176}; // Q5_K
-    case 14: return {256, 210}; // Q6_K
-    case 23: return {256, 136}; // IQ4_XS
-    case 2: return {32, 18};    // Q4_0
-    case 3: return {32, 20};    // Q4_1
-    case 10: return {256, 84};  // Q2_K
-    case 16: return {256, 66};  // IQ2_XXS
-    case 17: return {256, 74};  // IQ2_XS
-    case 22: return {256, 82};  // IQ2_S
-    case 18: return {256, 98};  // IQ3_XXS
-    case 21: return {256, 110}; // IQ3_S
-    case 19: return {256, 50};  // IQ1_S
-    case 29: return {256, 56};  // IQ1_M
-    case 39: return {32, 17};   // MXFP4 (an E8M0 scale and 32 E2M1 codes)
-    case 15: return {256, 292}; // Q8_K
-    case 43: return {1, 1};     // F8_E4M3 (its scale: the tensor .scale)
-    case kGgmlNvfp4: return {64, 36};  // NVFP4 (4 E4M3 scales, one per 16 values, and 64 E2M1 codes)
-  }
-  return {0, 0};
+BasaltRead reader(int fd) {
+  return [fd](void* dst, int64_t len, int64_t off) { pread_all(fd, dst, len, off); };
 }
 
 // Sequential reads of a GGUF header through a window of the file.
@@ -188,32 +160,39 @@ struct GgufCursor {
   }
 };
 
-struct Section {
-  std::string name;
-  int64_t start, bytes;
-};
-
-// The directory of a single-file Basalt v2 pack.
-std::vector<Section> basalt_sections(int fd) {
-  const int64_t size = file_size(fd);
-  struct Header { char magic[8]; uint32_t version, count; int64_t bytes; } h;
-  pread_all(fd, &h, sizeof(h), 0);
-  Q27_CHECK(!std::memcmp(h.magic, "BASALTMF", 8) && h.version == 2 && h.count <= 511 && size == h.bytes,
-            "expected complete single-file Basalt v2 model");
-  std::vector<Section> out;
-  std::set<std::string> seen;
-  for (uint32_t i = 0; i < h.count; ++i) {
-    struct Entry { char name[64]; int64_t start, bytes; } e;
-    pread_all(fd, &e, sizeof(e), 64 + 128 * i);
-    const std::string name(e.name, std::find(e.name, e.name + 64, char(0)));
-    Q27_CHECK(!name.empty() && seen.insert(name).second && e.start >= 65536 && e.start <= size && e.bytes >= 0 && e.bytes <= size - e.start,
-              "bad Basalt section " + name);
-    out.push_back({name, e.start, e.bytes});
-  }
-  return out;
-}
-
 }  // namespace
+
+std::pair<int, int> ggml_block(int type) {
+  switch (type) {
+    case 0: return {1, 4};      // F32
+    case 1: return {1, 2};      // F16
+    case 30: return {1, 2};     // BF16
+    case 8: return {32, 34};    // Q8_0
+    case 6: return {32, 22};    // Q5_0 (such a table in others' files)
+    case 7: return {32, 24};    // Q5_1 (the n-gram table of unsloth's UD-Q5_* of Qwen4-35B-A3B)
+    case 20: return {32, 18};   // IQ4_NL
+    case 11: return {256, 110}; // Q3_K
+    case 12: return {256, 144}; // Q4_K
+    case 13: return {256, 176}; // Q5_K
+    case 14: return {256, 210}; // Q6_K
+    case 23: return {256, 136}; // IQ4_XS
+    case 2: return {32, 18};    // Q4_0
+    case 3: return {32, 20};    // Q4_1
+    case 10: return {256, 84};  // Q2_K
+    case 16: return {256, 66};  // IQ2_XXS
+    case 17: return {256, 74};  // IQ2_XS
+    case 22: return {256, 82};  // IQ2_S
+    case 18: return {256, 98};  // IQ3_XXS
+    case 21: return {256, 110}; // IQ3_S
+    case 19: return {256, 50};  // IQ1_S
+    case 29: return {256, 56};  // IQ1_M
+    case 39: return {32, 17};   // MXFP4 (an E8M0 scale and 32 E2M1 codes)
+    case 15: return {256, 292}; // Q8_K
+    case 43: return {1, 1};     // F8_E4M3 (its scale: the tensor .scale)
+    case kGgmlNvfp4: return {64, 36};  // NVFP4 (4 E4M3 scales, one per 16 values, and 64 E2M1 codes)
+  }
+  return {0, 0};
+}
 
 void SafeTensors::open_gguf(const std::string& path, const std::string& section) {
   gguf_ = true;
@@ -224,8 +203,8 @@ void SafeTensors::open_gguf(const std::string& path, const std::string& section)
   GgufCursor c{fd, file_size(fd)};
   int64_t base = 0;  // (the GGUF's first byte: its section's in a Basalt pack)
   if (!section.empty()) {
-    const auto all = basalt_sections(fd);
-    const auto s = std::find_if(all.begin(), all.end(), [&](const Section& x) { return x.name == section; });
+    const auto all = basalt_sections(c.size, reader(fd));
+    const auto s = std::find_if(all.begin(), all.end(), [&](const BasaltSection& x) { return x.name == section; });
     Q27_CHECK(s != all.end(), path + ": the pack has no section " + section);
     base = s->start, c.pos = base, c.size = base + s->bytes;
   }
@@ -370,49 +349,6 @@ int64_t TensorInfo::numel() const {
   return n;
 }
 
-void SafeTensors::open_basalt(const std::string& path) {
-  const int fd = open_ro(path);
-  Q27_CHECK(fd >= 0, "cannot open " + path);
-  fds_.push_back(fd);
-  const int64_t size = file_size(fd);
-  for (const auto& [name, start, bytes] : basalt_sections(fd)) {
-    tensors_["basalt/" + name] = {"U8", {bytes}, fd, start, bytes, size};
-  }
-  config_ = Json::parse(section_text("basalt/meta", 32 << 20));
-  gguf_ = true;
-  meta_.kind = Json::Object;
-  for (const auto& [key, value] : config_["gguf_kv"].obj)
-    if (value.kind != Json::Array) meta_.obj[key] = value;
-
-  // "gguf" is a raw pool. Its directory lives in meta, not in the pool itself.
-  for (const auto& [name, entry] : config_["tensors"].obj) {
-    TensorInfo t = info("basalt/gguf");
-    t.dtype = "GGML";
-    t.ggml = int(entry["type_id"].as_int());
-    const auto [values, bytes] = ggml_block(t.ggml);
-    t.shape.clear();
-    for (const auto& d : entry["shape"].arr) t.shape.push_back(d.as_int());
-    std::reverse(t.shape.begin(), t.shape.end());
-    const auto off = entry["offset"].as_int(), len = entry["bytes"].as_int();
-    Q27_CHECK(values && !t.shape.empty() && t.numel() > 0 && t.shape.back() % values == 0 &&
-                  off >= 0 && off <= t.nbytes && len > 0 && len <= t.nbytes - off &&
-                  len % bytes == 0 && len / bytes == t.numel() / values,
-              "invalid or unsupported Basalt tensor " + name + " (" + entry["type"].as_str() + ")");
-    t.offset += off;
-    t.nbytes = len;
-    t.row_bytes = t.shape.back() / values * bytes;
-    tensors_.emplace("pool/" + name, std::move(t));
-  }
-}
-
-std::string SafeTensors::section_text(const std::string& name, int64_t limit) const {
-  const auto len = info(name).nbytes;
-  Q27_CHECK(len > 0 && len <= limit, "invalid section size: " + name);
-  std::string s(size_t(len), '\0');
-  read(name, s.data());
-  return s;
-}
-
 void SafeTensors::add_alias(const std::string& name, const std::string& source) {
   const auto& t = info(source);
   Q27_CHECK(t.fd >= 0 && tensors_.emplace(name, t).second, "invalid tensor alias: " + name);
@@ -425,7 +361,12 @@ SafeTensors::SafeTensors(const std::string& dir, bool skip_missing, const std::s
       return;
     }
     if (is_basalt(dir)) {
-      open_basalt(dir);
+      const int fd = open_ro(dir);
+      if (fd < 0) fail("cannot open " + dir);
+      fds_.push_back(fd);
+      BasaltPack p = open_basalt(fd, file_size(fd), reader(fd));
+      config_ = std::move(p.config), meta_ = std::move(p.kv), tensors_ = std::move(p.tensors);
+      gguf_ = true;
       return;
     }
     if (dir.size() > 5 && dir.compare(dir.size() - 5, 5, ".gguf") == 0) {

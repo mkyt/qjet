@@ -57,7 +57,7 @@ RELEASES = {"glimmer": GLIMMER, "nemochonk": NEMOCHONK, "qwen4-nvfp4": QWEN4_NVF
 # Its DFlash 2 drafter (SPEC=dflash2 instead of the MTP block): blocks of 16, BF16.
 NEMOCHONK_DFLASH2 = ("tlwu/NemoChonk-Nano-95B-A7B-DFlash2", "9ab9d4aa5aa89e631f4f2e8b640e96e03943abd6")
 DFLASH2S = dict((DFLASH2, QWEN4_DFLASH2, GLIMMER_DFLASH2, NEMOCHONK_DFLASH2))  # the tested DFlash 2 drafters (repository: commit)
-NEMOCHONK_TEMPLATE = pathlib.Path(__file__).with_name("templates") / "nemochonk.jinja"  # (neither ships one we use)
+NEMOCHONK_TEMPLATE = ggufmeta.TEMPLATES / "nemochonk.jinja"  # (neither ships one we use)
 # Words in the repository names of the models served (the Windows fix of the links, unreadable_repos)
 MODEL_WORDS = ("qwen3.8-27b", "qwen4-35b-a3b", "muse-glimmer-1.5-30b", "nemochonk-nano")
 
@@ -273,7 +273,7 @@ def _write_gguf_dir(gguf, out):
 
 
 def _write_nemochonk_dir(out, tokenizer, config):
-    """The model directory of NemoChonk Nano: its tokenizer, the chat template (reference/qwen27b/templates), the release's
+    """The model directory of NemoChonk Nano: its tokenizer, the chat template (frontend/templates), the release's
     sampling defaults."""
     from . import tekken
 

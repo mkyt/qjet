@@ -3,12 +3,13 @@
 // with the ggml type id in `ggml` (NVFP4, type 40, reads as the engine's NVFP4 rows, id 200), the shape row-major (the reverse of GGUF's), and no config.json (gguf_meta() has the
 // file's scalar metadata). A directory in Mistral's layout (params.json, consolidated*.safetensors) reads the same way,
 // with params.json as config(). A path ending in ".safetensors" is that one file, without a config().
+// A path ending in ".basalt" is a Basalt pack (basalt.h).
 #pragma once
 
-#include <cctype>
 #include <functional>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "json.h"
@@ -28,12 +29,8 @@ struct TensorInfo {
   int64_t numel() const;
 };
 
-inline bool is_basalt(const std::string& path) {
-  if (path.size() < 7) return false;
-  auto suffix = path.substr(path.size() - 7);
-  for (auto& c : suffix) c = char(std::tolower(static_cast<unsigned char>(c)));
-  return suffix == ".basalt";
-}
+// ggml type id -> (values, bytes) per block; 0 for the types this runtime does not read.
+std::pair<int, int> ggml_block(int type);
 
 class SafeTensors {
  public:
@@ -60,7 +57,6 @@ class SafeTensors {
   void add_view(const std::string& name, TensorInfo info, Fill fill);
   // Expose an existing file-backed tensor under a model-specific name.
   void add_alias(const std::string& name, const std::string& source);
-  std::string section_text(const std::string& name, int64_t limit) const;
   // Advises the OS to drop a read range from the page cache (Linux; a no-op elsewhere): for data copied into memory
   // the process keeps (e.g. a pinned table), so that it does not take the RAM twice.
   void drop_cache(const std::string& name, int64_t begin, int64_t len) const;
@@ -73,7 +69,6 @@ class SafeTensors {
   bool gguf_ = false;
   Json meta_;  // GGUF: key -> number / string / bool (arrays are skipped)
   void open_gguf(const std::string& path, const std::string& section = {});
-  void open_basalt(const std::string& path);
   void view_nvfp4(const std::string& name);  // a GGUF NVFP4 tensor as the engine's rows (type 200)
   std::vector<int> fds_;
   std::map<std::string, TensorInfo> tensors_;

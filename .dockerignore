@@ -11,7 +11,6 @@
 !reference/qwen27b/adapters.py
 !reference/qwen27b/drafters.py
 !reference/qwen27b/image_tokens.py
-!reference/qwen27b/templates/
 !reference/qwen27b/tekken.py
 **/__pycache__
 **/.pytest_cache

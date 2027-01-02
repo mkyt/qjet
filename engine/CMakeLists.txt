@@ -56,6 +56,7 @@ add_library(qjet_common SHARED
   src/common/common.cc
   src/common/json.cc
   src/common/safetensors.cc
+  src/common/basalt.cc
   src/common/prefetch.cc
   src/common/row_reader.cc
   src/common/disk_cache.cc

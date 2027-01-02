@@ -114,7 +114,7 @@ Another drafter of the same shape can be named with `QJET_DRAFT_MODEL` ([Another
 drafter](README.md#another-dflash-2-drafter)). NemoChonk has two families of them: those with 16 heads that read the features
 as tlwu's does run; those with 24 heads (TensorFold's and its derivatives) are another shape, and are refused with the reason.
 
-The server renders prompts with its own template of the release's format (`reference/qwen27b/templates/nemochonk.jinja`).
+The server renders prompts with its own template of the release's format (`frontend/templates/nemochonk.jinja`).
 `reasoning_effort` is `low`, `high` (the default) or `max` ([all values](../api.md#reasoning-effort)); thinking off (`enable_thinking: false`) is `low`, whose
 reasoning is not returned. The sampling defaults are the release's (temperature 1.0, top_p 1.0, min_p 0.005).
 

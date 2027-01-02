@@ -76,7 +76,7 @@ checkpoint. Use `SPEC=none` to run without a drafter. Loading the pack's MTP blo
 
 The loader uses the pack's tokenizer and prefers its chat template. For packs without a template it uses the
 Apache-2.0 Qwen4 template from the unsloth GGUF, with the source revision recorded in
-`reference/qwen27b/templates/qwen4.jinja`. Row-scaled INT8 and FP8 matrices are adapted to Q8_0 during loading.
+`frontend/templates/qwen4.jinja`. Row-scaled INT8 and FP8 matrices are adapted to Q8_0 during loading.
 When GDN combines Q6_K projections with BF16 rows it converts both to Q8_0.
 
 For a compatibility check before downloading weights, pass a byte-range reader and the file size to

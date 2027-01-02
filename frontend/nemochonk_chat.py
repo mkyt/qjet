@@ -1,5 +1,5 @@
 """NemoChonk's (Mistral 5 Nano's) chat format on the server's side: the output parser, the forced start of a tool call,
-the reasoning efforts. The prompt side is reference/qwen27b/templates/nemochonk.jinja.
+the reasoning efforts. The prompt side is frontend/templates/nemochonk.jinja.
 
 The output is text with control tokens: the model opens its reasoning itself, `[THINK]...[/THINK]` (it may answer
 without one), and writes a call as `[TOOL_CALLS]NAME[ARGS]{json}`, up to the next control token or the end of the turn.

@@ -19,7 +19,7 @@ def render(messages, **kw):
     env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
     env.filters["tojson"] = tojson
     env.globals["raise_exception"] = raise_exception
-    t = env.from_string((ROOT / "reference/qwen27b/templates/nemochonk.jinja").read_text())
+    t = env.from_string((ROOT / "frontend/templates/nemochonk.jinja").read_text())
     return t.render(messages=messages, bos_token="<s>", eos_token="</s>", add_generation_prompt=True, **kw)
 
 
