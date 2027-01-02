@@ -12,6 +12,7 @@
 #include "check.h"
 #include "common.h"
 #include "fs.h"
+#include "gguf_file.h"
 #include "json.h"
 #include "safetensors.h"
 
@@ -157,15 +158,6 @@ std::string tower_section(const std::string& path) { return is_basalt(path) ? "v
 
 }  // namespace
 
-std::string gguf_of(const std::string& model) {
-  if ((model.size() > 5 && model.compare(model.size() - 5, 5, ".gguf") == 0) || is_basalt(model))
-    return model;
-  std::ifstream f(fs_path(model + "/config.json"));
-  if (!f) return {};
-  const Json c = Json::parse(std::string(std::istreambuf_iterator<char>(f), {}));
-  return c.kind == Json::Object && c.has("gguf") && c["gguf"].kind == Json::String ? c["gguf"].as_str() : std::string();
-}
-
 std::string mmproj_file(const std::string& model_gguf) {
   namespace fs = std::filesystem;
   if (std::string e = env_path("QJET_MMPROJ"); !e.empty()) return e;
@@ -176,7 +168,7 @@ std::string mmproj_file(const std::string& model_gguf) {
     std::error_code ec;
     for (const auto& f : fs::directory_iterator(d, ec)) {
       const std::string n = utf8_path(f.path().filename());
-      if (n.rfind("mmproj", 0) == 0 && n.size() > 5 && n.substr(n.size() - 5) == ".gguf") found.push_back(utf8_path(f.path()));
+      if (n.rfind("mmproj", 0) == 0 && is_gguf(n)) found.push_back(utf8_path(f.path()));
     }
     std::sort(found.begin(), found.end());
     if (!found.empty()) return found[0];  // (mmproj-BF16 before mmproj-F16 / -F32)

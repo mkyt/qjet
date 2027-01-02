@@ -6,6 +6,8 @@
 #include <set>
 
 #include "check.h"
+#include "file_io.h"
+#include "gguf_file.h"
 
 namespace q27 {
 
@@ -16,16 +18,16 @@ bool is_basalt(const std::string& path) {
   return suffix == ".basalt";
 }
 
-std::vector<BasaltSection> basalt_sections(int64_t size, const BasaltRead& read) {
+std::vector<BasaltSection> basalt_sections(int fd, int64_t size) {
   struct Header { char magic[8]; uint32_t version, count; int64_t bytes; } h;
-  read(&h, sizeof(h), 0);
+  pread_all(fd, &h, sizeof(h), 0);
   Q27_CHECK(!std::memcmp(h.magic, "BASALTMF", 8) && h.version == 2 && h.count <= 511 && size == h.bytes,
             "expected complete single-file Basalt v2 model");
   std::vector<BasaltSection> out;
   std::set<std::string> seen;
   for (uint32_t i = 0; i < h.count; ++i) {
     struct Entry { char name[64]; int64_t start, bytes; } e;
-    read(&e, sizeof(e), 64 + 128 * int64_t(i));
+    pread_all(fd, &e, sizeof(e), 64 + 128 * int64_t(i));
     const std::string name(e.name, std::find(e.name, e.name + 64, char(0)));
     Q27_CHECK(!name.empty() && seen.insert(name).second && e.start >= 65536 && e.start <= size && e.bytes >= 0 &&
                   e.bytes <= size - e.start,
@@ -35,9 +37,9 @@ std::vector<BasaltSection> basalt_sections(int64_t size, const BasaltRead& read)
   return out;
 }
 
-BasaltPack open_basalt(int fd, int64_t size, const BasaltRead& read) {
+BasaltPack open_basalt(int fd, int64_t size) {
   BasaltPack p;
-  for (const auto& [name, start, bytes] : basalt_sections(size, read))
+  for (const auto& [name, start, bytes] : basalt_sections(fd, size))
     p.tensors["basalt/" + name] = {"U8", {bytes}, fd, start, bytes, size};
   auto section = [&](const std::string& name) -> const TensorInfo& {
     const auto it = p.tensors.find("basalt/" + name);
@@ -47,7 +49,7 @@ BasaltPack open_basalt(int fd, int64_t size, const BasaltRead& read) {
   const TensorInfo& meta = section("meta");
   Q27_CHECK(meta.nbytes > 0 && meta.nbytes <= 32 << 20, "invalid Basalt section size: meta");
   std::string text(size_t(meta.nbytes), '\0');
-  read(text.data(), meta.nbytes, meta.offset);
+  pread_all(fd, text.data(), meta.nbytes, meta.offset);
   p.config = Json::parse(text);
   p.kv.kind = Json::Object;
   for (const auto& [key, value] : p.config["gguf_kv"].obj)

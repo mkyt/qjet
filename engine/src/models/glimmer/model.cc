@@ -9,6 +9,7 @@
 
 #include "common.h"
 #include "fs.h"
+#include "gguf_file.h"
 #include "kernels.h"
 #include "mmproj.h"
 

@@ -1,5 +1,5 @@
 """The ggml tensor types by number: the sizes of their blocks, the names, and which of them the engine runs. The one table
-on the Python side; the engine's is common/safetensors.cc ggml_block (engine/tests_cpu/test_ggml_types.py compares them)."""
+on the Python side; the engine's is common/gguf_file.cc ggml_block (engine/tests_cpu/test_ggml_types.py compares them)."""
 
 # type id -> (name, values per block, bytes per block)
 TYPES = {

@@ -8,6 +8,7 @@
 
 #include "common.h"
 #include "fs.h"
+#include "gguf_file.h"
 
 namespace q27 {
 namespace {
@@ -108,7 +109,7 @@ LoraSet::LoraSet(const std::string& spec, const std::string& arch) {
       path.resize(star);
     }
     auto f = std::make_unique<File>();
-    f->gguf = ends_with(path, ".gguf");
+    f->gguf = is_gguf(path);
     if (!f->gguf && !ends_with(path, ".safetensors")) path += "/adapter_model.safetensors";
     f->path = path;
     f->t = std::make_unique<SafeTensors>(path);

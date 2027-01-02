@@ -17,6 +17,7 @@
 #include <tuple>
 
 #include "fs.h"
+#include "gguf_file.h"
 #include "kernels.h"
 #include "memory.h"
 #include "ops.h"
@@ -58,7 +59,7 @@ std::string model_file(const std::string& path) {
   std::vector<std::string> found;
   for (const auto& e : fs::directory_iterator(p)) {
     const std::string n = e.path().filename().string();
-    if (n.size() > 5 && n.substr(n.size() - 5) == ".gguf" && n.find("-00001-of-") != std::string::npos)
+    if (is_gguf(n) && n.find("-00001-of-") != std::string::npos)
       found.push_back(e.path().string());
   }
   Q27_CHECK(found.size() == 1, path + ": expected one GGUF file named *-00001-of-*.gguf");
@@ -586,7 +587,7 @@ void Qwen4Model::load_mtp(const std::string& path) {
     std::vector<std::string> found;
     for (const auto& e : fs::directory_iterator(fs_path(path))) {
       const std::string n = e.path().filename().string();
-      if (n.size() > 5 && n.substr(n.size() - 5) == ".gguf" && n.find("mtp") != std::string::npos)
+      if (is_gguf(n) && n.find("mtp") != std::string::npos)
         found.push_back(e.path().string());
     }
     Q27_CHECK(found.size() == 1, path + ": expected one GGUF file named *mtp*.gguf");

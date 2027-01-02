@@ -11,6 +11,7 @@
 
 #include "common.h"
 #include "fs.h"
+#include "gguf_file.h"
 #include "json.h"
 #include "mmproj.h"
 

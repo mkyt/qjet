@@ -12,7 +12,7 @@ COMMON = ROOT / "engine/src/common"
 
 
 def test_block_sizes():
-    text = (COMMON / "safetensors.cc").read_text(encoding="utf-8").replace("case kGgmlNvfp4:", "case 40:")
+    text = (COMMON / "gguf_file.cc").read_text(encoding="utf-8").replace("case kGgmlNvfp4:", "case 40:")
     ours = {int(t): (int(n), int(b)) for t, n, b in re.findall(r"case (\d+): return \{(\d+), (\d+)\};", text)}
     assert ours == {t: (n, b) for t, (_, n, b) in ggml.TYPES.items()}
 
