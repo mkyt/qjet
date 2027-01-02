@@ -1,0 +1,28 @@
+# The engine's tests that need no GPU and no CUDA toolkit (engine/tests_cpu): the readers of the weight files and the
+# host side of the prefix cache, compiled with the host compiler, and the C ABI against its Python side. For pull
+# requests too. Under a minute. The kernels' tests (engine/tests) need the GPU: they are run before tagging.
+name: engine-tests
+
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - engine/**
+      - qjet/**
+      - .github/workflows/engine-tests.yml
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - run: pip install pytest
+      - run: python -m pytest -q -rs engine/tests_cpu
