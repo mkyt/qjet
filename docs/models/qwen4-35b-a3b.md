@@ -68,10 +68,31 @@ chat protocol), into `$HF_HOME/qjet/gguf/`. A path to the first `.gguf` file wor
 The server serves one model at a time: another profile changes it with an engine restart
 ([Switching models by request](../configuration.md#switching-models-by-request), the configurator, the stats page).
 
-### Local Basalt packs
+### Basalt packs
 
-Set `WEIGHTS` to the path of a single-file Qwen4-35B-A3B `.basalt` v2 pack with v6 NVFP4 experts.
-The engine reads the n-gram table and embedded vision tower from the file. DFlash 2 still uses its separate
+A single-file Qwen4-35B-A3B `.basalt` pack (container version 2) with v6 NVFP4 experts runs too, which is how many
+fine-tunes of this model are published. Packs with other experts (MXFP8, STQ, EXL3, a GGUF's IQ3) and container
+version 3 do not. `model.weights` (`WEIGHTS`) names one in three ways:
+
+- `ORG/NAME`: the pack of a repository that has only one, and no GGUF or safetensors weights.
+- `ORG/NAME:PACK`: the pack whose file name ends with `PACK` (`jesdga/Qwen4-35B-A3B-Basalt:NVFP4`), or has it as its
+  whole name. A name that is exactly the last part comes first: `:NVFP4` is `...-NVFP4.basalt`, and
+  `:NVFP4-PLE-Q8_0` the pack with the larger n-gram table. Where several packs fit, none is taken: the download lists
+  them, with which of them run.
+- the path of a `.basalt` file.
+
+A repository with several packs always needs the second form, even when only one of them runs today, so that a name
+means the same file in every version of QJet. `@REVISION` after `ORG/NAME` names a commit. The configurator finds the
+packs under **Other checkpoints** (search, or paste a repository or the page of a file), shows which ones run and
+writes the full name.
+
+```bash
+scripts/download_weights.py --check --weights jesdga/Qwen4-35B-A3B-Basalt            # lists the packs, a few MB each
+scripts/download_weights.py --weights jesdga/Qwen4-35B-A3B-Basalt:NVFP4              # 34.4 GB, and the DFlash 2 drafter
+```
+
+The download reads the pack's header first and refuses one that does not run before it downloads the weights. The
+engine reads the n-gram table and embedded vision tower from the file. DFlash 2 still uses its separate
 checkpoint. Use `SPEC=none` to run without a drafter. Loading the pack's MTP block is unsupported.
 
 The loader uses the pack's tokenizer and prefers its chat template. For packs without a template it uses the
@@ -79,7 +100,7 @@ Apache-2.0 Qwen4 template from the unsloth GGUF, with the source revision record
 `frontend/templates/qwen4.jinja`. Row-scaled INT8 and FP8 matrices are adapted to Q8_0 during loading.
 When GDN combines Q6_K projections with BF16 rows it converts both to Q8_0.
 
-For a compatibility check before downloading weights, pass a byte-range reader and the file size to
+To check a pack from a program of your own, pass a byte-range reader and the file size to
 `qjet.basalt.read(read_at, size)`. The callback takes an offset and a length. Only the directory and
 JSON metadata are read. Pass the returned pair to `basalt.problem(*pair)` for a rejection reason or
 `None`. The engine validates the dense index and expert layout when it opens the file.

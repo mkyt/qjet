@@ -12,7 +12,7 @@ specification, weights, settings, benchmarks and quality:
 ## Weight formats
 
 **safetensors** here means a quantized checkpoint as its publisher made it (NVFP4 or MXFP4); **GGUF** means the files
-llama.cpp runs. Both load as they are: nothing is converted on disk.
+llama.cpp runs. Qwen4-35B-A3B also loads [Basalt packs](qwen4-35b-a3b.md#basalt-packs) with NVFP4 experts. All load as they are: nothing is converted on disk.
 
 | Model | safetensors | GGUF |
 | --- | --- | --- |
@@ -142,6 +142,8 @@ profile of `config/qjet.toml` (or `QJET_PROFILE`), with `WEIGHTS` and `SPEC` of 
   `UD-Q4_K_XL` with host RAM for the full context (only `UD-Q4_K_XL` is measured)
   ([GGUF files](qwen3.8-27b.md#gguf-files), [Muse Glimmer](muse-glimmer-1.5-30b.md#gguf-files),
   [Qwen4-35B-A3B](qwen4-35b-a3b.md)).
+- **Basalt packs of Qwen4-35B-A3B** with NVFP4 experts: `ORG/NAME` where the repository has only one, else
+  `ORG/NAME:NVFP4` ([details](qwen4-35b-a3b.md#basalt-packs)).
 - **Another n-gram table for Qwen4-35B-A3B**: `QWEN4_PLE_TABLE=ORG/NAME:QUANT` ([details](qwen4-35b-a3b.md#another-n-gram-table)).
 - **Other NVFP4 checkpoints** of Qwen3.8-27B, such as fine-tunes: [Other checkpoints](qwen3.8-27b.md#nvfp4-checkpoints-safetensors).
 - <a id="another-dflash-2-drafter"></a>**Another DFlash 2 drafter.** Several people publish drafters for these models, such as
@@ -156,11 +158,11 @@ profile of `config/qjet.toml` (or `QJET_PROFILE`), with `WEIGHTS` and `SPEC` of 
   which the chat page shows under each answer.
 - **No draft.** `SPEC=none` downloads and loads no draft model (slower decode, a little more KV cache).
 - **Removing weights.** **Remove** in the configurator's Models view, or `scripts/download_weights.py --remove WEIGHTS`
-  (`--dry-run` first lists what it deletes): the repository's folder, or for one quantization of a GGUF repository
-  that holds others, only its files. The draft model stays. `--list` prints what the folder holds.
+  (`--dry-run` first lists what it deletes): the repository's folder, or for one quantization or Basalt pack of a
+  repository that holds others, only its files. The draft model stays. `--list` prints what the folder holds.
 - **Checking a checkpoint first.** `scripts/download_weights.py --check --weights ORG/NAME[:QUANT]` reads only the
   headers (a few MB) and says whether the server runs it, its size, whether its tokenizer and chat template are the
-  model's, and a GGUF repository's quantizations (`--all-quants` reads each one's header); the configurator's
+  model's, and a repository's GGUF quantizations (`--all-quants` reads each one's header) or Basalt packs; the configurator's
   **Check** shows the same.
 - **A repository that changes.** Authors upload newer files under the same names. The first download takes the newest
   version (commit), and a name without `@REVISION` then stays at it: a newer upload is never downloaded by itself.

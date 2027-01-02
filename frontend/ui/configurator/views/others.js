@@ -1,6 +1,6 @@
 // Other checkpoints of a model: in the folder, known to work (models/*.toml), and found on Hugging Face. A checkpoint
-// from Hugging Face is checked first (its headers only, a few MB) before it can be chosen; a GGUF repository shows
-// its quantizations, each checked on request.
+// from Hugging Face is checked first (its headers only, a few MB) before it can be chosen; a repository of
+// GGUF files or Basalt packs shows each of them, GGUF files checked on request.
 
 import {html, nothing} from "../vendor/lit-html/lit-html.js";
 import {live} from "../vendor/lit-html/directives/live.js";
@@ -8,7 +8,7 @@ import {S, ui, update} from "../store.js";
 import * as api from "../api.js";
 import {pill, banner, loading, details, fitPill, fitWhy} from "../components.js";
 import {gb, grouped, oneLine} from "../format.js";
-import {defaultCheckpoint, repoOf, unpinned} from "../logic.js";
+import {defaultCheckpoint, unpinned, weightsOf} from "../logic.js";
 import {setValue, chooseWeights, weights, version} from "../actions.js";
 import {versionLine} from "./versions.js";
 
@@ -59,34 +59,36 @@ async function search(m) {
 }
 
 function pasted() {
-  const w = String(S.ui.query || "").includes(":") ? String(S.ui.query).trim() : repoOf(S.ui.query);
+  const w = weightsOf(S.ui.query);
   if (!w.includes("/")) return;
   ui({search: {results: [{id: w, kind: "pasted", format: "", downloads: null}]}});
   check(w);
 }
 
-// What a check found: whether it runs, the size, the tokenizer and template, and a GGUF repository's quantizations.
+// What a check found: whether it runs, the size, the tokenizer and template, and a repository's GGUF quantizations or
+// Basalt packs (of several packs none is checked for the repository: one must be chosen).
 function compat(w, c) {
   const who = c.quants?.length && c.quant ? `${c.quant}: ` : "";
-  const runs = c.ok ? pill("ok", `${who}runs`) : c.error ? pill("bad", `${who}not supported`) : pill("info", "not checked by the engine");
+  const runs = c.ok ? pill("ok", `${who}runs`) : c.error ? pill("bad", `${who}not supported`) : c.choose ? pill("info", "choose one") : pill("info", "not checked by the engine");
   const measured = new Set((S.models?.models || []).flatMap(m => m.checkpoints.filter(k => k.measured).map(k => k.weights)));
   const lines = [
-    c.choose ? `The smallest quantization was checked (${c.quant}); choose one below.` : null,
-    c.error ? oneLine(c.error) : c.note ? oneLine(c.note) : null,
+    c.choose && c.quant ? `The smallest quantization was checked (${c.quant}); choose one below.` : null,
+    c.error ? oneLine(c.error) : c.choose && !c.quant ? "Several Basalt packs: choose one below." : c.note ? oneLine(c.note) : null,
     c.tokenizer ? `Tokenizer: ${c.tokenizer.text}` : null,
     c.template ? `Chat template: ${c.template.text}` : null,
   ].filter(Boolean);
+  const packs = c.format === "basalt";
   const open = S.ui.quantsOpen?.[w] ?? (!c.ok || !!c.choose);  // (the quantization checked does not run: the others, at once)
   const quants = c.quants?.length ? html`<details class="quants" @toggle=${e => { S.ui.quantsOpen = {...S.ui.quantsOpen, [w]: e.target.open}; }}
-      ?open=${open}><summary>${c.quants.length} quantizations in ${c.repo || "this folder"}</summary>
-    <table><tr><th>Quantization</th><th>Size</th><th>Runs</th><th></th></tr>${c.quants.map(q => {
-      const name = `${c.repo}:${q.tag}`;
+      ?open=${open}><summary>${c.quants.length} ${packs ? (c.quants.length === 1 ? "Basalt pack" : "Basalt packs") : "quantizations"} in ${c.repo || "this folder"}</summary>
+    <table><tr><th>${packs ? "Pack" : "Quantization"}</th><th>Size</th><th>Runs</th><th></th></tr>${c.quants.map(q => {
+      const name = q.weights;
       return html`<tr class=${q.file === c.file ? "on" : ""}><td class="mono">${q.tag}${measured.has(name) ? html` ${pill("ok", "measured")}` : nothing}</td><td>${gb(q.bytes)}</td>
         <td>${!q.checked ? html`<span class="muted">not checked</span>` : q.ok ? "yes" : html`no <span class="small muted">${oneLine(q.why)}</span>`}</td>
         <td>${q.checked && q.ok ? choose(name) : nothing}</td></tr>`;
     })}</table>
     ${c.quants.some(q => !q.checked) ? html`<button class="btn link" ?disabled=${c.loading} @click=${() => check(w, true)}>
-      ${c.loading ? "Checking every quantization" : "Check every quantization"}</button>
+      ${c.loading ? `Checking every ${packs ? "pack" : "quantization"}` : `Check every ${packs ? "pack" : "quantization"}`}</button>
       <span class="small muted">reads each one's header (a few MB each; about 6 s each on a 15 MB/s line)</span>` : nothing}</details>` : nothing;
   return html`<div class="compat"><div class="meta">${runs}${c.bytes ? html`<span>${gb(c.bytes)}${c.download ? `, ${gb(c.download)} to download` : ", in this folder"}</span>` : nothing}</div>
     ${lines.map(l => html`<div class="small">${l}</div>`)}${quants}</div>`;
@@ -101,8 +103,8 @@ function state(w) {
 
 function found(r) {
   const c = checks[r.id];
-  const ok = c && !c.error && (c.ok || c.ok == null) && (!c.loading || c.quants);
-  const w = c?.quant && !r.id.includes(":") ? `${c.repo}:${c.quant}` : r.id;
+  const ok = c && !c.error && !(c.choose && !c.quant) && (c.ok || c.ok == null) && (!c.loading || c.quants);
+  const w = c?.choice || r.id;
   return row(r.id, html`${pill("", r.kind)}${r.format ? html`<span>${r.format}</span>` : nothing}
     ${r.downloads != null ? html`<span>${grouped(r.downloads)} downloads</span>` : nothing}${state(r.id)}`,
     ok ? choose(w) : nothing, w === weights(), c && (!c.loading || c.quants) ? compat(r.id, c) : nothing);
@@ -110,7 +112,7 @@ function found(r) {
 
 function local(o) {
   const c = checks[o.weights];
-  return row(o.label, html`${pill("ok", "in this folder")}<span>found by its config or GGUF header</span>${state(o.weights)}`,
+  return row(o.label, html`${pill("ok", "in this folder")}<span>found by its config or file header</span>${state(o.weights)}`,
     choose(o.weights), o.weights === weights(), c && (!c.loading || c.quants) ? compat(o.weights, c) : nothing);
 }
 
@@ -130,6 +132,6 @@ export function others(m) {
       <button class="btn" @click=${() => search(m)}>Search</button><button class="btn" @click=${pasted}>Check this one</button></div>
     ${s?.loading ? html`<p>${loading("Searching")}</p>` : s?.error ? banner("bad", s.error)
       : s?.results ? (s.results.length ? html`<div class="grp spaced">${s.results.map(found)}</div>` : html`<p class="small muted">Nothing found.</p>`) : nothing}
-    <p class="small muted tight">Hugging Face is searched only when you press Search. Check reads a checkpoint's headers (a few MB), nothing else: whether it runs, its tokenizer and chat template next to the model's, and a GGUF repository's quantizations.</p>`;
+    <p class="small muted tight">Hugging Face is searched only when you press Search. Check reads a checkpoint's headers (a few MB), nothing else: whether it runs, its tokenizer and chat template next to the model's, and a repository's GGUF quantizations or Basalt packs.</p>`;
   return details(S.ui.othersOpen, open => { S.ui.othersOpen = open; }, "Other checkpoints", "optional: other quantizations, fine-tunes", body);
 }

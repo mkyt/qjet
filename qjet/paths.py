@@ -187,13 +187,13 @@ def repo_snapshot(repo: str, rev: str | None = None) -> pathlib.Path:
 
 
 def gguf_files(snap: pathlib.Path):
-    """The .gguf files of a snapshot directory, relative ("dir/name.gguf")."""
-    return sorted(str(f.relative_to(snap)).replace(os.sep, "/") for f in snap.rglob("*.gguf") if f.is_file())
+    """The .gguf files and Basalt packs of a snapshot directory, relative ("dir/name.gguf")."""
+    return sorted(str(f.relative_to(snap)).replace(os.sep, "/") for end in gguf_names.FILES for f in snap.rglob("*" + end) if f.is_file())
 
 
 def gguf_path(weights: str):
-    """The GGUF file a WEIGHTS value names (ggufmeta: ORG/NAME[@REVISION]:QUANT, a .gguf path, or ORG/NAME of a
-    downloaded repository of GGUF files), else None. FileNotFoundError when it is not downloaded, ValueError when the
+    """The GGUF file a WEIGHTS value names (ggufmeta: ORG/NAME[@REVISION]:QUANT, a .gguf or .basalt path, or ORG/NAME
+    of a downloaded repository of GGUF files or of one Basalt pack), else None. FileNotFoundError when it is not downloaded, ValueError when the
     quantization names no single file."""
     spec = gguf_names.parse(weights)
     if spec is None:
@@ -205,7 +205,8 @@ def gguf_path(weights: str):
         except FileNotFoundError:
             return None
         files = gguf_files(snap)
-        if (snap / "config.json").is_file() or not gguf_names.model_files(files):
+        if not gguf_names.model_files(files) or (snap / "config.json").is_file() and not (
+                gguf_names.packs_only(files) and not any(snap.rglob("*.safetensors"))):
             return None
         return snap / gguf_names.pick(files, None)
     if spec[0] == "file":

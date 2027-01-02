@@ -14,6 +14,10 @@ before. A commit already downloaded is never downloaded again. Before downloadin
 hundred KB) go through the engine's own checks (q27_plan, no GPU), so an unsupported checkpoint stops here rather than
 after 20 GB; the check needs the engine library (QJET_LIB), and is skipped without it.
 
+A single-file Basalt pack of Qwen4-35B-A3B is ORG/NAME[@REVISION] where the repository has only one and no other weights, else
+ORG/NAME[@REVISION]:PACK with the end of the file's name (NVFP4) or all of it; among several one must be named. Its header
+(a few MB) is checked first; the n-gram table and the vision tower are in it, and the drafter comes as with a GGUF.
+
 A GGUF is named as llama.cpp's -hf names it: ORG/NAME[@REVISION]:QUANT (ORG/NAME alone, for a repository of GGUF files:
 Q4_K_M, or its only model file). Before a download its header (a few MB) is checked, and says which model it is:
   - Qwen3.8-27B (llama.cpp's qwen35): one file, the repository's mmproj GGUF (the vision tower; not with VISION=off)
@@ -52,7 +56,8 @@ its final name. HF_TOKEN, if set, is sent (needed for gated repositories).
 
 --check only checks --weights (from its headers, nothing downloaded) and prints what it found: the model, the format, the
 size, for a GGUF repository its quantizations (sizes; the named one's header checked, every one's with --all-quants),
-and whether its tokenizer and chat template are those of the model (the digests in frontend/models/*.toml).
+and whether its tokenizer and chat template are those of the model (the digests in frontend/models/*.toml). Of a
+repository of several Basalt packs every one is checked.
 
 --list prints the checkpoints in $HF_HOME as JSON (as the configurator lists them). --remove WEIGHTS deletes one: its
 repository's folder, or for one quantization of a GGUF repository that holds others, only its files and their blobs.
@@ -88,7 +93,7 @@ if __name__ == "__main__":  # (the weights and the draft of the chosen profile, 
     except config.ConfigError as e:
         sys.exit(f"settings: {e}")
 
-from qjet import adapters, checkpoints, downloads, drafters, gguf_names, gguf_tokenizer, ggufmeta, paths, releases  # noqa: E402
+from qjet import adapters, basalt, checkpoints, downloads, drafters, gguf_names, gguf_tokenizer, ggufmeta, paths, releases  # noqa: E402
 
 HF = "https://huggingface.co"
 CHUNK = 8 << 20
@@ -205,13 +210,18 @@ def remote_header(repo, rev, path):
     return ggufmeta.read_header(read)
 
 
-def gguf_header(repo, rev, path, local):
-    """(metadata, tensors) of a GGUF file: the downloaded one, else from the repository."""
+def gguf_header(repo, rev, path, local, size=None):
+    """(metadata, tensors) of a GGUF file or a Basalt pack (of `size` bytes): the downloaded one, else from the repository."""
     if local.is_file():
         try:
             return ggufmeta.header(local)
         except (ValueError, KeyError, struct.error):
+            if not repo or gguf_names.is_pack(path):
+                raise
             pass  # (a partial file)
+    if gguf_names.is_pack(path):
+        url = f"{HF}/{repo}/resolve/{rev}/{urllib.parse.quote(path)}"
+        return basalt.header(*basalt.read(lambda at, n: get(url, {"Range": f"bytes={at}-{at + n - 1}"}), size))
     return remote_header(repo, rev, path)
 
 
@@ -443,7 +453,7 @@ def version_here(repo, rev, tag=None, kind="weights"):
             continue
         names = [f.relative_to(snap).as_posix().removesuffix(".incomplete") for f in snap.rglob("*") if not f.is_dir()]
         if not tag or any(n == tag or n.startswith(tag + "/") or n.endswith(".gguf") and gguf_names.file_tag(n).lower() == tag.lower()
-                          for n in names):
+                          for n in names) or kind == "weights" and any(map(gguf_names.is_pack, gguf_names.matches(names, tag))):
             return commit
     return None
 
@@ -452,9 +462,11 @@ def listing_of(repo, rev, tag=None, kind="weights"):
     """(commit, [(path, size, sha256 or None)], offline) of a repository: the commit downloaded before (version_here),
     else the Hub's; without the Hub, the downloaded snapshot's files."""
     commit = version_here(repo, rev, tag, kind)
-    if commit and kind == "weights" and not tag and rev == "main" and \
-            gguf_names.model_files(paths.gguf_files(paths.HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots" / commit)):
-        commit = None  # (a repository of GGUF files as a whole: the newest, which another quantization is downloaded from)
+    if commit and kind == "weights" and not tag and rev == "main":
+        base = paths.HF_HUB / f"models--{repo.replace('/', '--')}"
+        files = gguf_names.model_files(paths.gguf_files(base / "snapshots" / commit))
+        if any(not gguf_names.is_pack(f) or downloads.pack_tag(base, base / "snapshots" / commit, f) for f in files):
+            commit = None  # (a repository of GGUF files or of several packs as a whole: the newest, which another one is downloaded from)
     try:
         commit = commit or commit_of(repo, rev)
         return commit, files_of(repo, commit), False
@@ -485,6 +497,8 @@ def compare_tokenizer(family, tok):
     if not m.get("vocabulary"):
         return {"same": None, "text": "no tokenizer of the model to compare with"}
     same_vocab, same_added = vocab == m["vocabulary"], added == m.get("added_tokens")
+    if [vocab, added] == m.get("basalt_tokenizer"):
+        same_vocab = same_added = True
     if same_vocab and same_added:
         text = f"the same as {m['name']}'s"
     elif same_vocab:
@@ -670,15 +684,43 @@ def extra_compat(what, name, family):
     return {**out, "choices": choices}
 
 
-def gguf_compat(repo, commit, snap, names, sizes, quant, all_quants):
-    """compat() of a repository of GGUF files: every quantization with its size, and the chosen one's header checked
-    (all of them with all_quants: a few MB each)."""
-    files = gguf_names.model_files(names)
-    quants = [{"tag": gguf_names.file_tag(f), "file": f, "bytes": sum(sizes.get(p, 0) for p in gguf_names.parts(f)),
-               "checked": False} for f in files]
-    out = {"format": "gguf", "quants": quants}
+def check_quant(repo, commit, snap, q, sizes):
+    """Reads the header of one of gguf_compat()'s quantizations q and fills in checked, ok, why and family; returns its
+    metadata (None: unreadable)."""
+    kv, model = None, None
     try:
-        chosen = gguf_names.pick(names, quant)
+        kv, tensors = gguf_header(repo, commit, q["file"], snap / q["file"], sizes.get(q["file"]))
+        model = ggufmeta.model_type(kv)
+        why = check_gguf(kv, tensors)
+        if not why and model == "qwen4_moe":
+            table = os.environ.get("QWEN4_PLE_TABLE")
+            second = gguf_names.parts(q["file"])[-1]
+            why = check_table(table) if table else ggufmeta.check_table(
+                tensors if second == q["file"] else gguf_header(repo, commit, second, snap / second)[1])
+    except (OSError, ValueError, KeyError, IndexError, struct.error) as e:
+        why = str(e)
+    q.update(checked=True, ok=why is None, why=why, family=model)
+    return kv
+
+
+def gguf_compat(repo, commit, snap, names, sizes, quant, all_quants, name=None, chosen=None):
+    """compat() of a repository of GGUF files or Basalt packs: every quantization with its size and its name as weights
+    (after `name`, the repository's with a revision; None: its path in snap), and the chosen one's header checked (all
+    of them with all_quants: a few MB each). Among several Basalt packs none is chosen: all are checked."""
+    files = gguf_names.model_files(names)
+    alone = name and gguf_names.packs_only(names) and len(files) == 1  # (ORG/NAME is enough)
+    quants = [{"tag": (tag := gguf_names.tag_of(f, names)), "file": f, "bytes": sum(sizes.get(p, 0) for p in gguf_names.parts(f)),
+               "weights": str(snap / f) if not name else name if alone else f"{name}:{tag}", "checked": False} for f in files]
+    out = {"format": "basalt" if gguf_names.packs_only(names) else "gguf", "quants": quants}
+    try:
+        chosen = chosen or gguf_names.pick(names, quant)
+    except gguf_names.Several as e:
+        few = e.files
+        with cf.ThreadPoolExecutor(4) as ex:
+            list(ex.map(lambda q: check_quant(repo, commit, snap, q, sizes), [q for q in quants if q["file"] in few or all_quants]))
+        return {**out, "format": "basalt", "quants": [q for q in quants if q["file"] in few] if quant else quants, "ok": None, "choose": True,
+                "family": next((q["family"] for q in quants if q.get("family")), None),
+                "note": f"several Basalt packs{f' match {quant}' if quant else ''}: choose one (ORG/NAME:PACK)"}
     except ValueError as e:
         if not files or quant:
             return {**out, "why": str(e)}
@@ -689,25 +731,13 @@ def gguf_compat(repo, commit, snap, names, sizes, quant, all_quants):
     for q in quants:
         if q["file"] != chosen and not all_quants:
             continue
-        kv, model = None, None
-        try:
-            kv, tensors = gguf_header(repo, commit, q["file"], snap / q["file"])
-            model = ggufmeta.model_type(kv)
-            why = check_gguf(kv, tensors)
-            if not why and model == "qwen4_moe":
-                table = os.environ.get("QWEN4_PLE_TABLE")
-                second = gguf_names.parts(q["file"])[-1]
-                why = check_table(table) if table else ggufmeta.check_table(
-                    tensors if second == q["file"] else gguf_header(repo, commit, second, snap / second)[1])
-        except (OSError, ValueError, KeyError, IndexError, struct.error) as e:
-            why = str(e)
-        q.update(checked=True, ok=why is None, why=why, family=model)
+        kv = check_quant(repo, commit, snap, q, sizes)
         if q["file"] == chosen:
             kv_chosen = kv
     q = next(x for x in quants if x["file"] == chosen)
     wanted = gguf_names.parts(chosen)
     extra = gguf_names.companions(names, chosen, mmproj=True, mtp=False)
-    out.update(quant=q["tag"], file=chosen, family=q["family"], ok=q["ok"], why=q["why"], bytes=q["bytes"],
+    out.update(format="basalt" if gguf_names.is_pack(chosen) else "gguf", quant=q["tag"], choice=q["weights"], file=chosen, family=q["family"], ok=q["ok"], why=q["why"], bytes=q["bytes"],
                download=missing_bytes(snap, wanted, sizes), mmproj=extra[0] if extra else None,
                mmproj_bytes=sizes.get(extra[0]) if extra else None)
     if kv_chosen is not None and q["family"]:
@@ -738,7 +768,7 @@ def safetensors_compat(repo, commit, snap, names, sizes, listing):
                                            f"{checkpoints.NEMOCHONK[0]} (nemochonk) and GGUF files"}
         if any(p.endswith(adapters.WEIGHTS) for p in names):
             return {"format": None, "why": "a LoRA adapter, not a checkpoint: name it in model.lora (QJET_LORA) beside the weights"}
-        return {"format": None, "why": "no config.json and no GGUF model file: not a checkpoint the server reads"}
+        return {"format": None, "why": "no config.json and no GGUF model file or Basalt pack: not a checkpoint the server reads"}
     cfg = json.loads(small_file(repo, commit, "config.json", snap))
     mt = cfg.get("model_type")
     family = mt if mt in config.FAMILIES else None
@@ -779,7 +809,7 @@ def compat(weights, all_quants=False):
         snap, name = f.parent, f.name
         names = paths.gguf_files(snap)
         sizes = {n: (snap / n).stat().st_size for n in names}
-        return {**out, **gguf_compat(None, None, snap, names, sizes, gguf_names.file_tag(name), all_quants)}
+        return {**out, **gguf_compat(None, None, snap, names, sizes, None, all_quants, chosen=name)}
     quant = None
     if weights in VARIANT_PINS:
         repo, rev = VARIANT_PINS[weights][0][:2]
@@ -802,9 +832,9 @@ def compat(weights, all_quants=False):
     out.update(repo=repo, commit=commit, offline=offline)
     gguf = gguf_names.model_files(names)
     if quant and not gguf:
-        return {**out, "why": f"{repo} has no GGUF model files (no {quant})"}
+        return {**out, "why": f"{repo} has no GGUF model files or Basalt packs (no {quant})"}
     if gguf and (quant or not any(p.endswith(".safetensors") for p in names)):  # (unsloth's have a config.json too)
-        return {**out, **gguf_compat(repo, commit, snap, names, sizes, quant, all_quants)}
+        return {**out, **gguf_compat(repo, commit, snap, names, sizes, quant, all_quants, weights.partition(":")[0])}
     try:
         return {**out, **safetensors_compat(repo, commit, snap, names, sizes, listing)}
     except (OSError, ValueError) as e:
@@ -825,9 +855,10 @@ def say_compat(c):
     for k in ("tokenizer", "template"):
         if c.get(k):
             print(f"  {k}: {c[k]['text']}")
+    wide = max([14, *(len(q["tag"]) for q in c.get("quants") or ())])
     for q in c.get("quants") or ():
         state = "" if not q["checked"] else " ok" if q["ok"] else f" no: {q['why']}"
-        print(f"  {q['tag']:<14} {q['bytes'] / 1e9:6.1f} GB{state}")
+        print(f"  {q['tag']:<{wide}} {q['bytes'] / 1e9:6.1f} GB{state}")
 
 
 KINDS = ("weights", "lora", "table", "draft")  # what a name is of: model.weights, one of model.lora, model.ple_table, model.draft_model
@@ -862,6 +893,8 @@ def versions(kind, name):
         return {**out, "error": f"cannot read {repo} at {HF} ({e})"}
     try:
         wanted = downloads.version_files(list(new), tag, kind)
+    except gguf_names.Several as e:
+        return {**out, "gone": True, "error": f"the newest version has {e}"}
     except ValueError as e:
         return {**out, "gone": True, "error": f"the newest version does not have it: {e}"}
     if kind == "weights" and wanted[0].endswith(".gguf"):
@@ -893,7 +926,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--weights", default=os.environ.get("WEIGHTS") or "gdnfp4",
                     help="a weight variant (gdnfp4, nvidia, quasar), a Hugging Face repository ORG/NAME[@REVISION], or a GGUF "
-                         "file of one as llama.cpp names it: ORG/NAME[@REVISION]:QUANT")
+                         "file or Basalt pack of one: ORG/NAME[@REVISION]:QUANT")
     ap.add_argument("--no-draft", action="store_true", default=os.environ.get("SPEC") == "none",
                     help="without the draft of SPEC (DSpine by default; speculative decoding off: SPEC=none)")
     ap.add_argument("--no-check", action="store_true", help="download a repository without the engine's check")
@@ -1093,8 +1126,8 @@ def main():
             continue
         names = [p for p, _, _ in listing]
         snap = base / "snapshots" / commit
-        if check == "check" and "config.json" not in names and gguf_names.model_files(names):
-            check = "gguf"  # (ORG/NAME of a repository of GGUF files: llama.cpp's default file)
+        if check == "check" and (gguf_names.packs_only(names) or "config.json" not in names and gguf_names.model_files(names)):
+            check = "gguf"  # (ORG/NAME of a repository of GGUF files: llama.cpp's default file; its only Basalt pack)
         elif check == "check" and "config.json" in names:
             add_drafter(json.loads(small_file(repo, commit, "config.json", snap)).get("model_type"), main)
         gguf_ok = False
@@ -1143,7 +1176,11 @@ def main():
         if check == "gguf":
             try:
                 only = gguf_names.pick(names, only)
-                kv, tensors = gguf_header(repo, commit, only, snap / only)
+                kv, tensors = gguf_header(repo, commit, only, snap / only, {p: s for p, s, _ in listing}[only])
+            except gguf_names.Several:
+                c = gguf_compat(repo, commit, snap, names, {p: s for p, s, _ in listing}, tag, False, repo if rev == "main" else f"{repo}@{rev}")
+                fail(f"{repo}@{commit[:7]} has {c['note'].partition(':')[0]}; name the one you want:" + "".join(
+                    f"\n  {q['weights']} ({q['bytes'] / 1e9:.1f} GB): " + ("runs" if q["ok"] else f"does not run ({q['why']})") for q in c["quants"]))
             except (OSError, ValueError, KeyError, struct.error) as e:
                 fail(f"{repo}@{commit[:7]}: {e}")
             model = ggufmeta.model_type(kv)

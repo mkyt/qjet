@@ -30,15 +30,33 @@ def downloaded_repos():
         for snap in sorted(base.glob("snapshots/*")):
             if releases.is_model(snap):
                 out[name(snap)] = snap
-            elif not (snap / "config.json").exists():
-                for f in gguf_names.model_files(paths.gguf_files(snap)):  # (GGUF files of the model: name:QUANT)
-                    try:
-                        if ggufmeta.check(*ggufmeta.header(snap / f)) is None:
-                            tag = gguf_names.file_tag(f)
-                            out[f"{name(snap, tag)}:{tag}"] = snap / f
-                    except (OSError, ValueError, KeyError):
-                        pass
+            files = gguf_names.model_files(paths.gguf_files(snap))
+            if (snap / "config.json").exists():
+                files = [f for f in files if gguf_names.is_pack(f)]
+            for f in files:  # (GGUF files of the model: name:QUANT)
+                try:
+                    if ggufmeta.check(*ggufmeta.header(snap / f)) is None:
+                        tag = pack_tag(base, snap, f) if gguf_names.is_pack(f) else gguf_names.file_tag(f)
+                        out[name(snap, tag) + (f":{tag}" if tag else "")] = snap / f
+                except (OSError, ValueError, KeyError):
+                    pass
     return out
+
+
+def pack_tag(base, snap, f):
+    """What follows the colon in the name of a downloaded Basalt pack: as it was named for the download (version_ref),
+    None for a repository's name alone, else the file's whole name, which fits whatever else the repository has."""
+    files = paths.gguf_files(snap)
+    for ref in sorted((base / "refs" / "qjet").glob("*"), key=lambda r: len(r.name)):
+        if ref.is_file() and ref.read_text(encoding="utf-8").strip() == snap.name and gguf_names.matches(files, ref.name) == [f]:
+            stem = gguf_names.stem_of(f)
+            return stem[-len(ref.name):] if stem.lower().endswith(ref.name) else pathlib.PurePosixPath(f).name
+    main = base / "refs" / "main"
+    if gguf_names.packs_only(files) and len(gguf_names.model_files(files)) == 1 and not (snap / "config.json").exists() \
+            and main.is_file() and main.read_text(encoding="utf-8").strip() == snap.name:
+        return None
+    name = pathlib.PurePosixPath(f).name
+    return name if gguf_names.matches(files, name) == [f] else f
 
 
 def unreadable_repos():
@@ -184,7 +202,7 @@ def removal(weights: str, kind: str = "weights") -> dict:
     store that repositories share go too when no other repository uses them (_store_files).
     Draft models and other repositories stay. ValueError for a .gguf file outside the cache, FileNotFoundError when it
     is not downloaded. ORG/NAME:QUANT of a repository of Qwen4-35B-A3B's n-gram tables: that table. ORG/NAME@COMMIT when
-    the repository has other versions here: that version's files. kind: name_parts'."""
+    the repository has other versions here: that version's files. ORG/NAME of a Basalt pack: that pack, as with a quantization. kind: name_parts'."""
     if kind == "lora":
         parts = paths.name_parts(weights, kind)
         if not parts:
@@ -211,6 +229,13 @@ def removal(weights: str, kind: str = "weights") -> dict:
         store = [f for f in _store_files(base, {_blob_key(f) for f in files}) if base not in f.parents]
         return {"repo": repo, "paths": [str(p) for p in [base, *store]], "bytes": _freed(files + store), "whole": True}
 
+    if not spec and weights not in checkpoints.VARIANT_REPOS:  # (a repository's Basalt pack: others of it may be here)
+        try:
+            if (pack := paths.gguf_path(weights)) and gguf_names.is_pack(pack):
+                snap = base / "snapshots" / paths.commit_of(*r)
+                spec = ("repo", repo, r[1], pack.relative_to(snap).as_posix())
+        except (FileNotFoundError, ValueError):
+            pass
     if not spec:
         rev = None if weights in checkpoints.VARIANT_REPOS else r[1]
         if not rev or len(list(base.glob("snapshots/*"))) < 2:

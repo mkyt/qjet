@@ -250,9 +250,9 @@ def test_search_adapters_and_tables(monkeypatch):
 
 
 def test_search_says_the_format(monkeypatch):
-    # A Basalt pack is "other" whatever else its name and tags say; a GGUF repository that also names Basalt in its tags is not.
-    repos = {"a/M-Basalt": ([], "other"), "a/M-NVFP4-Basalt": (["nvfp4"], "other"), "a/M-UD-Q6_K_XL-Basalt": (["gguf"], "other"),
-             "a/M-NVFP4-pack": (["basalt"], "other"), "a/M-GGUF": (["gguf", "basalt"], "gguf"), "a/M-NVFP4": ([], "nvfp4"),
+    # A Basalt pack is "basalt" whatever else its name and tags say; a GGUF repository that also names Basalt in its tags is not.
+    repos = {"a/M-Basalt": ([], "basalt"), "a/M-NVFP4-Basalt": (["nvfp4"], "basalt"), "a/M-UD-Q6_K_XL-Basalt": (["gguf"], "basalt"),
+             "a/M-NVFP4-pack": (["basalt"], "basalt"), "a/M-GGUF": (["gguf", "basalt"], "gguf"), "a/M-NVFP4": ([], "nvfp4"),
              "a/M-exl3": ([], "other"), "a/M-tuned": ([], "safetensors")}
     monkeypatch.setattr(configurator, "hub_models", lambda **q: [{"id": n, "tags": t} for n, (t, _) in repos.items()])
     assert {r["id"]: r["format"] for r in configurator.search("Qwen/M", "")["results"]} == {n: f for n, (_, f) in repos.items()}

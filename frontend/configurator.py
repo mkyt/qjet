@@ -891,9 +891,9 @@ def search(base, text, kind=None):
         kind = "quantized" if f"base_model:quantized:{base}".lower() in tags else (
             "fine-tune" if f"base_model:finetune:{base}".lower() in tags else "derivative")
         low = name.lower()
-        fmt = ("other" if "basalt" in low else  # (a pack's name or tags also say what is in it: NVFP4, a GGUF's blocks)
+        fmt = ("basalt" if "basalt" in low else  # (a pack's name or tags also say what is in it: NVFP4, a GGUF's blocks)
                "gguf" if "gguf" in tags or "gguf" in low else
-               "other" if "basalt" in tags else
+               "basalt" if "basalt" in tags else
                "nvfp4" if "nvfp4" in low or "fp4" in low or "modelopt" in tags else
                "other" if any(x in low for x in ("awq", "gptq", "exl2", "exl3", "mlx", "ninfer", "strata", "-int4", "-int8", "bnb")) else "safetensors")
         out.append({"id": name, "kind": kind, "format": fmt, "downloads": m.get("downloads"), "likes": m.get("likes")})

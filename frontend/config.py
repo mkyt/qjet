@@ -198,7 +198,7 @@ SCHEMA = [
     # ---- profile: the model
     S("model.weights", "WEIGHTS", "str", "gdnfp4", "engine", "The weights: a weight variant of Qwen3.8-27B NVFP4 (gdnfp4, "
       "nvidia, quasar), ORG/NAME[@REVISION] of a checkpoint, a GGUF as llama.cpp names it (ORG/NAME[@REVISION]:QUANT "
-      "or a .gguf file), or a model directory"),
+      "or a .gguf file), a Basalt pack of Qwen4-35B-A3B (ORG/NAME, ORG/NAME:PACK or a .basalt file), or a model directory"),
     S("model.spec", "SPEC", "choice", models.defaults("model.spec"), "engine", "Speculative "
       "decoding: dspine, dflash2 or none (DSpine is Qwen3.8-27B's only; Qwen4-35B-A3B: dflash2, on with the drafter of "
       "model.drafter, or none; Muse Glimmer: dflash2, on with its DFlash 2 drafter, or none; dspine there means dflash2; "
@@ -1118,7 +1118,7 @@ def import_profile(path, file, name=None, allow_env=False, replace=False):
 
 
 def is_gguf(weights):
-    """Whether weights name a GGUF ("ORG/NAME:QUANT" or a .gguf/.basalt file)."""
+    """Whether weights name a GGUF or a Basalt pack ("ORG/NAME:QUANT" or a .gguf/.basalt file)."""
     from qjet import gguf_names
 
     w = str(weights or "")

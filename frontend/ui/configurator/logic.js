@@ -65,6 +65,16 @@ function parseTableValue(text) {
 export const repoOf = text => String(text ?? "").trim().replace(/^https?:\/\/(www\.)?(hf\.co|huggingface\.co)\//, "")
   .replace(/\/(tree|blob)\/.*$/, "").replace(/\/+$/, "");
 
+// The weights that what was pasted names: a name as it is (owner/name:quant), the page of a GGUF file or a Basalt pack,
+// or a repository's.
+export function weightsOf(text) {
+  const t = String(text ?? "").trim();
+  const file = t.match(/^https?:\/\/(?:www\.)?(?:hf\.co|huggingface\.co)\/([^/?#]+\/[^/?#]+)\/(?:blob|resolve)\/([^/?#]+)\/([^?#]+\.(gguf|basalt))(?:[?#].*)?$/i);
+  if (!file) return /^https?:/i.test(t) || !t.includes(":") ? repoOf(t) : t;
+  const [, repo, revision, path, kind] = file, name = decodeURIComponent(path);
+  return `${repo}${revision === "main" ? "" : `@${revision}`}:${/basalt/i.test(kind) ? name.split("/").pop() : quantOf(name)}`;
+}
+
 // The model's id in the API (Claude Code's ANTHROPIC_MODEL and so on): the preset's own, else its name; saveAs: the
 // name of the new preset that changes of a shipped one go into.
 export const apiName = (changes, settings, saveAs) => valueOf("model.served_model_name", changes, settings?.values)
@@ -83,20 +93,22 @@ export function presetNameProblem(name, taken) {
 // Why a preset of the user's cannot be called `name` instead ("" while that changes nothing), or null.
 export const renameProblem = (name, now, taken) => (name === now ? "" : presetNameProblem(name, taken.filter(t => t !== now)));
 
+const FILE = /\.(gguf|basalt)$/i;
+
 // A name for a preset of these weights, from their repository or file (ORG/NAME@REVISION:QUANT: name-quant), or null.
 export function nameFor(weights, taken) {
-  const w = unpinned(weights), path = /\.gguf$/i.test(w) || !/^[\w.-]+\/[\w.-]+(:|$)/.test(w);
+  const w = unpinned(weights), path = /^[^:]*\.gguf$/i.test(w) || !/^[\w.-]+\/[\w.-]+(:|$)/.test(w);
   const [repo, quant] = path ? [w] : w.split(":");
   const base = repo.split(/[\\/]/).filter(Boolean).pop() || "";
   const clean = s => s.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^[^a-z0-9]+|-+$/g, "");
-  const name = clean(quant ? `${base.replace(/-gguf$/i, "")}-${quant}` : base.replace(/\.gguf$/i, ""));
+  const name = clean(quant ? `${base.replace(/-gguf$/i, "")}-${quant.replace(FILE, "")}` : base.replace(FILE, ""));
   return [name, clean(`${repo.split("/")[0]}-${name}`)].find((n, i) => (!i || !path) && presetNameProblem(n, taken) === null) || null;
 }
 
 // The shipped preset for weights of a model: the known checkpoint's, else that of their format (config.is_gguf).
 export const presetFor = (model, weights) =>
   model.checkpoints.find(c => c.weights === unpinned(weights))?.profile
-  || model.profiles[/:|\.gguf$/i.test(String(weights).replace(/^[a-z]:[\\/]/i, "")) ? "gguf" : "safetensors"];
+  || model.profiles[/:|\.(gguf|basalt)$/i.test(String(weights).replace(/^[a-z]:[\\/]/i, "")) ? "gguf" : "safetensors"];
 
 // The checkpoint the first run starts with: the default one, or where this PC has too little memory for it (fit: only
 // models whose experts are split have one) the first listed that runs here. A checkpoint in the folder goes first.

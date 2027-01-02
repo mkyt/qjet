@@ -51,6 +51,10 @@ test("repositories", () => {
   assert.equal(L.repoOf("https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main"), "unsloth/Qwen3.8-27B-GGUF");
   assert.equal(L.repoOf(" hf.co/a/b/ ".replace("hf.co", "https://hf.co")), "a/b");
   assert.equal(L.repoOf("owner/name"), "owner/name");
+  for (const [text, w] of [["o/m", "o/m"], [" o/m:Q4 ", "o/m:Q4"], ["https://huggingface.co/o/m", "o/m"], ["https://hf.co/o/m/tree/main", "o/m"],
+                           ["https://huggingface.co/o/m/blob/main/sub/m-1.8-NVFP4.basalt", "o/m:m-1.8-NVFP4.basalt"],
+                           ["https://huggingface.co/o/m/resolve/abc/m-UD-Q4_K_XL.gguf?download=true", "o/m@abc:UD-Q4_K_XL"]])
+    assert.equal(L.weightsOf(text), w);
 });
 
 test("the API name and the checkpoint a first run starts with", () => {
@@ -63,7 +67,7 @@ test("the API name and the checkpoint a first run starts with", () => {
   const m = {checkpoints: [{weights: "nv", profile: "a-nvfp4"}, {weights: "o/m-GGUF:Q4", profile: "a-gguf"}],
              profiles: {safetensors: "a-nvfp4", gguf: "a-gguf"}};
   for (const [w, p] of [["nv", "a-nvfp4"], ["o/m-GGUF@abc:Q4", "a-gguf"], ["x/y:Q8", "a-gguf"], ["x/y", "a-nvfp4"],
-                        ["C:\\m\\y.gguf", "a-gguf"], ["C:\\m\\y", "a-nvfp4"]]) assert.equal(L.presetFor(m, w), p);
+                        ["C:\\m\\y.gguf", "a-gguf"], ["C:\\m\\y.basalt", "a-gguf"], ["/m/y.basalt", "a-gguf"], ["C:\\m\\y", "a-nvfp4"]]) assert.equal(L.presetFor(m, w), p);
   assert.deepEqual(L.parse({kind: "list"}, "a, b,,"), ["a", "b"]);
   assert.equal(L.apiName({}, null), "qjet");
   const c = (weights, ok, more) => ({weights, fit: ok == null ? null : {ok}, ...more});
@@ -91,7 +95,9 @@ test("the name of a new preset", () => {
   for (const [w, name] of [["huihui/Qwen3.8-27B-abliterated-NVFP4", "qwen3.8-27b-abliterated-nvfp4"],
                            ["huihui/Qwen3.8-27B-abliterated-NVFP4@abc123", "qwen3.8-27b-abliterated-nvfp4"],
                            ["unsloth/Qwen4-35B-A3B-GGUF@abc:UD-Q5_K_XL", "qwen4-35b-a3b-ud-q5_k_xl"],
-                           ["C:\\models\\My Tune.Q4_K_M.gguf", "my-tune.q4_k_m"], ["/hf/tuned/", "tuned"], ["quasar", "quasar"]])
+                           ["C:\\models\\My Tune.Q4_K_M.gguf", "my-tune.q4_k_m"], ["/hf/tuned/", "tuned"], ["/hf/Tune-NVFP4.basalt", "tune-nvfp4"],
+                           ["a/M-Basalt:NVFP4", "m-basalt-nvfp4"], ["a/M-Basalt:M-1.8-NVFP4.basalt", "m-basalt-m-1.8-nvfp4"],
+                           ["a/M.basalt", "m"], ["quasar", "quasar"]])
     assert.equal(L.nameFor(w, []), name);
   assert.equal(L.nameFor("a/Tuned", ["tuned"]), "a-tuned");  // (taken: with the owner's name)
   assert.equal(L.nameFor("a/Tuned", ["tuned", "a-tuned"]), null);

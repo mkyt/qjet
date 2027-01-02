@@ -14,7 +14,11 @@ def read(read_at, size):
     if len(raw) != 65536:
         raise ValueError("truncated Basalt directory")
     magic, version, count, length = struct.unpack_from("<8sIIQ", raw)
-    if (magic, version, length) != (b"BASALTMF", 2, size) or count > 511:
+    if magic != b"BASALTMF":
+        raise ValueError("not a Basalt pack")
+    if version != 2:
+        raise ValueError(f"unsupported Basalt container version {version} (this QJet reads version 2)")
+    if length != size or count > 511:
         raise ValueError("expected complete single-file Basalt v2 model")
     sections = {}
     for i in range(count):

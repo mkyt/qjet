@@ -18,6 +18,7 @@ quality_mode = false
 # qjet/gguf_tokenizer.py's vocabulary_digest and template_digest.
 vocabulary = "ba662deb2fb7e41c"
 added_tokens = "79b5241ba45633e3"
+basalt_tokenizer = ["f417bebb9f5536f0", "f86a6f5db3e79f31"]  # the same as Basalt packs write it (redundant merges, reserved ids by name): the same ids
 
 # KV bytes per token of each engine.kv_dtype with engine.idx_dtype = "fp8" (plan.py sizes engine.kv_ram_gib past the
 # VRAM's context from it): K and V of the 10 global layers, 2 heads x 256 (10,240 values; NVFP4 4.5 bits a value) and
@@ -31,6 +32,7 @@ fp16 = 22528
 [templates]                            # chat templates by digest
 fa5c7fb06ab489f8 = "RadixArk's NVFP4 release (measured)"
 50383841da44f207 = "unsloth's GGUF (measured)"
+15ba975ef272c07d = "unsloth's GGUF, an earlier revision (frontend/templates/qwen4.jinja, for Basalt packs without one)"
 
 [drafter]                              # the DFlash 2 drafters the engine is built for (qjet/drafters.py)
 hidden = 2048

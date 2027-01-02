@@ -21,7 +21,7 @@ function removePanel(weights) {
   if (!r || r.weights !== weights) return nothing;
   if (r.loading) return html`<div class="small">${loading(r.deleting ? "Deleting" : "Looking at its files")}</div>`;
   if (r.error) return banner("bad", html`${r.error}`);
-  const what = r.whole ? html`the folder of <span class="mono">${r.repo}</span>` : html`the files of this quantization in <span class="mono">${r.repo}</span>`;
+  const what = r.whole ? html`the folder of <span class="mono">${r.repo}</span>` : html`the files of this checkpoint in <span class="mono">${r.repo}</span>`;
   return banner("warn", html`Deletes ${what} (${gb(r.bytes)}). Its draft model and other checkpoints stay.
     ${r.presets?.length ? html`<br>Used by the preset${r.presets.length > 1 ? "s" : ""} <b>${r.presets.join(", ")}</b>, which would download it again.` : nothing}
     ${r.note ? html`<br>${r.note}.` : nothing}
