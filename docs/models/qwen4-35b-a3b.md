@@ -482,8 +482,8 @@ at 8 / 16 / 32 workers gained 4.0 / 2.8 / 2.4% and DFlash 2 0.3–1.4%, with ide
 #### Grouped MoE tile shapes
 
 Two shapes of the grouped routed-expert kernels are tuned for the tested GGUF: the Q5_K
-gate / up projection stages its activations in shared memory (`QWEN4_MOE_Q5_STAGE`) and the
-Q6_K down projection runs four warps per block (`QWEN4_MOE_Q6_SMALL`). Both are on by default
+gate / up projection stages its activations in shared memory (`QJET_MOE_Q5_STAGE`) and the
+Q6_K down projection runs four warps per block (`QJET_MOE_Q6_SMALL`). Both are on by default
 and keep the outputs identical. On the 32-worker mixed test on Windows (64 verification rows,
 128 steps, NVFP4 KV, median warm throughput, same build):
 
@@ -494,8 +494,8 @@ python scripts/bench_qwen4_lanes.py --workers 32 32 32 32 --steps 128 --mtp buil
 | Grouped projection settings | Aggregate tokens/s |
 |---|---:|
 | Both off | 2,799.8 |
-| `QWEN4_MOE_Q5_STAGE` only | 2,822.7 |
-| `QWEN4_MOE_Q6_SMALL` only | 2,826.2 |
+| `QJET_MOE_Q5_STAGE` only | 2,822.7 |
+| `QJET_MOE_Q6_SMALL` only | 2,826.2 |
 | Both (default) | 2,846.0 |
 
 All four settings returned the same 6,710 measured tokens. On WSL2 (in-process, FP8 KV,

@@ -9,11 +9,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
 #include <numeric>
 #include <filesystem>
 #include <fstream>
-#include <thread>
 #include <tuple>
 
 #include "fs.h"
@@ -21,6 +19,7 @@
 #include "kernels.h"
 #include "memory.h"
 #include "ops.h"
+#include "parallel.h"
 #include "safetensors.h"
 
 namespace q27 {
@@ -373,26 +372,13 @@ void Qwen4Model::load_table(const SafeTensors& f, const std::string& path) {
   host_ram_check(bytes, "QWEN4_PLE_IO=ram (the n-gram table; ssd reads it from its file)");  // (Q5_1 15.4, Q8_0 21.8 GB)
   Q27_CUDA(cudaHostAlloc(&table_host_, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
   table_bytes_ = bytes;
-  const int nt = 8;
   const size_t part = size_t(256) << 20;
-  std::vector<std::thread> th;
-  std::exception_ptr err;
-  std::mutex mu;
-  for (int t = 0; t < nt; t++)
-    th.emplace_back([&, t] {
-      try {
-        for (size_t off = size_t(t) * part; off < bytes; off += size_t(nt) * part) {
-          const int64_t len = int64_t(std::min(part, bytes - off));
-          f.read_range(name, int64_t(off), len, static_cast<uint8_t*>(table_host_) + off);
-          f.drop_cache(name, int64_t(off), len);  // (the pinned copy is the one kept: not twice 11.5 GB of RAM)
-        }
-      } catch (...) {
-        std::lock_guard<std::mutex> g(mu);
-        err = std::current_exception();
-      }
-    });
-  for (auto& x : th) x.join();
-  if (err) std::rethrow_exception(err);
+  parallel(int64_t((bytes + part - 1) / part), 8, [&](int64_t i) {
+    const size_t off = size_t(i) * part;
+    const int64_t len = int64_t(std::min(part, bytes - off));
+    f.read_range(name, int64_t(off), len, static_cast<uint8_t*>(table_host_) + off);
+    f.drop_cache(name, int64_t(off), len);  // (the pinned copy is the one kept: not twice 11.5 GB of RAM)
+  });
   void* dp = nullptr;
   Q27_CUDA(cudaHostGetDevicePointer(&dp, table_host_, 0));
   table_ = static_cast<const uint8_t*>(dp);

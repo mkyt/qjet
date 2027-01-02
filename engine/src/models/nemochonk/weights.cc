@@ -1,15 +1,15 @@
 #include "weights.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <map>
-#include <thread>
 
+#include "gguf_file.h"
 #include "nemochonk.h"
+#include "parallel.h"
 #include "prefetch.h"
 
 namespace q27::nc {
@@ -152,7 +152,7 @@ void Weights::add_mtp(const std::string& model_gguf) {
   std::error_code ec;
   for (const auto& e : fs::directory_iterator(fs::path(model_gguf).parent_path(), ec)) {
     const std::string n = e.path().filename().string();
-    if (n.rfind("mtp-", 0) == 0 && e.path().extension() == ".gguf") found.push_back(e.path().string());
+    if (n.rfind("mtp-", 0) == 0 && is_gguf(n)) found.push_back(e.path().string());
   }
   if (found.empty()) return;
   const std::string p = *std::min_element(found.begin(), found.end());
@@ -441,25 +441,11 @@ void Weights::read_experts(int i, bool down, int e0, int n, uint8_t* host) const
     const int64_t eb = f.info(name).nbytes / M::kExperts;
     for (int k = 0; k < n; k++) reads.push_back({&f, name, (e0 + k) * eb, eb, host + k * eb});
   }
-  std::atomic<size_t> next{0};
-  std::atomic<bool> bad{false};
-  std::string err;
-  auto work = [&] {
-    try {
-      for (size_t k; (k = next++) < reads.size() && !bad;) {
-        const Read& r = reads[k];
-        r.f->read_range(r.name, r.begin, r.len, r.dst);
-        r.f->drop_cache(r.name, r.begin, r.len);
-      }
-    } catch (const std::exception& e) {
-      if (!bad.exchange(true)) err = e.what();
-    }
-  };
-  std::vector<std::thread> pool;
-  for (int k = 1; k < load_threads(); k++) pool.emplace_back(work);
-  work();
-  for (auto& t : pool) t.join();
-  Q27_CHECK(!bad, err);
+  parallel(int64_t(reads.size()), load_threads(), [&](int64_t k) {
+    const Read& r = reads[size_t(k)];
+    r.f->read_range(r.name, r.begin, r.len, r.dst);
+    r.f->drop_cache(r.name, r.begin, r.len);
+  });
 }
 
 void Weights::tile_experts(int i, bool down, int n, const uint8_t* dev, uint8_t* dst, cudaStream_t s) const {

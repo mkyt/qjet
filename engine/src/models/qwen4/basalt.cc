@@ -237,7 +237,7 @@ void map_pool(SafeTensors& f) {
         add_q8(f, name, t.shape[0], t.shape[1], [&f, source, t](int64_t r, int64_t nr, uint8_t* dst) {
           std::vector<uint8_t> data(size_t(nr * t.row_bytes));
           f.read_range(source, r * t.row_bytes, nr * t.row_bytes, data.data());
-          parallel(nr, [&](int64_t i) {
+          parallel(nr, kLoadThreads, [&](int64_t i) {
             q6_row(data.data() + i * t.row_bytes, t.shape[1], dst + i * (t.shape[1] / 32 * 34));
           });
         });
@@ -278,7 +278,7 @@ void map_experts(SafeTensors& f) {
         const int64_t r0 = at / rb, r1 = r0 + len / rb;
         const int64_t e0 = r0 / rows, e1 = (r1 + rows - 1) / rows;
         const int64_t chunks = cols / 64, units_per_row = cols / 256;
-        parallel(e1 - e0, [&](int64_t idx) {
+        parallel(e1 - e0, kLoadThreads, [&](int64_t idx) {
           const int64_t e = e0 + idx;
           const int64_t a = std::max(r0, e * rows) - e * rows;
           const int64_t nr = std::min(r1, (e + 1) * rows) - (e * rows + a);

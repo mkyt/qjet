@@ -88,7 +88,7 @@ class Views {
     f_.add_view(name, info, [f = &f_, prefix, proj, rows, cols, rb](int64_t at, int64_t len, void* dst) {
       Q27_CHECK(at % rb == 0 && len % rb == 0, "release view: whole rows");
       const int64_t r0 = at / rb, r1 = r0 + len / rb, e0 = r0 / rows;
-      parallel((r1 + rows - 1) / rows - e0, [&](int64_t i) {
+      parallel((r1 + rows - 1) / rows - e0, kLoadThreads, [&](int64_t i) {
         const int64_t e = e0 + i, a = std::max(r0, e * rows) - e * rows, b = std::min(r1, (e + 1) * rows) - e * rows;
         const std::string p = prefix + std::to_string(e) + "." + proj;
         std::vector<uint8_t> w(size_t((b - a) * cols / 2)), s(size_t((b - a) * cols / 16));
@@ -133,7 +133,7 @@ class Views {
       else
         runs.push_back({p, s, r - r0, 1});
     }
-    parallel(int64_t(runs.size()), [&](int64_t i) {
+    parallel(int64_t(runs.size()), kLoadThreads, [&](int64_t i) {
       const Run& u = runs[size_t(i)];
       std::vector<uint16_t> raw(size_t(u.n * cols));
       f.read_range(u.p->name, u.src * cols * 2, u.n * cols * 2, raw.data());

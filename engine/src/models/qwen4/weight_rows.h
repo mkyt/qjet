@@ -5,38 +5,13 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <exception>
-#include <mutex>
-#include <thread>
-#include <vector>
+#include <cstdint>
+
+#include "parallel.h"
 
 namespace q27::qw4 {
 
-constexpr int kThreads = 8;
-
-// fn(i) for i = 0 .. n - 1 on up to kThreads threads (the first exception is rethrown).
-template <class F>
-void parallel(int64_t n, F fn) {
-  const int nt = int(std::min<int64_t>(n, kThreads));
-  if (nt <= 1) {
-    for (int64_t i = 0; i < n; i++) fn(i);
-    return;
-  }
-  std::vector<std::thread> th;
-  std::exception_ptr err;
-  std::mutex mu;
-  for (int t = 0; t < nt; t++)
-    th.emplace_back([&, t] {
-      try {
-        for (int64_t i = t; i < n; i += nt) fn(i);
-      } catch (...) {
-        std::lock_guard<std::mutex> g(mu);
-        err = std::current_exception();
-      }
-    });
-  for (auto& x : th) x.join();
-  if (err) std::rethrow_exception(err);
-}
+constexpr int kLoadThreads = 8;  // of parallel()
 
 inline float bf16_float(uint16_t v) {
   const uint32_t b = uint32_t(v) << 16;

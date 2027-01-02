@@ -3,7 +3,6 @@
 #include "vision.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -13,6 +12,7 @@
 
 #include "mmproj.h"
 #include "model.h"
+#include "parallel.h"
 #include "prefetch.h"
 
 namespace q27 {
@@ -21,26 +21,6 @@ namespace nc {
 using namespace pv;
 
 namespace {
-// f(i) for i < n on the loader's number of threads.
-template <class F>
-void parallel(int64_t n, F f) {
-  std::atomic<int64_t> next{0};
-  std::atomic<bool> bad{false};
-  std::string err;
-  auto work = [&] {
-    try {
-      for (int64_t i; (i = next++) < n && !bad;) f(i);
-    } catch (const std::exception& e) {
-      if (!bad.exchange(true)) err = e.what();
-    }
-  };
-  std::vector<std::thread> pool;
-  for (int k = 1; k < load_threads() && k < n; k++) pool.emplace_back(work);
-  work();
-  for (auto& t : pool) t.join();
-  Q27_CHECK(!bad, err);
-}
-
 bf16 to_bf16(float v) {  // (round to nearest even)
   uint32_t u;
   memcpy(&u, &v, 4);
@@ -115,7 +95,7 @@ void TowerFile::read(int k, bf16* dst) const {
     }
     dst += int64_t(p.out) * p.ld;
   }
-  parallel(int64_t(reads.size()), [&](int64_t i) {
+  parallel(int64_t(reads.size()), load_threads(), [&](int64_t i) {
     const Read& r = reads[size_t(i)];
     file_->read_range(*r.name, r.begin, r.len, r.dst);
     if (!keep) file_->drop_cache(*r.name, r.begin, r.len);
@@ -257,7 +237,7 @@ void image_patches(const uint8_t* rgb, int h, int w, int H, int W, const float* 
   const bool area = h >= H && w >= W;
   const Taps tx = make_taps(w, W, area), ty = make_taps(h, H, area);
   std::vector<float> mid(size_t(H) * W * 3);  // (the rows of the output: rows summed first, then columns)
-  parallel(H, [&](int64_t y) {
+  parallel(H, load_threads(), [&](int64_t y) {
     std::vector<float> row(size_t(w) * 3, 0.f);
     for (int k = ty.at[size_t(y)]; k < ty.at[size_t(y)] + ty.n[size_t(y)]; k++) {
       const uint8_t* s = rgb + int64_t(ty.src[size_t(k)]) * w * 3;
@@ -274,7 +254,7 @@ void image_patches(const uint8_t* rgb, int h, int w, int H, int W, const float* 
       }
   });
   const int gw = W / kPatch;
-  parallel(H / kPatch, [&](int64_t r) {
+  parallel(H / kPatch, load_threads(), [&](int64_t r) {
     for (int p = 0; p < gw; p++) {
       bf16* o = out + (r * gw + p) * kPatchPad;
       memset(o, 0, size_t(kPatchPad) * 2);
