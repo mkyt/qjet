@@ -52,7 +52,7 @@ dflash2 = 1.1
 [split]                                # what the engine takes besides the experts (moe_plan.py), measured with its logs
 layers = 29                            # layers with experts, the MTP block's included
 experts = 512                          # of a layer
-mtp_experts_gib = 1.51                 # the MTP block's (a GGUF repository has them in a file of their own)
+mtp_experts_gib = 1.59                 # the MTP block's (a GGUF repository has them in a file of their own)
 dflash2_dense_gib = 0.41               # with spec = dflash2: its weights and buffers less the MTP block's other tensors
 dflash2_state_gib = 0.039              # state_gib with the drafter's context and without the MTP block's
 kv_layers = 9                          # of kv_bytes_per_token; the MTP block's is one of them
@@ -110,7 +110,7 @@ repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
 format = "gguf"
 size_gb = 26.8
 dense_gib = 2.78
-experts_gib = 23.67
+experts_gib = 23.95
 
 [[checkpoints]]
 weights = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q2_K_XL"
@@ -119,7 +119,7 @@ repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
 format = "gguf"
 size_gb = 38.3
 dense_gib = 3.21
-experts_gib = 34.40
+experts_gib = 34.17
 
 [[checkpoints]]
 weights = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-IQ3_XXS"
@@ -128,7 +128,7 @@ repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
 format = "gguf"
 size_gb = 41.4
 dense_gib = 3.34
-experts_gib = 37.04
+experts_gib = 36.75
 
 [[checkpoints]]
 weights = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q3_K_XL"
@@ -137,7 +137,7 @@ repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
 format = "gguf"
 size_gb = 49.9
 dense_gib = 3.48
-experts_gib = 44.01
+experts_gib = 44.11
 
 [[checkpoints]]
 weights = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF:UD-Q4_K_XL"
@@ -146,5 +146,5 @@ repo = "unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF"
 format = "gguf"
 size_gb = 53.4
 dense_gib = 4.28
-experts_gib = 46.13
+experts_gib = 46.22
 cpu_experts = true

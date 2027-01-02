@@ -23,23 +23,17 @@ import pathlib
 import numpy as np
 import torch
 
+from qjet.ggml import TYPES
+
 from .quant import QLinear
 
 GGUF_MAGIC = b"GGUF"
 _SCALAR = {0: "<u1", 1: "<i1", 2: "<u2", 3: "<i2", 4: "<u4", 5: "<i4", 6: "<f4", 7: "<u1", 10: "<u8", 11: "<i8",
            12: "<f8"}
 
-# ggml type id -> (name, values per block, bytes per block)
-GGML_TYPES = {
-    0: ("F32", 1, 4), 1: ("F16", 1, 2), 8: ("Q8_0", 32, 34), 11: ("Q3_K", 256, 110), 12: ("Q4_K", 256, 144),
-    13: ("Q5_K", 256, 176), 14: ("Q6_K", 256, 210), 20: ("IQ4_NL", 32, 18), 23: ("IQ4_XS", 256, 136),
-    30: ("BF16", 1, 2), 2: ("Q4_0", 32, 18), 3: ("Q4_1", 32, 20), 10: ("Q2_K", 256, 84), 16: ("IQ2_XXS", 256, 66),
-    17: ("IQ2_XS", 256, 74), 22: ("IQ2_S", 256, 82), 18: ("IQ3_XXS", 256, 98), 21: ("IQ3_S", 256, 110),
-    19: ("IQ1_S", 256, 50), 29: ("IQ1_M", 256, 56), 7: ("Q5_1", 32, 24),
-    6: ("Q5_0", 32, 22), 15: ("Q8_K", 256, 292), 39: ("MXFP4", 32, 17),
-    40: ("NVFP4_BLOCKS", 64, 36),  # (ggml's; the file's scale is a tensor of its own, .scale)
-    200: ("NVFP4", 256, 148),  # (the engine's own: 128 bytes of E2M1 codes, 16 E4M3 scales, an fp32 scale; no GGUF has it)
-}
+# ggml type id -> (name, values per block, bytes per block). "NVFP4" is the engine's own layout here: rows of 128 bytes of
+# E2M1 codes, 16 E4M3 scales and an fp32 scale per 256 values, which no GGUF has; ggml's blocks are "NVFP4_BLOCKS".
+GGML_TYPES = {**TYPES, 40: ("NVFP4_BLOCKS", *TYPES[40][1:]), 200: ("NVFP4", 256, 148)}
 TYPE_IDS = {v[0]: k for k, v in GGML_TYPES.items()}
 
 

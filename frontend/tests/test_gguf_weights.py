@@ -176,7 +176,7 @@ def test_glimmer_header_checks():
     assert ggufmeta.check(GLIMMER_KV, tensors) is None and ggufmeta.model_type(GLIMMER_KV) == "muse_glimmer"
     assert "BF16" in ggufmeta.check(GLIMMER_KV, dict(tensors, x=(30, (1, 6656))))  # (unsloth's BF16)
     assert ggufmeta.check(GLIMMER_KV, dict(tensors, x=(40, (1, 6656)))) is None  # (its NVFP4 in a GGUF)
-    assert "F8_E4M3" not in ggufmeta.ENGINE_TYPES.values() and ggufmeta.check(GLIMMER_KV, dict(tensors, x=(43, (1, 6656))))
+    assert 43 not in ggufmeta.ENGINE_TYPES and ggufmeta.check(GLIMMER_KV, dict(tensors, x=(43, (1, 6656))))
     assert "split into 2 files" in ggufmeta.check(dict(GLIMMER_KV, **{"split.count": 2}), tensors)
     assert "not Muse Glimmer 1.5 30B" in ggufmeta.check(dict(GLIMMER_KV, **{"muse-glimmer.block_count": 40}), tensors)
     assert ggufmeta.model_files(["m-UD-Q4_K_XL.gguf", "dflash-m-Q8_0.gguf", "mmproj-m-BF16.gguf"]) == ["m-UD-Q4_K_XL.gguf"]

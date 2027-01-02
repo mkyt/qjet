@@ -48,7 +48,7 @@ def test_with_a_dflash2_drafter(ctx, seqs, env, vram, ram, monkeypatch):
     other = planned(ctx=ctx, seqs=seqs, spec="dflash2", QJET_DRAFT_MODEL="org/d", **env)  # (its speed is not known)
     assert other["tok_s"] is None and other["experts"] == p["experts"]
     gguf = planned(GGUF, ctx, seqs, spec="dflash2", **env)
-    assert gguf["tok_s"] == pytest.approx(339, abs=5) and gguf["experts"]["all"] / GiB == pytest.approx(32.74 - 1.51, abs=0.01)
+    assert gguf["tok_s"] == pytest.approx(339, abs=5) and gguf["experts"]["all"] / GiB == pytest.approx(31.15, abs=0.01)  # (the engine's log)
 
 
 def test_the_kv_type_sets_the_kvs_size():
@@ -88,7 +88,7 @@ def test_sizes_of_weights_the_file_does_not_list(monkeypatch):
     monkeypatch.setattr(ggufmeta, "header", lambda path: ({}, tensors))
     c = moe_plan.sizes_of(MODEL, "someone/Other-GGUF:Q3", "x/model-Q3.gguf")
     n = 512 * 3072 * 1024
-    assert c["experts_gib"] == pytest.approx((n * 17 / 32 + n * 104 / 256) / GiB + 1.51) and not c["cpu_experts"]
+    assert c["experts_gib"] == pytest.approx((n * 17 / 32 + n * 100 / 256) / GiB + 1.59) and not c["cpu_experts"]
     assert c["dense_gib"] == pytest.approx(262144 * 3072 * 34 / 32 / GiB)
     assert moe_plan.sizes_of(MODEL, "someone/fine-tune")["experts_gib"] == 46.22
 

@@ -15,10 +15,6 @@ GIB = 1 << 30
 WSL_HINT = 'By default WSL2 gets half of the PC\'s RAM: raise "memory" under [wsl2] in %UserProfile%\\.wslconfig, then run "wsl --shutdown"'
 # Windows lets the GPU use at most half of the RAM (Task Manager's "Shared GPU memory"), pinned host memory included.
 WINDOWS_PINNED = 0.5
-# (bytes of a block, values in it) of the ggml types
-BLOCKS = {0: (4, 1), 1: (2, 1), 2: (18, 32), 3: (20, 32), 6: (22, 32), 7: (24, 32), 8: (34, 32), 10: (84, 256),
-          11: (110, 256), 12: (144, 256), 13: (176, 256), 14: (210, 256), 15: (292, 256), 16: (66, 256), 17: (74, 256), 18: (104, 256),
-          19: (50, 256), 20: (18, 32), 21: (110, 256), 22: (82, 256), 23: (136, 256), 29: (56, 256), 30: (2, 1), 39: (17, 32), 40: (36, 64), 43: (1, 1)}
 MXFP4 = 39
 # ggml's types by number: those of experts that the CPU computes (cpu_gguf.h; IQ2, IQ3, IQ4_XS), and of the other matrices
 # beside which it does (step_gg.cuh; also F32, F16, Q8_0, Q4_K, BF16)
@@ -81,16 +77,16 @@ SYSTEM_RAM = {"windows": 5, "wsl": 2, "linux": 2}
 def gguf_sizes(model, path):
     """{dense_gib, experts_gib, cpu_experts, format} of a GGUF from its header(s). The token embedding is in neither (the engine
     keeps it in host RAM); the MTP block's experts are in a file of their own."""
-    from qjet import ggufmeta
+    from qjet import ggml, ggufmeta
 
     dense, experts, types, others = 0, 0, set(), set()
     first = pathlib.Path(path)
     for name in ggufmeta.parts(first.name):
         for tensor, (t, shape) in ggufmeta.header(first.with_name(name))[1].items():
-            size, values = BLOCKS[t]
-            n = math.prod(shape) // values * size
-            if "_exps." in tensor:
-                experts, types = experts + n, types | {t}
+            n = ggml.size(t, math.prod(shape))
+            if "_exps." in tensor:  # (as the engine keeps them: padded, but MXFP4 as in the file, mx.h)
+                experts += n if t == MXFP4 else ggml.tiled_size(t, math.prod(shape))
+                types.add(t)
             elif not tensor.startswith("token_embd."):
                 dense, others = dense + n, others | ({t} if len(shape) > 1 else set())
     return {"dense_gib": dense / GIB, "experts_gib": experts / GIB + model["split"]["mtp_experts_gib"],

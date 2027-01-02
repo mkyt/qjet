@@ -22,12 +22,14 @@ import pathlib
 import re
 import struct
 
+from .ggml import ENGINE_TYPES, TYPES, type_name
+
 GGUF_REPO = re.compile(r"([\w.-]+/[\w.-]+)(?:@([\w.-]+))?:([\w.+-]+)")
 FILES = (".gguf", ".basalt")  # the files that hold a whole model with its tokenizer (header reads both)
 TEMPLATES = pathlib.Path(__file__).resolve().parents[1] / "frontend/templates"  # the server's own chat templates
 DEFAULT_QUANT = "Q4_K_M"  # (llama.cpp's tag when none is given)
 SPLIT = re.compile(r"-(\d{5})-of-(\d{5})$")
-# general.architecture -> the model_type it stands for (engine/python/q27lib.py GGUF_ARCHS picks the library by it)
+# general.architecture -> the model_type it stands for (engine/python/q27lib.py picks the library by it)
 ARCHS = {"qwen35": "qwen3_5", "qwen4exp": "qwen4_moe", "muse-glimmer": "muse_glimmer",
          "nemochonk": "nemochonk"}
 MODEL_NAMES = {"qwen3_5": "Qwen3.8-27B", "qwen4_moe": "Qwen4-35B-A3B",
@@ -38,12 +40,6 @@ class NotThere(ValueError):
 
 
 _SCALAR = {0: "<B", 1: "<b", 2: "<H", 3: "<h", 4: "<I", 5: "<i", 6: "<f", 7: "<?", 10: "<Q", 11: "<q", 12: "<d"}
-# The ggml types the engine runs (kernels.h GgType, and F32 for the norms and the GDN's small tensors); the others
-# (F16 / BF16 matrices among them: unsloth's UD-Q8_K_XL) are refused before a download.
-ENGINE_TYPES = {0: "F32", 2: "Q4_0", 3: "Q4_1", 7: "Q5_1", 8: "Q8_0", 10: "Q2_K", 11: "Q3_K", 12: "Q4_K", 13: "Q5_K", 14: "Q6_K",
-                16: "IQ2_XXS", 17: "IQ2_XS", 18: "IQ3_XXS", 19: "IQ1_S", 20: "IQ4_NL", 21: "IQ3_S", 22: "IQ2_S",
-                23: "IQ4_XS", 29: "IQ1_M", 15: "Q8_K", 39: "MXFP4", 40: "NVFP4"}
-GGML_NAMES = {1: "F16", 6: "Q5_0", 9: "Q8_1", 30: "BF16", 34: "TQ1_0", 35: "TQ2_0", 43: "F8_E4M3", **ENGINE_TYPES}
 
 
 def parse(weights):
@@ -292,7 +288,7 @@ def basalt_header(sections, model):
         pool = {}
         for name, t in model["tensors"].items():
             typ, shape = t["type_id"], tuple(reversed(t["shape"]))
-            if typ not in GGML_NAMES or typ == 43:
+            if typ not in TYPES or typ == 43:
                 raise ValueError(f"{name}: unsupported Basalt type {t.get('type', typ)}")
             if name.endswith((".attn_qkv.weight", ".attn_gate.weight")) and typ not in (8, 14):
                 raise ValueError(f"{name}: unsupported GDN type {type_name(typ)}")
@@ -365,12 +361,8 @@ def model_type(kv):
 
 # The ggml types of Qwen4-35B-A3B's n-gram table the engine decodes (qw4::gg_rows; unsloth's are IQ4_NL, Q5_1 or Q8_0).
 # Its token embedding may be in any block type the engine runs, F16 or BF16.
-QWEN4_TABLE_TYPES = {20: "IQ4_NL", 6: "Q5_0", 7: "Q5_1", 8: "Q8_0", 1: "F16", 30: "BF16"}
+QWEN4_TABLE_TYPES = (20, 6, 7, 8, 1, 30)  # IQ4_NL, Q5_0, Q5_1, Q8_0, F16, BF16
 QWEN4_TABLE = "per_layer_token_embd.weight"
-
-
-def type_name(t):
-    return ENGINE_TYPES.get(t) or GGML_NAMES.get(t) or f"type {t}"
 
 
 def check(kv, tensors):
@@ -418,12 +410,12 @@ def check(kv, tensors):
         return f"not a model the server runs (architecture {arch}, {dims[0]} wide, {dims[1]} layers; expected " \
                "Qwen3.8-27B's text model, qwen35 5120 wide with 64 layers, Qwen4-35B-A3B, qwen4exp, Muse Glimmer " \
                "1.5 30B, muse-glimmer, or NemoChonk Nano, nemochonk)"
-    bad = sorted({GGML_NAMES.get(t, f"type {t}") for n, (t, _) in tensors.items()
+    bad = sorted({type_name(t) for n, (t, _) in tensors.items()
                   if t not in ENGINE_TYPES and not n.startswith(skip) and not (floats and t in (1, 30) and floats.search(n))
                   and not (arch == "qwen35" and t == 43 and QWEN35_F8.search(n))})
     if bad:
         return f"block types the engine does not run: {', '.join(bad)} (it runs " \
-               f"{', '.join(v for v in ENGINE_TYPES.values() if '_' in v or v.startswith('IQ') or v.endswith('FP4'))})"
+               f"{', '.join(v for v in map(type_name, sorted(ENGINE_TYPES)) if '_' in v or v.startswith('IQ') or v.endswith('FP4'))})"
     return None
 
 
@@ -436,7 +428,7 @@ def check_table(tensors):
     if tuple(t[1]) != (160003584, 128):
         return f"another model's n-gram table ({' x '.join(map(str, t[1]))}; expected 160003584 x 128)"
     if t[0] not in QWEN4_TABLE_TYPES:
-        return f"the n-gram table is {type_name(t[0])}; the engine reads it in {', '.join(QWEN4_TABLE_TYPES.values())}"
+        return f"the n-gram table is {type_name(t[0])}; the engine reads it in {', '.join(map(type_name, QWEN4_TABLE_TYPES))}"
     return None
 
 

@@ -10,8 +10,6 @@ import sys
 # One engine library per model architecture (Phase M), picked by the checkpoint's config.json model_type.
 MODEL_LIBS = {"qwen3_5": "q27", "qwen4_moe": "qwen4", "muse_glimmer": "glimmer",  # Qwen3.8-27B, Qwen4-35B-A3B, Muse Glimmer
               "nemochonk": "nemochonk"}  # NemoChonk Nano 95B A7B
-# A GGUF file's general.architecture -> the model_type it stands for (a GGUF has no config.json).
-GGUF_ARCHS = {"qwen35": "qwen3_5", "qwen4exp": "qwen4_moe", "muse-glimmer": "muse_glimmer", "nemochonk": "nemochonk"}
 DEFAULT_MODEL_TYPE = "qwen3_5"   # the kernel tests and a model directory without config.json
 # Windows: the CMake build in engine/build (cmake -S engine -B engine/build); Linux: the dev image's /build.
 _DEFAULT_DIR = (os.path.join(os.path.dirname(__file__), "../build") if os.name == "nt" else "/build/engine")
@@ -67,7 +65,8 @@ def model_type(model_dir):
         from qjet import ggufmeta
         return ggufmeta.model_type(ggufmeta.header(model_dir)[0])
     if str(model_dir).endswith(".gguf"):
-        return GGUF_ARCHS.get(gguf_architecture(model_dir))
+        from qjet import ggufmeta
+        return ggufmeta.ARCHS.get(gguf_architecture(model_dir))
     try:
         with open(os.path.join(model_dir, "config.json"), encoding="utf-8") as f:
             return json.load(f).get("model_type")
