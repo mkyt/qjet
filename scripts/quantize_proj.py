@@ -235,7 +235,7 @@ HERE = pathlib.Path(__file__).resolve().parents[1]
 CALIB_CODE = ["frontend/*.py", "engine/src/common/*.cc", "engine/src/common/*.cu", "engine/src/common/*.h",
               "engine/src/models/*/*.cc", "engine/src/models/*/*.cu", "engine/src/models/*/*.h", "scripts/needle_test.py",
               "scripts/soak_test.py", "scripts/quality_tools.py", "qjet/*.py",
-              "reference/formats/*.py", "reference/qwen27b/*.py"]
+              "reference/formats/*.py", "reference/gdn.py", "reference/qwen27b/*.py"]
 
 
 def calib_sequences(tok, seq_len, long_len, docs, dumps, max_code=14):

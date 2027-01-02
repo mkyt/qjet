@@ -4,7 +4,8 @@ import torch
 import torch.nn.functional as F
 
 from q27lib import call, lib
-from qwen27b.model import gated_delta_recurrent, gated_rms_norm, l2norm
+from gdn import gated_delta_recurrent, l2norm
+from qwen27b.model import gated_rms_norm
 
 dev = "cuda"
 CONV, KH, VH, DK, DV = 10240, 16, 48, 128, 128

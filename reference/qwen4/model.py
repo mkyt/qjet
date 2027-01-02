@@ -19,8 +19,8 @@ import torch
 import torch.nn.functional as F
 
 from formats.gguf import GGUFFile, dequantize
-from qwen27b.model import gated_delta_chunked, gated_delta_recurrent, l2norm
 from formats.quant import quant_act_q8_1
+from gdn import gated_delta_chunked, gated_delta_recurrent, l2norm
 
 from .ngram import ngram_rows
 

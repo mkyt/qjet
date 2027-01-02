@@ -2,7 +2,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from qwen27b.model import gated_delta_chunked, gated_delta_recurrent, l2norm
+from gdn import gated_delta_chunked, gated_delta_recurrent, l2norm
 
 
 def inputs(T, H=6, dk=16, dv=12, seed=0):

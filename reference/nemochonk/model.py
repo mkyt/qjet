@@ -18,8 +18,8 @@ from dataclasses import dataclass, field
 import torch
 import torch.nn.functional as F
 
-from qwen27b.model import gated_delta_chunked, l2norm
 from formats.quant import quant_act_q8_1, to_e4m3
+from gdn import gated_delta_chunked, l2norm
 
 
 def rms(x, eps):
