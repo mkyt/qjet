@@ -3,7 +3,7 @@
 import {html, nothing} from "./vendor/lit-html/lit-html.js";
 import {live} from "./vendor/lit-html/directives/live.js";
 import {gb, gib, gibUp, grouped, duration, rate as mbps, oneLine} from "./format.js";
-import {parse} from "./logic.js";
+import {missing, parse} from "./logic.js";
 import {S} from "./store.js";
 
 export const pill = (kind, text) => html`<span class="pill ${kind || ""}">${text}</span>`;
@@ -86,6 +86,8 @@ export function needs(files, lineRate) {
   if (files.loading) return loading("Checking the files these settings need");
   if (files.error) return html`${pill("bad", "cannot check")} <span class="small">${oneLine(files.error)}</span>`;
   const notes = (files.notes || []).map(n => html`<div class="small">${pill("warn", "note")} ${oneLine(n)}</div>`);
+  if (missing(files) === "link") return html`${pill("info", `${files.links} ${files.links === 1 ? "file" : "files"} to link`)}
+    <span class="small">the same data is in this folder already: nothing to download</span>${notes}`;
   if (!files.bytes) return html`${pill("ok", "in this folder")} <span class="small">nothing to download</span>${notes}`;
   const short = files.free != null && files.free < files.bytes + 2 ** 30;
   return html`${pill(short ? "bad" : "info", `${gb(files.bytes)} to download`)}

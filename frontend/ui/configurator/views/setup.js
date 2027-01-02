@@ -7,7 +7,7 @@ import {S, ui, update} from "../store.js";
 import * as api from "../api.js";
 import {pill, banner, loading, option, details, hardware, needs, estimate, fitPill, fitWhy, progress, settingGroups} from "../components.js";
 import {gb} from "../format.js";
-import {defaultCheckpoint, startCheckpoint, sizeRange, requiresMet} from "../logic.js";
+import {defaultCheckpoint, startCheckpoint, sizeRange, requiresMet, missing} from "../logic.js";
 import {model, pending, newPreset, loadPreset, chooseFamily, loadModels, setValue, weights, startDownload, job} from "../actions.js";
 import {wantBlock} from "./want.js";
 import {others, current} from "./others.js";
@@ -117,8 +117,8 @@ function stepModel() {
 function stepDownload() {
   const j = job(S.ui.job);
   if (!j) return html`<p>${loading("Starting the download")}</p>`;
-  return html`<h3>Downloading ${model().name}</h3>
-    ${progress(j)}
+  return html`<h3>${missing(S.files) === "link" ? "Linking the files of" : "Downloading"} ${model().name}</h3>
+    ${j.total || missing(S.files) !== "link" ? progress(j) : nothing}
     <p class="small muted">${j.message}</p>
     ${j.state === "failed" ? banner("bad", html`The download stopped: ${j.message}. Resume continues where it stopped.`) : nothing}
     ${j.state === "stopped" ? banner("warn", "Paused. Resume continues where it stopped.") : nothing}
@@ -147,7 +147,7 @@ async function next() {
     update({models: null, family: null, profile: null, settings: null, values: {}, files: null, plan: null, want: null});
     return loadModels();  // (no model is chosen for the user)
   }
-  if (step === 2) return S.files?.bytes ? download() : enterReady();
+  if (step === 2) return missing(S.files) ? download() : enterReady();
   if (step === 3) return enterReady();
 }
 
@@ -179,8 +179,8 @@ function footer(show) {
     buttons = html`<button class="btn pri" ?disabled=${!S.folder} @click=${next}>Next</button>`;
   } else if (step === 2) {
     const unnamed = newPreset().problem !== null;
-    note = !S.family ? "Choose a model." : unnamed ? "Name your preset to go on." : busy || f.error ? "" : f.bytes ? `${gb(f.bytes)} to download.` : "Everything is in this folder: nothing to download.";
-    buttons = html`${back}<button class="btn pri" ?disabled=${busy || !!f?.error || unnamed} @click=${next}>${!busy && f?.bytes ? "Download" : "Next"}</button>`;
+    note = !S.family ? "Choose a model." : unnamed ? "Name your preset to go on." : busy || f.error ? "" : f.bytes ? `${gb(f.bytes)} to download.` : missing(f) ? "Files to link: nothing to download." : "Everything is in this folder: nothing to download.";
+    buttons = html`${back}<button class="btn pri" ?disabled=${busy || !!f?.error || unnamed} @click=${next}>${busy ? "Next" : {download: "Download", link: "Link"}[missing(f)] || "Next"}</button>`;
   } else if (step === 3) {
     buttons = !j ? nothing : j.state === "running" ? html`<button class="btn" @click=${() => api.stopDownload(j.id)}>Pause</button>`
       : j.state === "done" ? html`<button class="btn pri" @click=${next}>Next</button>`

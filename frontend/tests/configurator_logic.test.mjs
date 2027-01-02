@@ -153,3 +153,9 @@ test("the n-gram table", () => {
   assert.equal(which("Qwen4-35B-A3B-PLE-Q8_0.gguf"), "Q8_0");
   assert.equal(which("Qwen4-35B-A3B-UD-Q4_K_XL.gguf"), "UD-Q4_K_XL");
 });
+
+test("what the folder lacks", () => {
+  assert.equal(L.missing({bytes: 5, links: 1}), "download");  // (the same run links the rest)
+  assert.equal(L.missing({bytes: 0, links: 1}), "link");
+  for (const f of [null, {loading: true}, {error: "x"}, {bytes: 0, links: 0}]) assert.equal(L.missing(f), null);
+});

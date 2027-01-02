@@ -93,3 +93,36 @@ def test_the_library_that_checks_is_the_models(hub, monkeypatch, capsys):
     q27lib.LIB_PATH = None
     assert "not a format the server reads Qwen4-35B-A3B from" in hub("--weights", "org/qwen4", capsys=capsys)
     assert "model_type 'llama'" in hub("--weights", "org/other", capsys=capsys)
+
+
+def test_files_that_only_need_a_link(hub, monkeypatch, capsys):
+    """A file whose bytes another version has: the dry run counts it (the configurator's button), a run links it."""
+    import hashlib
+
+    import configurator
+
+    data = b"weights" * 10
+    monkeypatch.setattr(dw, "files_of", lambda repo, rev: [("model.safetensors", len(data), hashlib.sha256(data).hexdigest())])
+    base = paths.HF_HUB / "models--org--tune"
+    old, new = (base / "snapshots" / (c * 40) / "model.safetensors" for c in "bc")
+    old.parent.mkdir(parents=True)
+    old.write_bytes(data)
+
+    def events(*args):
+        monkeypatch.setattr(sys, "argv", ["download_weights.py", "--json", "--no-check", "--no-draft", "--weights", "org/tune", *args])
+        dw.main()
+        return [json.loads(x) for x in capsys.readouterr().out.splitlines()]
+
+    def files():
+        lines = events("--dry-run")
+        monkeypatch.setattr(configurator, "settings_env", lambda *a: {})
+        monkeypatch.setattr(configurator, "run_json", lambda *a, **kw: (lines, 0, ""))
+        return configurator.files(None, None, {}, None)
+
+    got = files()
+    assert (got["bytes"], got["links"]) == (0, 1) and not new.exists()
+    last = events()[-1]
+    assert (last["event"], last["bytes"]) == ("done", 0)
+    assert new.stat().st_ino == old.stat().st_ino
+    got = files()
+    assert (got["bytes"], got["links"]) == (0, 0)

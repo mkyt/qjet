@@ -370,7 +370,8 @@ def plan(cfg_path, profile, values, folder, device=None):
 
 def files(cfg_path, profile, values, folder, weights=None):
     """What download_weights.py would download for these settings (a dry run: the repositories' file lists and the
-    checks of their headers): {repos: [...], bytes, free} or {error}."""
+    checks of their headers): {repos: [...], bytes, links, free} or {error}; links: the files whose bytes are in the
+    folder under another name, which the same script links."""
     env = settings_env(cfg_path, profile, values, folder)
     args = [str(ROOT / "scripts/download_weights.py"), "--dry-run", "--json"]
     if weights:
@@ -383,7 +384,7 @@ def files(cfg_path, profile, values, folder, weights=None):
     if errors or code:
         out["error"] = errors[-1] if errors else (err or f"exit code {code}")
     if planned:
-        out.update(bytes=planned[-1]["bytes"], free=planned[-1]["free"])
+        out.update(bytes=planned[-1]["bytes"], links=planned[-1]["links"], free=planned[-1]["free"])
     return out
 
 

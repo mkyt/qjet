@@ -8,7 +8,7 @@ import {S, ui, update} from "../store.js";
 import * as api from "../api.js";
 import {banner, loading, details, field, control, help, needs, estimate, settingGroups} from "../components.js";
 import {gb, duration} from "../format.js";
-import {requiresMet, effect, changed} from "../logic.js";
+import {requiresMet, effect, changed, missing} from "../logic.js";
 import {model, pending, newPreset, loadPreset, setValue, startDownload, finished, job} from "../actions.js";
 import {wantBlock} from "./want.js";
 import {others, current} from "./others.js";
@@ -90,7 +90,7 @@ function applyNote() {
                 engine: html`<b>Apply reloads the engine</b> when the running requests finish (the prefix cache is emptied).`,
                 server: html`<b>Apply restarts the server</b> when the running requests finish.`}[effect(keys(), S.settings.rows, another() ? "engine" : "now")];
   const fixed = envFixedChanges();
-  return banner("warn", html`${what}${S.files?.bytes ? html` It needs a download first (<b>${gb(S.files.bytes)}</b>); the server keeps the current settings meanwhile.` : nothing}
+  return banner("warn", html`${what}${S.files?.bytes ? html` It needs a download first (<b>${gb(S.files.bytes)}</b>); the server keeps the current settings meanwhile.` : nothing}${missing(S.files) === "link" ? " It links files that are in the folder already first: nothing to download." : nothing}
     ${fixed.length ? html`<br><b>Environment variables win over the file:</b> ${fixed.map((f, i) => html`${i ? ", " : ""}<span class="mono">${f.env}</span>`)}
       ${fixed.some(f => f.where === "server") ? "(set where the server starts: Docker's compose file, the shell or the service)" : "(set where this program started)"}.
       ${fixed.length === 1 ? "This change is saved but does nothing" : "These changes are saved but do nothing"} until the variable is removed.` : nothing}`);
@@ -100,7 +100,7 @@ async function apply() {
   const request = {profile: S.profile, values: pending(), server: changed(S.serverChanges, S.settings.values),
                    base: S.settings.hash, save_as: newPreset().needed ? S.ui.saveAs : undefined};
   try {
-    if (S.files?.bytes) {
+    if (missing(S.files)) {
       const id = await startDownload(S.profile, S.profile, S.values);
       ui({applying: id, applied: null});
       await finished(id);
@@ -115,13 +115,14 @@ async function apply() {
   }
 }
 
-// The preset in use needs files the folder lacks (a draft model, a vision tower): download them, nothing to save.
+// The preset in use needs files the folder lacks (a draft model, a vision tower): download or link them, nothing to save.
 async function fetchMissing() {
+  const done = missing(S.files) === "link" ? "Linked" : "Downloaded";
   try {
     const id = await startDownload(S.profile, S.profile, {});
     ui({applying: id, applied: null});
     await finished(id);
-    ui({applying: null, applied: "Downloaded. The server uses the files at its next load.", appliedKind: "ok"});
+    ui({applying: null, applied: `${done}. The server uses the files at its next load.`, appliedKind: "ok"});
     await loadPreset(S.profile);
   } catch (e) {
     ui({applying: null, applied: e.message, appliedKind: "bad"});
@@ -154,7 +155,7 @@ function tryBlock() {
 function downloading() {
   const j = job(S.ui.applying);
   if (!j) return nothing;
-  return banner("", html`Downloading what the settings need: ${gb(j.done)} / ${gb(j.total)}${j.eta ? `, ${duration(j.eta)} left` : ""}.
+  return banner("", html`${j.total ? html`Downloading what the settings need: ${gb(j.done)} / ${gb(j.total)}${j.eta ? `, ${duration(j.eta)} left` : ""}.` : "Getting the files the settings need."}
     ${keys().length ? " The settings are saved when it is done." : ""}`);
 }
 
@@ -190,8 +191,8 @@ export function settingsView(show) {
       ${downloading()}${applyNote()}
     </div><div class="foot">${unnamed ? html`<span class="note">Name the new preset to apply.</span>` : html`<span class="note mono">${S.st?.config || ""}</span>`}
       <button class="btn" ?disabled=${!dirty || !!S.ui.applying} @click=${() => { ui({applied: null}); update({values: {}, serverChanges: {}}); }}>Reset</button>
-      ${!dirty && !another() && S.files?.bytes
-        ? html`<button class="btn pri" ?disabled=${!!S.ui.applying} @click=${fetchMissing}>Download what is missing</button>`
+      ${!dirty && !another() && missing(S.files)
+        ? html`<button class="btn pri" ?disabled=${!!S.ui.applying} @click=${fetchMissing}>${missing(S.files) === "link" ? "Link" : "Download"} what is missing</button>`
         : html`<button class="btn pri" ?disabled=${(!dirty && !another()) || unnamed || !!S.ui.applying || S.files?.loading} @click=${apply}>
-            ${S.files?.bytes ? "Download, then apply" : "Apply"}</button>`}</div></div>`;
+            ${{download: "Download, then apply", link: "Link, then apply"}[missing(S.files)] || "Apply"}</button>`}</div></div>`;
 }

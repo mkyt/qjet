@@ -1102,7 +1102,7 @@ def main():
             file.parent.mkdir(parents=True, exist_ok=True)
             file.write_text(commit, encoding="utf-8")
 
-    todo, total, planned = [], 0, 0
+    todo, total, planned, linked = [], 0, 0, 0
     for repo, rev, check, only in pins:  # (add_drafter() adds to pins while this runs)
         main = bool(check) and check.endswith("-main")
         check = check and check.removesuffix("-main")
@@ -1239,6 +1239,7 @@ def main():
             size=sum(s for _, s, _ in listing))
         if args.dry_run:
             planned += need
+            linked += len(reuse)
             say(f"{repo}@{commit[:7]}: would download " + (", ".join(p for p, _, _ in missing) or "nothing"), "would")
             continue
         if rev != commit:  # (the branch or tag, for paths.commit_of; another version than the one here: when it is complete)
@@ -1260,7 +1261,7 @@ def main():
     free = shutil.disk_usage(place).free
     if args.dry_run:
         say(f"dry run: nothing downloaded ({planned / 1e9:.1f} GB to download, {free / 1e9:.1f} GB free)", "plan",
-            bytes=planned, free=free)
+            bytes=planned, links=linked, free=free)  # (links: the files a run makes without downloading them)
         return
     if not todo:
         settle()
