@@ -113,6 +113,11 @@ server with each one's defaults, thinking off, greedy, 1 run on 2027-01-02:
 These tests do not tell the three apart (paired sign tests of the pack against the others: p = 1.00 and 0.50 on GSM8K, 0.22
 and 0.75 on BFCL). Fine-tunes in this format were not measured.
 
+With thinking off, this pack sometimes garbles the start of a tool call, and the call then arrives as text: 2 of 8 short
+requests with one tool ("Read README.md and tell me what it says."), against none with RadixArk's release. Basalt's own engine
+does the same with this pack (1 of 8, FP16 KV). With thinking on, the default, all 8 were right, and so were the calls of
+tools with `strict: true` ([API](../api.md)), which hold a call to its format.
+
 To check a pack from a program of your own, pass a byte-range reader and the file size to
 `qjet.basalt.read(read_at, size)`. The callback takes an offset and a length. Only the directory and
 JSON metadata are read. Pass the returned pair to `basalt.problem(*pair)` for a rejection reason or
