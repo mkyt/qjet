@@ -256,6 +256,27 @@ def table_path(value: str) -> pathlib.Path:
     raise FileNotFoundError(missing)
 
 
+def release_table() -> pathlib.Path:
+    """The n-gram table Qwen4-35B-A3B's NVFP4 release runs with: the tested GGUF's (QWEN4_TESTED), or that of another
+    downloaded version of it, the one in use first (unsloth's update of the model file left the table as it was, and the
+    tested version may have been deleted since). FileNotFoundError when none is here."""
+    try:
+        return table_path(checkpoints.QWEN4_TESTED)
+    except FileNotFoundError:
+        repo, quant = checkpoints.QWEN4[0], checkpoints.QWEN4_TESTED.rpartition(":")[2]
+        try:
+            now = commit_of(repo, None, quant)
+        except FileNotFoundError:
+            now = None
+        snaps = (HF_HUB / f"models--{repo.replace('/', '--')}" / "snapshots").glob("*")
+        for snap in sorted(snaps, key=lambda s: (s.name != now, s.name)):
+            try:
+                return snap / gguf_names.pick_table(gguf_files(snap), quant)
+            except gguf_names.NotThere:
+                pass
+        raise
+
+
 def draft_path(value: str) -> pathlib.Path:
     """The folder of the DFlash 2 drafter a QJET_DRAFT_MODEL value (model.draft_model) names: a folder, or ORG/NAME[@REVISION]
     of a downloaded repository. FileNotFoundError when it is not there, ValueError for another kind of name."""

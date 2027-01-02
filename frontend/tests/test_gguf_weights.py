@@ -463,6 +463,20 @@ def test_qwen4_release(tmp_path, monkeypatch):
     table.parent.mkdir(parents=True)
     table.write_bytes(b"")
     assert model.engine_files(w, d, None, "none", env) == (str(snap), None) and env == {"QWEN4_PLE_TABLE": str(table)}
+    # (or of another version of it, when the tested one was deleted: the one in use before any other)
+    moved = []
+    for commit in ("1" * 40, "2" * 40):
+        moved.append(table.parents[2] / commit / table.relative_to(table.parents[1]))
+        moved[-1].parent.mkdir(parents=True)
+        moved[-1].write_bytes(b"")
+    assert paths.release_table() == table
+    table.unlink()
+    assert paths.release_table() == moved[0]
+    ref = paths.version_ref(checkpoints.QWEN4[0], "UD-Q4_K_XL")
+    ref.parent.mkdir(parents=True)
+    ref.write_text("2" * 40)
+    model.engine_files(w, d, None, "none", env)
+    assert env == {"QWEN4_PLE_TABLE": str(moved[1])}
     other = tmp_path / "t.gguf"
     other.write_bytes(b"")
     monkeypatch.setenv("QWEN4_PLE_TABLE", str(other))

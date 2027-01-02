@@ -185,3 +185,14 @@ def test_a_hard_link_outside_the_folder_frees_nothing(hub, tmp_path):
     base = repo(hub, GGUF_REPO, {"Qwen3.8-27B-Q4.gguf": 100, "Qwen3.8-27B-Q8_0.gguf": 200}, links=False)
     os.link(base / "blobs" / "blob0", tmp_path / "copy.gguf")
     assert downloads.removal(f"{GGUF_REPO}:Q4")["bytes"] == 0
+
+
+def test_deleting_the_table_of_the_nvfp4_release_says_so(hub, tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "LOCAL_COPIES", tmp_path / "none")
+    name, part = checkpoints.QWEN4[0], "{0}/Qwen4-35B-A3B-{0}-0000{1}-of-00002.gguf"
+    repo(hub, name, {part.format(q, i): 10 for q in ("UD-Q4_K_XL", "UD-Q2_K_XL") for i in (1, 2)})
+    cfg = config.Config(environ={}, path=tmp_path / "none.toml")
+    note = lambda q: configurator.remove_checkpoint(cfg, f"{name}:{q}", hub.parent).get("note", "")  # noqa: E731
+    assert not note("UD-Q4_K_XL")  # (the release is not here)
+    repo(hub, checkpoints.QWEN4_NVFP4[0], {"config.json": 1})
+    assert "n-gram table" in note("UD-Q4_K_XL") and not note("UD-Q2_K_XL")

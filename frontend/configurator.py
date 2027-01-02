@@ -287,11 +287,17 @@ def remove_checkpoint(cfg, weights, folder, dry=True, kind="weights"):
         pass
     with hub(folder):
         try:
+            table = paths.release_table() if (paths.HF_HUB / f"models--{checkpoints.QWEN4_NVFP4[0].replace('/', '--')}").is_dir() else None
+        except (OSError, ValueError):
+            table = None
+        try:
             out = (downloads.removal if dry else downloads.remove)(weights, kind)
         except (OSError, ValueError) as e:
             return {"error": str(e), "presets": presets}
         if weights == "nvidia" and (paths.HF_HUB / f"models--{checkpoints.QUASAR[0].replace('/', '--')}").is_dir():
             out["note"] = "QUASAR reads its output layer from this checkpoint"
+        if table and out["repo"] == checkpoints.QWEN4[0] and {str(table), *map(str, table.parents)} & set(out["paths"]):
+            out["note"] = f"{checkpoints.QWEN4_NVFP4[0]} reads its n-gram table from this checkpoint"
     return dict(out, presets=presets)
 
 

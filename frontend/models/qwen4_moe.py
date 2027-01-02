@@ -23,12 +23,13 @@ class Qwen4(Model):
         # The GGUF, the vision tower of the mmproj GGUF next to it (the release: its own), and one drafter (the other's
         # VRAM goes to the KV). The n-gram table: model.ple_table's file, else the model's own, which the engine finds;
         # for the release, that of the tested GGUF.
-        from qjet.checkpoints import QWEN4_TESTED
-        from qjet.paths import engine_source, qwen4_spec_drafts, table_path
+        from qjet.paths import engine_source, qwen4_spec_drafts, release_table, table_path
 
         source = str(gguf) if gguf else engine_source(weights)
-        if value := os.environ.get("QWEN4_PLE_TABLE") or (None if gguf else QWEN4_TESTED):
+        if value := os.environ.get("QWEN4_PLE_TABLE"):
             env["QWEN4_PLE_TABLE"] = str(table_path(value))
+        elif not gguf:
+            env["QWEN4_PLE_TABLE"] = str(release_table())
         if spec != "none" and self.own_draft():
             return source, str(self.draft_dir("dflash2"))
         return source, qwen4_spec_drafts(source) or None if spec != "none" else None
