@@ -18,7 +18,7 @@ _NAMED = {9: "Q8_1", 34: "TQ1_0", 35: "TQ2_0"}  # (types of files that are refus
 ENGINE_TYPES = frozenset(TYPES) - {1, 6, 30, 43}
 # Bytes of 256 values in the engine's layout of a matrix where they are not the file's (kernels.h gg_unit_bytes): padded
 # to words, and Q8_K without its sums.
-TILED = {11: 112, 14: 212, 15: 272, 16: 68, 17: 76, 18: 100, 19: 52, 21: 112, 22: 84, 39: 144}
+TILED = {11: 112, 14: 212, 15: 272, 16: 68, 17: 76, 18: 100, 19: 52, 21: 112, 22: 84}
 
 
 def type_name(t):

@@ -40,7 +40,7 @@ ExpertTier::ExpertTier(Places p, int threads) : p_(std::move(p)) {
   if (p_.copies) {
     std::vector<ColumnCopies::Source> first;
     for (size_t i = 0; i < L * kE; i++)
-      if (p_.host[i]) first.push_back(copy_source(int(i)));
+      if (p_.host[i] && ColumnCopies::bytes_of(layer_of(int(i)).kind.down)) first.push_back(copy_source(int(i)));
     std::stable_sort(first.begin(), first.end(), [&](const auto& a, const auto& b) { return prio_[size_t(a.expert)] > prio_[size_t(b.expert)]; });
     size_t slot = 0;
     for (const Places::Layer& l : p_.layers) slot = std::max(slot, ColumnCopies::bytes_of(l.kind.down));

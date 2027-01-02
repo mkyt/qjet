@@ -17,15 +17,17 @@
 namespace q27::nc {
 namespace {
 
-#define NC_GG_STEP_TYPES(X)                                                                                            \
-  X(GgType::kIQ2XXS) X(GgType::kIQ2XS) X(GgType::kIQ2S) X(GgType::kIQ3XXS) X(GgType::kIQ3S) X(GgType::kIQ4XS) X(GgType::kQ4K)
-constexpr int kGgSlot = 36 * 1024 / 8;  // a warp's ring (Q8_0 and Q4_K take all of it)
-
-__host__ __device__ constexpr bool gg_step_type(GgType t) {
+// The types of a step's products and experts besides Q8_0.
+#define NC_GG_STEP_TYPES(X)                                                                                                   \
+  X(GgType::kIQ1S) X(GgType::kIQ1M) X(GgType::kIQ2XXS) X(GgType::kIQ2XS) X(GgType::kIQ2S) X(GgType::kIQ3XXS) X(GgType::kIQ3S) \
+  X(GgType::kIQ4XS) X(GgType::kQ2K) X(GgType::kQ3K) X(GgType::kQ4K) X(GgType::kQ5K) X(GgType::kQ6K) X(GgType::kMXFP4)         \
+  X(GgType::kQ4_0) X(GgType::kIQ4NL)
 #define NC_CASE(T) t == T ||
-  return NC_GG_STEP_TYPES(NC_CASE) t == GgType::kQ8_0;
+__host__ __device__ constexpr bool gg_step_type(GgType t) { return NC_GG_STEP_TYPES(NC_CASE) t == GgType::kQ8_0; }
 #undef NC_CASE
-}
+// A warp's ring (GgRing): two tiles of 144 bytes a unit. A multiprocessor must hold two blocks (step.cu kResident), and it has
+// 100 KiB of shared memory for them: with 4 KiB a block more it holds one, and a step takes a quarter to a half longer.
+constexpr int kGgSlot = 4608;
 // The outputs of an item
 constexpr int gg_item_rows(int chunks) { return 8 / gg_ks(chunks) * 16; }
 
@@ -49,7 +51,7 @@ struct GgItem {
 };
 
 #if NC_GG
-// ---- The types of up to 4 bits. gguf_decode.cuh's fragments in fewer instructions, loads above all: a multiprocessor
+// ---- The types but Q8_0. gguf_decode.cuh's fragments in fewer instructions, loads above all: a multiprocessor
 // takes one of 32 lanes every two cycles, and those of its 16 warps are what limits wide products (signs from a table in
 // shared memory: a fifth fewer instructions, a quarter more loads, 10% slower). What a lane knows of its place is worked
 // out once; scales stay integers (a unit's own factor is applied once, to its sums); integers become floats as their bits.
@@ -68,6 +70,12 @@ __device__ __forceinline__ uint32_t gg_signs7(const GgLane& l, uint32_t s7) { re
 // n + 1/2 for n < 2^22
 __device__ __forceinline__ float gg_half_up(uint32_t n) { return __uint_as_float(0x4b000000u | n) - 8388607.5f; }
 
+// The types with a whole scale per 32 values, and none of the unit's.
+template <GgType kT>
+constexpr bool gg_own_scales = kT == GgType::kMXFP4 || kT == GgType::kQ4_0 || kT == GgType::kIQ4NL;
+// Where the factor of a unit's minima is.
+template <GgType kT>
+constexpr int gg_min_at = kT == GgType::kQ2K ? 82 : 2;
 // The factor of a unit's sums.
 template <GgType kT>
 __device__ __forceinline__ float gg_factor(const uint8_t* p) {
@@ -76,11 +84,26 @@ __device__ __forceinline__ float gg_factor(const uint8_t* p) {
   if constexpr (kT == GgType::kIQ2S) return ldh(p + 80) * 0.25f;
   if constexpr (kT == GgType::kIQ3XXS) return ldh(p + 96) * 0.5f;
   if constexpr (kT == GgType::kIQ3S) return ldh(p + 108) * 2.f;
+  if constexpr (kT == GgType::kIQ1S) return ldh(p + 48) * 0.125f;
+  if constexpr (kT == GgType::kIQ1M) {  // (the top nibbles of the four scale words)
+    const uint32_t a = ld32(p + 48), b = ld32(p + 52);
+    const uint32_t h = (a >> 12 & 0xFu) | (a >> 24 & 0xF0u) | (b >> 4 & 0xF00u) | (b >> 16 & 0xF000u);
+    return __half2float(__ushort_as_half(uint16_t(h))) * 0.125f;
+  }
+  if constexpr (kT == GgType::kQ2K) return ldh(p + 80);
+  if constexpr (kT == GgType::kQ3K) return ldh(p + 108);
+  if constexpr (kT == GgType::kQ6K) return ldh(p + 208);
+  if constexpr (gg_own_scales<kT>) return 1.f;
   return ldh(p);
 }
-// Sub-blocks u and u + 1 (u even) of a row: Frag's words; s0, s1, m: without the unit's factors.
+// The units of more than 144 bytes a 256 values come in halves (sub-blocks 0 .. 3, 4 .. 7): a row's codes of one, and apart from
+// them what both halves read.
 template <GgType kT>
-__device__ __forceinline__ void gg_frags(const uint8_t* p, int u, const GgLane& l, Frag (&f)[2]) {
+constexpr bool gg_halved = kT == GgType::kQ5K || kT == GgType::kQ6K;
+// Sub-blocks u and u + 1 (u even) of a row: Frag's words; s0, s1, m: without the unit's factors.
+// p: the unit (gg_halved: as if it was whole, for what is not codes), codes: gg_halved: its half's.
+template <GgType kT>
+__device__ __forceinline__ void gg_frags(const uint8_t* p, const uint8_t* codes, int u, const GgLane& l, Frag (&f)[2]) {
   const int h = l.h4 >> 2, s8 = 8 * l.l0;
   auto half = [&](int at) { return uint32_t(*reinterpret_cast<const uint16_t*>(p + at)); };
   f[0].m = f[0].m1 = f[0].s1 = f[1].m = f[1].m1 = f[1].s1 = 0.f;
@@ -134,12 +157,73 @@ __device__ __forceinline__ void gg_frags(const uint8_t* p, int u, const GgLane& 
       f[i].w0 = uint32_t(v.x), f[i].w1 = uint32_t(v.y);
       f[i].s0 = gg_half_up(((ls >> (4 * i)) & 15) | (((sh >> (2 * i)) & 3) << 4)) - 32.5f;
     }
+  } else if constexpr (kT == GgType::kIQ1S || kT == GgType::kIQ1M) {
+    // decode_x's: a value is 8 times the grid's, 1 more or less.
+    const uint32_t g = ld32(p + 4 * u) >> s8, g1 = ld32(p + 4 * u + 4) >> s8, qh = ld32(p + 32 + 2 * u);
+    const uint32_t sw = kT == GgType::kIQ1M ? half(48 + (u >> 1) * 2) : 0u;
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+      const uint32_t w = i ? g1 : g, b = qh >> (16 * i);
+      uint32_t a0, a1;
+      bool n0, n1;
+      if constexpr (kT == GgType::kIQ1S) {
+        a0 = (b >> (3 * l.l0) & 7u) << 8, a1 = (b >> (3 * l.l0 + 6) & 7u) << 8, n0 = n1 = b & 0x8000u;
+        f[i].s0 = float(2 * (b >> 12 & 7u) + 1);
+      } else {  // (a group's 3 bits and its sign: a nibble)
+        const uint32_t x = b >> (4 * l.l0), y = x >> 8;
+        a0 = (x & 7u) << 8, a1 = (y & 7u) << 8, n0 = x & 8u, n1 = y & 8u;
+        f[i].s0 = float(2 * (sw >> (6 * i) & 7u) + 1), f[i].s1 = float(2 * (sw >> (6 * i + 3) & 7u) + 1);
+      }
+      f[i].w0 = gg_iq1(__ldg(&kGg_iq1s_grid_gpu[(w & 255u) | a0]), h, n0);
+      f[i].w1 = gg_iq1(__ldg(&kGg_iq1s_grid_gpu[(w >> 16 & 255u) | a1]), h, n1);
+    }
+  } else if constexpr (kT == GgType::kQ2K) {
+    const uint8_t* q = p + 16 + 32 * (u >> 2) + 4 * l.t;
+    const uint32_t w0 = ld32(q) >> (2 * (u & 3)), w1 = ld32(q + 16) >> (2 * (u & 3)), sc = ld32(p + 2 * u);
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+      const uint32_t c = sc >> (16 * i);
+      f[i].w0 = (w0 >> (2 * i)) & 0x03030303u, f[i].w1 = (w1 >> (2 * i)) & 0x03030303u;
+      f[i].s0 = float(c & 15u), f[i].m = float(c >> 4 & 15u), f[i].s1 = float(c >> 8 & 15u), f[i].m1 = float(c >> 12 & 15u);
+    }
+  } else if constexpr (kT == GgType::kQ3K) {
+    const uint8_t* q = p + 32 + 32 * (u >> 2) + 4 * l.t;
+    const uint32_t w0 = ld32(q) >> (2 * (u & 3)), w1 = ld32(q + 16) >> (2 * (u & 3)), h0 = ld32(p + 4 * l.t) >> u, h1 = ld32(p + 16 + 4 * l.t) >> u;
+    // (four 6-bit scales: nibbles of one of two words, and the bits above them)
+    const uint32_t sc = ((ld32(p + 96 + 4 * (u >> 1 & 1)) >> (4 * (u >> 2))) & 0x0F0F0F0Fu) | ((ld32(p + 104) >> u) & 0x03030303u) << 4;
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+      f[i].w0 = __vsub4(((w0 >> (2 * i)) & 0x03030303u) | ((h0 >> i) & 0x01010101u) << 2, 0x04040404u);
+      f[i].w1 = __vsub4(((w1 >> (2 * i)) & 0x03030303u) | ((h1 >> i) & 0x01010101u) << 2, 0x04040404u);
+      f[i].s0 = float(int(sc >> (16 * i) & 63u) - 32), f[i].s1 = float(int(sc >> (16 * i + 8) & 63u) - 32);
+    }
+  } else if constexpr (kT == GgType::kQ6K) {
+    const int sl = 4 * (u >> 1 & 1);
+    const uint8_t *q = codes + 4 * l.t, *qh = codes + 80 + 4 * l.t;
+    const uint32_t h0 = ld32(qh) >> (2 * (u & 3)), h1 = ld32(qh + 16) >> (2 * (u & 3)), sc = ld32(p + 192 + 2 * u);
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+      f[i].w0 = __vsub4(((ld32(q + 32 * i) >> sl) & 0x0F0F0F0Fu) | ((h0 >> (2 * i)) & 0x03030303u) << 4, 0x20202020u);
+      f[i].w1 = __vsub4(((ld32(q + 32 * i + 16) >> sl) & 0x0F0F0F0Fu) | ((h1 >> (2 * i)) & 0x03030303u) << 4, 0x20202020u);
+      f[i].s0 = float(int8_t(sc >> (16 * i))), f[i].s1 = float(int8_t(sc >> (16 * i + 8)));
+    }
+  } else if constexpr (gg_own_scales<kT>) {
+#pragma unroll
+    for (int i = 0; i < 2; i++) {
+      const Frag x = decode<kT>(p, u + i, l.t);
+      f[i].w0 = x.w0, f[i].w1 = x.w1, f[i].s0 = x.s0;
+    }
   } else {
-    const uint8_t* q = p + 16 + 16 * u + 4 * l.t;
+    constexpr bool five = kT == GgType::kQ5K;
+    const uint8_t* q = (five ? codes + 16 * (u & 3) : p + 16 + 16 * u) + 4 * l.t;
     const uint32_t w0 = ld32(q), w1 = ld32(q + 16);
 #pragma unroll
     for (int i = 0; i < 2; i++) {
       f[i].w0 = (w0 >> (4 * i)) & 0x0F0F0F0Fu, f[i].w1 = (w1 >> (4 * i)) & 0x0F0F0F0Fu;
+      if constexpr (five) {
+        f[i].w0 |= ((ld32(p + 16 + 4 * l.t) >> (u + i)) & 0x01010101u) << 4;
+        f[i].w1 |= ((ld32(p + 32 + 4 * l.t) >> (u + i)) & 0x01010101u) << 4;
+      }
       int sc, m;
       scale_min_k4(u + i, p + 4, sc, m);
       f[i].s0 = float(sc), f[i].m = float(m);
@@ -167,46 +251,74 @@ __device__ __forceinline__ float4 gg_load4(const float2* p) {
 }
 // A tile (16 rows of a chunk) at `unit` (the lane's row; its other one is 8 units on) with the chunk's activations.
 // q: the lane's codes, d0, d1: the scales of its two columns. a[i] += factor * sum over the sub-blocks, in order, of
-// activation scale * (integer: weight scale * products' sum, exact in fp32). Q4_K: less the same of the minima.
-template <GgType kT>
-__device__ __forceinline__ void gg_tile(const uint8_t* unit, const GgLane& l, const uint32_t* q, const float2* d0, const float2* d1, float (&a)[4]) {
-  constexpr bool two = kT == GgType::kIQ2XS || kT == GgType::kIQ2S, least = kT == GgType::kQ4K;
-  constexpr int U = gg_unit_bytes(kT);
+// activation scale * (integer: weight scale * products' sum, exact in fp32; gg_own_scales: one rounding). Q2_K, Q4_K, Q5_K:
+// less the same of the minima.
+struct GgSums {
   float y[4] = {0.f, 0.f, 0.f, 0.f}, z[4] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll 1
-  for (int u = 0; u < 8; u += 2) {
-    uint32_t b[4];
+};
+// Sub-blocks u and u + 1 (their rows' codes: next bytes apart, gg_halved)
+template <GgType kT>
+__device__ __forceinline__ void gg_blocks(const uint8_t* unit, int rows8, const uint8_t* codes, int next, int u, const GgLane& l, const uint32_t* q, const float2* d0,
+                                          const float2* d1, GgSums& s) {
+  constexpr bool two = kPer16<kT>, least2 = kMin16<kT>, least = kHasMin<kT> || least2;
+  uint32_t b[4];
 #pragma unroll
-    for (int h = 0; h < 2; h++) b[2 * h] = q[8 * (u + h)], b[2 * h + 1] = q[8 * (u + h) + 4];
-    const float4 e[2] = {gg_load4(d0 + u), gg_load4(d1 + u)};
-    Frag f0[2], f1[2];
-    gg_frags<kT>(unit, u, l, f0), gg_frags<kT>(unit + 8 * U, u, l, f1);
+  for (int h = 0; h < 2; h++) b[2 * h] = q[8 * (u + h)], b[2 * h + 1] = q[8 * (u + h) + 4];
+  const float4 e[2] = {gg_load4(d0 + u), gg_load4(d1 + u)};
+  Frag f0[2], f1[2];
+  gg_frags<kT>(unit, codes, u, l, f0), gg_frags<kT>(unit + rows8, codes + next, u, l, f1);
 #pragma unroll
-    for (int h = 0; h < 2; h++) {
-      uint32_t lo[4], hi[4];
-      if constexpr (two) gg_mma16(lo, f0[h].w0, f1[h].w0, b[2 * h]), gg_mma16(hi, f0[h].w1, f1[h].w1, b[2 * h + 1]);
-      else gg_mma32(lo, f0[h].w0, f1[h].w0, f0[h].w1, f1[h].w1, b[2 * h], b[2 * h + 1]);
+  for (int h = 0; h < 2; h++) {
+    uint32_t lo[4], hi[4];
+    if constexpr (two) gg_mma16(lo, f0[h].w0, f1[h].w0, b[2 * h]), gg_mma16(hi, f0[h].w1, f1[h].w1, b[2 * h + 1]);
+    else gg_mma32(lo, f0[h].w0, f1[h].w0, f0[h].w1, f1[h].w1, b[2 * h], b[2 * h + 1]);
+    uint32_t codes2[4] = {0u, 0u, 0u, 0u};  // Q2_K: the sums of each column's codes, over the first 16 and the others
+    if constexpr (least2) gg_mma32(codes2, 0x01010101u, 0u, 0u, 0x01010101u, b[2 * h], b[2 * h + 1]);
 #pragma unroll
-      for (int i = 0; i < 4; i++) {
-        const Frag& f = i < 2 ? f0[h] : f1[h];
-        const float4& x = e[i % 2];
-        float v = f.s0 * gg_sum(lo[i]);
-        if constexpr (two) v = fmaf(f.s1, gg_sum(hi[i]), v);
-        y[i] = fmaf(h ? x.z : x.x, v, y[i]);
-        if constexpr (least) z[i] = fmaf(h ? x.w : x.y, f.m, z[i]);
-      }
+    for (int i = 0; i < 4; i++) {
+      const Frag& f = i < 2 ? f0[h] : f1[h];
+      const float4& x = e[i % 2];
+      float v = f.s0 * gg_sum(lo[i]);
+      if constexpr (two) v = fmaf(f.s1, gg_sum(hi[i]), v);
+      s.y[i] = fmaf(h ? x.z : x.x, v, s.y[i]);
+      if constexpr (least2) s.z[i] = fmaf(h ? x.z : x.x, fmaf(f.m1, gg_sum(codes2[2 + i % 2]), f.m * gg_sum(codes2[i % 2])), s.z[i]);
+      else if constexpr (least) s.z[i] = fmaf(h ? x.w : x.y, f.m, s.z[i]);
     }
   }
-  const float s0 = gg_factor<kT>(unit), s1 = gg_factor<kT>(unit + 8 * U);
+}
+template <GgType kT>
+__device__ __forceinline__ void gg_add(const uint8_t* unit, int rows8, const GgSums& s, float (&a)[4]) {
+  const float s0 = gg_factor<kT>(unit), s1 = gg_factor<kT>(unit + rows8);
 #pragma unroll
   for (int i = 0; i < 4; i++) {
-    a[i] = fmaf(i < 2 ? s0 : s1, y[i], a[i]);
-    if constexpr (least) a[i] = fmaf(-ldh(unit + (i < 2 ? 0 : 8 * U) + 2), z[i], a[i]);
+    a[i] = fmaf(i < 2 ? s0 : s1, s.y[i], a[i]);
+    if constexpr (kHasMin<kT> || kMin16<kT>) a[i] = fmaf(-ldh(unit + (i < 2 ? 0 : rows8) + gg_min_at<kT>), s.z[i], a[i]);
   }
 }
+template <GgType kT>
+__device__ __forceinline__ void gg_tile(const uint8_t* unit, const GgLane& l, const uint32_t* q, const float2* d0, const float2* d1, float (&a)[4]) {
+  constexpr int U = gg_unit_bytes(kT);
+  GgSums s;
+#pragma unroll 1
+  for (int u = 0; u < 8; u += 2) gg_blocks<kT>(unit, 8 * U, nullptr, 0, u, l, q, d0, d1, s);
+  gg_add<kT>(unit, 8 * U, s, a);
+}
+
+// A ring of halves (gg_halved): kHalves of the codes, kRow bytes a row, and two of a row's other kHead bytes.
+// Q5_K: 64 bytes of nibbles; per chunk, for both halves, the factors, scales and high bits. Q6_K, whose rows start at any word:
+// the 16-byte pieces that hold its 64 bytes of nibbles (5) and 32 of high bits (3), at the row's offset in a piece; per half, by
+// words, its scales and the 4 bytes that follow (the second's: the factor).
+template <GgType kT>
+struct GgHalves {
+  static constexpr bool five = kT == GgType::kQ5K;
+  static constexpr int kHalves = five ? 3 : 2, kRow = five ? 64 : 128, kHead = five ? 48 : 12, kHeads = kHalves * 16 * kRow;
+  static_assert(kHeads + 2 * 16 * kHead <= kGgSlot);
+  __device__ static constexpr int head(int st) { return kHeads + (five ? st / 2 : st) % 2 * 16 * kHead; }  // where half st's are
+  __device__ static constexpr int from(int st) { return five ? 0 : 192 + 8 * (st % 2); }                   // .. and were in a unit
+};
 
 // A warp's shared memory is a ring of the tiles of its chunks kw, kw + ks, ...: 2 or 3 (Q8_0: of 4 quarters, 16 rows of 64
-// codes, and the scales of two chunks). Each fetch is a commit group, if there is nothing left to copy an empty one.
+// codes, and the scales of two chunks; Q5_K, Q6_K: GgHalves). Each fetch is a commit group, if there is nothing left to copy an empty one.
 __host__ __device__ constexpr int gg_slots(int U) { return 3 * 16 * U <= kGgSlot ? 3 : 2; }
 struct GgRing {
   const uint8_t* w;  // the warp's tile of chunk 0
@@ -234,11 +346,48 @@ struct GgRing {
     }
     cp_commit();
   }
+  // Half st % 2 of chunk st / 2 of the warp's
+  template <GgType kT>
+  __device__ __forceinline__ void fetch_half(int st) const {
+    using H = GgHalves<kT>;
+    constexpr int U = gg_unit_bytes(kT);
+    const int lane = threadIdx.x % 32, c = kw + st / 2 * ks, n = st % 2;
+    if (c < chunks) {
+      const uint8_t* t = w + int64_t(c) * 16 * U;
+      const uint32_t to = slot + st % H::kHalves * 16 * H::kRow, head = slot + H::head(st);
+#pragma unroll
+      for (int i = lane; i < H::kRow; i += 32) {
+        constexpr int P = H::kRow / 16;
+        const int r = i / P, k = i % P;
+        int at = 48 + 64 * n + 16 * k;
+        if constexpr (!H::five) at = (k < 5 ? 64 * n + 16 * k : 128 + 32 * n + 16 * (k - 5)) - r % 4 * 4;
+        cp_async16z(to + i * 16, t + r * U + at, true);
+      }
+      if constexpr (!H::five) {
+#pragma unroll
+        for (int i = lane; i < 48; i += 32) cp_async4(head + i * 4, t + i / 3 * U + H::from(st) + i % 3 * 4);
+      } else if (n == 0) {
+#pragma unroll
+        for (int i = lane; i < 48; i += 32) cp_async16z(head + i * 16, t + i / 3 * U + i % 3 * 16, true);
+      }
+    }
+    cp_commit();
+  }
   // .. of an item's first ones
   __device__ __forceinline__ void fill(GgType gt) const {
     if (gt == GgType::kQ8_0) {
 #pragma unroll
       for (int st = 0; st < 4; st++) fetch_quarter(st);
+      return;
+    }
+    if (gt == GgType::kQ5K) {
+#pragma unroll 1
+      for (int st = 0; st < GgHalves<GgType::kQ5K>::kHalves; st++) fetch_half<GgType::kQ5K>(st);
+      return;
+    }
+    if (gt == GgType::kQ6K) {
+#pragma unroll 1
+      for (int st = 0; st < GgHalves<GgType::kQ6K>::kHalves; st++) fetch_half<GgType::kQ6K>(st);
       return;
     }
     const int U = gg_unit_bytes(gt), lane = threadIdx.x % 32, n = gg_slots(U);
@@ -276,6 +425,30 @@ __device__ __forceinline__ void gg_tiles(const GgRing& r, const uint8_t* mem, co
     __syncwarp();
     r.fetch<U>(c + slots * r.ks, k);
     k = k + 1 == slots ? 0 : k + 1;
+  }
+}
+template <GgType kT>
+__device__ __forceinline__ void gg_halves(const GgRing& r, const uint8_t* mem, const GgLane& l, const GgActs& x, uint32_t& sum, float (&acc)[4]) {
+  using H = GgHalves<kT>;
+  const int lane = threadIdx.x % 32, r0 = lane / 4, steps = r.chunks / r.ks * 2;
+  GgSums s;
+#pragma unroll 1
+  for (int st = 0, k = 0; st < steps; st++) {
+    const int c = r.kw + st / 2 * r.ks;
+    if (st % 2 == 0) {
+      s = GgSums{};
+      if (st + 2 < steps) sum ^= x.touch(c + r.ks);
+    }
+    cp_wait<H::kHalves - 1>();
+    __syncwarp();
+    const uint8_t *unit = mem + H::head(st) + r0 * H::kHead - H::from(st);
+    const uint8_t* codes = mem + k * 16 * H::kRow + r0 * H::kRow + (H::five ? 0 : r0 % 4 * 4);
+#pragma unroll 1
+    for (int u = st % 2 * 4, e = u + 4; u < e; u += 2) gg_blocks<kT>(unit, 8 * H::kHead, codes, 8 * H::kRow, u, l, x.q + c * 64, x.d0 + c * 8, x.d1 + c * 8, s);
+    if (st % 2) gg_add<kT>(unit, 8 * H::kHead, s, acc);
+    __syncwarp();
+    r.fetch_half<kT>(st + H::kHalves);
+    k = k + 1 == H::kHalves ? 0 : k + 1;
   }
 }
 __device__ __forceinline__ void gg_bytes(const GgRing& r, const GgLane& l, const GgActs& x, uint32_t& sum, float (&acc)[4]) {
@@ -351,7 +524,10 @@ __device__ __forceinline__ int gg_items(const GgTask& o, GgItem p, const I& item
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
     switch (o.gt) {
 #define NC_CASE(T) \
-  case T: gg_tiles<T>(r, block_bytes() + warp * kGgSlot, l, x, sum, acc); break;
+  case T:                                                                \
+    if constexpr (gg_halved<T>) gg_halves<T>(r, block_bytes() + warp * kGgSlot, l, x, sum, acc); \
+    else gg_tiles<T>(r, block_bytes() + warp * kGgSlot, l, x, sum, acc); \
+    break;
       NC_GG_STEP_TYPES(NC_CASE)
 #undef NC_CASE
       default: gg_bytes(r, l, x, sum, acc); break;

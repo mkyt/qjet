@@ -58,6 +58,7 @@ ColumnCopies::~ColumnCopies() {
 }
 
 void ColumnCopies::add(const Source& s) {
+  if (!bytes_of(s.type)) return;
   {
     std::lock_guard<std::mutex> g(mu_);
     queue_.push_back(s);

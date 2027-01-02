@@ -231,7 +231,12 @@ def test_sift_topk(lib):
 
 # GGUF block types: ggml's number, the bytes of 256 values in the device's layout, where the units' f16 factors are
 GGUF = {"IQ2_XXS": (16, 68, (64,)), "IQ2_XS": (17, 76, (72,)), "IQ2_S": (22, 84, (80,)), "IQ3_XXS": (18, 100, (96,)),
-        "IQ3_S": (21, 112, (108,)), "IQ4_XS": (23, 136, (0,)), "Q4_K": (12, 144, (0, 2)), "Q8_0": (8, 272, tuple(range(0, 16, 2)))}
+        "IQ3_S": (21, 112, (108,)), "IQ4_XS": (23, 136, (0,)), "Q4_K": (12, 144, (0, 2)), "Q8_0": (8, 272, tuple(range(0, 16, 2))),
+        "IQ1_S": (19, 52, (48,)), "IQ1_M": (29, 56, ()), "Q2_K": (10, 84, (80, 82)), "Q3_K": (11, 112, (108,)), "Q5_K": (13, 176, (0, 2)),
+        "Q6_K": (14, 212, (208,)), "MXFP4": (39, 136, ()), "Q4_0": (2, 144, tuple(range(0, 16, 2))), "IQ4_NL": (20, 144, tuple(range(0, 16, 2)))}
+# .. those of experts that the CPU takes, and those that only the GPU does
+CPU_GGUF = [n for n in GGUF if n not in ("Q8_0", "Q4_0", "IQ4_NL")]
+GPU_GGUF = ["Q8_0", "Q4_0", "IQ4_NL"]
 
 
 def gguf_weights(name, N, K, g, spread=31):
@@ -240,6 +245,11 @@ def gguf_weights(name, N, K, g, spread=31):
     w = torch.randint(0, 256, (N * K // 256, size), dtype=torch.uint8, device=dev, generator=g)
     for o in at:
         w[:, o + 1] = 0x04 + (w[:, o + 1] & spread)
+    if name == "IQ1_M":  # (a factor's nibbles: the top ones of four 16-bit words)
+        e = 0x04 + (w[:, 53] >> 4 | w[:, 55] & 0xF0) % (spread + 1)
+        w[:, 53], w[:, 55] = w[:, 53] & 15 | (e & 15) << 4, w[:, 55] & 15 | e & 0xF0
+    if name == "MXFP4":  # (exponents)
+        w[:, :8] = 110 + (w[:, :8] & spread >> 1)
     return w.flatten()
 
 
@@ -253,9 +263,10 @@ def q8_1(x):
     return q.reshape(x.shape), torch.stack([d, d * q.sum(-1)], -1).contiguous()
 
 
-@pytest.mark.parametrize("up,down", list(zip(list(GGUF)[:6], list(GGUF)[1:6] + list(GGUF)[:1])))
+@pytest.mark.parametrize("up,down", list(zip(CPU_GGUF + GPU_GGUF, CPU_GGUF[1:] + CPU_GGUF[:1] + GPU_GGUF)))
 def test_gguf_expert_has_the_same_bits_everywhere(lib, up, down):
-    """An expert of GGUF blocks in a step's joined launch, and on the CPU from the device's layout and by columns."""
+    """An expert of GGUF blocks in a step's joined launch, and on the CPU from the device's layout and by columns; the other
+    kernels' values, but for the order of their sums."""
     g = torch.Generator(device=dev).manual_seed(11)
     T = 7
     u, d = gguf_weights(up, 4096, 768, g), gguf_weights(down, 768, 4096, g)
@@ -264,10 +275,17 @@ def test_gguf_expert_has_the_same_bits_everywhere(lib, up, down):
     q, ds = q8_1(0.1 * x)
     mid, mds = torch.empty(10 * T, 4096, dtype=torch.int8, device=dev), torch.empty(10 * T, 128, 2, device=dev)
     y, own = torch.empty(10 * T, 768, device=dev), torch.empty(T, 768, device=dev)
-    ok(lib, lib.nct_gg_expert(GGUF[up][0], GGUF[down][0], u.data_ptr(), d.data_ptr(), T, q.data_ptr(), ds.data_ptr(), mid.data_ptr(),
-                              mds.data_ptr(), y.data_ptr(), mid.data_ptr(), mds.data_ptr(), own.data_ptr()))
-    y = y[[10 * t + t % 10 for t in range(T)]].cpu()
+    pick = [10 * t + t % 10 for t in range(T)]
+    mq, ms = mid, mds
+    for _ in range(2):  # (the second time with each row's activations between the matrices for the other kernel)
+        ok(lib, lib.nct_gg_expert(GGUF[up][0], GGUF[down][0], u.data_ptr(), d.data_ptr(), T, q.data_ptr(), ds.data_ptr(), mid.data_ptr(),
+                                  mds.data_ptr(), y.data_ptr(), mq.data_ptr(), ms.data_ptr(), own.data_ptr()))
+        mq, ms = mid[pick], mds[pick]
+    y = y[pick].cpu()
     assert y.isfinite().all() and y.abs().max() > 0
+    assert ((y - own.cpu()).abs() <= 2e-5 * y.abs().amax(1, keepdim=True)).all()
+    if up in GPU_GGUF:
+        return
     hu, hd, hq, hs = u.cpu(), d.cpu(), q.cpu(), ds[..., 0].contiguous().cpu()
     for rows, threads in ((1, 1), (3, 4), (T, 8)):
         for cols in (0, 1):

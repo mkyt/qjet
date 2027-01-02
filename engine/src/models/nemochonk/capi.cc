@@ -423,7 +423,7 @@ int nct_cpu_gg_expert(int ut, int dt, const uint8_t* up, const uint8_t* down, in
     for (int r = 0; r < rows; r++) qs.push_back(q + r * 768), ds.push_back(d + r * 24), ys.push_back(y + r * 768);
     j.up = up, j.down = down, j.n = rows, j.q = qs.data(), j.d = ds.data(), j.out = ys.data();
     std::unique_ptr<nc::ColumnCopies> copies;
-    if (cols) {
+    if (cols && nc::ColumnCopies::bytes_of(j.kind.down)) {  // (none of values of more than 4 bits)
       copies = std::make_unique<nc::ColumnCopies>(1, 1, nc::ColumnCopies::bytes_of(j.kind.down), std::vector<nc::ColumnCopies::Source>{{0, j.kind.down, down}}, 1);
       j.cols = copies->at(0);
     }

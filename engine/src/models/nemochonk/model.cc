@@ -955,14 +955,16 @@ void NemoChonkModel::forward_step(const View& v) {
       }
       mixed = f.add(product(L.out[0].l, o, T, to(y)), {gated});
     } else {
-      // (q, k and v: one matrix, or q and the two others)
+      // (q, k and v side by side, by products of GGUF weights alone when they are several matrices; else q and the two others)
       constexpr int Q = M::kHeads * M::kHeadDim;
-      const bool apart = L.in.size() == 2;
-      const int W = L.in[0].l.N;
+      const bool apart = L.in.size() == 2 && (L.in[0].l.mx || L.in[1].l.mx);
+      const int W = apart ? L.in[0].l.N : L.in.back().at + L.in.back().l.N;
       float *x = f32(size_t(T) * size_t(W)), *kv = apart ? f32(size_t(T) * 2 * M::kHeadDim) : x, *ik = f32(size_t(T) * size_t(L.idx_k[0].l.N)), *iw = f32(size_t(T) * size_t(L.idx_w[0].l.N));
       float* iq = f32(size_t(T) * size_t(L.idx_q[0].l.N));
-      const int a0 = f.add(product(L.in[0].l, cur.mix, T, to(x)), {at}), a1 = f.add(product(L.idx_k[0].l, cur.mix, T, to(ik)), {at});
-      const int a2 = apart ? f.add(product(L.in[1].l, cur.mix, T, to(kv)), {at}) : -1;
+      int pin[3] = {-1, -1, -1};
+      for (size_t j = 0; j < L.in.size(); j++)
+        pin[j] = f.add(product(L.in[j].l, cur.mix, T, to(apart && j ? kv : x + L.in[j].at), false, apart || L.in.size() == 1 ? 0 : W), {at});
+      const int a1 = f.add(product(L.idx_k[0].l, cur.mix, T, to(ik)), {at});
       f.add(product(L.idx_w[0].l, cur.mix, T, to(iw)), {at}), f.add(product(L.idx_q[0].l, cur.iq, T, to(iq)), {at});
       experts_up();
       auto part = [&](const float* q, const Mat& m) {
@@ -973,7 +975,7 @@ void NemoChonkModel::forward_step(const View& v) {
       nc::KvStore k;
       k.x = kv, k.ld = apart ? 2 * M::kHeadDim : W, k.k_at = apart ? 0 : Q, k.v_at = k.k_at + M::kHeadDim, k.ik = part(ik, L.idx_k), k.nw = L.ikn_w, k.nb = L.ikn_b, k.T = T;
       k.sq = v.sq, k.sq.kv = kvl_, k.pool = kv_of(L.state);
-      f.add(k, {a0, a1, a2});
+      f.add(k, {pin[0], a1, pin[1], pin[2]});
       go();
       int32_t *sel = static_cast<int32_t*>(scratch(size_t(T) * M::kIdxTopK * 4)), *nsel = static_cast<int32_t*>(scratch(size_t(T) * 4));
       nc::select_cells(part(iq, L.idx_q), part(iw, L.idx_w), T, v.len, k.sq, k.pool, sel, nsel, scratch(nc::select_ws_bytes(T, v.len)), s_);
@@ -1233,11 +1235,10 @@ bool NemoChonkModel::joins(bool gg) const {
       if (m->size() > 1 || (!m->empty() && !fits((*m)[0].l))) return false;
     for (const Piece& p : L.in)
       if (!fits(p.l)) return false;
-    // (the pieces of a GDP layer's are written side by side, by products of GGUF weights alone)
-    if (L.gdp && L.in.size() > 1)
-      for (const Piece& p : L.in)
-        if (p.l.mx || p.l.N != p.n) return false;
-    if (!L.gdp && L.in.size() > 1 && (L.in.size() != 2 || L.in[0].n != M::kHeads * M::kHeadDim || L.in[0].l.N != L.in[0].n)) return false;
+    // (several pieces are written side by side, by products of GGUF weights alone; or an attention layer's q and the others apart)
+    bool beside = true;
+    for (const Piece& p : L.in) beside = beside && !p.l.mx && p.l.N == p.n;
+    if (L.in.size() > 1 && !beside && (L.gdp || L.in.size() != 2 || L.in[0].n != M::kHeads * M::kHeadDim || L.in[0].l.N != L.in[0].n)) return false;
     if (L.gdp && (L.ab.size() != 2 || !fits(L.ab[0].l) || !fits(L.ab[1].l))) return false;
     if (!L.moe) continue;
     if (gg ? L.ex[0].mx || L.ex[1].mx || !fits(L.ex[0]) || !fits(L.ex[1]) : !L.ex[0].mx || L.ex[0].f != Mx::W4) return false;

@@ -60,6 +60,7 @@ class Weights {
 
   std::vector<std::unique_ptr<SafeTensors>> files_;
   bool release_ = false;
+  bool mx_alone_ = true;  // a GGUF whose matrices are all floats or MXFP4: mx.h's formats; else MXFP4 is one of its block types
   std::vector<int> mixer_, ff_;  // release: block -> its sublayers
   std::vector<bool> gdp_;
   uint8_t *host_ = nullptr, *dev_ = nullptr;  // load-time staging

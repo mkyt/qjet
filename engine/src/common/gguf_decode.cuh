@@ -162,7 +162,7 @@ __device__ __forceinline__ Frag decode_x(const R& r, int u, int t) {
     f.s0 = f.s1 = __uint_as_float(r.w(0));
   } else if constexpr (kT == GgType::kMXFP4) {
     // a block's byte j: value j in the low nibble, value 16 + j in the high one
-    const int2 v = e2m1_lookup(r.w(16 + 16 * u + 4 * t));
+    const int2 v = e2m1_lookup(r.w(8 + 16 * u + 4 * t));
     f.w0 = uint32_t(v.x), f.w1 = uint32_t(v.y);
     f.s0 = f.s1 = __uint_as_float(r.b(u) << 23) * 0.5f;  // (E8M0: 2^(e - 127); the codes are twice the values)
   } else if constexpr (kT == GgType::kQ2K) {

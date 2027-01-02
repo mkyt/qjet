@@ -391,7 +391,7 @@ __host__ __device__ constexpr int gg_unit_bytes(GgType t) {
     case GgType::kNVFP4: return 144;
     case GgType::kQ5_1: return 192;
     case GgType::kQ8K: return 272;
-    case GgType::kMXFP4: return 144;
+    case GgType::kMXFP4: return 136;
   }
   return 0;
 }

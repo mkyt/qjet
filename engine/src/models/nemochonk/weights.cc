@@ -112,6 +112,9 @@ Weights::Weights(const std::string& path) {
         files_.push_back(std::make_unique<SafeTensors>(p.replace(at, part.size(), num)));
       }
     }
+    for (const auto& f : files_)
+      for (const auto& [name, t] : f->tensors())
+        if (t.shape.size() > 1 && name.rfind("token_embd.", 0) != 0) mx_alone_ = mx_alone_ && (t.ggml == kF32 || t.ggml == kF16 || t.ggml == kBf16 || t.ggml == kMxfp4);
     const Json& m = files_[0]->gguf_meta();
     Q27_CHECK(m.has("general.architecture") && m["general.architecture"].as_str() == "nemochonk",
               path + ": not a GGUF of architecture nemochonk");
@@ -235,7 +238,7 @@ Linear Weights::info(const std::string& name) const {
     const bool ex = t.shape.size() == 3;
     l.K = int(t.shape.back()), l.N = int(rows_of(t) / (ex ? t.shape[0] : 1));
     if (t.ggml == kF32 || t.ggml == kF16 || t.ggml == kBf16) return l;
-    if (t.ggml == kMxfp4) {
+    if (t.ggml == kMxfp4 && (mx_alone_ || i >= M::kLayers)) {
       l.f = Mx::W4;
       return l;
     }

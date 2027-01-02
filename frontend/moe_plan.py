@@ -13,11 +13,12 @@ import pathlib
 import pc_ram
 
 GIB = 1 << 30
-MXFP4 = 39
-# ggml's types by number: those of experts that the CPU computes (cpu_gguf.h; IQ2, IQ3, IQ4_XS), and of the other matrices
-# beside which it does (step_gg.cuh; also F32, F16, Q8_0, Q4_K, BF16)
-CPU_TYPES = {16, 17, 18, 21, 22, 23}
-STEP_TYPES = CPU_TYPES | {0, 1, 8, 12, 30}
+# ggml's types by number: those of experts that the CPU computes (cpu_gguf.h; Q2_K to Q6_K, IQ1 to IQ4_XS, MXFP4), and of the
+# other matrices beside which it does (step_gg.cuh; also F32, F16, Q4_0, Q8_0, IQ4_NL, BF16)
+CPU_TYPES = {10, 11, 12, 13, 14, 16, 17, 18, 19, 21, 22, 23, 29, 39}
+COPIES_GIB = 4  # NEMOCHONK_CPU_COPIES_GIB's default, and a copy's share of its expert's size (model.cc, experts.cc)
+COPY_SHARE = 0.8
+STEP_TYPES = CPU_TYPES | {0, 1, 2, 8, 20, 30}
 
 
 def gguf_sizes(model, path):
@@ -30,13 +31,13 @@ def gguf_sizes(model, path):
     for name in gguf_names.parts(first.name):
         for tensor, (t, shape) in ggufmeta.header(first.with_name(name))[1].items():
             n = ggml.size(t, math.prod(shape))
-            if "_exps." in tensor:  # (as the engine keeps them: padded, but MXFP4 as in the file, mx.h)
-                experts += n if t == MXFP4 else ggml.tiled_size(t, math.prod(shape))
+            if "_exps." in tensor:  # (as the engine keeps them: padded)
+                experts += ggml.tiled_size(t, math.prod(shape))
                 types.add(t)
             elif not tensor.startswith("token_embd."):
                 dense, others = dense + n, others | ({t} if len(shape) > 1 else set())
     return {"dense_gib": dense / GIB, "experts_gib": experts / GIB + model["split"]["mtp_experts_gib"],
-            "cpu_experts": types == {MXFP4} or (types <= CPU_TYPES and others <= STEP_TYPES), "format": "gguf"}
+            "cpu_experts": types <= CPU_TYPES and others <= STEP_TYPES, "format": "gguf"}
 
 
 def sizes_of(model, weights, path=None):

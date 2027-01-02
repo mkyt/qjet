@@ -57,10 +57,10 @@ __device__ __forceinline__ void gg_rearrange(GgType type, const uint8_t* s, uint
       for (int j = 0; j < 16; j++) d[j] = j < 4 ? s[j] : 0;
       for (int j = 0; j < 256; j++) d[16 + j] = s[4 + j];
       return;
-    case GgType::kMXFP4: {  // the 8 E8M0 scales, then the codes from byte 16
-      for (int j = 0; j < 16; j++) d[j] = j < 8 ? s[17 * j] : 0;
+    case GgType::kMXFP4: {  // the 8 E8M0 scales, then the codes
+      for (int j = 0; j < 8; j++) d[j] = s[17 * j];
       for (int b = 0; b < 8; b++)
-        for (int j = 0; j < 16; j++) d[16 + 16 * b + j] = s[17 * b + 1 + j];
+        for (int j = 0; j < 16; j++) d[8 + 16 * b + j] = s[17 * b + 1 + j];
       return;
     }
     case GgType::kNVFP4: {  // the codes in the FP4 tensor cores' order (a 32-bit word: 8 values, byte i the values i

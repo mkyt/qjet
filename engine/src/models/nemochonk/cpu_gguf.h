@@ -23,7 +23,7 @@ void gg_cpu_rows(GgType t, bool vnni, const uint8_t* w, int K, int t0, int t1, i
 // factors, then per 32 columns the scales' integers and each column's codes, two rows a byte. The results are gg_cpu_rows'
 // bit for bit.
 constexpr int kGgColRows = 128;
-int64_t gg_columns_bytes(GgType t, int K);  // of a piece
+int64_t gg_columns_bytes(GgType t, int K);  // of a piece (0: no such copies, of values of more than 4 bits)
 void gg_to_columns(GgType t, const uint8_t* w, int K, int p, uint8_t* o);  // piece p of w (the device's tiles)
 // A piece by one row of activations >= 0 -> out[kGgColRows].
 void gg_cpu_columns(GgType t, bool vnni, const uint8_t* w, int K, const int8_t* q, const float* d, float* out);
