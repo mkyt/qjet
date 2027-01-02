@@ -3,6 +3,7 @@ and the chat template a GGUF brings (tokenizer.Tokenizer with a .gguf template).
 tests with the real file are skipped when it is not downloaded."""
 
 import json
+import os
 import pathlib
 import struct
 import sys
@@ -149,6 +150,19 @@ def test_qwen35_gguf_model_dir(tmp_path, monkeypatch):
     assert json.loads((d / "generation_config.json").read_text())["eos_token_id"] == [248046, 248044]
     assert launch.gguf_check(w) is None and launch.model_dir(w) == d
     assert gguf_names.companions(UNSLOTH, "Qwen3.8-27B-UD-Q4_K_XL.gguf", mtp=False) == ["mmproj-F16.gguf"]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links need a privilege there")
+def test_a_gguf_that_is_a_link_to_its_blob_keeps_its_name(tmp_path, monkeypatch):
+    # (what huggingface_hub leaves, e.g. `hf download`: the engine tells a GGUF by its name)
+    monkeypatch.setattr(paths, "HF_HUB", tmp_path / "hub")
+    blob, snap = tmp_path / "blobs" / ("f" * 64), tmp_path / "snapshots" / "c"
+    for d in (blob.parent, snap):
+        d.mkdir(parents=True)
+    write_gguf(blob, dict(KV, **qwen_vocabulary()), {"blk.0.ffn_down.weight": (12, (5120, 17408))})
+    (snap / "m-Q4_K_M.gguf").symlink_to(blob)
+    d = model_dirs.gguf_model_dir(snap / "m-Q4_K_M.gguf")
+    assert d.name.startswith("m-Q4_K_M-") and json.loads((d / "config.json").read_text())["gguf"] == str(snap / "m-Q4_K_M.gguf")
 
 
 QWEN4_KV = {"general.architecture": "qwen4exp", "qwen4exp.embedding_length": 2048, "qwen4exp.block_count": 41,
